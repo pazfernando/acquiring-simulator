@@ -2,7 +2,8 @@
 """Static property checks for the delivery workflows.
 
 Asserts the controls required by the approved trunk-based delivery model
-(shared PROJECT_EXECUTION.md, "Repository and delivery strategy"):
+(shared PROJECT_EXECUTION.md, "Repository and delivery strategy") and by the
+owner-confirmed two-environment deployment model:
 
   * ci.yml runs on pull requests to main and on pushes to main;
   * pre-merge gates exist and are bound to one explicit candidate revision;
@@ -11,7 +12,11 @@ Asserts the controls required by the approved trunk-based delivery model
   * after merge, one build produces a stored artifact with an immutable
     SHA-256 digest and provenance, and is not rebuilt later;
   * no workflow performs a deployment;
-  * promotion is a separate, manually gated, digest-verified path;
+  * the only environment names in any workflow are `test` and `production`;
+    the removed per-action names must never reappear;
+  * promotion deploys the tested artifact to `test` first, verifies it there,
+    and only then promotes the same artifact to `production`;
+  * every mutation-capable job targets the reviewer-bearing environment;
   * no gate can be silently skipped.
 
 These are static assertions over the YAML, not a substitute for a real
@@ -19,7 +24,8 @@ pipeline run, provider-side branch/environment protection, QA or Security
 review.
 
 Usage:
-    python3 scripts/check_delivery_workflows.py [ci.yml] [release-promotion.yml]
+    python3 scripts/check_delivery_workflows.py \\
+        [ci.yml] [release-promotion.yml] [terraform.yml]
 
 Exit codes: 0 all properties hold, 1 a property failed, 2 the checker could
 not run (missing file, unparsable YAML, missing PyYAML).
@@ -40,6 +46,30 @@ except ModuleNotFoundError:  # pragma: no cover - environment guard
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CI = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 DEFAULT_RELEASE = REPO_ROOT / ".github" / "workflows" / "release-promotion.yml"
+DEFAULT_TERRAFORM = REPO_ROOT / ".github" / "workflows" / "terraform.yml"
+
+# The owner-confirmed deployment model is exactly two environments.
+ALLOWED_ENVIRONMENTS = {"test", "production"}
+# Environment names that belonged to a superseded model and must never return.
+REMOVED_ENVIRONMENTS = ("terraform-plan", "terraform-apply")
+# `production` is the only environment documented as carrying required
+# reviewers, so it is the only acceptable target for a mutating job.
+REVIEWER_ENVIRONMENT = "production"
+
+# Commands that mutate infrastructure or a runtime target.
+MUTATION_PATTERNS = [
+    r"\bterraform\s+(apply|destroy|import)\b",
+    r"\baws\s+deploy\b",
+    r"\baws\s+cloudformation\s+(deploy|create-stack|update-stack)\b",
+    r"\baws\s+lambda\s+update-function-code\b",
+    r"\bkubectl\s+(apply|delete|rollout)\b",
+    r"\bhelm\s+(install|upgrade)\b",
+    r"\bserverless\s+deploy\b",
+    r"\bcdk\s+deploy\b",
+]
+
+# Commands that would rebuild the reviewed artifact instead of consuming it.
+BUILD_PATTERN = r"\b(mvn|mvnw|gradle|gradlew|npm\s+run\s+build|docker\s+build|javac)\b"
 
 # Commands that would deploy, release or mutate infrastructure. None may appear
 # in a delivery workflow of this repository.
@@ -155,6 +185,36 @@ def needs_of(job: dict) -> list:
     if isinstance(value, str):
         return [value]
     return list(value)
+
+
+def job_environment(job: dict):
+    """Return the job's environment name (string or {name: ...} form)."""
+    environment = job.get("environment") if isinstance(job, dict) else None
+    if isinstance(environment, dict):
+        return environment.get("name")
+    return environment
+
+
+def environment_names(doc: dict) -> list:
+    return [
+        str(job_environment(job))
+        for job in jobs(doc).values()
+        if isinstance(job, dict) and job_environment(job) is not None
+    ]
+
+
+def reachable(start: str, job_map: dict, seen: set | None = None) -> set:
+    """Every job transitively required by `start` (excluding `start`)."""
+    seen = set() if seen is None else seen
+    job = job_map.get(start)
+    if not isinstance(job, dict):
+        return seen
+    for dependency in needs_of(job):
+        if dependency in seen:
+            continue
+        seen.add(dependency)
+        reachable(dependency, job_map, seen)
+    return seen
 
 
 def secret_scan_pin(job: dict) -> tuple[str | None, str | None]:
@@ -474,75 +534,139 @@ def check_release(doc: dict, report: Report) -> None:
     )
 
     job_map = jobs(doc)
-    promote = job_map.get("promote")
-    if not isinstance(promote, dict):
-        promote = next((job for job in job_map.values() if isinstance(job, dict)), {})
-    environment = promote.get("environment")
-    env_name = environment.get("name") if isinstance(environment, dict) else environment
-    report.check(
-        "promotion enters the protected production environment",
-        env_name == "production",
-        f"environment={env_name}",
-    )
-
-    promote_run = run_text(promote)
-    build_commands = re.findall(
-        r"\b(mvn|mvnw|gradle|gradlew|npm\s+run\s+build|docker\s+build|javac)\b", promote_run
-    )
-    report.check(
-        "promotion never rebuilds the artifact",
-        not build_commands,
-        f"build commands={sorted(set(build_commands))}" if build_commands else "no build step",
-    )
+    envs = {
+        name: job_environment(job)
+        for name, job in job_map.items()
+        if isinstance(job, dict) and job_environment(job) is not None
+    }
+    test_jobs = sorted(name for name, env in envs.items() if env == "test")
+    production_jobs = sorted(name for name, env in envs.items() if env == "production")
 
     report.check(
-        "promotion downloads the stored candidate artifact",
-        "gh run download" in promote_run and "acquiring-simulator-" in promote_run,
-        "gh run download of the candidate artifact name",
+        "the promotion has exactly one production stage",
+        len(production_jobs) == 1,
+        f"production jobs={production_jobs}",
     )
-
     report.check(
-        "promotion verifies the requested digest against the downloaded artifact",
-        "sha256sum" in promote_run
-        and "EXPECTED_DIGEST" in promote_run
-        and "Digest mismatch" in promote_run,
-        "sha256 compare against inputs.artifact_digest",
+        "a test stage exists before production",
+        bool(test_jobs),
+        f"test jobs={test_jobs}",
     )
 
+    candidate = job_map.get("candidate")
     report.check(
-        "promotion verifies provenance against the candidate commit",
-        "artifact-manifest.json" in promote_run
-        and "source_commit" in promote_run
-        and "Provenance does not match" in promote_run,
-        "manifest source_commit == inputs.source_commit",
+        "the shared verification job mutates nothing and enters no environment",
+        isinstance(candidate, dict) and job_environment(candidate) is None,
+        f"environment={job_environment(candidate) if isinstance(candidate, dict) else 'MISSING'}",
     )
 
+    candidate_run = run_text(candidate) if isinstance(candidate, dict) else ""
     report.check(
-        "promotion requires QA evidence at the candidate revision",
-        "QA_REPORT_PATH" in promote_run and "[ ! -f " in promote_run,
-        "qa_report_path must exist at inputs.source_commit",
+        "candidate verification checks out and proves the requested revision",
+        "rev-parse HEAD" in candidate_run
+        and "EXPECTED_SHA" in candidate_run
+        and "[ ! -f " in candidate_run,
+        "revision and QA evidence bound to inputs.source_commit",
     )
-
+    report.check(
+        "candidate verification downloads the stored artifact and verifies digest and provenance",
+        "gh run download" in candidate_run
+        and "sha256sum" in candidate_run
+        and "Digest mismatch" in candidate_run
+        and "artifact-manifest.json" in candidate_run
+        and "Provenance does not match" in candidate_run,
+        "stored artifact, sha256 and manifest bound to the requested candidate",
+    )
     report.check(
         "missing promotion input fails closed with an explicit message",
-        "Missing required promotion input" in promote_run and "exit 1" in promote_run,
+        "Missing required promotion input" in candidate_run and "exit 1" in candidate_run,
         "empty input aborts before any provider action",
     )
 
+    # Every job that can reach a deployment target must consume the stored
+    # artifact by digest; nothing may be rebuilt or re-uploaded.
+    deploy_jobs = [name for name in envs if "gh run download" in run_text(job_map[name])]
+    digest_offenders = []
+    for name in deploy_jobs:
+        run = run_text(job_map[name])
+        if not (
+            "sha256sum" in run
+            and "EXPECTED_DIGEST" in run
+            and "Digest mismatch" in run
+            and re.search(BUILD_PATTERN, run) is None
+        ):
+            digest_offenders.append(name)
     report.check(
-        "the unconfigured deployment target fails closed instead of reporting success",
-        "Deployment handoff" in "\n".join(
-            str(step.get("name", "")) for step in steps_of(promote) if isinstance(step, dict)
+        "every deployment stage re-verifies the stored digest and rebuilds nothing",
+        bool(deploy_jobs) and not digest_offenders,
+        f"stages={sorted(deploy_jobs)} offenders={digest_offenders}",
+    )
+    report.check(
+        "the same artifact is consumed in both the test and the production stage",
+        {envs.get(name) for name in deploy_jobs} == ALLOWED_ENVIRONMENTS,
+        "deploy environments=" + str(sorted(str(envs.get(name)) for name in deploy_jobs)),
+    )
+
+    build_commands = sorted(set(re.findall(BUILD_PATTERN, all_run_text(doc))))
+    report.check(
+        "promotion never rebuilds the artifact in any job",
+        not build_commands,
+        f"build commands={build_commands}" if build_commands else "no build step anywhere",
+    )
+    report.check(
+        "promotion never creates a new artifact",
+        not any(use.startswith("actions/upload-artifact") for use in all_uses(doc)),
+        "no actions/upload-artifact step",
+    )
+
+    # Approved sequence: production may only start after the test deployment and
+    # the verification in test both succeeded.
+    sequence_ok = False
+    detail = "no production job"
+    if production_jobs:
+        production = production_jobs[0]
+        upstream = reachable(production, job_map)
+        test_upstream = sorted(name for name in upstream if envs.get(name) == "test")
+        verify_after_deploy = any(
+            any(envs.get(dep) == "test" for dep in needs_of(job_map.get(name, {})))
+            for name in test_upstream
         )
-        and "not configured" in promote_run,
-        "no invented account, role or deploy API",
+        sequence_ok = len(test_upstream) >= 2 and verify_after_deploy
+        detail = f"upstream test jobs={test_upstream}"
+    report.check(
+        "production is reachable only after a test deployment and a test verification",
+        sequence_ok,
+        detail,
+    )
+
+    production_run = run_text(job_map.get(production_jobs[0], {})) if production_jobs else ""
+    report.check(
+        "the production stage requires the recorded human approval reference",
+        "APPROVAL_REFERENCE" in production_run
+        and "::error::" in production_run
+        and "exit 1" in production_run,
+        "approval_reference validated inside the production stage",
+    )
+
+    fail_closed_steps = [
+        str(step.get("name", ""))
+        for name in envs
+        for step in steps_of(job_map.get(name, {}))
+        if isinstance(step, dict) and "fails closed until configured" in str(step.get("name", ""))
+    ]
+    report.check(
+        "both stages keep failing closed while deployment inputs are absent",
+        len(fail_closed_steps) >= 2
+        and all("not configured" in run_text(job_map[name]) for name in envs),
+        f"fail-closed steps={len(fail_closed_steps)}",
     )
 
     offenders = []
-    for pattern in FORBIDDEN_COMMANDS:
-        match = re.search(pattern, promote_run)
-        if match:
-            offenders.append(match.group(0))
+    for name in job_map:
+        for pattern in FORBIDDEN_COMMANDS:
+            match = re.search(pattern, run_text(job_map[name]))
+            if match:
+                offenders.append(f"{name}: {match.group(0)}")
     report.check(
         "promotion runs no infrastructure or release mutation command",
         not offenders,
@@ -559,12 +683,118 @@ def check_release(doc: dict, report: Report) -> None:
     )
 
 
+def check_terraform(doc: dict, report: Report) -> None:
+    job_map = jobs(doc)
+
+    plan = job_map.get("plan")
+    plan_run = run_text(plan) if isinstance(plan, dict) else ""
+    report.check(
+        "the plan job runs only on manual dispatch",
+        isinstance(plan, dict) and "workflow_dispatch" in str(plan.get("if", "")),
+        f"if: {plan.get('if') if isinstance(plan, dict) else 'MISSING'}",
+    )
+    report.check(
+        "the plan job performs no mutation",
+        "terraform plan" in plan_run
+        and not any(re.search(pattern, plan_run) for pattern in MUTATION_PATTERNS),
+        "terraform plan only",
+    )
+    report.check(
+        "the plan job does not consume the reviewer-bearing environment",
+        isinstance(plan, dict) and job_environment(plan) != REVIEWER_ENVIRONMENT,
+        f"environment={job_environment(plan) if isinstance(plan, dict) else 'MISSING'}",
+    )
+
+    apply = job_map.get("apply")
+    apply_run = run_text(apply) if isinstance(apply, dict) else ""
+    report.check(
+        "the apply job is gated behind the explicit APPLY dispatch input",
+        isinstance(apply, dict) and "inputs.confirm == 'APPLY'" in str(apply.get("if", "")),
+        f"if: {apply.get('if') if isinstance(apply, dict) else 'MISSING'}",
+    )
+    report.check(
+        "the apply job mutates infrastructure and targets the reviewer-bearing environment",
+        re.search(r"\bterraform\s+apply\b", apply_run) is not None
+        and job_environment(apply) == REVIEWER_ENVIRONMENT,
+        f"environment={job_environment(apply) if isinstance(apply, dict) else 'MISSING'}",
+    )
+    report.check(
+        "the apply job is not reachable from a pull request",
+        isinstance(apply, dict)
+        and "github.event_name == 'workflow_dispatch'" in str(apply.get("if", "")),
+        "no pull_request path into apply",
+    )
+
+    unpinned = [use for use in all_uses(doc) if not SHA40.match(use.split("@", 1)[-1])]
+    report.check(
+        "every third-party action is pinned to a reviewed commit SHA",
+        not unpinned,
+        f"unpinned={unpinned}" if unpinned else "all pinned",
+    )
+
+
+def check_environments(files: dict, report: Report) -> None:
+    found = {label: sorted(set(environment_names(doc))) for label, (doc, _) in files.items()}
+    unapproved = {
+        label: [name for name in names if name not in ALLOWED_ENVIRONMENTS]
+        for label, names in found.items()
+        if any(name not in ALLOWED_ENVIRONMENTS for name in names)
+    }
+    report.check(
+        "only the two approved environment names appear in any workflow",
+        not unapproved,
+        f"found={found}"
+        if not unapproved
+        else f"unapproved={unapproved} allowed={sorted(ALLOWED_ENVIRONMENTS)}",
+    )
+
+    residues = {
+        label: [name for name in REMOVED_ENVIRONMENTS if name in text]
+        for label, (_, text) in files.items()
+    }
+    residues = {label: names for label, names in residues.items() if names}
+    report.check(
+        "the removed per-action environment names have not reappeared",
+        not residues,
+        f"reappeared={residues}"
+        if residues
+        else f"absent: {', '.join(REMOVED_ENVIRONMENTS)}",
+    )
+
+    ungated, misdirected = [], []
+    for label, (doc, _) in files.items():
+        for name, job in jobs(doc).items():
+            if not isinstance(job, dict):
+                continue
+            if not any(re.search(pattern, run_text(job)) for pattern in MUTATION_PATTERNS):
+                continue
+            environment = job_environment(job)
+            if environment is None:
+                ungated.append(f"{label}:{name}")
+            elif environment != REVIEWER_ENVIRONMENT:
+                misdirected.append(f"{label}:{name}->{environment}")
+    report.check(
+        "every mutation-capable job declares an environment",
+        not ungated,
+        f"without environment={ungated}" if ungated else "all mutating jobs are gated",
+    )
+    report.check(
+        "mutation-capable jobs target the reviewer-bearing environment",
+        not misdirected,
+        f"wrong environment={misdirected}"
+        if misdirected
+        else f"all use {REVIEWER_ENVIRONMENT}",
+    )
+
+
 def main(argv: list[str]) -> int:
     ci_path = Path(argv[1]) if len(argv) > 1 else DEFAULT_CI
     release_path = Path(argv[2]) if len(argv) > 2 else DEFAULT_RELEASE
+    terraform_path = Path(argv[3]) if len(argv) > 3 else DEFAULT_TERRAFORM
 
     ci_doc, ci_text = load(ci_path)
-    release_doc, _ = load(release_path)
+    release_doc, release_text = load(release_path)
+    terraform_doc, terraform_text = load(terraform_path)
 
     ok = True
     ci_report = Report(f"ci.yml — {ci_path}")
@@ -574,6 +804,21 @@ def main(argv: list[str]) -> int:
     release_report = Report(f"release-promotion.yml — {release_path}")
     check_release(release_doc, release_report)
     ok = release_report.emit() and ok
+
+    terraform_report = Report(f"terraform.yml — {terraform_path}")
+    check_terraform(terraform_doc, terraform_report)
+    ok = terraform_report.emit() and ok
+
+    environment_report = Report("deployment environment model")
+    check_environments(
+        {
+            "ci.yml": (ci_doc, ci_text),
+            "release-promotion.yml": (release_doc, release_text),
+            "terraform.yml": (terraform_doc, terraform_text),
+        },
+        environment_report,
+    )
+    ok = environment_report.emit() and ok
 
     print("\nRESULT:", "all delivery workflow properties hold" if ok else "property violations found")
     return 0 if ok else 1
