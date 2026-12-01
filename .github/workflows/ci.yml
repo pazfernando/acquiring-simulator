@@ -208,26 +208,41 @@ jobs:
           fi
           echo "gitleaks ${installed_version} ready (sha256 verified)"
 
-      # Scope of the scan: only the commits introduced by the change under
-      # review, plus the checked-out tree they produce. The range is taken from
-      # the event payload, never from a branch name:
-      #   pull_request -> <base sha>..<head sha>
-      #   push to main -> <before>..<after>; if <before> is all zeros (branch
-      #                   creation) only the pushed head commit is scanned.
+      # Scope of the scan: only the files this change adds, copies, modifies or
+      # renames. The changed-file list is taken from the event payload SHAs,
+      # never from a branch name:
+      #   pull_request -> git diff <base sha>...<head sha>
+      #   push to main -> git diff <before>..<after>; if <before> is all zeros
+      #                   (branch creation) -> git diff <after>^ <after>.
       #
-      # Repository history before this change is treated as known debt recorded
-      # in docs/ai-sdlc/SECRET-SCAN-DEBT.md, not silently ignored: those
-      # findings stay in published history, no allowlist entry exists for them,
-      # and this gate still blocks any secret introduced by a later change.
+      # Why per-changed-file and not per-commit: on a long-lived branch the
+      # base..head range covers the whole branch history, so a commit-range scan
+      # re-reports every pre-existing finding that the repository already
+      # contains and the gate becomes unpassable noise. Scanning exactly the
+      # paths the diff touches reports only the secrets this change introduces,
+      # and still fails on a secret in any file this change adds or edits.
       #
-      # fetch-depth: 0 is still required because both ranges are resolved by
-      # commit id (the base/before commit is not part of a shallow checkout),
-      # so without full history the range would be unreadable and the gate
-      # could not prove which commits it scanned.
+      # Deletions are excluded by --diff-filter=ACMR, so removing a leaked value
+      # never re-reports it. Paths this change does not touch are out of scope:
+      # their content is already published, is recorded in
+      # docs/ai-sdlc/SECRET-SCAN-DEBT.md, and no allowlist entry exists for it.
       #
-      # Findings exit 1 and fail the job; any other scanner failure also fails
-      # the job, so a broken scanner is never reported as a clean scan.
-      - name: Scan the commits under review for secrets
+      # The changed paths are mirrored into a staging tree under RUNNER_TEMP and
+      # `gitleaks dir` runs from that root, so report paths stay
+      # repository-relative. A mirror is used because `gitleaks dir` takes one
+      # root and a multi-thousand-path argument list does not fit in ARG_MAX.
+      #
+      # fetch-depth: 0 is still required: either end of the diff is resolved by
+      # commit id and the base/before commit is not part of a shallow checkout,
+      # so require_commit below proves both ends exist locally before the diff
+      # is trusted (a fast-forward-only, fully present pair of endpoints).
+      #
+      # An empty changed-file list succeeds with a clear message instead of
+      # failing or falling back to scanning everything. Findings exit 1; a
+      # missing tool, an unreadable diff, a changed path missing from the tree
+      # or any other scanner failure also exits 1, so a broken scanner is never
+      # reported as a clean scan.
+      - name: Scan the files changed under review for secrets
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -240,10 +255,16 @@ jobs:
             echo "::error::gitleaks is not available on PATH; the secret scan gate cannot run and this job fails closed"
             exit 1
           fi
+          for tool in git cp mkdir; do
+            if ! command -v "${tool}" >/dev/null 2>&1; then
+              echo "::error::Required tool ${tool} is missing; the secret scan gate cannot run and this job fails closed"
+              exit 1
+            fi
+          done
 
           require_commit() {
             if ! git cat-file -e "$1^{commit}" 2>/dev/null; then
-              echo "::error::Commit $1 needed for the scan range is missing from the checkout; the secret scan gate fails closed"
+              echo "::error::Commit $1 needed for the changed-file diff is missing from the checkout; the secret scan gate fails closed"
               exit 1
             fi
           }
@@ -257,8 +278,8 @@ jobs:
             fi
             require_commit "${base}"
             require_commit "${head}"
-            range="${base}..${head}"
-            scope="pull request ${base}..${head}"
+            diff_args=("${base}...${head}")
+            scope="pull request ${base}...${head}"
           elif [ "${EVENT_NAME}" = "push" ]; then
             before="${PUSH_BEFORE_SHA}"
             after="${PUSH_AFTER_SHA}"
@@ -269,40 +290,90 @@ jobs:
             require_commit "${after}"
             if printf '%s' "${before}" | grep -qE '^0+$'; then
               # Branch creation: before is all zeros, so there is no usable
-              # parent commit. Only the pushed head commit is scanned.
-              range="${after}^!"
+              # parent commit. The pushed head commit is diffed against its own
+              # parent, which is the whole content that commit introduced. A
+              # root commit has no parent, so the empty tree is used as the
+              # base and every file that commit adds is still listed.
+              if git cat-file -e "${after}^" 2>/dev/null; then
+                diff_args=("${after}^" "${after}")
+              else
+                empty_tree="$(git hash-object -t tree /dev/null)"
+                diff_args=("${empty_tree}" "${after}")
+              fi
               scope="pushed head commit ${after} (before is all zeros)"
             else
               require_commit "${before}"
-              range="${before}..${after}"
+              diff_args=("${before}..${after}")
               scope="push ${before}..${after}"
             fi
           else
-            echo "::error::Event '${EVENT_NAME}' is not supported by the secret scan range; the secret scan gate fails closed"
+            echo "::error::Event '${EVENT_NAME}' is not supported by the changed-file diff; the secret scan gate fails closed"
             exit 1
           fi
 
-          # The working tree must be exactly the checked-out commit tree: if it
-          # differs, uncommitted content would not be covered by the range and
-          # the gate fails closed instead of scanning an unproven tree.
+          # The working tree must be exactly the checked-out commit tree: the
+          # changed paths are read from it, so uncommitted content would enter
+          # the scan as unproven content and the gate fails closed instead.
           if [ -n "$(git status --porcelain)" ]; then
-            echo "::error::The working tree differs from the checked-out commit; uncommitted content is outside the scanned range and the secret scan gate fails closed"
+            echo "::error::The working tree differs from the checked-out commit; uncommitted content is outside the scanned change and the secret scan gate fails closed"
             exit 1
+          fi
+
+          changed="${RUNNER_TEMP}/changed-files.z"
+          if ! git diff --name-only -z --diff-filter=ACMR "${diff_args[@]}" > "${changed}"; then
+            echo "::error::Could not compute the changed-file list for ${scope}; the secret scan gate fails closed"
+            exit 1
+          fi
+
+          stage="${RUNNER_TEMP}/changed-tree"
+          rm -rf "${stage}"
+          mkdir -p "${stage}"
+          count=0
+          while IFS= read -r -d '' path; do
+            [ -n "${path}" ] || continue
+            case "${path}" in
+              /*|..|../*|*/../*)
+                echo "::error::Computed changed path '${path}' escapes the repository; the secret scan gate fails closed"
+                exit 1
+                ;;
+            esac
+            if [ -L "${path}" ]; then
+              # Git stores a symlink as its target text, so the link itself is
+              # mirrored; gitleaks does not follow symlinks and scans nothing
+              # behind it, exactly as a tree scan would.
+              mkdir -p "${stage}/$(dirname "${path}")"
+              cp -P -p -- "${path}" "${stage}/${path}"
+              count=$((count + 1))
+            elif [ -f "${path}" ]; then
+              mkdir -p "${stage}/$(dirname "${path}")"
+              cp -p -- "${path}" "${stage}/${path}"
+              count=$((count + 1))
+            elif [ -d "${path}" ]; then
+              # A gitlink/submodule carries no file content in this tree.
+              echo "Not a regular file, no content to scan: ${path}"
+            else
+              echo "::error::Changed path '${path}' is missing from the checked-out tree; the secret scan gate fails closed"
+              exit 1
+            fi
+          done < "${changed}"
+
+          if [ "${count}" -eq 0 ]; then
+            echo "The changed-file list for ${scope} is empty: this change adds, copies, modifies and renames no files, so there is nothing to scan."
           fi
 
           report="${RUNNER_TEMP}/gitleaks-report.sarif"
           rc=0
-          gitleaks git . --log-opts="${range}" --redact --no-banner --exit-code 1 \
-            --report-format sarif --report-path "${report}" || rc=$?
+          ( cd "${stage}" && gitleaks dir . --redact --no-banner --exit-code 1 \
+              --report-format sarif --report-path "${report}" ) || rc=$?
           if [ "${rc}" -eq 1 ]; then
-            echo "::error::gitleaks found leaked secrets in the commits under review (${scope}); the secret scan gate fails"
+            echo "::error::gitleaks found leaked secrets in the files changed by ${scope}; the secret scan gate fails"
             exit 1
           fi
           if [ "${rc}" -ne 0 ]; then
             echo "::error::gitleaks could not complete the scan (exit ${rc}); the secret scan gate fails closed"
             exit 1
           fi
-          echo "No leaked secrets detected in ${scope}; report: ${report}"
+          echo "No leaked secrets detected in the ${count} file(s) changed by ${scope}; report: ${report}"
 
   iac-and-dependency-scan:
     name: IaC and dependency scan

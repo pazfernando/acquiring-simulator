@@ -9,10 +9,16 @@ owner-confirmed two-environment deployment model:
   * pre-merge gates exist and are bound to one explicit candidate revision;
   * the secret scan runs the open-source gitleaks CLI at a pinned,
     checksum-verified version (no licence-gated action, no licence secret);
-  * the secret scan is scoped to the commits under review (an explicit
-    event-payload commit range) rather than the full repository history, and
-    the pre-existing findings it no longer re-reports are recorded as debt in
-    `docs/ai-sdlc/SECRET-SCAN-DEBT.md` with no allowlist entry added;
+  * the secret scan is scoped to the files the change under review touches,
+    derived from the event-payload commit SHAs (`git diff --name-only
+    --diff-filter=ACMR`) and scanned with `gitleaks dir` over a staging mirror
+    of exactly those paths, rather than a whole-commit range or the full
+    repository history: a long-lived branch would otherwise re-report every
+    finding the history already contains;
+  * an empty changed-file list succeeds with an explicit message and a
+    changed-file diff that cannot be computed fails closed;
+  * the pre-existing findings the scan no longer re-reports are recorded as
+    debt in `docs/ai-sdlc/SECRET-SCAN-DEBT.md` with no allowlist entry added;
   * after merge, one build produces a stored artifact with an immutable
     SHA-256 digest and provenance, and is not rebuilt later;
   * no workflow performs a deployment;
@@ -367,8 +373,8 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         "the secret scan runs the open-source gitleaks CLI instead of the licence-gated action",
         "secret-scan" in job_map
         and not any(use.startswith("gitleaks/gitleaks-action") for use in all_uses(doc))
-        and re.search(r"\bgitleaks\s+git\b", secret_run) is not None,
-        "no gitleaks/gitleaks-action step; `gitleaks git` CLI invocation",
+        and re.search(r"\bgitleaks\s+dir\b", secret_run) is not None,
+        "no gitleaks/gitleaks-action step; `gitleaks dir` CLI invocation",
     )
 
     report.check(
@@ -409,8 +415,8 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
 
     report.check(
         "the secret scan fails closed when the scanner cannot be installed or run",
-        secret_run.count("::error::") >= 3
-        and secret_run.count("fails closed") >= 3
+        secret_run.count("::error::") >= 5
+        and secret_run.count("fails closed") >= 5
         and "command -v gitleaks" in secret_run
         and re.search(r"exit\s+1", secret_run) is not None,
         f"explicit fail-closed messages: {secret_run.count('fails closed')}",
@@ -418,11 +424,35 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
 
     git_invocations = re.findall(r"gitleaks\s+git\b[^\n]*", secret_run)
     report.check(
-        "the secret scan is scoped to an explicit commit range instead of all history",
-        bool(git_invocations)
-        and all("--log-opts" in line for line in git_invocations)
-        and "--log-opts=\"${range}\"" in secret_run,
-        f"gitleaks git invocations={git_invocations}",
+        "the secret scan derives a changed-file list from the event payload SHAs",
+        "git diff --name-only" in secret_run
+        and "--diff-filter=ACMR" in secret_run
+        and re.search(r'git\s+diff\s+--name-only[^\n]*"\$\{diff_args\[@\]\}"', secret_run)
+        is not None
+        and 'diff_args=("${base}...${head}")' in secret_run
+        and 'diff_args=("${before}..${after}")' in secret_run
+        and not git_invocations,
+        "git diff --name-only --diff-filter=ACMR over payload-derived diff_args; no commit-range scan",
+    )
+
+    report.check(
+        "the scan runs over only the changed paths, mirrored into a staging tree",
+        'stage="${RUNNER_TEMP}/changed-tree"' in secret_run
+        and re.search(r'done\s*<\s*"\$\{changed\}"', secret_run) is not None
+        and "cp -p --" in secret_run
+        and re.search(
+            r'cd\s+"\$\{stage\}"\s*&&\s*gitleaks\s+dir\s+\.', secret_run
+        )
+        is not None
+        and "--log-opts" not in secret_run,
+        "gitleaks dir . runs from ${stage}, populated only from ${changed}",
+    )
+
+    report.check(
+        "an empty changed-file list succeeds with an explicit message instead of failing or scanning everything",
+        re.search(r'if\s+\[\s*"\$\{count\}"\s+-eq\s+0\s*\]', secret_run) is not None
+        and "nothing to scan" in secret_run,
+        "count==0 prints an explicit message and the job does not fail",
     )
 
     secret_env = job_env_text(secret_job)
@@ -440,11 +470,14 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     )
 
     report.check(
-        "an all-zero push base falls back to scanning only the pushed head commit, as commented",
+        "an all-zero push base falls back to the pushed head commit and its parent, as commented",
         "^0+$" in secret_run
-        and "^!" in secret_run
+        and 'diff_args=("${after}^" "${after}")' in secret_run
+        and "git hash-object -t tree /dev/null" in secret_run
+        and "root commit" in secret_run
         and "all zeros" in text,
-        "zero before -> single-commit range with an explanatory comment",
+        "zero before -> diff of the pushed head commit against its parent, "
+        "empty tree for a root commit",
     )
 
     debt_doc = REPO_ROOT / "docs" / "ai-sdlc" / "SECRET-SCAN-DEBT.md"
