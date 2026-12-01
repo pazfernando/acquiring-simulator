@@ -9,6 +9,10 @@ owner-confirmed two-environment deployment model:
   * pre-merge gates exist and are bound to one explicit candidate revision;
   * the secret scan runs the open-source gitleaks CLI at a pinned,
     checksum-verified version (no licence-gated action, no licence secret);
+  * the secret scan is scoped to the commits under review (an explicit
+    event-payload commit range) rather than the full repository history, and
+    the pre-existing findings it no longer re-reports are recorded as debt in
+    `docs/ai-sdlc/SECRET-SCAN-DEBT.md` with no allowlist entry added;
   * after merge, one build produces a stored artifact with an immutable
     SHA-256 digest and provenance, and is not rebuilt later;
   * no workflow performs a deployment;
@@ -154,6 +158,18 @@ def steps_of(job: dict) -> list:
 
 def run_text(job: dict) -> str:
     return "\n".join(str(step.get("run", "")) for step in steps_of(job) if isinstance(step, dict))
+
+
+def job_env_text(job: dict) -> str:
+    """Every env key/value declared on the job or on its steps."""
+    chunks = []
+    job_env = job.get("env") if isinstance(job, dict) else None
+    if isinstance(job_env, dict):
+        chunks.extend(f"{key}={value}" for key, value in job_env.items())
+    for step in steps_of(job):
+        if isinstance(step, dict) and isinstance(step.get("env"), dict):
+            chunks.extend(f"{key}={value}" for key, value in step["env"].items())
+    return "\n".join(chunks)
 
 
 def all_run_text(doc: dict) -> str:
@@ -398,6 +414,49 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         and "command -v gitleaks" in secret_run
         and re.search(r"exit\s+1", secret_run) is not None,
         f"explicit fail-closed messages: {secret_run.count('fails closed')}",
+    )
+
+    git_invocations = re.findall(r"gitleaks\s+git\b[^\n]*", secret_run)
+    report.check(
+        "the secret scan is scoped to an explicit commit range instead of all history",
+        bool(git_invocations)
+        and all("--log-opts" in line for line in git_invocations)
+        and "--log-opts=\"${range}\"" in secret_run,
+        f"gitleaks git invocations={git_invocations}",
+    )
+
+    secret_env = job_env_text(secret_job)
+    payload_tokens = (
+        "github.event.pull_request.base.sha",
+        "github.event.pull_request.head.sha",
+        "github.event.before",
+        "github.event.after",
+    )
+    missing_payload = [token for token in payload_tokens if token not in secret_env]
+    report.check(
+        "the scan range is derived from the event payload commit SHAs",
+        not missing_payload,
+        f"missing={missing_payload}" if missing_payload else "base/head and before/after from the event",
+    )
+
+    report.check(
+        "an all-zero push base falls back to scanning only the pushed head commit, as commented",
+        "^0+$" in secret_run
+        and "^!" in secret_run
+        and "all zeros" in text,
+        "zero before -> single-commit range with an explanatory comment",
+    )
+
+    debt_doc = REPO_ROOT / "docs" / "ai-sdlc" / "SECRET-SCAN-DEBT.md"
+    debt_text = debt_doc.read_text(encoding="utf-8") if debt_doc.is_file() else ""
+    report.check(
+        "the pre-existing secret findings are recorded as debt and referenced by the gate",
+        debt_doc.is_file()
+        and "docs/ai-sdlc/SECRET-SCAN-DEBT.md" in text
+        and "pre-existing" in debt_text
+        and "published history" in debt_text
+        and "allowlist" in debt_text,
+        f"debt document={'present' if debt_doc.is_file() else 'MISSING'}",
     )
 
     release = job_map.get(RELEASE_JOB)

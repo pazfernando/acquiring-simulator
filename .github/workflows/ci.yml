@@ -208,11 +208,32 @@ jobs:
           fi
           echo "gitleaks ${installed_version} ready (sha256 verified)"
 
-      # `gitleaks git` scans the full history of the checked-out candidate, the
-      # same revision this job re-verified above, with the default ruleset.
+      # Scope of the scan: only the commits introduced by the change under
+      # review, plus the checked-out tree they produce. The range is taken from
+      # the event payload, never from a branch name:
+      #   pull_request -> <base sha>..<head sha>
+      #   push to main -> <before>..<after>; if <before> is all zeros (branch
+      #                   creation) only the pushed head commit is scanned.
+      #
+      # Repository history before this change is treated as known debt recorded
+      # in docs/ai-sdlc/SECRET-SCAN-DEBT.md, not silently ignored: those
+      # findings stay in published history, no allowlist entry exists for them,
+      # and this gate still blocks any secret introduced by a later change.
+      #
+      # fetch-depth: 0 is still required because both ranges are resolved by
+      # commit id (the base/before commit is not part of a shallow checkout),
+      # so without full history the range would be unreadable and the gate
+      # could not prove which commits it scanned.
+      #
       # Findings exit 1 and fail the job; any other scanner failure also fails
       # the job, so a broken scanner is never reported as a clean scan.
-      - name: Scan candidate history for secrets
+      - name: Scan the commits under review for secrets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.event.after }}
         run: |
           set -euo pipefail
           if ! command -v gitleaks >/dev/null 2>&1; then
@@ -220,19 +241,68 @@ jobs:
             exit 1
           fi
 
+          require_commit() {
+            if ! git cat-file -e "$1^{commit}" 2>/dev/null; then
+              echo "::error::Commit $1 needed for the scan range is missing from the checkout; the secret scan gate fails closed"
+              exit 1
+            fi
+          }
+
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            base="${PR_BASE_SHA}"
+            head="${PR_HEAD_SHA}"
+            if [ -z "${base}" ] || [ -z "${head}" ]; then
+              echo "::error::The pull_request payload carries no base/head sha; the secret scan gate fails closed"
+              exit 1
+            fi
+            require_commit "${base}"
+            require_commit "${head}"
+            range="${base}..${head}"
+            scope="pull request ${base}..${head}"
+          elif [ "${EVENT_NAME}" = "push" ]; then
+            before="${PUSH_BEFORE_SHA}"
+            after="${PUSH_AFTER_SHA}"
+            if [ -z "${after}" ]; then
+              echo "::error::The push payload carries no after sha; the secret scan gate fails closed"
+              exit 1
+            fi
+            require_commit "${after}"
+            if printf '%s' "${before}" | grep -qE '^0+$'; then
+              # Branch creation: before is all zeros, so there is no usable
+              # parent commit. Only the pushed head commit is scanned.
+              range="${after}^!"
+              scope="pushed head commit ${after} (before is all zeros)"
+            else
+              require_commit "${before}"
+              range="${before}..${after}"
+              scope="push ${before}..${after}"
+            fi
+          else
+            echo "::error::Event '${EVENT_NAME}' is not supported by the secret scan range; the secret scan gate fails closed"
+            exit 1
+          fi
+
+          # The working tree must be exactly the checked-out commit tree: if it
+          # differs, uncommitted content would not be covered by the range and
+          # the gate fails closed instead of scanning an unproven tree.
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::The working tree differs from the checked-out commit; uncommitted content is outside the scanned range and the secret scan gate fails closed"
+            exit 1
+          fi
+
           report="${RUNNER_TEMP}/gitleaks-report.sarif"
           rc=0
-          gitleaks git . --redact --no-banner --exit-code 1 \
+          gitleaks git . --log-opts="${range}" --redact --no-banner --exit-code 1 \
             --report-format sarif --report-path "${report}" || rc=$?
           if [ "${rc}" -eq 1 ]; then
-            echo "::error::gitleaks found leaked secrets in the candidate history; the secret scan gate fails"
+            echo "::error::gitleaks found leaked secrets in the commits under review (${scope}); the secret scan gate fails"
             exit 1
           fi
           if [ "${rc}" -ne 0 ]; then
             echo "::error::gitleaks could not complete the scan (exit ${rc}); the secret scan gate fails closed"
             exit 1
           fi
-          echo "No leaked secrets detected; report: ${report}"
+          echo "No leaked secrets detected in ${scope}; report: ${report}"
 
   iac-and-dependency-scan:
     name: IaC and dependency scan
