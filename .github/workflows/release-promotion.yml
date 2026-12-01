@@ -1,0 +1,360 @@
+name: release-promotion
+
+# Authored configuration only. Nothing in this workflow has been executed and
+# authoring it does not authorize a release or deployment.
+#
+# The deployment model is exactly two environments: `test` and `production`.
+# No other environment name exists in this repository and none may be added.
+#
+# Approved sequence, enforced by `needs` between jobs:
+#   1. `candidate`          verifies the promotion inputs and proves that the
+#                           artifact stored by `ci.yml` matches the requested
+#                           commit, SHA-256 digest and QA evidence. It mutates
+#                           nothing and enters NO environment, so it consumes no
+#                           deployment approval.
+#   2. `test-deploy`        enters `test` and deploys that exact artifact there.
+#   3. `test-verify`        enters `test` and verifies the candidate as deployed
+#                           in test. It cannot start before the test deployment.
+#   4. `production-deploy`  enters `production`, requires the test deployment
+#                           and the test verification to have succeeded, and
+#                           requires the recorded human approval reference
+#                           (`approval_reference` input). It promotes the same
+#                           artifact; it never builds anything.
+#
+# Nothing is rebuilt at any stage. Every stage that can reach a deployment
+# target re-downloads the artifact stored for `inputs.ci_run_id` and re-verifies
+# its SHA-256 against `inputs.artifact_digest`; a stage that cannot prove the
+# digest fails closed instead of continuing.
+#
+# Both deploy stages remain explicit fail-closed placeholders: this repository
+# has no owner-approved deployment target, account, role, endpoint or API, and
+# none is invented here. While those placeholders stand, the test stage fails
+# and production can never be reached — which is the intended direction of the
+# gate.
+#
+# Required provider configuration (NOT enforced by this YAML, owner-supplied):
+#   * `test` and `production` exist as environment objects.
+#   * `production` carries the required reviewers, so entering it is the human
+#     deployment approval. A pull request approval or a merge is NOT that
+#     approval.
+#   * BOTH environments are restricted to deployments from the `main` branch.
+#     That is a provider branch/deployment policy setting: this file documents
+#     the requirement and cannot enforce it.
+#   * Deployment identity (OIDC subject, role) and any per-environment
+#     variables are owner supplied.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: "Full 40-character commit SHA the artifact was built from"
+        required: true
+      artifact_digest:
+        description: "SHA-256 of the built jar, as recorded by the ci run"
+        required: true
+      ci_run_id:
+        description: "Workflow run id of the ci run that built and stored the artifact"
+        required: true
+      qa_report_path:
+        description: "Repository-relative path of the QA report bound to this candidate"
+        required: true
+      approval_reference:
+        description: "Recorded reference of the authorized human production approval"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  # Serialized per candidate so a concurrent promotion cannot overwrite the
+  # evidence or approve a different release.
+  group: release-promotion-${{ inputs.source_commit }}
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    name: Verify inputs and the stored candidate (no deployment)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Require every promotion input
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          QA_REPORT_PATH: ${{ inputs.qa_report_path }}
+          APPROVAL_REFERENCE: ${{ inputs.approval_reference }}
+        run: |
+          set -euo pipefail
+          missing=""
+          for name in SOURCE_COMMIT ARTIFACT_DIGEST CI_RUN_ID QA_REPORT_PATH APPROVAL_REFERENCE; do
+            if [ -z "${!name}" ]; then
+              missing="${missing} ${name}"
+            fi
+          done
+          if [ -n "${missing}" ]; then
+            echo "::error::Missing required promotion input(s):${missing}. Promotion fails closed."
+            exit 1
+          fi
+          if ! printf '%s' "${SOURCE_COMMIT}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::source_commit must be a full 40-character lowercase commit SHA"
+            exit 1
+          fi
+          if ! printf '%s' "${ARTIFACT_DIGEST}" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::artifact_digest must be a lowercase SHA-256 hex digest"
+            exit 1
+          fi
+          if ! printf '%s' "${CI_RUN_ID}" | grep -Eq '^[0-9]+$'; then
+            echo "::error::ci_run_id must be numeric"
+            exit 1
+          fi
+
+      - name: Checkout the candidate revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_commit }}
+          persist-credentials: false
+
+      - name: Verify checked-out evidence revision is the candidate
+        env:
+          EXPECTED_SHA: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "${EXPECTED_SHA}" ]; then
+            echo "::error::Checked-out revision ${actual} is not the candidate ${EXPECTED_SHA}"
+            exit 1
+          fi
+          if [ ! -f "${QA_REPORT_PATH}" ]; then
+            echo "::error::QA evidence ${QA_REPORT_PATH} does not exist at the candidate revision; promotion fails closed"
+            exit 1
+          fi
+
+      - name: Download the stored candidate artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.ci_run_id }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          if ! gh run download "${RUN_ID}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --name "acquiring-simulator-${SOURCE_COMMIT}" \
+              --dir artifacts; then
+            echo "::error::The stored candidate artifact for run ${RUN_ID} and commit ${SOURCE_COMMIT} could not be downloaded; promotion fails closed"
+            exit 1
+          fi
+
+      - name: Verify the downloaded digest and provenance
+        env:
+          EXPECTED_DIGEST: ${{ inputs.artifact_digest }}
+          EXPECTED_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          jar_path="$(ls -1 artifacts/acquiring-simulator-*.jar 2>/dev/null | head -n 1 || true)"
+          if [ -z "${jar_path}" ] || [ ! -s "${jar_path}" ]; then
+            echo "::error::No application jar was found in the downloaded candidate; promotion fails closed"
+            exit 1
+          fi
+          actual="$(sha256sum "${jar_path}" | awk '{print $1}')"
+          if [ "${actual}" != "${EXPECTED_DIGEST}" ]; then
+            echo "::error::Digest mismatch: requested ${EXPECTED_DIGEST}, downloaded ${actual}. Promotion fails closed."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, os, sys
+
+          with open("artifacts/artifact-manifest.json", encoding="utf-8") as handle:
+              manifest = json.load(handle)
+
+          expected_digest = os.environ["EXPECTED_DIGEST"]
+          expected_commit = os.environ["EXPECTED_COMMIT"]
+          problems = []
+          if manifest.get("sha256") != expected_digest:
+              problems.append(f"manifest sha256 {manifest.get('sha256')} != {expected_digest}")
+          if manifest.get("source_commit") != expected_commit:
+              problems.append(f"manifest source_commit {manifest.get('source_commit')} != {expected_commit}")
+          if problems:
+              print("::error::Provenance does not match the requested candidate: " + "; ".join(problems))
+              sys.exit(1)
+          print("Candidate provenance verified:", expected_commit, expected_digest)
+          PY
+
+      - name: Record the verified candidate
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
+          QA_REPORT_PATH: ${{ inputs.qa_report_path }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Verified candidate"
+            echo ""
+            echo "- commit: \`${SOURCE_COMMIT}\`"
+            echo "- sha256: \`${ARTIFACT_DIGEST}\`"
+            echo "- qa evidence: \`${QA_REPORT_PATH}\`"
+            echo "- target order: \`test\` then \`production\`"
+            echo "- rebuilt: no (artifact downloaded from the ci run and digest verified)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  test-deploy:
+    name: Deploy the verified candidate to test
+    needs: candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: test
+    steps:
+      - name: Re-download the stored candidate and re-verify its digest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.ci_run_id }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          EXPECTED_DIGEST: ${{ inputs.artifact_digest }}
+          ENVIRONMENT_NAME: test
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          if ! gh run download "${RUN_ID}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --name "acquiring-simulator-${SOURCE_COMMIT}" \
+              --dir artifacts; then
+            echo "::error::The stored candidate artifact could not be downloaded for ${ENVIRONMENT_NAME}; this stage fails closed"
+            exit 1
+          fi
+          jar_path="$(ls -1 artifacts/acquiring-simulator-*.jar 2>/dev/null | head -n 1 || true)"
+          if [ -z "${jar_path}" ] || [ ! -s "${jar_path}" ]; then
+            echo "::error::No application jar was found in the downloaded candidate for ${ENVIRONMENT_NAME}; this stage fails closed"
+            exit 1
+          fi
+          actual="$(sha256sum "${jar_path}" | awk '{print $1}')"
+          if [ "${actual}" != "${EXPECTED_DIGEST}" ]; then
+            echo "::error::Digest mismatch in ${ENVIRONMENT_NAME}: expected ${EXPECTED_DIGEST}, downloaded ${actual}. This stage fails closed and never rebuilds."
+            exit 1
+          fi
+          echo "Same immutable artifact ${EXPECTED_DIGEST} verified for ${ENVIRONMENT_NAME}; nothing was rebuilt in this stage."
+
+      # The test deployment mechanism is a required external input that does not
+      # exist in this repository. Until an owner-approved step replaces this
+      # handoff, the stage fails closed, so production can never be reached.
+      - name: Deploy to test (fails closed until configured)
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
+          ENVIRONMENT_NAME: test
+        run: |
+          set -euo pipefail
+          echo "::error::Test deployment is not configured: this repository has no approved test target, account, role or deployment API."
+          echo "Candidate ${SOURCE_COMMIT} with sha256 ${ARTIFACT_DIGEST} was verified, but ${ENVIRONMENT_NAME} deployment is not configured."
+          echo "Production promotion stays blocked until this stage is supplied and succeeds."
+          exit 1
+
+  test-verify:
+    name: Verify the candidate in test
+    needs: test-deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: test
+    steps:
+      # Verification runs against the test environment only, after the test
+      # deployment succeeded. No endpoint, credential or command is invented.
+      - name: Verification in test (fails closed until configured)
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
+          ENVIRONMENT_NAME: test
+        run: |
+          set -euo pipefail
+          echo "::error::Verification in test is not configured: this repository has no approved test endpoint, smoke suite or acceptance command."
+          echo "Candidate ${SOURCE_COMMIT} with sha256 ${ARTIFACT_DIGEST} was handed to the ${ENVIRONMENT_NAME} deployment step, but its verification could not be executed."
+          echo "Production promotion stays blocked until this verification is supplied and passes."
+          exit 1
+
+  production-deploy:
+    name: Promote the verified candidate to production
+    needs:
+      - candidate
+      - test-deploy
+      - test-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: production
+    steps:
+      - name: Require the recorded human production approval
+        env:
+          APPROVAL_REFERENCE: ${{ inputs.approval_reference }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPROVAL_REFERENCE}" ]; then
+            echo "::error::Missing approval_reference: the production stage requires the recorded human approval and fails closed."
+            exit 1
+          fi
+          echo "Human production approval recorded for ${SOURCE_COMMIT} at ${ARTIFACT_DIGEST}: ${APPROVAL_REFERENCE}"
+
+      - name: Re-download the stored candidate and re-verify its digest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.ci_run_id }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          EXPECTED_DIGEST: ${{ inputs.artifact_digest }}
+          ENVIRONMENT_NAME: production
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          if ! gh run download "${RUN_ID}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --name "acquiring-simulator-${SOURCE_COMMIT}" \
+              --dir artifacts; then
+            echo "::error::The stored candidate artifact could not be downloaded for ${ENVIRONMENT_NAME}; this stage fails closed"
+            exit 1
+          fi
+          jar_path="$(ls -1 artifacts/acquiring-simulator-*.jar 2>/dev/null | head -n 1 || true)"
+          if [ -z "${jar_path}" ] || [ ! -s "${jar_path}" ]; then
+            echo "::error::No application jar was found in the downloaded candidate for ${ENVIRONMENT_NAME}; this stage fails closed"
+            exit 1
+          fi
+          actual="$(sha256sum "${jar_path}" | awk '{print $1}')"
+          if [ "${actual}" != "${EXPECTED_DIGEST}" ]; then
+            echo "::error::Digest mismatch in ${ENVIRONMENT_NAME}: expected ${EXPECTED_DIGEST}, downloaded ${actual}. This stage fails closed and never rebuilds."
+            exit 1
+          fi
+          echo "Same immutable artifact ${EXPECTED_DIGEST} verified for ${ENVIRONMENT_NAME}; nothing was rebuilt in this stage."
+
+      - name: Record the approval binding
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
+          APPROVAL_REFERENCE: ${{ inputs.approval_reference }}
+          QA_REPORT_PATH: ${{ inputs.qa_report_path }}
+          ENVIRONMENT_NAME: production
+        run: |
+          set -euo pipefail
+          {
+            echo "### Promotion candidate"
+            echo ""
+            echo "- environment: \`${ENVIRONMENT_NAME}\`"
+            echo "- commit: \`${SOURCE_COMMIT}\`"
+            echo "- sha256: \`${ARTIFACT_DIGEST}\`"
+            echo "- qa evidence: \`${QA_REPORT_PATH}\`"
+            echo "- approval reference: \`${APPROVAL_REFERENCE}\`"
+            echo "- tested in: \`test\` (deploy and verify jobs succeeded first)"
+            echo "- rebuilt: no (artifact downloaded and digest verified)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The production deployment mechanism is a required external input that
+      # does not exist in this repository: no account, region, role, endpoint or
+      # deploy API may be invented here. Until an owner-approved deployment step
+      # replaces this handoff, the workflow stops and fails closed instead of
+      # reporting a promotion that did not happen.
+      - name: Deployment handoff (fails closed until configured)
+        run: |
+          set -euo pipefail
+          echo "::error::Production deployment is not configured: this repository has no approved deployment target, account, role or API."
+          echo "Candidate identity, digest and provenance were verified, the test stage was required to succeed first, and the manual production approval gate was entered."
+          echo "An authorized human must supply the approved deployment mechanism before this step can promote the candidate."
+          exit 1
