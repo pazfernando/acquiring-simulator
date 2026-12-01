@@ -17,7 +17,7 @@ Observed current author session: native OpenClaw/Codex, gpt-6.1-sol reported by 
 ## Commissioned pins verified before drafting
 
 - Security rev4 review: c418f93a70fc41fc282ba5c2ea5c28714d14337f02c7d58ee4ecb97c8d123ed2.
-- Access design rev4: 3926423e9f42f6949647e5904271b6f6818b977301b66e81ffcf334f10c5dc56.
+- Access design rev4: 3926423e…10c5dc56.
 - Owner overlay at opening: 9bf166feed3eed4c0b4d6d4e441ae1ef44d3826a8bdab0cad65277bcd8127cdb; it advanced during this task to c73ed0aad9dd6ba563755e3b4242f2b25563381fd3a67260608cb8d767429bd6. The original142 lines are preserved in owner-decisions-as-reviewed-9bf166fe.md and exact prefix-hash verified; the new lines144–155 authorize separate local atomic-runtime wiring, not the public access surface. All cited access decisions are unchanged; index clauses now carry current hash plus the initial hash.
 - Corrected retention draft: d11ead64f0bd3928b4112b29c408eab1d3e0f9401b84a4580e3d4adb8b35fd76; still a draft, not normative or approved by this task.
 

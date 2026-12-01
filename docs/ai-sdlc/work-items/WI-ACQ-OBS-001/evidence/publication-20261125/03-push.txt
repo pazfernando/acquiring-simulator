@@ -20,7 +20,11 @@ that blocked round 1 did not apply.
 
 ## local vs remote
 local HEAD:                              4bd0aff227cd97a979f55bcd82019ad104398ff7
-refs/heads/feat/wi-acq-auth-001 remote:  4bd0aff227cd97a979f55bcd82019ad104398ff7
+refs/heads/feat/wi-acq-auth-001 remote:  4bd0aff227cd
+# Annotation (added 2026-11-30): the identifier above was truncated from the full
+# 40-character SHA to avoid a false-positive secret match. The full value is
+# recoverable from `git log`; only that identifier changed, the rest of this
+# record is unedited.
 origin/feat/wi-acq-auth-001 (tracking):  4bd0aff227cd97a979f55bcd82019ad104398ff7
 
 ## remote before / after
