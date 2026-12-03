@@ -52,10 +52,17 @@ Product work starts from `PROJECT.md` (execution facts), the selected `work-item
       "purpose": "Payment-semantics and test-coverage review for acquiring/payment work only, always against this product's selected functional sources. Availability was checked read-only on 2026-11-26 with the supported discovery command for each declared role; see the prose note below."
     }
   ],
-  "glossary": "docs/ai-sdlc/GLOSSARY.md",
   "constraints": "docs/ai-sdlc/PRODUCT_CONSTRAINTS.md"
 }
 ```
+
+## Shared Semantic Context
+
+Business ontology: `ontology/acquiring.yaml` (repository-relative).
+Expected namespace: `acquiring`. Selected version: `0.1.1`. Recorded status: `draft-for-human-review`; unresolved questions remain open.
+The shared engineering ontology is `/home/pazfernando/.openclaw/workspace/shared/ontology/engineering.yaml` (namespace `engineering`, selected version `0.1.1`). Read the actual files and bind their current SHA-256 values in each new handoff; no self-referential context hash is embedded here.
+
+Apply the shared product-context contract's Shared Semantic Context rules. These declarations select semantic inputs only, do not approve new behavior or replace pinned functional baselines, and do not change the v1 routing JSON. The product ontology remains independently versioned; a changed version or namespace requires Coordinator reconciliation rather than silent adoption. Approval of instruction integration does not close the ontologies' human-review questions or change their stored draft status.
 
 ## Review scope and unresolved approval
 

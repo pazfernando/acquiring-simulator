@@ -1,0 +1,308 @@
+namespace: acquiring
+version: 0.1.1
+status: draft-for-human-review
+lifecycle: Independently versioned semantic document. No operational integration or approval is implied.
+identifierConvention: Concept keys are canonical names; namespace:Concept is the qualified identifier.
+  Relationships are directed from source to target; no inverse, cardinality or workflow order is implied.
+sourceConvention: Source references use sources registry keys followed by a document section or rule locator.
+  SHA-256 identifies inspected bytes, not approval.
+sources:
+  baseline:
+    path: /home/pazfernando/projects/acquiring-simulator/docs/ai-sdlc/sources/imports/agent-workspace/acquiring_simulator_functional_guide.md
+    sha256: 7f8d8e5df007116b44d29b35b3e0d2058757565631ee0f9518e3612c6b535f4b
+    status: Working draft v0.5.1; review scope limited to original pinned AUTH-001 bundle.
+  auth:
+    path: /home/pazfernando/projects/acquiring-simulator/docs/ai-sdlc/work-items/WI-ACQ-AUTH-001/requirements.md
+    sha256: 595ab10f95ba59ebcad6c235162c32f1a35eca519a2d341da8df5e675fe5e840
+    status: Revisioned requirements; includes sourced rules, approved simulator choices and pending details;
+      not blanket approval.
+  obs:
+    path: /home/pazfernando/projects/acquiring-simulator/docs/ai-sdlc/work-items/WI-ACQ-OBS-001/requirements.md
+    sha256: 49c5d412e3705c320a2f78b190555f49e7e0fa4662cff9329d259f89e2b459df
+    status: Mixed sourced requirements, approved direction and design assumptions; not blanket approval.
+  observation:
+    path: /home/pazfernando/projects/acquiring-simulator/docs/ai-sdlc/work-items/WI-ACQ-OBS-001/observation-contract.md
+    sha256: ca53e384a46d24b3c1119b3e6ba804a9a9d4caac049a6b0c55a40c72842a205a
+    status: Versioned observation design; includes proposed realization details.
+  glossary:
+    path: /home/pazfernando/projects/acquiring-simulator/docs/ai-sdlc/GLOSSARY.md
+    sha256: fe6c9c9c0943822aa8e2316075334cafcd0ec112a3e44f01ab667b4283a3d622
+    status: Product communication terminology; does not rename code.
+  constraints:
+    path: /home/pazfernando/projects/acquiring-simulator/docs/ai-sdlc/PRODUCT_CONSTRAINTS.md
+    sha256: 31b88c4297402ba4852e8b10b9cfab904a533497addbe4e9e989cae5b25d6917
+    status: Existing simulation and safety boundaries.
+  context:
+    path: /home/pazfernando/projects/acquiring-simulator/docs/ai-sdlc/PRODUCT_CONTEXT.md
+    sha256: 25a3ec7c34a5548a7e444886a36cea2863138f831b6f2f88df1a013d8b510b1f
+    status: Source selection and review-status record; not approval.
+  errata:
+    path: /home/pazfernando/projects/acquiring-simulator/docs/ai-sdlc/ERRATA.md
+    sha256: e779a3f9df2c1cb27c00d697453179dee6c0353ca717acfd7e4061851f636b77
+    status: Current corrections; preserves sealed approval records.
+  traceability:
+    path: /home/pazfernando/projects/acquiring-simulator/docs/ai-sdlc/work-items/WI-ACQ-OBS-001/requirement-traceability.md
+    sha256: 63018844ef6ef6ed4c93b79598e82d9af8d68d3e8b172daec256d735f765ae8c
+    status: Requirement-to-evidence matrix; component evidence is not final independent verification or
+      human acceptance.
+concepts:
+  Cardholder:
+    definition: The actor initiating a card payment using an issuer-provided card or tokenized credential.
+    aliases: []
+    source: baseline#1. Business model and role boundaries
+  Merchant:
+    definition: The business accepting the card through an acquiring relationship.
+    aliases: []
+    source: baseline#1. Business model and role boundaries
+  OriginationChannel:
+    definition: An approved channel submitting a payment operation on behalf of a merchant; the current
+      slice uses simulated CP POS.
+    aliases: []
+    source: baseline#1. Business model and role boundaries
+  Acquirer:
+    definition: The acquiring institution holding the merchant relationship and appointing the processor;
+      distinct from the processor and issuer.
+    aliases: []
+    source: baseline#1. Business model and role boundaries
+  AcquirerProcessor:
+    definition: The shared processing role validating, recording and routing operations on behalf of multiple
+      acquirers; not itself necessarily their contracting acquirer.
+    aliases:
+    - Multi-Acquirer Payment Processor
+    source: baseline#1. Business model and role boundaries
+  Issuer:
+    definition: The institution issuing the card and making the issuer authorization decision.
+    aliases: []
+    source: baseline#1. Business model and role boundaries
+  PaymentAuthorization:
+    definition: 'Operation A: a real-time request for an issuer payment decision; approval is not proof
+      of capture, clearing, settlement or payout.'
+    aliases:
+    - Operation A
+    source: auth#1. Scope and boundaries
+  AcquirerReference:
+    definition: The processor-internal business identifier selecting the acquirer whose mandate applies
+      to an operation; not an issuing BIN.
+    aliases: []
+    source: baseline#Identifier precision
+  MerchantID:
+    definition: The identifier recognizing a merchant in an acquiring relationship, with scope defined
+      by that arrangement.
+    aliases:
+    - MID
+    source: baseline#Identifier precision
+  IssuingBIN:
+    definition: A PAN prefix identifying the issuer; distinct from acquiring identifiers. Synthetic fixture
+      labels are not real BIN allocations.
+    aliases:
+    - Issuing IIN
+    source: baseline#Identifier precision
+  RoutingRule:
+    definition: A rule selecting a valid available route for the correct acquirer and merchant context
+      and applicable issuer/card and network requirements.
+    aliases: []
+    source: baseline#Identifier precision
+  SimulatedRoute:
+    definition: 'An allowed deterministic simulator authorization path: domestic route or international
+      scheme route; not live network support.'
+    aliases: []
+    source: auth#R18
+  IssuerDecision:
+    definition: A confirmed issuer approval or decline, with correlated evidence; not a processor rejection
+      or timeout.
+    aliases: []
+    source: auth#R04–R05
+  ProcessorRejection:
+    definition: A rejection by the processor, not an issuer decision. In the approved
+      Operation A slice, processor controls can reject a request before dispatch.
+    aliases:
+    - PROCESSOR_REJECTED
+    source: auth#R06 (decision source); auth#R02 and §6 (Operation A dispatch boundary)
+  UnconfirmedOutcome:
+    definition: Absence of a confirmed payment decision after timeout or ambiguity; neither issuer decline
+      nor approval.
+    aliases:
+    - NOT_CONFIRMED
+    - Business UNKNOWN
+    source: auth#R05 and R20
+  AuthorizationAttempt:
+    definition: A correlated submission or retry associated with the original authorization; a retry does
+      not itself authorize a new financial send.
+    aliases: []
+    source: auth#R15–R17 and R20
+  IdempotencyKey:
+    definition: The scoped request identity used to detect replay or conflicting duplicates under the
+      selected simulator policy.
+    aliases: []
+    source: auth#R15–R17
+  PaymentResultEvidence:
+    definition: Authenticated, correlated financial-result evidence admitted through the selected business-state
+      transition; task events or UI success alone do not establish a result.
+    aliases: []
+    source: observation#O3 — atomic DynamoDB business + queryable event, no dual write
+  FunctionalEvent:
+    definition: A sanitized observation of a capability task or committed business transition, with identity,
+      context and provenance; not automatically financial authority.
+    aliases: []
+    source: observation#O1 and O1a/O2a
+  TaskExecution:
+    definition: An observed runtime capability step such as validate or dispatch; not an engineering work
+      assignment and not itself a payment outcome.
+    aliases: []
+    source: obs#Candidate task and response vocabulary (A01/A02)
+  DemoInterface:
+    definition: The whole presenter-facing browser demo, including sign-in, test purchase submission,
+      results and history.
+    aliases:
+    - Pantalla web de la demo
+    source: glossary#Pantalla web de la demo
+  TestPurchaseForm:
+    definition: The portion of the demo interface used to enter and submit a synthetic purchase; not the
+      entire interface.
+    aliases:
+    - Formulario de compra de prueba
+    source: glossary#Formulario de compra de prueba
+relationships:
+  initiates:
+    direction: source-to-target
+    source: Cardholder
+    target: PaymentAuthorization
+    definition: The cardholder purchase triggers a payment authorization request.
+    sourceRef: auth#1. Scope and boundaries
+  hasAcquiringRelationship:
+    direction: source-to-target
+    source: Merchant
+    target: Acquirer
+    definition: The merchant has an acquiring relationship with the acquirer; this does not imply a per-transaction
+      network hop.
+    sourceRef: baseline#1. Business model and role boundaries
+  appointsProcessor:
+    direction: source-to-target
+    source: Acquirer
+    target: AcquirerProcessor
+    definition: The acquirer appoints the processor to process on its behalf.
+    sourceRef: baseline#1. Business model and role boundaries
+  submitsFor:
+    direction: source-to-target
+    source: OriginationChannel
+    target: Merchant
+    definition: The channel submits an operation on behalf of the merchant.
+    sourceRef: auth#2. Actors, channel and represented acquirer context
+  processes:
+    direction: source-to-target
+    source: AcquirerProcessor
+    target: PaymentAuthorization
+    definition: The processor validates, records and routes the authorization in the represented acquirer
+      context.
+    sourceRef: baseline#1. Business model and role boundaries
+  identifiesAcquirer:
+    direction: source-to-target
+    source: AcquirerReference
+    target: Acquirer
+    definition: The internal reference identifies the represented acquirer, not the issuer.
+    sourceRef: baseline#Identifier precision
+  identifiesMerchant:
+    direction: source-to-target
+    source: MerchantID
+    target: Merchant
+    definition: MID identifies the merchant within the acquiring arrangement, not globally by assumption.
+    sourceRef: baseline#Identifier precision
+  identifiesIssuer:
+    direction: source-to-target
+    source: IssuingBIN
+    target: Issuer
+    definition: The issuing BIN/IIN identifies the issuer, not the acquirer.
+    sourceRef: baseline#Identifier precision
+  selectsRoute:
+    direction: source-to-target
+    source: RoutingRule
+    target: SimulatedRoute
+    definition: In the selected simulator profile a routing rule selects an allowed simulated route.
+    sourceRef: auth#R18
+  hasAttempt:
+    direction: source-to-target
+    source: PaymentAuthorization
+    target: AuthorizationAttempt
+    definition: An authorization has correlated initial and retry attempts without implying multiple financial
+      sends.
+    sourceRef: auth#R15–R17 and R20
+  usesIdempotencyKey:
+    direction: source-to-target
+    source: AuthorizationAttempt
+    target: IdempotencyKey
+    definition: An attempt uses scoped identity to apply replay/conflict handling.
+    sourceRef: auth#R15–R17
+  makesDecision:
+    direction: source-to-target
+    source: Issuer
+    target: IssuerDecision
+    definition: The issuer makes the financial approval or decline decision.
+    sourceRef: baseline#1. Business model and role boundaries
+  hasConfirmedDecision:
+    direction: source-to-target
+    source: PaymentAuthorization
+    target: IssuerDecision
+    definition: An authorization may have a confirmed issuer decision; uncertainty is not such a decision.
+    sourceRef: auth#R04–R05
+  mayBeRejectedByProcessor:
+    direction: source-to-target
+    source: PaymentAuthorization
+    target: ProcessorRejection
+    definition: An authorization may be rejected by the processor without an issuer decline.
+    sourceRef: auth#6. Observable state changes
+  mayRemainUnconfirmed:
+    direction: source-to-target
+    source: PaymentAuthorization
+    target: UnconfirmedOutcome
+    definition: An authorization may lack confirmation after timeout or ambiguous evidence; later valid
+      evidence may resolve it.
+    sourceRef: auth#R20
+  supportsDecision:
+    direction: source-to-target
+    source: PaymentResultEvidence
+    target: IssuerDecision
+    definition: Admitted, correlated result evidence supports a confirmed issuer decision.
+    sourceRef: observation#O3
+  observesTask:
+    direction: source-to-target
+    source: FunctionalEvent
+    target: TaskExecution
+    definition: A functional event can describe an observed task execution; absent events do not prove
+      failure.
+    sourceRef: observation#O1
+  includesForm:
+    direction: source-to-target
+    source: DemoInterface
+    target: TestPurchaseForm
+    definition: The test purchase form is a part of the whole demo interface.
+    sourceRef: glossary#Preferred term table
+  hasRecordedTestEvidence:
+    direction: source-to-target
+    source: PaymentAuthorization
+    target: engineering:Evidence
+    definition: Engineering checks of authorization behavior are recorded as engineering evidence; this
+      is not issuer result evidence or a claim that every authorization was tested.
+    sourceRef: traceability#Requirement-to-evidence matrix
+imports:
+  engineering:
+    version: 0.1.1
+    path: /home/pazfernando/.openclaw/workspace/shared/ontology/engineering.yaml
+    purpose: Reference reusable engineering concepts without copying their definitions; no runtime loading
+      implied.
+reviewQuestions:
+- id: ACQ-01
+  question: Should any v0.5.3 delta replace the pinned v0.5.1 Operation A baseline after independent domain
+    requirements review?
+  source: errata#E-002
+- id: ACQ-02
+  question: Confirm retaining reversals, status inquiry and CNP/3DS outside this initial ontology slice;
+    they are described in the wider guide but excluded from Operation A v1.
+  source: auth#1. Scope and boundaries
+- id: ACQ-03
+  question: Confirm the canonical English outcome labels and their mapping to code enums without treating
+    NOT_CONFIRMED as issuer decline or UNAVAILABLE as financial outcome.
+  source: obs#Candidate task and response vocabulary (A01/A02)
+- id: ACQ-04
+  question: Confirm that runtime TaskExecution and FunctionalEvent stay product-local for this minimum
+    version; generalizing them requires evidence from another product and separate engineering review.
+  source: observation#O1

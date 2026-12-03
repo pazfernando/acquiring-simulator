@@ -6,7 +6,13 @@ Follow the repository's code and test conventions. Report actual test results, u
 
 ## Product context
 
-Product routing context is declared in `docs/ai-sdlc/PRODUCT_CONTEXT.md` (schema v1). Product terminology is in `docs/ai-sdlc/GLOSSARY.md`; data-safety and simulation boundaries are in `docs/ai-sdlc/PRODUCT_CONSTRAINTS.md`. Reusable team procedure remains in the shared AI-SDLC workspace. These files are routing and constraints, not approval, permissions or release authority; source-status conflicts stay recorded and unresolved until a work item selects exact revisions.
+Product routing context is declared in [PRODUCT_CONTEXT.md](docs/ai-sdlc/PRODUCT_CONTEXT.md) (schema v1). Use the declared [product ontology](ontology/acquiring.yaml) for canonical business terminology and the exact functional guide revision selected by the work item for behavior. The context indexes the [working functional guide](docs/ai-sdlc/sources/acquiring_simulator_functional_guide.md) and its review status. Use the [Operation A operational guide](docs/aws-operation-a.md) for AWS implementation and local verification and the [browser demo guidance](docs/ai-sdlc/README.md#browser-demo-verification) for presenter communication and evidence. [PRODUCT_CONSTRAINTS.md](docs/ai-sdlc/PRODUCT_CONSTRAINTS.md) owns data-safety and simulation boundaries. Reusable team procedure remains in the shared AI-SDLC workspace. These references do not grant approval, permissions or release authority; source-status conflicts stay recorded and unresolved until a work item selects exact revisions.
+
+## Shared Semantic Context
+
+For engineering tasks, explicitly read `/home/pazfernando/.openclaw/workspace/shared/ontology/engineering.yaml` and the Shared Semantic Context rules in `/home/pazfernando/.openclaw/workspace/shared/ai-sdlc/PRODUCT_CONTEXT_CONTRACT.md`. For this project, load the business ontology declared in `docs/ai-sdlc/PRODUCT_CONTEXT.md`, resolving its path from the actual authorized checkout root. Verify and return both files' paths, namespaces, versions and hashes against Coordinator's semantic binding before dependent work. Do not assume OpenCode ACP inherits OpenClaw workspace instructions; read the Implementation role AGENTS.md supplied in the task prompt as well.
+
+Use canonical concepts and relationship directions while preserving existing artifact IDs and references. Do not redefine canonical terms, mix business ontologies or modify ontology files without human approval. Report unknown concepts, ambiguities, conflicts or unavailable/mismatched inputs through Coordinator and pause affected work. Follow the shared contract for draft status, source precedence and project isolation; semantic loading grants no implementation or release authority.
 
 ## Diagram presentation convention
 
