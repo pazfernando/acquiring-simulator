@@ -11,3 +11,8 @@ target/
 *.log
 .env
 .DS_Store
+__pycache__/
+*.py[cod]
+
+# Raw secret-scan evidence may contain sensitive values.
+docs/ai-sdlc/work-items/*/evidence/gitleaks-baseline-*/
