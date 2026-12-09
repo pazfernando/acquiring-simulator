@@ -56,6 +56,14 @@ Product work starts from `PROJECT.md` (execution facts), the selected `work-item
 }
 ```
 
+## Requirements and specifications source of record
+
+- Official source: Linear for live requirements and specifications.
+- Human decision: Fernando Paz, 2026-12-09 — “quiero que Linear sea la fuente oficial”.
+- Location: [Acquiring Simulator in Linear](https://linear.app/pazfernando/project/acquiring-simulator-d3aa1ba59b80), project ID `P-FER-1`.
+
+This decision supersedes earlier repository-first guidance for live requirements and specifications. Historical Markdown remains provenance, including the work-item records for [WI-ACQ-AUTH-001](work-items/WI-ACQ-AUTH-001/WORK_ITEM.md) (`FER-2`) and [WI-ACQ-OBS-001](work-items/WI-ACQ-OBS-001/WORK_ITEM.md) (`FER-3`). Exact reviewed snapshots remain evidence with their original hashes and approval scope. For new handoffs, record the relevant Linear issue or document and pin the immutable product-local review snapshot and its SHA-256 in the work item. The decision changes storage routing only.
+
 ## Shared Semantic Context
 
 Business ontology: `ontology/acquiring.yaml` (repository-relative).
