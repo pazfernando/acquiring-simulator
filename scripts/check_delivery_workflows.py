@@ -103,6 +103,8 @@ FORBIDDEN_COMMANDS = [
 GATE_JOBS = ("build-test", "secret-scan", "iac-and-dependency-scan", "codeql", "workflow-policy")
 RELEASE_JOB = "release-artifact"
 SUMMARY_JOB = "gate-summary"
+TERRAFORM_GATE = "terraform-static"
+TERRAFORM_CHECKS = "./.github/workflows/terraform-checks.yml"
 
 SHA40 = re.compile(r"^[a-f0-9]{40}$")
 
@@ -330,10 +332,15 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         f"unbound={unbound}" if unbound else "all gates bound to needs.candidate.outputs.sha",
     )
 
+    test_steps = steps_of(job_map.get("build-test", {}))
+    test_commands = [step.get("run", "") for step in test_steps
+                     if "if" not in step and not step.get("continue-on-error")]
     report.check(
-        "unit/contract tests are a required gate",
-        "mvn -B -ntp verify" in run_text(job_map.get("build-test", {})),
-        "build-test runs mvn verify",
+        "both Maven suites and browser JS contracts are required",
+        "mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest' verify" in test_commands
+        and any("bash src/test/h1/run-loopback.sh" in command for command in test_commands)
+        and "node --test src/test/js/*.test.mjs" in test_commands,
+        "H1 is excluded from the general invocation and required through the isolated harness",
     )
 
     skipped = []
@@ -495,15 +502,16 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     release = job_map.get(RELEASE_JOB)
     release_if = str(release.get("if", "")) if isinstance(release, dict) else ""
     report.check(
-        "release artifact job only runs for a push to main",
-        "github.event_name == 'push'" in release_if and "refs/heads/main" in release_if,
+        "release artifact job only runs for the initial push attempt on main",
+        release_if == ("github.event_name == 'push' && github.ref == 'refs/heads/main'"
+                       " && github.run_attempt == '1'"),
         f"if: {release_if or 'MISSING'}",
     )
 
     release_needs = set(needs_of(release)) if isinstance(release, dict) else set()
     report.check(
         "release artifact is built only after every gate passed",
-        set(GATE_JOBS).issubset(release_needs) and "candidate" in release_needs,
+        (set(GATE_JOBS) | {"candidate", TERRAFORM_GATE}).issubset(release_needs),
         f"needs={sorted(release_needs)}",
     )
 
@@ -522,7 +530,7 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     uploads = steps_using(release, "actions/upload-artifact") if isinstance(release, dict) else []
     artifact_ok = False
     retention = None
-    if uploads:
+    if len(uploads) == 1:
         step = uploads[0]
         with_block = step.get("with") or {}
         paths = str(with_block.get("path", ""))
@@ -532,12 +540,13 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         except (TypeError, ValueError):
             retention = None
         artifact_ok = (
-            ".jar" in paths
-            and "artifact-manifest.json" in paths
+            paths == "candidate-output/"
             and "needs.candidate.outputs.sha" in name_expr
             and retention is not None
             and retention >= 30
             and str(with_block.get("if-no-files-found", "")) == "error"
+            and step.get("if") is None
+            and not with_block.get("overwrite", False)
         )
     report.check(
         "the deployable artifact is stored with a retention policy",
@@ -545,18 +554,19 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         f"retention-days={retention}",
     )
 
-    release_run = run_text(release) if isinstance(release, dict) else ""
-    provenance_ok = (
-        "sha256sum" in release_run
-        and "artifact-manifest.json" in release_run
-        and "source_commit" in release_run
-        and "workflow_run_id" in release_run
-        and "sha256" in release_run
-    )
+    release_steps = steps_of(release or {})
+    producers = [step for step in release_steps
+                 if step.get("run") == "python3 scripts/package_candidate.py candidate-output"]
+    provenance_ok = (len(producers) == len(uploads) == 1
+                     and release_steps.index(producers[0]) < release_steps.index(uploads[0])
+                     and set(producers[0].get("env", {})) == {
+                         "SOURCE_COMMIT", "SOURCE_REF", "WORKFLOW_RUN_ID",
+                         "WORKFLOW_RUN_ATTEMPT", "WORKFLOW_REF", "REPOSITORY",
+                     })
     report.check(
         "an immutable digest and provenance are recorded for the artifact",
         provenance_ok,
-        "sha256 + commit + workflow run id in artifact-manifest.json",
+        "complete bundle producer precedes the only upload",
     )
 
     offenders = []
@@ -585,15 +595,21 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     summary_run = run_text(summary) if isinstance(summary, dict) else ""
     report.check(
         "a required-check summary fails the workflow when any gate did not succeed",
-        set(GATE_JOBS).issubset(summary_needs)
-        and RELEASE_JOB in summary_needs
+        (set(GATE_JOBS) | {RELEASE_JOB, TERRAFORM_GATE}).issubset(summary_needs)
         and str(summary.get("if", "")).startswith("always()")
         and "::error::" in summary_run
         and "success" in summary_run,
         f"needs={sorted(summary_needs)}",
     )
 
-    unpinned = [use for use in all_uses(doc) if not SHA40.match(use.split("@", 1)[-1])]
+    report.check("Terraform checks are unconditional within CI",
+                 job_map.get(TERRAFORM_GATE) == {"uses": TERRAFORM_CHECKS})
+    report.check("CI has no cloud identity or delegated secrets",
+                 all("id-token" not in (job.get("permissions") or {})
+                     and "secrets" not in job for job in job_map.values())
+                 and doc.get("permissions") == {"contents": "read"})
+    unpinned = [use for use in all_uses(doc)
+                if use != TERRAFORM_CHECKS and not SHA40.match(use.split("@", 1)[-1])]
     report.check(
         "every third-party action is pinned to a reviewed commit SHA",
         not unpinned,
@@ -817,7 +833,10 @@ def check_terraform(doc: dict, report: Report) -> None:
         "no pull_request path into apply",
     )
 
-    unpinned = [use for use in all_uses(doc) if not SHA40.match(use.split("@", 1)[-1])]
+    report.check("manual Terraform uses the same static checks",
+                 job_map.get("static") == {"uses": TERRAFORM_CHECKS})
+    unpinned = [use for use in all_uses(doc)
+                if use != TERRAFORM_CHECKS and not SHA40.match(use.split("@", 1)[-1])]
     report.check(
         "every third-party action is pinned to a reviewed commit SHA",
         not unpinned,
@@ -899,6 +918,23 @@ def main(argv: list[str]) -> int:
 
     terraform_report = Report(f"terraform.yml — {terraform_path}")
     check_terraform(terraform_doc, terraform_report)
+    static_doc, _ = load(ci_path.with_name("terraform-checks.yml"))
+    static_jobs = jobs(static_doc)
+    static = static_jobs.get("static", {})
+    static_run = run_text(static)
+    terraform_report.check(
+        "reusable Terraform job is static, exact-revision and read-only",
+        on_block(static_doc) == {"workflow_call": None}
+        and static_doc.get("permissions") == {"contents": "read"}
+        and set(static_jobs) == {"static"}
+        and not ({"environment", "if", "secrets", "permissions"} & static.keys())
+        and 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"' in static_run
+        and static_run.count("terraform init -backend=false") == 2
+        and not any(re.search(pattern, static_run) for pattern in MUTATION_PATTERNS)
+        and all(use.startswith(("actions/", "hashicorp/setup-terraform@",
+                                "terraform-linters/setup-tflint@"))
+                and SHA40.match(use.split("@", 1)[-1]) for use in all_uses(static_doc)),
+    )
     ok = terraform_report.emit() and ok
 
     environment_report = Report("deployment environment model")

@@ -7,14 +7,13 @@ name: ci
 #   - pull_request -> main: gates run on the proposed integration result, i.e.
 #     the merge commit GitHub creates for the pull request (`github.sha`).
 #   - push -> main: the same gates re-run on the integrated revision, and the
-#     deployable application artifact is built exactly once from that revision
-#     with an immutable SHA-256 digest plus provenance, then stored as a
-#     workflow artifact for later promotion.
+#     release job attempts to build one complete bundle from the initial run.
+#     Missing runtime components block publication of the entire bundle.
 # A newer commit on the same pull request or branch cancels the older run, so
 # no result recorded for a different integration result is ever reused.
 #
-# There is no production deployment in this workflow. Promotion of an already
-# built digest is the separate, gated `release-promotion` workflow.
+# This workflow has no cloud delivery credentials. The bundle does not satisfy
+# the legacy promotion workflow or establish test deployment evidence.
 
 on:
   pull_request:
@@ -91,11 +90,13 @@ jobs:
             exit 1
           }
           python3 scripts/check_delivery_workflows.py
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_package_candidate.py
 
   build-test:
     name: Build and unit/integration tests
     needs: candidate
-    runs-on: ubuntu-latest
+    # The isolated fixture needs unprivileged user and network namespaces.
+    runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
       - name: Checkout
@@ -122,15 +123,42 @@ jobs:
           java-version: "25"
           cache: maven
 
-      - name: Verify
-        run: mvn -B -ntp verify
+      - name: Verify non-isolated suites
+        run: mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest' verify
+
+      - name: Set up Node for the pinned browser fixture
+        uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: "24.22.2"
+          package-manager-cache: false
+
+      - name: Prepare synthetic browser fixture dependencies
+        run: |
+          mkdir -p /tmp/opencode
+          docker pull amazon/dynamodb-local@sha256:1856c05cc66a0e49dc1099e483ad2851477eeebe2135250ac11a1d1227db54b1
+          npm install --prefix "$RUNNER_TEMP/h1-tools" --ignore-scripts --no-audit --no-fund playwright@1.65.1
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/h1-browsers" \
+            node "$RUNNER_TEMP/h1-tools/node_modules/playwright/cli.js" install --with-deps --only-shell chromium
+
+      - name: Verify isolated H1 history and browser suite
+        run: |
+          export H1_MAVEN="$(command -v mvn)"
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/h1-tools/node_modules/playwright"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/h1-browsers"
+          set -o pipefail
+          bash src/test/h1/run-loopback.sh | tee "$RUNNER_TEMP/h1-loopback.log"
+
+      - name: Verify browser JavaScript contracts
+        run: node --test src/test/js/*.test.mjs
 
       - name: Upload test evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-evidence-${{ needs.candidate.outputs.sha }}
-          path: target/surefire-reports/
+          path: |
+            target/surefire-reports/
+            ${{ runner.temp }}/h1-loopback.log
           retention-days: 7
           if-no-files-found: warn
 
@@ -464,13 +492,15 @@ jobs:
       - name: Analyze
         uses: github/codeql-action/analyze@d2aacf54c2fbc910db8d7ec338fdb54ea48c692d # v3.39.4
 
-  # Builds the release candidate exactly once, from the exact main revision,
-  # after every gate above has passed on that same revision. Later promotion
-  # downloads this artifact and verifies its digest; it never rebuilds.
+  terraform-static:
+    uses: ./.github/workflows/terraform-checks.yml
+
+  # A rerun cannot create another release artifact for this push. A failed
+  # initial producer requires a new reviewed main revision to publish.
   release-artifact:
     name: Build release artifact (main only)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [candidate, workflow-policy, build-test, secret-scan, iac-and-dependency-scan, codeql]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    needs: [candidate, workflow-policy, build-test, secret-scan, iac-and-dependency-scan, codeql, terraform-static]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -503,13 +533,10 @@ jobs:
           java-version: "25"
           cache: maven
 
-      # Tests already ran in this same run on this same commit (build-test),
-      # so the release build only packages. It does not rerun the suite, and it
-      # is the only packaging step for this revision.
-      - name: Package the release artifact
-        run: mvn -B -ntp -DskipTests package
+      - name: Stage Lambda runtime layout
+        run: mvn -B -ntp -DskipTests clean package
 
-      - name: Record immutable digest and provenance
+      - name: Package and bind the complete release bundle
         env:
           SOURCE_COMMIT: ${{ needs.candidate.outputs.sha }}
           SOURCE_REF: ${{ github.ref }}
@@ -517,54 +544,13 @@ jobs:
           WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
           WORKFLOW_REF: ${{ github.workflow_ref }}
           REPOSITORY: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          jar_path="$(ls -1 target/acquiring-simulator-*.jar 2>/dev/null | head -n 1 || true)"
-          if [ -z "${jar_path}" ] || [ ! -s "${jar_path}" ]; then
-            echo "::error::No deployable application jar was produced; the release artifact cannot be identified"
-            exit 1
-          fi
-          jar_name="$(basename "${jar_path}")"
-          digest="$(sha256sum "${jar_path}" | awk '{print $1}')"
-          size="$(stat -c %s "${jar_path}")"
-          built_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        run: python3 scripts/package_candidate.py candidate-output
 
-          printf '%s  %s\n' "${digest}" "${jar_name}" > "${jar_name}.sha256"
-
-          {
-            printf '{\n'
-            printf '  "product": "acquiring-simulator",\n'
-            printf '  "artifact": "%s",\n' "${jar_name}"
-            printf '  "sha256": "%s",\n' "${digest}"
-            printf '  "size_bytes": %s,\n' "${size}"
-            printf '  "source_commit": "%s",\n' "${SOURCE_COMMIT}"
-            printf '  "source_ref": "%s",\n' "${SOURCE_REF}"
-            printf '  "repository": "%s",\n' "${REPOSITORY}"
-            printf '  "workflow_ref": "%s",\n' "${WORKFLOW_REF}"
-            printf '  "workflow_run_id": "%s",\n' "${WORKFLOW_RUN_ID}"
-            printf '  "workflow_run_attempt": "%s",\n' "${WORKFLOW_RUN_ATTEMPT}"
-            printf '  "built_at": "%s",\n' "${built_at}"
-            printf '  "built_by": "ci.yml release-artifact"\n'
-            printf '}\n'
-          } > artifact-manifest.json
-
-          echo "### Release candidate" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- commit: \`${SOURCE_COMMIT}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- artifact: \`${jar_name}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- sha256: \`${digest}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- run: \`${WORKFLOW_RUN_ID}\` / attempt \`${WORKFLOW_RUN_ATTEMPT}\`" >> "$GITHUB_STEP_SUMMARY"
-
-      # Retention is a policy input: 90 days keeps the candidate available for
-      # a verified promotion window without making this an archive.
-      - name: Store the deployable artifact
+      - name: Store complete release bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: acquiring-simulator-${{ needs.candidate.outputs.sha }}
-          path: |
-            target/acquiring-simulator-*.jar
-            target/acquiring-simulator-*.jar.sha256
-            artifact-manifest.json
+          name: bundle-${{ needs.candidate.outputs.sha }}-${{ github.run_id }}
+          path: candidate-output/
           retention-days: 90
           if-no-files-found: error
 
@@ -573,7 +559,7 @@ jobs:
   gate-summary:
     name: Required checks summary
     if: always()
-    needs: [candidate, workflow-policy, build-test, secret-scan, iac-and-dependency-scan, codeql, release-artifact]
+    needs: [candidate, workflow-policy, build-test, secret-scan, iac-and-dependency-scan, codeql, terraform-static, release-artifact]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -590,7 +576,8 @@ jobs:
           for name, info in needs.items():
               result = info.get("result")
               # main-only job; legitimately skipped on pull_request runs
-              if name == "release-artifact" and result == "skipped":
+              if (name == "release-artifact" and result == "skipped"
+                   and os.environ["GITHUB_EVENT_NAME"] == "pull_request"):
                   continue
               if result != "success":
                   failures.append(f"{name}={result}")
