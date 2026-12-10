@@ -54,7 +54,8 @@ fi
 case "${1:-}" in
     "") suite=ConsoleHistoryRouteDynamoIntegrationTest ;;
     --purchase) suite=ConsolePurchaseBrowserIT ;;
-    *) die "expected no arguments or --purchase" ;;
+    --notifier) suite=WsNotifierHandlerIT ;;
+    *) die "expected no arguments, --purchase or --notifier" ;;
 esac
 [[ $# -le 1 ]] || die "unexpected arguments"
 

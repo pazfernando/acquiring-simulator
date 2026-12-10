@@ -477,8 +477,21 @@ class T3LocalSignedReplayIntegrationTest {
                         C4EvidenceFixtures.direct(signed, key.getPrivate());
                 C4AuthenticatedTransportContext context =
                         new C4AuthenticatedTransportContext(ENV, ISSUER);
-                C4CarrierCandidate candidate =
-                        C4EvidenceFixtures.candidate(envelope, response, ISSUER);
+                var gatewayResponse = HttpApiV2ResponseDecoder.decode(
+                        C4HttpCarriageBridge.normalResponse(envelope, response));
+                assertThat(gatewayResponse.body()).containsExactly(response);
+                C4CarrierCandidate candidate = C4CarrierParser.parse(
+                        C4HttpCarriageBridge.toTransport(gatewayResponse, context));
+
+                byte[] altered = response.clone();
+                altered[altered.length - 1] ^= 1;
+                var alteredResponse = HttpApiV2ResponseDecoder.decode(
+                        C4HttpCarriageBridge.normalResponse(envelope, altered));
+                var refusal = org.assertj.core.api.Assertions.catchThrowableOfType(
+                        () -> C4CarrierParser.parse(C4HttpCarriageBridge.toTransport(alteredResponse, context)),
+                        C4CarrierException.class);
+                assertThat(refusal).isNotNull();
+                assertThat(refusal.violation()).isEqualTo(C4CarrierViolation.HASH_BINDING);
                 C4KeyRegistry registry = registry(trusted(ISSUER, KEY_ID,
                         C4PrincipalRole.ISSUER_SIM, key.getPublic(), extension.value("acq")));
 
