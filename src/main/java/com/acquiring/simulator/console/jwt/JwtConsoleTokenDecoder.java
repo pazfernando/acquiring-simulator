@@ -34,8 +34,8 @@ import java.util.Set;
  *   <li>non-empty {@code kid}: {@code UNKNOWN_KEY};</li>
  *   <li>key lookup (refresh once for key rotation), signature: {@code KEY_SOURCE_UNAVAILABLE} or
  *       {@code UNKNOWN_KEY} or {@code BAD_SIGNATURE};</li>
- *   <li>issuer, audience, authorized party, resource scope, expiry, not-before, issue time and
- *       the 900-second lifetime ceiling.</li>
+ *   <li>issuer, signed token type policy, audience, authorized party, resource scope, expiry,
+ *       not-before, issue time and the 900-second lifetime ceiling.</li>
  * </ol>
  *
  * <p>Claims are never trusted before the signature verifies. The token string is not retained: it is
@@ -50,12 +50,19 @@ public final class JwtConsoleTokenDecoder implements ConsoleTokenDecoder {
     private final TrustedIssuerConfiguration configuration;
     private final JwksSource jwksSource;
     private final Clock clock;
+    private final boolean requireBearerAccessTokenType;
 
     public JwtConsoleTokenDecoder(
             TrustedIssuerConfiguration configuration, JwksSource jwksSource, Clock clock) {
+        this(configuration, jwksSource, clock, false);
+    }
+
+    JwtConsoleTokenDecoder(TrustedIssuerConfiguration configuration, JwksSource jwksSource,
+            Clock clock, boolean requireBearerAccessTokenType) {
         this.configuration = Objects.requireNonNull(configuration, "configuration");
         this.jwksSource = Objects.requireNonNull(jwksSource, "jwksSource");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.requireBearerAccessTokenType = requireBearerAccessTokenType;
     }
 
     @Override
@@ -172,6 +179,11 @@ public final class JwtConsoleTokenDecoder implements ConsoleTokenDecoder {
         String issuer = text(payload, "iss");
         if (!configuration.issuer().equals(issuer)) {
             throw refused(Reason.WRONG_ISSUER);
+        }
+        // The generic JWS header "typ" is not a credential-class discriminator.
+        if ((requireBearerAccessTokenType || payload.has("typ"))
+                && !"Bearer".equals(text(payload, "typ"))) {
+            throw refused(Reason.MALFORMED_TOKEN);
         }
 
         List<String> audience = audience(payload);

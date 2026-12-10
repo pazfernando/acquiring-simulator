@@ -4,10 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<!-- Local policy; hosted Terraform renders only its connect-src directive. -->
 <meta http-equiv="Content-Security-Policy"
       content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'">
 <meta name="referrer" content="no-referrer">
-<title>Acquiring Simulator — Console (local development)</title>
+<title>Acquiring Simulator — Console</title>
 <link rel="stylesheet" href="styles.css">
 <script type="module" src="js/app.js"></script>
 </head>
@@ -19,7 +20,7 @@
     <span class="brand-mark" aria-hidden="true">AS</span>
     <div class="brand-text">
       <h1>Acquiring Simulator console</h1>
-      <p>Operation A · synthetic authorization submission · local development harness</p>
+      <p>Operation A · synthetic authorization submission</p>
     </div>
   </div>
   <div class="topbar-status">
@@ -27,7 +28,7 @@
   </div>
 </header>
 
-<p class="dev-banner" role="note">
+<p id="dev-banner" class="dev-banner" role="note" hidden>
   <strong>Local development harness — this is NOT authentication.</strong>
   The token comes from an unsigned, in-memory development stub. No signature, issuer or key is
   verified, and anyone who can reach this loopback port can obtain the same token. This page is
@@ -42,9 +43,9 @@
   <section class="card card-session" aria-labelledby="session-title">
     <div class="card-heading">
       <h2 id="session-title">1. Dev stub credential</h2>
-      <span class="badge badge-neutral">unsigned · memory only</span>
+      <span id="credential-label" class="badge badge-neutral">unsigned · memory only</span>
     </div>
-    <p class="lede">
+    <p id="credential-description" class="lede">
       The console is a public client shape. Here the credential is requested from the local
       harness (<code>/dev/v1/stub-token</code>) and held only in this module's memory: no
       <code>localStorage</code>, no <code>sessionStorage</code>, no cookie and no URL parameter.
@@ -57,6 +58,9 @@
       <button id="forget-button" type="button" class="button button-ghost" disabled>
         Forget credential
       </button>
+      <button id="observation-button" type="button" class="button button-ghost" hidden>
+        Sign in for observation
+      </button>
       <span id="credential-detail" class="muted" aria-live="polite">Not acquired.</span>
     </div>
   </section>
@@ -68,7 +72,7 @@
     </div>
     <p class="lede">
       Only the approved C1 fields are sent. The acquirer, merchant and terminal shown here are
-      the trusted demo context served by the harness; the server still refuses any mismatch rather
+      the configured demo context; the server still refuses any mismatch rather
       than trusting the body. All identifiers are synthetic.
     </p>
 
@@ -178,8 +182,8 @@
     </div>
     <p class="notice notice-info">
       <strong>Truthful limitation:</strong> the server-side history read model
-      (<code>GET /console/v1/transactions/{id}/events</code>, G9/P3) is <em>not implemented</em>
-      in this slice. What you see below is this browser tab's own in-memory record of responses
+      is <em>not implemented</em> by this session list. What you see below is this browser tab's
+      own in-memory record of responses
       it actually received. Reloading the page, opening another tab or clearing this list does
       not delete any server-side record, and no history is fetched from the server.
     </p>
@@ -201,12 +205,30 @@
     </div>
   </section>
 
+  <section id="server-history" class="card" aria-labelledby="server-history-title" hidden>
+    <div class="card-heading">
+      <h2 id="server-history-title">5. Synthetic transaction events</h2>
+      <span class="badge badge-neutral">HTTP only · no live connection</span>
+    </div>
+    <p class="lede">Read a fixed snapshot of retained observations. Reading history never submits
+      an authorization or confirms a payment outcome.</p>
+    <div class="row">
+      <label for="history-transaction">Transaction ID</label>
+      <input id="history-transaction" type="text" maxlength="64" autocomplete="off" spellcheck="false">
+      <button id="history-read" type="button" class="button button-primary">Read new snapshot</button>
+      <button id="history-next" type="button" class="button button-ghost" disabled>Read next page</button>
+    </div>
+    <p id="history-read-status" role="status">No snapshot loaded.</p>
+    <p id="history-coverage"></p>
+    <ol id="history-events"></ol>
+  </section>
+
 </main>
 
 <footer class="footer">
   <p>
-    Local loopback harness · synthetic data only · no AWS call, no deployment, no real card
-    network. The response shown is whatever the verified route actually returned; a reached
+    Synthetic data only · no real card network.
+    The response shown is whatever the route actually returned; a reached
     approval is a provisional acknowledgement, not the closed C3 envelope and not a claim that
     money moved.
   </p>

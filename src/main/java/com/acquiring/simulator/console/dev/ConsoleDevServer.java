@@ -2,6 +2,7 @@ package com.acquiring.simulator.console.dev;
 
 import com.acquiring.simulator.channel.ChannelRequestValidator;
 import com.acquiring.simulator.console.ConsoleAuthorizationRoute;
+import com.acquiring.simulator.console.ConsoleHistoryRoute;
 import com.acquiring.simulator.console.ConsoleHttpRequest;
 import com.acquiring.simulator.console.ConsoleHttpResponse;
 import com.acquiring.simulator.console.ConsoleIntegrationEntryPoint;
@@ -43,7 +44,8 @@ import java.util.concurrent.Executors;
  *       {@code POST /console/v1/authorizations} behind the real
  *       {@link ConsoleIntegrationEntryPoint}, so a browser submission passes the same
  *       origin-verification gate the deployed Lambda uses rather than a parallel or ungated
- *       branch.</li>
+ *       branch. An explicitly composed synthetic fixture can also mount the read-only history
+ *       route behind that entry point.</li>
  * </ol>
  *
  * <p>This harness is the local stand-in for the CloudFront edge for that route: it removes any
@@ -77,6 +79,7 @@ public final class ConsoleDevServer implements AutoCloseable {
     private final ConsoleIntegrationEntryPoint entryPoint;
     private final String edgeOriginVerify;
     private final DevStubTokenIssuer tokenIssuer;
+    private final boolean historyEnabled;
     private final ObjectMapper json = new ObjectMapper();
     private final HttpServer server;
     private final ExecutorService executor;
@@ -85,6 +88,13 @@ public final class ConsoleDevServer implements AutoCloseable {
     public ConsoleDevServer(ConsoleDevConfig config, Path staticRoot,
             ConsoleIntegrationEntryPoint entryPoint, String edgeOriginVerify,
             DevStubTokenIssuer tokenIssuer) throws IOException {
+        this(config, staticRoot, entryPoint, edgeOriginVerify, tokenIssuer, false);
+    }
+
+    /** The extra route is for synthetic history fixtures; the regular dev launcher leaves it off. */
+    public ConsoleDevServer(ConsoleDevConfig config, Path staticRoot,
+            ConsoleIntegrationEntryPoint entryPoint, String edgeOriginVerify,
+            DevStubTokenIssuer tokenIssuer, boolean historyEnabled) throws IOException {
         this.config = Objects.requireNonNull(config, "config");
         this.staticRoot = Objects.requireNonNull(staticRoot, "staticRoot")
                 .toAbsolutePath().normalize();
@@ -94,6 +104,7 @@ public final class ConsoleDevServer implements AutoCloseable {
             throw new IllegalArgumentException("the local edge requires the origin verify value");
         }
         this.tokenIssuer = Objects.requireNonNull(tokenIssuer, "tokenIssuer");
+        this.historyEnabled = historyEnabled;
 
         InetSocketAddress address = new InetSocketAddress(
                 InetAddress.getByName(BIND_HOST), config.port());
@@ -174,7 +185,18 @@ public final class ConsoleDevServer implements AutoCloseable {
                     sendEmpty(exchange, 403);
                     return;
                 }
-                submit(exchange);
+                forward(exchange, path, readAtMost(exchange.getRequestBody(), BODY_READ_LIMIT));
+                return;
+            }
+
+            if (historyEnabled && ConsoleHistoryRoute.transactionIdOf(path) != null) {
+                if (!sameOriginAllowed(exchange)) {
+                    sendEmpty(exchange, 403);
+                    return;
+                }
+                // Preserve the raw query for the route to validate after the origin and token checks.
+                String query = exchange.getRequestURI().getRawQuery();
+                forward(exchange, query == null ? path : path + "?" + query, null);
                 return;
             }
 
@@ -200,9 +222,7 @@ public final class ConsoleDevServer implements AutoCloseable {
         sendJson(exchange, 200, body);
     }
 
-    private void submit(HttpExchange exchange) throws IOException {
-        byte[] body = readAtMost(exchange.getRequestBody(), BODY_READ_LIMIT);
-
+    private void forward(HttpExchange exchange, String targetPath, byte[] body) throws IOException {
         Map<String, List<String>> headers = new LinkedHashMap<>();
         exchange.getRequestHeaders().forEach((name, values) ->
                 headers.put(name, List.copyOf(values)));
@@ -212,8 +232,8 @@ public final class ConsoleDevServer implements AutoCloseable {
         headers.put(ConsoleOriginVerificationGate.HEADER_NAME, List.of(edgeOriginVerify));
 
         ConsoleHttpRequest request = new ConsoleHttpRequest(
-                ConsoleAuthorizationRoute.METHOD,
-                ConsoleAuthorizationRoute.PATH,
+                exchange.getRequestMethod(),
+                targetPath,
                 headers,
                 body);
         ConsoleHttpResponse response = entryPoint.handle(request, ConsoleRequestIdentity.UNKNOWN);
@@ -321,8 +341,8 @@ public final class ConsoleDevServer implements AutoCloseable {
         context.put("currency", config.currency());
 
         ObjectNode history = root.putObject("history");
-        history.put("mode", "session-only");
-        history.put("serverReadImplemented", false);
+        history.put("mode", historyEnabled ? "http-only" : "session-only");
+        history.put("serverReadImplemented", historyEnabled);
 
         return root;
     }

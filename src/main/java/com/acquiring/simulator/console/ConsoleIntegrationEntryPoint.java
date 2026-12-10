@@ -1,5 +1,10 @@
 package com.acquiring.simulator.console;
 
+import com.acquiring.simulator.console.jwt.ConsoleTokenComposition;
+import com.acquiring.simulator.console.jwt.JwksSource;
+import com.acquiring.simulator.console.jwt.TrustedIssuerConfiguration;
+import com.acquiring.simulator.domain.port.EventHistoryReader;
+import com.acquiring.simulator.domain.port.EventStore;
 import java.time.Clock;
 import java.util.List;
 import java.util.Objects;
@@ -54,6 +59,23 @@ public final class ConsoleIntegrationEntryPoint {
     }
 
     /**
+     * Compose the local synthetic history fixture with explicitly supplied offline keys and
+     * current authority. Only the read-only history route is mounted; no payment collaborator is
+     * accepted. The hosted runtime uses its own composition.
+     */
+    public static ConsoleIntegrationEntryPoint forLocalHistory(
+            ConsoleOriginVerificationGate gate, TrustedIssuerConfiguration issuer,
+            JwksSource offlineKeys, ConsoleHistoryMandateRegistry mandates, EventStore store,
+            EventHistoryReader reader, ConsoleHistoryCursorCodec cursors, String environment,
+            ConsoleOriginDenialSink denials, Clock clock, String appVersion) {
+        ConsoleAuthorizer authorizer =
+                ConsoleTokenComposition.bearerAccessTokenAuthorizer(issuer, offlineKeys, clock);
+        ConsoleHistoryRoute history = new ConsoleHistoryRoute(authorizer, mandates, store, reader,
+                cursors, environment, ConsoleHistoryRoute.MAX_CURSOR_TTL_SECONDS, clock);
+        return new ConsoleIntegrationEntryPoint(gate, history::handle, denials, clock, appVersion);
+    }
+
+    /**
      * Evaluate the boundary gate, then dispatch only when it verifies.
      *
      * @param request the request as the HTTP API integration delivers it
@@ -78,8 +100,11 @@ public final class ConsoleIntegrationEntryPoint {
         try {
             List<String> hosts = request.headerValues("Host");
             String host = hosts.size() == 1 ? hosts.get(0) : null;
+            String path = request.path();
+            int queryStart = path.indexOf('?');
             denials.emit(ConsoleOriginDenial.of(reason, identity, host, request.method(),
-                    request.path(), clock.instant().toString(), appVersion));
+                    queryStart < 0 ? path : path.substring(0, queryStart),
+                    clock.instant().toString(), appVersion));
         } catch (RuntimeException sinkFailure) {
             // A logging failure is a defect to alert on, never a reason to permit the request and
             // never a reason to change the refusal response.

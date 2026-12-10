@@ -1,10 +1,10 @@
 package com.acquiring.simulator.console;
 
+import com.acquiring.simulator.console.ConsoleHistoryMandateRegistry.Mandate;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventHead;
 import com.acquiring.simulator.domain.event.EventTableKeys;
 import com.acquiring.simulator.domain.event.RecordedEvent;
-import com.acquiring.simulator.domain.model.AuthorizedContext;
 import com.acquiring.simulator.domain.port.EventHistoryReader;
 import com.acquiring.simulator.domain.port.EventStore;
 import java.nio.charset.StandardCharsets;
@@ -15,7 +15,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -69,7 +68,8 @@ public final class ConsoleHistoryRoute {
     public static final int MAX_CURSOR_TTL_SECONDS = 900;
 
     private final ConsoleAuthorizer authorizer;
-    private final ConsoleContextRegistry contexts;
+    private final ConsoleHistoryMandateRegistry contexts;
+    private final ConsoleHistoryReadPasses passes;
     private final EventStore store;
     private final EventHistoryReader reader;
     private final ConsoleHistoryCursorCodec cursors;
@@ -77,9 +77,16 @@ public final class ConsoleHistoryRoute {
     private final int cursorTtlSeconds;
     private final Clock clock;
 
-    public ConsoleHistoryRoute(ConsoleAuthorizer authorizer, ConsoleContextRegistry contexts,
+    public ConsoleHistoryRoute(ConsoleAuthorizer authorizer, ConsoleHistoryMandateRegistry contexts,
             EventStore store, EventHistoryReader reader, ConsoleHistoryCursorCodec cursors,
             String environment, int cursorTtlSeconds, Clock clock) {
+        this(authorizer, contexts, store, reader, cursors, environment, cursorTtlSeconds, clock,
+                new ConsoleHistoryReadPasses());
+    }
+
+    ConsoleHistoryRoute(ConsoleAuthorizer authorizer, ConsoleHistoryMandateRegistry contexts,
+            EventStore store, EventHistoryReader reader, ConsoleHistoryCursorCodec cursors,
+            String environment, int cursorTtlSeconds, Clock clock, ConsoleHistoryReadPasses passes) {
         this.authorizer = Objects.requireNonNull(authorizer,
                 "a history route requires the token authorizer seam");
         this.contexts = Objects.requireNonNull(contexts,
@@ -98,6 +105,7 @@ public final class ConsoleHistoryRoute {
         this.environment = environment;
         this.cursorTtlSeconds = cursorTtlSeconds;
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.passes = Objects.requireNonNull(passes, "read passes");
     }
 
     /** Handle one history request. */
@@ -128,13 +136,14 @@ public final class ConsoleHistoryRoute {
             return error(400, "INVALID_CURSOR", null);
         }
 
-        AuthorizedContext mandate;
+        Mandate mandate;
         try {
             mandate = requireMandate(principal);
         } catch (RegistryUnavailable unavailable) {
             return error(503, "AUTHORIZATION_UNAVAILABLE", null);
         }
-        if (mandate == null) {
+        if (mandate == null || mandate.terminalRef() != null) {
+            // The history HEAD and partition cannot establish a transaction's terminal.
             return error(403, "CONTEXT_DENIED", null);
         }
 
@@ -153,7 +162,7 @@ public final class ConsoleHistoryRoute {
     // ------------------------------------------------------------------ new snapshot
 
     private ConsoleHttpResponse newSnapshot(ConsoleHttpRequest request, ConsolePrincipal principal,
-            AuthorizedContext mandate, String transactionId, ConsoleHistoryQuery.NewSnapshot query,
+            Mandate mandate, String transactionId, ConsoleHistoryQuery.NewSnapshot query,
             Instant now) {
         EventContext context = contextOf(mandate, transactionId);
         EventHead head = requireHead(context);
@@ -171,21 +180,20 @@ public final class ConsoleHistoryRoute {
             return error(400, "INVALID_CURSOR", null);
         }
 
-        String fingerprint = fingerprint(mandate);
         ConsoleHistoryCursorCodec.Binding binding = new ConsoleHistoryCursorCodec.Binding(
                 principal.issuer(), principal.subject(), principal.authorizedParty(),
-                principal.audience(), environment, fingerprint, UUID.randomUUID().toString(),
-                mandate.acquirerRef(), mandate.merchantRef(), mandate.terminalRef(), transactionId,
+                principal.audience(), environment, mandate, UUID.randomUUID().toString(), transactionId,
                 head.lastSequence(), head.expiryRevision(), head.firstRetainedSequence(),
-                query.afterSequence(), 0, 0, now, now.plusSeconds(cursorTtlSeconds));
+                query.afterSequence(), 0, 0, now, Instant.ofEpochSecond(
+                        now.getEpochSecond() + cursorTtlSeconds));
 
-        return page(request, principal, mandate, context, binding, query.afterSequence(), now);
+        return page(request, principal, context, binding, true);
     }
 
     // ------------------------------------------------------------------ continuation
 
     private ConsoleHttpResponse continuation(ConsoleHttpRequest request, ConsolePrincipal principal,
-            AuthorizedContext mandate, String transactionId,
+            Mandate mandate, String transactionId,
             ConsoleHistoryQuery.Continue query, Instant now) {
         ConsoleHistoryCursorCodec.Binding binding;
         try {
@@ -210,15 +218,12 @@ public final class ConsoleHistoryRoute {
                 || !principal.authorizedParty().equals(binding.authorizedParty())
                 || !principal.audience().equals(binding.audience())
                 || !transactionId.equals(binding.transactionId())
-                || !mandate.acquirerRef().equals(binding.acquirerRef())
-                || !mandate.merchantRef().equals(binding.merchantRef())
-                || !Objects.equals(mandate.terminalRef(), binding.terminalRef())) {
+                || !sameScope(mandate, binding.mandate())) {
             return error(403, "CONTEXT_DENIED", null);
         }
-        // C-3.3 changed-representation step, after the context 403 (C-1.3).
-        if (!fingerprint(mandate).equals(binding.mandateFingerprint())) {
-            // The mandate changed since the cursor was minted: this generation is retired.
-            return error(410, "RESYNC_REQUIRED", "RESYNC_REQUIRED");
+        requireActivePass(binding, now);
+        if (!mandate.equals(binding.mandate())) {
+            return retire(binding);
         }
 
         // C-3.3 head step: a store outage is 503 and an unknown authorized target is 404, both
@@ -232,43 +237,55 @@ public final class ConsoleHistoryRoute {
         if (head.expiryRevision() != binding.expiryRevision()
                 || head.firstRetainedSequence() != binding.firstRetainedSequence()
                 || head.lastSequence() < binding.snapshotHead()) {
-            return error(410, "RESYNC_REQUIRED", "RESYNC_REQUIRED");
+            return retire(binding);
         }
         // C-3.3 bound-lastSequence step, last before the page.
         if (binding.lastSequence() > binding.snapshotHead()) {
             return error(400, "INVALID_CURSOR", null);
         }
 
-        return page(request, principal, mandate, context, binding, binding.lastSequence(), now);
+        return page(request, principal, context, binding, false);
     }
 
     // ------------------------------------------------------------------ page assembly
 
     private ConsoleHttpResponse page(ConsoleHttpRequest request, ConsolePrincipal principal,
-            AuthorizedContext mandate, EventContext context,
-            ConsoleHistoryCursorCodec.Binding binding, long afterSequence, Instant now) {
+            EventContext context, ConsoleHistoryCursorCodec.Binding binding, boolean initial) {
+        long afterSequence = binding.lastSequence();
         List<RecordedEvent> rows = readRange(context, afterSequence, binding.snapshotHead());
 
-        // Re-authenticate and re-resolve the mandate AFTER the store read, before disclosure.
-        reauthenticateAfterRead(request, principal, mandate, binding);
-
         // Concurrent retention/expiry must not produce a stale "complete" page.
-        EventHead afterRead = requireHead(context);
+        EventHead afterRead;
+        try {
+            afterRead = requireHead(context);
+        } catch (HistoryRefusal unavailable) {
+            // A failed final HEAD does not bypass the disclosure-time authority check.
+            reauthenticateAfterRead(request, principal, binding);
+            throw unavailable;
+        }
+        reauthenticateAfterRead(request, principal, binding);
+        Instant now = clock.instant();
+        if (!now.isBefore(binding.expiresAt())) {
+            return retire(binding);
+        }
+        if (!initial) {
+            requireActivePass(binding, now);
+        }
         if (afterRead == null) {
             return error(404, "NOT_FOUND", null);
         }
         if (afterRead.expiryRevision() != binding.expiryRevision()
                 || afterRead.firstRetainedSequence() != binding.firstRetainedSequence()
                 || afterRead.lastSequence() < binding.snapshotHead()) {
-            return error(410, "RESYNC_REQUIRED", "RESYNC_REQUIRED");
+            return retire(binding);
         }
 
-        PageBuild page = buildPage(context, binding, afterSequence, rows, now);
+        PageBuild page = buildPage(context, binding, afterSequence, rows, now, initial);
         return ConsoleHttpResponse.json(200, page.json());
     }
 
     private PageBuild buildPage(EventContext context, ConsoleHistoryCursorCodec.Binding binding,
-            long afterSequence, List<RecordedEvent> rows, Instant now) {
+            long afterSequence, List<RecordedEvent> rows, Instant now, boolean initial) {
         long head = binding.snapshotHead();
         long firstRetained = binding.firstRetainedSequence();
         long coveredThrough = Math.max(afterSequence, Math.max(0L, firstRetained - 1));
@@ -315,13 +332,16 @@ public final class ConsoleHistoryRoute {
         if (!complete && !gap && !passExhausted && progress) {
             ConsoleHistoryCursorCodec.Binding next = new ConsoleHistoryCursorCodec.Binding(
                     binding.issuer(), binding.subject(), binding.authorizedParty(),
-                    binding.audience(), binding.environment(), binding.mandateFingerprint(),
-                    binding.generation(), binding.acquirerRef(), binding.merchantRef(),
-                    binding.terminalRef(), binding.transactionId(),
+                    binding.audience(), binding.environment(), binding.mandate(),
+                    binding.generation(), binding.transactionId(),
                     binding.snapshotHead(), binding.expiryRevision(),
                     binding.firstRetainedSequence(), coveredThrough, totalEvents, totalBytes,
-                    now, now.plusSeconds(cursorTtlSeconds));
-            nextCursor = cursors.mint(next, now, cursorTtlSeconds);
+                    now, binding.expiresAt());
+            int remainingSeconds = (int) (binding.expiresAt().getEpochSecond() - now.getEpochSecond());
+            nextCursor = cursors.mint(next, now, remainingSeconds);
+            if (initial && !passes.register(next, now)) {
+                throw new HistoryRefusal(error(503, "AUTHORIZATION_UNAVAILABLE", null));
+            }
         }
 
         long[] expired = firstRetained > 1 ? new long[] {1, firstRetained - 1} : null;
@@ -459,18 +479,16 @@ public final class ConsoleHistoryRoute {
         return authorizer.authorize(values.isEmpty() ? null : values.get(0), now);
     }
 
-    private AuthorizedContext requireMandate(ConsolePrincipal principal) {
-        AuthorizedContext context;
+    private Mandate requireMandate(ConsolePrincipal principal) {
         try {
-            context = contexts.contextFor(principal);
+            return contexts.currentMandate(principal, environment);
         } catch (RuntimeException registryFailure) {
             throw new RegistryUnavailable();
         }
-        return context;
     }
 
     private void reauthenticateAfterRead(ConsoleHttpRequest request, ConsolePrincipal before,
-            AuthorizedContext mandateBefore, ConsoleHistoryCursorCodec.Binding binding) {
+            ConsoleHistoryCursorCodec.Binding binding) {
         Instant now = clock.instant();
         ConsolePrincipal after;
         try {
@@ -484,26 +502,38 @@ public final class ConsoleHistoryRoute {
                 || !after.audience().equals(before.audience())) {
             throw new HistoryRefusal(error(401, "UNAUTHENTICATED", null));
         }
-        AuthorizedContext mandateAfter;
+        Mandate mandateAfter;
         try {
             mandateAfter = requireMandate(after);
         } catch (RegistryUnavailable unavailable) {
             throw new HistoryRefusal(error(503, "AUTHORIZATION_UNAVAILABLE", null));
         }
-        if (mandateAfter == null) {
+        if (mandateAfter == null || !sameScope(mandateAfter, binding.mandate())) {
+            passes.retire(binding);
             throw new HistoryRefusal(error(403, "CONTEXT_DENIED", null));
         }
-        // C-1.3: the context triple is checked first. A mandate that now points at another
-        // acquirer/merchant/terminal is a context mismatch (403), even when its fingerprint also
-        // differs from the cursor's retired generation; the same order holds on continuation.
-        if (!mandateAfter.acquirerRef().equals(mandateBefore.acquirerRef())
-                || !mandateAfter.merchantRef().equals(mandateBefore.merchantRef())
-                || !Objects.equals(mandateAfter.terminalRef(), mandateBefore.terminalRef())) {
-            throw new HistoryRefusal(error(403, "CONTEXT_DENIED", null));
+        if (!mandateAfter.equals(binding.mandate())) {
+            throw new HistoryRefusal(retire(binding));
         }
-        if (!fingerprint(mandateAfter).equals(binding.mandateFingerprint())) {
-            throw new HistoryRefusal(error(410, "RESYNC_REQUIRED", "RESYNC_REQUIRED"));
+    }
+
+    private static boolean sameScope(Mandate left, Mandate right) {
+        return left.acquirerRef().equals(right.acquirerRef())
+                && left.merchantRef().equals(right.merchantRef())
+                && Objects.equals(left.terminalRef(), right.terminalRef());
+    }
+
+    private void requireActivePass(ConsoleHistoryCursorCodec.Binding binding, Instant now) {
+        switch (passes.status(binding, now)) {
+            case ACTIVE -> { }
+            case UNKNOWN -> throw new HistoryRefusal(error(400, "INVALID_CURSOR", null));
+            case RETIRED -> throw new HistoryRefusal(retire(binding));
         }
+    }
+
+    private ConsoleHttpResponse retire(ConsoleHistoryCursorCodec.Binding binding) {
+        passes.retire(binding);
+        return error(410, "RESYNC_REQUIRED", "RESYNC_REQUIRED");
     }
 
     private EventHead requireHead(EventContext context) {
@@ -522,7 +552,7 @@ public final class ConsoleHistoryRoute {
         }
     }
 
-    private EventContext contextOf(AuthorizedContext mandate, String transactionId) {
+    private EventContext contextOf(Mandate mandate, String transactionId) {
         try {
             return new EventContext(environment, mandate.acquirerRef(), mandate.merchantRef(),
                     transactionId);
@@ -530,14 +560,6 @@ public final class ConsoleHistoryRoute {
             // An unusable identifier can only address an unknown target; disclose nothing.
             throw new HistoryRefusal(error(404, "NOT_FOUND", null));
         }
-    }
-
-    private static String fingerprint(AuthorizedContext mandate) {
-        Set<String> routes = mandate.permittedRoutes().stream()
-                .map(route -> route.name())
-                .collect(java.util.stream.Collectors.toSet());
-        return ConsoleHistoryCursorCodec.mandateFingerprint(
-                mandate.callerId(), mandate.acquirerRef(), mandate.merchantRef(), routes);
     }
 
     // ------------------------------------------------------------------ query and path

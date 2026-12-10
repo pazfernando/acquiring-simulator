@@ -10,21 +10,24 @@ import com.acquiring.simulator.domain.event.EventHead;
 import com.acquiring.simulator.domain.event.EventSourceWrapper;
 import com.acquiring.simulator.domain.event.RecordedEvent;
 import com.acquiring.simulator.domain.event.StoredEvent;
-import com.acquiring.simulator.domain.model.AuthorizedContext;
-import com.acquiring.simulator.domain.model.Route;
+import com.acquiring.simulator.console.ConsoleHistoryMandateRegistry.Mandate;
 import com.acquiring.simulator.domain.port.EventHistoryReader;
 import com.acquiring.simulator.domain.port.EventStore;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Optional;
-import java.util.Set;import java.util.TreeMap;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.crypto.Mac;
@@ -58,11 +61,10 @@ class ConsoleHistoryRouteTest {
     private static final Instant NOW = Instant.parse("2026-11-23T12:00:00Z");
     private static final EventContext CONTEXT =
             new EventContext(ENVIRONMENT, ACQUIRER, MERCHANT, TRANSACTION);
-    private static final AuthorizedContext MANDATE =
-            new AuthorizedContext(ACQUIRER, MERCHANT, "SUB-DEMO", TERMINAL,
-                    Set.of(Route.DOMESTIC));
+    private static final Mandate MANDATE = new Mandate("M-1", 1, ACQUIRER, MERCHANT, null);
 
     private final MutableClock clock = new MutableClock(NOW);
+    private final ConsoleHistoryReadPasses passes = new ConsoleHistoryReadPasses();
     private final ConsoleHistoryCursorCodec codec = new ConsoleHistoryCursorCodec(
             "cursor-key-1", CURSOR_SIGNING_MATERIAL.getBytes(StandardCharsets.UTF_8));
 
@@ -70,7 +72,7 @@ class ConsoleHistoryRouteTest {
     void routeCannotExistWithoutItsRequiredCollaborators() {
         StubStore store = new StubStore();
         StubReader reader = new StubReader();
-        ConsoleContextRegistry registry = ignored -> MANDATE;
+        ConsoleHistoryMandateRegistry registry = (principal, env) -> MANDATE;
 
         assertThatThrownBy(() -> new ConsoleHistoryRoute(null, registry, store, reader, codec,
                 ENVIRONMENT, 900, clock))
@@ -134,10 +136,62 @@ class ConsoleHistoryRouteTest {
     }
 
     @Test
+    void originGatedHistoryChecksTheCurrentMandateOnBothSidesOfTheRead() {
+        StubStore store = head(1, 1, 0);
+        StubReader reader = rows(1);
+        AtomicInteger authenticationCalls = new AtomicInteger();
+        ConsoleAuthorizer tokenVerifier = authorizer();
+        ConsoleAuthorizer countedAuthorizer = (header, now) -> {
+            authenticationCalls.incrementAndGet();
+            return tokenVerifier.authorize(header, now);
+        };
+        List<Integer> queryCountsAtMandateResolution = new ArrayList<>();
+        Mandate moved = new Mandate("M-1", 2, ACQUIRER, "MERCHANT-B", null);
+        ConsoleHistoryMandateRegistry registry = (principal, env) -> {
+            assertThat(principal.subject()).isEqualTo(SUBJECT);
+            assertThat(env).isEqualTo(ENVIRONMENT);
+            queryCountsAtMandateResolution.add(reader.calls);
+            return reader.calls == 0 ? MANDATE : moved;
+        };
+        ConsoleHistoryRoute history = route(store, reader, countedAuthorizer, registry);
+        String originFixture = "SYNTHETIC-H1-ORIGIN-0123456789abcdef";
+        List<ConsoleOriginDenial> denials = new ArrayList<>();
+        ConsoleIntegrationEntryPoint entry = new ConsoleIntegrationEntryPoint(
+                ConsoleOriginVerificationGate.configured(originFixture),
+                history::handle, denials::add, clock, "test-version");
+        ConsoleHttpRequest direct = get("?snapshot=new");
+
+        ConsoleHttpResponse originDenied = entry.handle(direct, null);
+
+        assertThat(originDenied.status()).isEqualTo(403);
+        assertThat(new String(originDenied.body(), StandardCharsets.UTF_8))
+                .isEqualTo(ConsoleIntegrationEntryPoint.DENIAL_BODY);
+        assertThat(authenticationCalls).hasValue(0);
+        assertThat(queryCountsAtMandateResolution).isEmpty();
+        assertThat(store.headCalls).isZero();
+        assertThat(reader.calls).isZero();
+
+        Map<String, List<String>> headers = authorizedHeaders();
+        headers.put(ConsoleOriginVerificationGate.HEADER_NAME, List.of(originFixture));
+        ConsoleHttpRequest fromEdge = new ConsoleHttpRequest(direct.method(), direct.path(),
+                headers, direct.body(), direct.query());
+        ConsoleHttpResponse mandateDenied = entry.handle(fromEdge, null);
+
+        assertThat(mandateDenied.status()).isEqualTo(403);
+        assertThat(new String(mandateDenied.body(), StandardCharsets.UTF_8))
+                .isEqualTo("{\"version\":1,\"error\":\"CONTEXT_DENIED\",\"action\":null}");
+        assertThat(authenticationCalls).hasValue(2);
+        assertThat(queryCountsAtMandateResolution).containsExactly(0, 1);
+        assertThat(store.headCalls).isEqualTo(2);
+        assertThat(reader.calls).isEqualTo(1);
+        assertThat(denials).extracting(ConsoleOriginDenial::reason).containsExactly("ABSENT");
+    }
+
+    @Test
     void continuationKeepsTheFrozenSnapshotWhenTheHeadAdvances() {
         StubStore store = head(3, 1, 0);
         StubReader reader = rows(1, 2, 3);
-        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, fingerprintOf(MANDATE));
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId());
 
         // The durable head and rows move ahead after the snapshot was frozen.
         store.head = head(5, 1, 0).head;
@@ -162,9 +216,10 @@ class ConsoleHistoryRouteTest {
     @Test
     void tamperedCursorIsFourHundredInvalidCursor() {
         StubStore store = head(3, 1, 0);
-        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, fingerprintOf(MANDATE));
-        String tampered = cursor.substring(0, cursor.length() - 1)
-                + (cursor.endsWith("A") ? "B" : "A");
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId());
+        int start = cursor.indexOf('.') + 1;
+        String tampered = cursor.substring(0, start)
+                + (cursor.charAt(start) == 'A' ? 'B' : 'A') + cursor.substring(start + 1);
 
         ConsoleHttpResponse response = route(store, rows(1, 2, 3), authorizer())
                 .handle(get("?cursor=" + tampered));
@@ -178,7 +233,7 @@ class ConsoleHistoryRouteTest {
     @Test
     void expiredCursorIsFourTenResyncRequiredWithAction() {
         StubStore store = head(3, 1, 0);
-        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, fingerprintOf(MANDATE));
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId());
         clock.advance(java.time.Duration.ofSeconds(901));
 
         ConsoleHttpResponse response = route(store, rows(1, 2, 3), authorizer())
@@ -192,7 +247,7 @@ class ConsoleHistoryRouteTest {
     @Test
     void changedExpiryRevisionForcesFourTen() {
         StubStore store = head(3, 1, 1);
-        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, fingerprintOf(MANDATE));
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId());
 
         ConsoleHttpResponse response = route(store, rows(1, 2, 3), authorizer())
                 .handle(get("?cursor=" + cursor));
@@ -205,7 +260,7 @@ class ConsoleHistoryRouteTest {
     @Test
     void truncatedFirstRetainedSequenceForcesFourTen() {
         StubStore store = head(3, 2, 0);
-        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, fingerprintOf(MANDATE));
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId());
 
         ConsoleHttpResponse response = route(store, rows(2, 3), authorizer())
                 .handle(get("?cursor=" + cursor));
@@ -216,29 +271,128 @@ class ConsoleHistoryRouteTest {
     @Test
     void retiredMandateGenerationForcesFourTenAndNoPayload() {
         StubStore store = head(3, 1, 0);
-        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, fingerprintOf(MANDATE));
-        AuthorizedContext reissued = new AuthorizedContext(ACQUIRER, MERCHANT, "SUB-DEMO-REISSUED",
-                TERMINAL, Set.of(Route.DOMESTIC));
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId());
+        Mandate reissued = new Mandate("M-1", 2, ACQUIRER, MERCHANT, null);
 
-        ConsoleHttpResponse response = route(store, rows(1, 2, 3), authorizer(), ignored -> reissued)
+        ConsoleHttpResponse response = route(store, rows(1, 2, 3), authorizer(), (p, e) -> reissued)
                 .handle(get("?cursor=" + cursor));
 
         assertThat(response.status()).isEqualTo(410);
         assertThat(new String(response.body(), StandardCharsets.UTF_8)).doesNotContain("\"events\"");
+        assertThat(store.headCalls).isZero();
+        assertThat(passes.status(codec.open(cursor, NOW), NOW))
+                .isEqualTo(ConsoleHistoryReadPasses.Status.RETIRED);
+    }
+
+    @Test
+    void validSignatureWithoutServerSidePassIsUnknownBeforeAnyHistoryRead() {
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId());
+        StubStore store = head(3, 1, 0);
+        StubReader reader = rows(1, 2, 3);
+        ConsoleHistoryRoute freshServer = new ConsoleHistoryRoute(authorizer(), (p, e) -> MANDATE,
+                store, reader, codec, ENVIRONMENT, 900, clock);
+
+        assertError(freshServer.handle(get("?cursor=" + cursor)), 400, "INVALID_CURSOR", null);
+        assertThat(store.headCalls).isZero();
+        assertThat(reader.calls).isZero();
+    }
+
+    @Test
+    void signedCursorCannotSubstituteAnotherSnapshotForARegisteredPass() {
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId());
+        ObjectNode payload = (ObjectNode) cursorPayload(cursor);
+        payload.put("snapshotHead", 4);
+        String changed = forge(payload.toString());
+        StubStore store = head(4, 1, 0);
+        StubReader reader = rows(1, 2, 3, 4);
+        ConsoleHistoryRoute history = route(store, reader, authorizer());
+
+        assertError(history.handle(get("?cursor=" + changed)), 400, "INVALID_CURSOR", null);
+        assertThat(store.headCalls).isZero();
+        assertThat(reader.calls).isZero();
+        assertThat(history.handle(get("?cursor=" + cursor)).status()).isEqualTo(200);
+    }
+
+    @Test
+    void continuationCannotMoveAPassToAnotherEnvironment() {
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId());
+        StubStore store = head(3, 1, 0);
+        StubReader reader = rows(1, 2, 3);
+        ConsoleHistoryRoute foreign = new ConsoleHistoryRoute(authorizer(), (p, e) -> MANDATE,
+                store, reader, codec, "OTHER", 900, clock, passes);
+
+        assertError(foreign.handle(get("?cursor=" + cursor)), 403, "CONTEXT_DENIED", null);
+        assertThat(store.headCalls).isZero();
+        assertThat(reader.calls).isZero();
+        assertThat(passes.status(codec.open(cursor, NOW), NOW))
+                .isEqualTo(ConsoleHistoryReadPasses.Status.ACTIVE);
+    }
+
+    @Test
+    void terminalScopeWithoutAuthorityIsDeniedEvenWhenTheCursorNamesTheSameTerminal() {
+        Mandate terminal = new Mandate("M-1", 1, ACQUIRER, MERCHANT, TERMINAL);
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, "M-1", ISSUER, TERMINAL);
+        StubStore store = head(3, 1, 0);
+        StubReader reader = rows(1, 2, 3);
+        ConsoleHistoryRoute history = route(store, reader, authorizer(), (p, e) -> terminal);
+
+        assertError(history.handle(get("?snapshot=new")), 403, "CONTEXT_DENIED", null);
+        assertError(history.handle(get("?cursor=" + cursor)), 403, "CONTEXT_DENIED", null);
+        assertThat(store.headCalls).isZero();
+        assertThat(reader.calls).isZero();
+    }
+
+    @Test
+    void passRetiredDuringContinuationDisclosesNothingAndCannotBeReused() {
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId());
+        StubStore store = head(3, 1, 0);
+        StubReader reader = rows(1, 2, 3);
+        ConsoleHistoryRoute history = route(store, reader, authorizer(), (p, e) -> {
+            if (reader.calls > 0) {
+                passes.retire(codec.open(cursor, NOW));
+            }
+            return MANDATE;
+        });
+
+        assertError(history.handle(get("?cursor=" + cursor)), 410, "RESYNC_REQUIRED",
+                "RESYNC_REQUIRED");
+        assertThat(reader.calls).isEqualTo(1);
+        assertError(history.handle(get("?cursor=" + cursor)), 410, "RESYNC_REQUIRED",
+                "RESYNC_REQUIRED");
+        assertThat(store.headCalls).isEqualTo(2);
+        assertThat(reader.calls).isEqualTo(1);
+    }
+
+    @Test
+    void nextPageCannotExtendThePassDeadline() {
+        StubStore store = head(201, 1, 0);
+        StubReader reader = rows(java.util.stream.LongStream.rangeClosed(1, 201).toArray());
+        ConsoleHistoryRoute history = route(store, reader, authorizer());
+        String first = body(history.handle(get("?snapshot=new"))).path("nextCursor").asText();
+        assertThat(first).isNotBlank();
+
+        clock.advance(Duration.ofSeconds(899));
+        String second = body(history.handle(get("?cursor=" + first))).path("nextCursor").asText();
+        assertThat(second).isNotBlank();
+        assertThat(codec.open(second, clock.instant()).generation())
+                .isEqualTo(codec.open(first, clock.instant()).generation());
+        assertThat(codec.open(second, clock.instant()).expiresAt()).isEqualTo(NOW.plusSeconds(900));
+
+        clock.advance(Duration.ofSeconds(1));
+        assertError(history.handle(get("?cursor=" + second)), 410, "RESYNC_REQUIRED",
+                "RESYNC_REQUIRED");
+        assertThat(reader.calls).isEqualTo(2);
     }
 
     @Test
     void continuationContextMismatchWinsOverARetiredGeneration() {
         StubStore store = head(3, 1, 0);
-        String retiredFingerprint = ConsoleHistoryCursorCodec.mandateFingerprint(
-                "SUB-OTHER", ACQUIRER, MERCHANT, Set.of("DOMESTIC"));
-        String cursor = mintCursor(3, 1, 0, 1, "TX-OTHER", SUBJECT, retiredFingerprint);
+        String cursor = mintCursor(3, 1, 0, 1, "TX-OTHER", SUBJECT, "M-OTHER");
 
         ConsoleHttpResponse response = route(store, rows(1, 2, 3), authorizer())
                 .handle(get("?cursor=" + cursor));
 
-        // Both the transaction binding (context) and the mandate fingerprint (generation) differ;
-        // C-1.3 requires the context refusal first.
+        // Both transaction and mandate identity differ; scope errors disclose neither.
         assertThat(response.status()).isEqualTo(403);
         assertThat(body(response).get("error").asText()).isEqualTo("CONTEXT_DENIED");
         assertThat(store.headCalls).isZero();
@@ -249,10 +403,8 @@ class ConsoleHistoryRouteTest {
         StubStore store = head(3, 1, 0);
         StubReader reader = rows(1, 2, 3);
         AtomicInteger registryCalls = new AtomicInteger();
-        // Another merchant both changes the context triple and retires the fingerprint.
-        AuthorizedContext moved = new AuthorizedContext(ACQUIRER, "MERCHANT-B", "SUB-DEMO",
-                TERMINAL, Set.of(Route.DOMESTIC));
-        ConsoleContextRegistry changesAfterTheRead = ignored -> registryCalls.incrementAndGet() == 1
+        Mandate moved = new Mandate("M-1", 2, ACQUIRER, "MERCHANT-B", null);
+        ConsoleHistoryMandateRegistry changesAfterTheRead = (p, e) -> registryCalls.incrementAndGet() == 1
                 ? MANDATE : moved;
 
         ConsoleHttpResponse response = route(store, reader, authorizer(), changesAfterTheRead)
@@ -271,9 +423,8 @@ class ConsoleHistoryRouteTest {
         StubStore store = head(3, 1, 0);
         StubReader reader = rows(1, 2, 3);
         AtomicInteger registryCalls = new AtomicInteger();
-        AuthorizedContext reissued = new AuthorizedContext(ACQUIRER, MERCHANT, "SUB-DEMO-REISSUED",
-                TERMINAL, Set.of(Route.DOMESTIC));
-        ConsoleContextRegistry reissuesAfterTheRead = ignored -> registryCalls.incrementAndGet() == 1
+        Mandate reissued = new Mandate("M-REISSUED", 1, ACQUIRER, MERCHANT, null);
+        ConsoleHistoryMandateRegistry reissuesAfterTheRead = (p, e) -> registryCalls.incrementAndGet() == 1
                 ? MANDATE : reissued;
 
         ConsoleHttpResponse response = route(store, reader, authorizer(), reissuesAfterTheRead)
@@ -290,7 +441,7 @@ class ConsoleHistoryRouteTest {
     @Test
     void cursorBoundToAnotherSubjectIsForbidden() {
         StubStore store = head(3, 1, 0);
-        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, "another-user", fingerprintOf(MANDATE));
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, "another-user", MANDATE.registryMandateId());
 
         ConsoleHttpResponse response = route(store, rows(1, 2, 3), authorizer())
                 .handle(get("?cursor=" + cursor));
@@ -303,7 +454,7 @@ class ConsoleHistoryRouteTest {
     @Test
     void cursorBoundToAnotherTransactionIsForbidden() {
         StubStore store = head(3, 1, 0);
-        String cursor = mintCursor(3, 1, 0, 1, "TX-OTHER", SUBJECT, fingerprintOf(MANDATE));
+        String cursor = mintCursor(3, 1, 0, 1, "TX-OTHER", SUBJECT, MANDATE.registryMandateId());
         ConsoleHttpRequest request = new ConsoleHttpRequest("GET",
                 "/console/v1/transactions/" + TRANSACTION + "/events",
                 authorizedHeaders(), new byte[0], Map.of("cursor", List.of(cursor)));
@@ -378,7 +529,7 @@ class ConsoleHistoryRouteTest {
     void registryOutageAfterTheStoreReadIsFiveZeroThreeWithNoPayload() {
         StubStore store = head(3, 1, 0);
         AtomicInteger registryCalls = new AtomicInteger();
-        ConsoleContextRegistry failsAfterFirstRead = ignored -> {
+        ConsoleHistoryMandateRegistry failsAfterFirstRead = (p, e) -> {
             if (registryCalls.incrementAndGet() > 1) {
                 throw new IllegalStateException("registry unavailable");
             }
@@ -429,7 +580,7 @@ class ConsoleHistoryRouteTest {
     }
 
     @Test
-    void cursorPayloadBindsTheTokenIssuerAndTargetTerminal() {
+    void cursorPayloadBindsIssuerVersionedMandateAndMerchantScope() {
         StubStore store = head(250, 1, 0);
         long[] sequences = new long[100];
         for (int i = 0; i < sequences.length; i++) {
@@ -443,14 +594,18 @@ class ConsoleHistoryRouteTest {
         String cursor = body(response).get("nextCursor").asText();
         JsonNode payload = cursorPayload(cursor);
         assertThat(payload.get("issuer").asText()).isEqualTo(ISSUER);
-        assertThat(payload.get("terminalRef").asText()).isEqualTo(TERMINAL);
+        assertThat(payload.get("registryMandateId").asText()).isEqualTo("M-1");
+        assertThat(payload.get("registryVersion").asLong()).isEqualTo(1);
+        assertThat(payload.get("acquirerRef").asText()).isEqualTo(ACQUIRER);
+        assertThat(payload.get("merchantRef").asText()).isEqualTo(MERCHANT);
+        assertThat(payload.get("terminalRef").isNull()).isTrue();
     }
 
     @Test
     void cursorMintedUnderAnotherIssuerIsForbidden() {
         StubStore store = head(3, 1, 0);
-        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, fingerprintOf(MANDATE),
-                "https://auth.example.invalid/realms/other", TERMINAL);
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId(),
+                "https://auth.example.invalid/realms/other", null);
 
         ConsoleHttpResponse response = route(store, rows(1, 2, 3), authorizer())
                 .handle(get("?cursor=" + cursor));
@@ -463,7 +618,7 @@ class ConsoleHistoryRouteTest {
     @Test
     void cursorBoundToAnotherTerminalIsForbidden() {
         StubStore store = head(3, 1, 0);
-        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, fingerprintOf(MANDATE),
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId(),
                 ISSUER, "TERMINAL-B");
 
         ConsoleHttpResponse response = route(store, rows(1, 2, 3), authorizer())
@@ -565,7 +720,7 @@ class ConsoleHistoryRouteTest {
     void registryOutageBeforeTheStoreReadIsFiveZeroThreeWithNoHead() {
         StubStore store = head(3, 1, 0);
         StubReader reader = rows(1, 2, 3);
-        ConsoleContextRegistry failing = ignored -> {
+        ConsoleHistoryMandateRegistry failing = (p, e) -> {
             throw new IllegalStateException("registry unavailable");
         };
 
@@ -586,7 +741,7 @@ class ConsoleHistoryRouteTest {
         StubStore store = head(3, 1, 0);
         StubReader reader = rows(1, 2, 3);
 
-        ConsoleHttpResponse response = route(store, reader, authorizer(), ignored -> null)
+        ConsoleHttpResponse response = route(store, reader, authorizer(), (p, e) -> null)
                 .handle(get("?snapshot=new"));
 
         // C-3.3 resolution step 403, before the store head and before any read.
@@ -662,7 +817,7 @@ class ConsoleHistoryRouteTest {
     void expiredCursorIsFourTenBeforeAContextMismatch() {
         StubStore store = head(3, 1, 0);
         StubReader reader = rows(1, 2, 3);
-        String cursor = mintCursor(3, 1, 0, 1, "TX-OTHER", SUBJECT, fingerprintOf(MANDATE));
+        String cursor = mintCursor(3, 1, 0, 1, "TX-OTHER", SUBJECT, MANDATE.registryMandateId());
         clock.advance(java.time.Duration.ofSeconds(901));
 
         ConsoleHttpResponse response = route(store, reader, authorizer())
@@ -680,7 +835,7 @@ class ConsoleHistoryRouteTest {
         StubStore store = head(3, 1, 0);
         StubReader reader = rows(1, 2, 3);
         AtomicInteger registryCalls = new AtomicInteger();
-        ConsoleContextRegistry counting = ignored -> {
+        ConsoleHistoryMandateRegistry counting = (p, e) -> {
             registryCalls.incrementAndGet();
             return MANDATE;
         };
@@ -702,7 +857,7 @@ class ConsoleHistoryRouteTest {
         StubStore store = head(3, 1, 0);
         StubReader reader = rows(1, 2, 3);
         AtomicInteger registryCalls = new AtomicInteger();
-        ConsoleContextRegistry counting = ignored -> {
+        ConsoleHistoryMandateRegistry counting = (p, e) -> {
             registryCalls.incrementAndGet();
             return MANDATE;
         };
@@ -723,7 +878,7 @@ class ConsoleHistoryRouteTest {
     void malformedFormWinsOverARegistryOutage() {
         StubStore store = head(3, 1, 0);
         StubReader reader = rows(1, 2, 3);
-        ConsoleContextRegistry failing = ignored -> {
+        ConsoleHistoryMandateRegistry failing = (p, e) -> {
             throw new IllegalStateException("registry unavailable");
         };
 
@@ -741,7 +896,7 @@ class ConsoleHistoryRouteTest {
         StubStore store = head(3, 1, 0);
         StubReader reader = rows(1, 2, 3);
         // Snapshot head 3 but the bound lastSequence claims 5: refused only after the head read.
-        String cursor = mintCursor(3, 1, 0, 5, TRANSACTION, SUBJECT, fingerprintOf(MANDATE));
+        String cursor = mintCursor(3, 1, 0, 5, TRANSACTION, SUBJECT, MANDATE.registryMandateId());
 
         ConsoleHttpResponse response = route(store, reader, authorizer())
                 .handle(get("?cursor=" + cursor));
@@ -757,7 +912,7 @@ class ConsoleHistoryRouteTest {
     void unknownTargetOnAContinuationIsFourZeroFourAfterTheHeadStep() {
         StubStore store = new StubStore();
         StubReader reader = rows(1, 2, 3);
-        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, fingerprintOf(MANDATE));
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId());
 
         ConsoleHttpResponse response = route(store, reader, authorizer())
                 .handle(get("?cursor=" + cursor));
@@ -774,11 +929,11 @@ class ConsoleHistoryRouteTest {
         StubStore store = head(3, 1, 0);
         StubReader reader = rows(1, 2, 3);
         AtomicInteger registryCalls = new AtomicInteger();
-        ConsoleContextRegistry counting = ignored -> {
+        ConsoleHistoryMandateRegistry counting = (p, e) -> {
             registryCalls.incrementAndGet();
             return MANDATE;
         };
-        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, fingerprintOf(MANDATE));
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId());
         ConsoleHttpRequest request = new ConsoleHttpRequest("GET",
                 "/console/v1/transactions/" + TRANSACTION + "/events", authorizedHeaders(),
                 new byte[0], Map.of("cursor", List.of(cursor), "after", List.of("0")));
@@ -799,11 +954,11 @@ class ConsoleHistoryRouteTest {
         StubStore store = head(3, 1, 0);
         StubReader reader = rows(1, 2, 3);
         AtomicInteger registryCalls = new AtomicInteger();
-        ConsoleContextRegistry counting = ignored -> {
+        ConsoleHistoryMandateRegistry counting = (p, e) -> {
             registryCalls.incrementAndGet();
             return MANDATE;
         };
-        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, fingerprintOf(MANDATE));
+        String cursor = mintCursor(3, 1, 0, 1, TRANSACTION, SUBJECT, MANDATE.registryMandateId());
         ConsoleHttpRequest request = new ConsoleHttpRequest("GET",
                 "/console/v1/transactions/" + TRANSACTION + "/events", authorizedHeaders(),
                 new byte[0], Map.of("cursor", List.of(cursor), "snapshot", List.of("new")));
@@ -820,15 +975,23 @@ class ConsoleHistoryRouteTest {
 
     // ------------------------------------------------------------------ fixtures
 
-    private ConsoleHistoryRoute route(StubStore store, StubReader reader,
-            ConsoleAuthorizer authorizer) {
-        return route(store, reader, authorizer, ignored -> MANDATE);
+    private static void assertError(ConsoleHttpResponse response, int status, String error,
+            String action) {
+        assertThat(response.status()).isEqualTo(status);
+        String actionJson = action == null ? "null" : "\"" + action + "\"";
+        assertThat(new String(response.body(), StandardCharsets.UTF_8)).isEqualTo(
+                "{\"version\":1,\"error\":\"" + error + "\",\"action\":" + actionJson + "}");
     }
 
     private ConsoleHistoryRoute route(StubStore store, StubReader reader,
-            ConsoleAuthorizer authorizer, ConsoleContextRegistry registry) {
+            ConsoleAuthorizer authorizer) {
+        return route(store, reader, authorizer, (p, e) -> MANDATE);
+    }
+
+    private ConsoleHistoryRoute route(StubStore store, StubReader reader,
+            ConsoleAuthorizer authorizer, ConsoleHistoryMandateRegistry registry) {
         return new ConsoleHistoryRoute(authorizer, registry, store, reader, codec, ENVIRONMENT,
-                900, clock);
+                900, clock, passes);
     }
 
     private static ConsoleAuthorizer authorizer() {
@@ -855,16 +1018,10 @@ class ConsoleHistoryRouteTest {
                 Set.of("console.history"));
     }
 
-    private static String fingerprintOf(AuthorizedContext mandate) {
-        return ConsoleHistoryCursorCodec.mandateFingerprint(mandate.callerId(),
-                mandate.acquirerRef(), mandate.merchantRef(),
-                Set.of("DOMESTIC"));
-    }
-
     private String mintCursor(long snapshotHead, long firstRetained, long revision,
-            long lastSequence, String transactionId, String subject, String fingerprint) {
+            long lastSequence, String transactionId, String subject, String mandateId) {
         return mintCursor(snapshotHead, firstRetained, revision, lastSequence, transactionId,
-                subject, fingerprint, ISSUER, TERMINAL);
+                subject, mandateId, ISSUER, null);
     }
 
     /**
@@ -887,13 +1044,15 @@ class ConsoleHistoryRouteTest {
     }
 
     private String mintCursor(long snapshotHead, long firstRetained, long revision,
-            long lastSequence, String transactionId, String subject, String fingerprint,
+            long lastSequence, String transactionId, String subject, String mandateId,
             String issuer, String terminalRef) {
         Instant now = clock.instant();
         ConsoleHistoryCursorCodec.Binding binding = new ConsoleHistoryCursorCodec.Binding(
-                issuer, subject, AUTHORIZED_PARTY, AUDIENCE, ENVIRONMENT, fingerprint,
-                "READ-GEN-1", ACQUIRER, MERCHANT, terminalRef, transactionId, snapshotHead,
+                issuer, subject, AUTHORIZED_PARTY, AUDIENCE, ENVIRONMENT,
+                new Mandate(mandateId, MANDATE.registryVersion(), ACQUIRER, MERCHANT, terminalRef),
+                "READ-GEN-1", transactionId, snapshotHead,
                 revision, firstRetained, lastSequence, 0, 0, now, now.plusSeconds(900));
+        assertThat(passes.register(binding, now)).isTrue();
         return codec.mint(binding, now, 900);
     }
 

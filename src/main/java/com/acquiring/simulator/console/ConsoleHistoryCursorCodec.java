@@ -1,15 +1,14 @@
 package com.acquiring.simulator.console;
 
+import com.acquiring.simulator.console.ConsoleHistoryMandateRegistry.Mandate;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.Base64;
-import java.util.HexFormat;
 import java.util.Objects;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -19,7 +18,7 @@ import javax.crypto.spec.SecretKeySpec;
  *
  * <p>The cursor binds the fixed snapshot ({@code H}, {@code R}, {@code F}), the last covered
  * sequence, the verified token issuer, the current principal, the trusted environment, the mandate
- * fingerprint, the target-specific terminal when one exists, the read generation and the pass
+ * identity/version, the target-specific terminal when one exists, the read generation and the pass
  * counters. It reveals no token and no key: it is opaque in the sense that a client cannot mint or
  * alter one without the HMAC key, and every field is re-checked against the current principal and
  * mandate before disclosure.</p>
@@ -138,11 +137,12 @@ public final class ConsoleHistoryCursorCodec {
         node.put("authorizedParty", binding.authorizedParty());
         node.put("audience", binding.audience());
         node.put("environment", binding.environment());
-        node.put("mandateFingerprint", binding.mandateFingerprint());
+        node.put("registryMandateId", binding.mandate().registryMandateId());
+        node.put("registryVersion", binding.mandate().registryVersion());
         node.put("generation", binding.generation());
-        node.put("acquirerRef", binding.acquirerRef());
-        node.put("merchantRef", binding.merchantRef());
-        node.put("terminalRef", binding.terminalRef());
+        node.put("acquirerRef", binding.mandate().acquirerRef());
+        node.put("merchantRef", binding.mandate().merchantRef());
+        node.put("terminalRef", binding.mandate().terminalRef());
         node.put("transactionId", binding.transactionId());
         node.put("snapshotHead", binding.snapshotHead());
         node.put("expiryRevision", binding.expiryRevision());
@@ -201,11 +201,12 @@ public final class ConsoleHistoryCursorCodec {
                     requiredText(node, "authorizedParty"),
                     requiredText(node, "audience"),
                     requiredText(node, "environment"),
-                    requiredText(node, "mandateFingerprint"),
+                    new Mandate(requiredText(node, "registryMandateId"),
+                            requiredNumber(node, "registryVersion"),
+                            requiredText(node, "acquirerRef"),
+                            requiredText(node, "merchantRef"),
+                            requiredNullableText(node, "terminalRef")),
                     requiredText(node, "generation"),
-                    requiredText(node, "acquirerRef"),
-                    requiredText(node, "merchantRef"),
-                    requiredNullableText(node, "terminalRef"),
                     requiredText(node, "transactionId"),
                     requiredNumber(node, "snapshotHead"),
                     requiredNumber(node, "expiryRevision"),
@@ -276,23 +277,6 @@ public final class ConsoleHistoryCursorCodec {
         }
     }
 
-    /** A stable, non-reversible fingerprint of the trusted mandate. */
-    public static String mandateFingerprint(
-            String callerId, String acquirerRef, String merchantRef, java.util.Set<String> routes) {
-        StringBuilder material = new StringBuilder();
-        material.append(callerId).append('\u0000')
-                .append(acquirerRef).append('\u0000')
-                .append(merchantRef).append('\u0000');
-        routes.stream().sorted().forEach(route -> material.append(route).append(','));
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            return HexFormat.of().formatHex(
-                    digest.digest(material.toString().getBytes(StandardCharsets.UTF_8)));
-        } catch (GeneralSecurityException impossible) {
-            throw new IllegalStateException("SHA-256 is unavailable", impossible);
-        }
-    }
-
     /**
      * One signed cursor payload. {@code terminalRef} is {@code null} when the trusted context is not
      * terminal-specific; otherwise it binds the target terminal. {@code issuer} is always bound so a
@@ -304,11 +288,8 @@ public final class ConsoleHistoryCursorCodec {
             String authorizedParty,
             String audience,
             String environment,
-            String mandateFingerprint,
+            Mandate mandate,
             String generation,
-            String acquirerRef,
-            String merchantRef,
-            String terminalRef,
             String transactionId,
             long snapshotHead,
             long expiryRevision,
@@ -325,10 +306,8 @@ public final class ConsoleHistoryCursorCodec {
             Objects.requireNonNull(authorizedParty, "authorizedParty");
             Objects.requireNonNull(audience, "audience");
             Objects.requireNonNull(environment, "environment");
-            Objects.requireNonNull(mandateFingerprint, "mandateFingerprint");
+            Objects.requireNonNull(mandate, "mandate");
             Objects.requireNonNull(generation, "generation");
-            Objects.requireNonNull(acquirerRef, "acquirerRef");
-            Objects.requireNonNull(merchantRef, "merchantRef");
             Objects.requireNonNull(transactionId, "transactionId");
             Objects.requireNonNull(issuedAt, "issuedAt");
             Objects.requireNonNull(expiresAt, "expiresAt");
@@ -345,7 +324,7 @@ public final class ConsoleHistoryCursorCodec {
                     + ", subject=" + subject
                     + ", environment=" + environment
                     + ", transactionId=" + transactionId
-                    + ", terminalRef=" + terminalRef
+                    + ", terminalRef=" + mandate.terminalRef()
                     + ", snapshotHead=" + snapshotHead
                     + ", expiryRevision=" + expiryRevision
                     + ", firstRetainedSequence=" + firstRetainedSequence

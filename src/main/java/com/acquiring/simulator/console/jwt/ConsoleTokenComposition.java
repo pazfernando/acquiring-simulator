@@ -14,7 +14,7 @@ import java.util.Objects;
  * audience, authorized-party, subject and scope policy. The authorizer's checks and order are
  * untouched; only the decoder it delegates to is real.</p>
  *
- * <p>Both factory methods require an explicit {@link TrustedIssuerConfiguration}; there is no
+ * <p>All factory methods require an explicit {@link TrustedIssuerConfiguration}; there is no
  * no-argument or default-configuration version, so a runtime cannot fall back to an invented issuer,
  * audience, subject or key. The deployed composition still has to supply those values and call this
  * factory; composing the Lambda business route remains a separate, later step.</p>
@@ -30,12 +30,18 @@ public final class ConsoleTokenComposition {
      */
     public static ConsoleAuthorizer authorizer(
             TrustedIssuerConfiguration configuration, JwksSource jwksSource, Clock clock) {
-        Objects.requireNonNull(configuration, "configuration");
-        Objects.requireNonNull(jwksSource, "jwksSource");
-        Objects.requireNonNull(clock, "clock");
+        return authorizer(configuration, new JwtConsoleTokenDecoder(configuration, jwksSource, clock));
+    }
 
-        ConsoleTokenDecoder decoder =
-                new JwtConsoleTokenDecoder(configuration, jwksSource, clock);
+    /** Require the signed payload to identify an exact Bearer access-token type. */
+    public static ConsoleAuthorizer bearerAccessTokenAuthorizer(
+            TrustedIssuerConfiguration configuration, JwksSource jwksSource, Clock clock) {
+        return authorizer(configuration,
+                new JwtConsoleTokenDecoder(configuration, jwksSource, clock, true));
+    }
+
+    private static ConsoleAuthorizer authorizer(
+            TrustedIssuerConfiguration configuration, ConsoleTokenDecoder decoder) {
         return new DemoConsoleAuthorizer(
                 configuration.issuer(),
                 configuration.audience(),

@@ -1,18 +1,18 @@
 /*
- * Local development console entry point.
+ * Console entry point.
  *
- * Composition only: this module wires the C1 form, the dev-stub token seam and the truthful
- * renderer to the verified console route mounted by the loopback harness. It never holds a
- * credential outside the token client's closure, never logs or renders a token, never persists
- * anything, and never retries or resends a payment.
+ * Wires the C1 form, credential client and response renderer to the configured console route.
+ * Sign-in does not submit the form. Credentials are used only in memory and never rendered.
  */
 
-import { loadRuntimeConfig, createTokenClient, DEV_STUB_MODE } from "./token/oidc-pkce-client.js";
+import { loadRuntimeConfig, createTokenClient, OIDC_MODE } from "./token/oidc-pkce-client.js";
 import { applyDemoContext, fillDefaultReferences, readSubmission } from "./form.js";
 import { classifyResponse, prettyJson, shortOutcome } from "./render.js";
 import { createSessionHistory, localTime } from "./session-history.js";
+import { mountServerHistory } from "./server-history.js";
 
 const SUBMISSION_PATH = "/console/v1/authorizations";
+const API_BASE_PATH = "/api";
 
 const history = createSessionHistory();
 
@@ -39,6 +39,7 @@ const ui = {
 };
 
 let tokenClient = null;
+let serverHistory = null;
 
 start().catch((error) => {
   showGlobal("error", "The console could not start: " + messageOf(error));
@@ -46,20 +47,47 @@ start().catch((error) => {
 
 async function start() {
   const config = await loadRuntimeConfig();
-  tokenClient = createTokenClient(config);
+  const apiBasePath = config.mode === OIDC_MODE ? API_BASE_PATH : "";
+  if (config.mode === OIDC_MODE && config.apiBaseUrl !== API_BASE_PATH) {
+    throw new Error("OIDC runtime configuration requires apiBaseUrl to be /api");
+  }
+  const submissionPath = apiBasePath + SUBMISSION_PATH;
+  tokenClient = createTokenClient(config, (message) => {
+    showGlobal("info", message);
+    updateCredentialState();
+  });
+  if (config.history?.mode === "http-only" && config.history.serverReadImplemented === true) {
+    serverHistory = mountServerHistory(tokenClient, apiBasePath);
+  }
 
   applyDemoContext(ui.form, config.demoContext);
   fillDefaultReferences(ui.form);
 
-  ui.connect.addEventListener("click", () => acquireCredential());
+  if (config.mode === OIDC_MODE) {
+    document.getElementById("session-title").textContent = "1. Demo sign-in";
+    document.getElementById("credential-label").textContent = "memory only";
+    document.getElementById("credential-description").textContent =
+      "Sign in through the issuer in a separate window. Sign-in never submits a purchase.";
+    ui.connect.textContent = "Sign in";
+    ui.forget.textContent = "Sign out";
+  } else {
+    document.getElementById("dev-banner").hidden = false;
+  }
+  ui.connect.addEventListener("click", acquireCredential);
+  ui.observation = document.getElementById("observation-button");
+  ui.observation.addEventListener("click", () => tokenClient.startObservation());
   ui.forget.addEventListener("click", () => {
+    if (tokenClient.mode === OIDC_MODE) {
+      tokenClient.logout();
+      return;
+    }
     tokenClient.clear();
     updateCredentialState();
     showGlobal("info", "The in-memory credential was discarded.");
   });
   ui.form.addEventListener("submit", (event) => {
     event.preventDefault();
-    submitAuthorization();
+    submitAuthorization(submissionPath);
   });
   ui.clearHistory.addEventListener("click", () => {
     history.clear();
@@ -68,20 +96,16 @@ async function start() {
 
   updateCredentialState();
   renderHistory();
-  window.setInterval(updateCredentialState, 5000);
-
-  if (config.mode !== DEV_STUB_MODE) {
-    showGlobal(
-      "info",
-      "Runtime configuration selected mode \"" + config.mode + "\". This local screen is built "
-        + "for the dev-stub mode and does not claim that the real OIDC branch works."
-    );
-  }
+  window.setInterval(updateCredentialState, 1000);
 }
 
 async function acquireCredential() {
-  ui.connect.disabled = true;
   hideFormError();
+  if (tokenClient.mode === OIDC_MODE) {
+    tokenClient.start();
+    return;
+  }
+  ui.connect.disabled = true;
   try {
     await tokenClient.start();
     updateCredentialState();
@@ -94,7 +118,7 @@ async function acquireCredential() {
   }
 }
 
-async function submitAuthorization() {
+async function submitAuthorization(submissionPath) {
   hideFormError();
 
   if (!ui.form.checkValidity()) {
@@ -104,7 +128,8 @@ async function submitAuthorization() {
 
   const token = tokenClient ? tokenClient.token() : null;
   if (!token) {
-    showFormError("Acquire the dev stub credential first; without it the route refuses with 401.");
+    showFormError(tokenClient.mode === OIDC_MODE ? "Sign in before submitting an authorization."
+      : "Acquire the dev stub credential first; without it the route refuses with 401.");
     return;
   }
 
@@ -122,7 +147,7 @@ async function submitAuthorization() {
   let transportError = null;
 
   try {
-    const response = await fetch(SUBMISSION_PATH, {
+    const response = await fetch(submissionPath, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -160,13 +185,13 @@ async function submitAuthorization() {
     renderHistory();
   }
 
-  if (status === 401 || status === 403) {
+  if ((status === 401 || status === 403) && tokenClient.token() === token) {
     tokenClient.clear();
     updateCredentialState();
     showGlobal(
       "error",
       "The route refused the credential (HTTP " + status + "). The in-memory token was discarded. "
-        + "Acquire a new dev stub credential to continue."
+        + (tokenClient.mode === OIDC_MODE ? "Sign in again." : "Acquire a new dev stub credential to continue.")
     );
   }
 }
@@ -254,10 +279,19 @@ function renderHistory() {
 function updateCredentialState() {
   if (!tokenClient) return;
   const token = tokenClient.token();
+  serverHistory?.credentialChanged(token);
+  const oidc = tokenClient.mode === OIDC_MODE;
+  const pending = oidc && tokenClient.pending();
+  if (oidc) {
+    ui.connect.disabled = pending || Boolean(token);
+    const observation = tokenClient.observationStatus();
+    ui.observation.hidden = observation !== "interactive" && observation !== "retry";
+    ui.observation.textContent = observation === "interactive" ? "Sign in for observation" : "Retry observation";
+  }
 
   if (token) {
     const expiresAt = tokenClient.expiresAtMillis();
-    ui.badge.textContent = "dev stub credential · memory only";
+    ui.badge.textContent = oidc ? "Signed in · memory only" : "dev stub credential · memory only";
     ui.badge.className = "badge badge-ok";
     ui.detail.textContent = expiresAt
       ? "Held in memory; expires at " + new Date(expiresAt).toLocaleTimeString() + "."
@@ -267,7 +301,7 @@ function updateCredentialState() {
     ui.badge.textContent = "No credential";
     ui.badge.className = "badge badge-neutral";
     ui.detail.textContent = "Not acquired.";
-    ui.forget.disabled = true;
+    ui.forget.disabled = !pending;
   }
 }
 
