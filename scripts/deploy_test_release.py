@@ -162,9 +162,10 @@ def check_lambda_readback(plan, receipt, account):
 
 
 def resolve_smoke_runner():
-    # No reviewed staged browser origin, synthetic identity or evidence reader is bound yet.
-    # Keep preflight closed until a reviewed in-process adapter can produce fresh observations.
-    raise ReleaseRefused("approved staged test smoke runner and identity are unavailable")
+    # staged_test_smoke.StagedSmokeRunner has only local fake ports. There is no
+    # deployment configuration or transport that can bind it to approved test services.
+    raise ReleaseRefused("approved staged test smoke runner and identity are unavailable: "
+                         "missing isolated preview binding and authoritative claim/send reader")
 
 
 def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
