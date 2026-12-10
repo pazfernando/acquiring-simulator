@@ -13,7 +13,7 @@ locals {
 
   csp = join("; ", [
     "default-src 'self'",
-    "connect-src 'self' https://${var.auth_fqdn} https://${var.ws_fqdn}",
+    "connect-src 'self' https://${var.auth_fqdn} ${var.test_oidc == null ? "https" : "wss"}://${var.ws_fqdn}",
     "img-src 'self' data:",
     "script-src 'self'",
     "style-src 'self'",
@@ -22,6 +22,17 @@ locals {
     "base-uri 'none'",
     "object-src 'none'",
   ])
+
+  console_config = {
+    issuer                = var.issuer_url
+    clientId              = var.console_client_id
+    redirectUri           = "https://${var.console_fqdn}/auth/callback"
+    apiBaseUrl            = "/api"
+    apiAudience           = var.console_audience
+    wsUrl                 = "wss://${var.ws_fqdn}"
+    wsSubprotocol         = var.ws_subprotocol
+    accessTokenTtlSeconds = 900
+  }
 }
 
 ############################################################
@@ -107,6 +118,12 @@ resource "aws_cloudfront_function" "spa_fallback" {
     function handler(event) {
       var request = event.request;
       var uri = request.uri;
+
+      if (${var.test_oidc != null} && uri === '/auth/callback') {
+        request.uri = '/auth/callback.html';
+        request.querystring = {};
+        return request;
+      }
 
       // API responses keep their own status and JSON body (no SPA rewrite).
       if (uri === '/api' || uri.indexOf('/api/') === 0) {
@@ -231,6 +248,15 @@ resource "aws_cloudfront_response_headers_policy" "console" {
   }
 
   custom_headers_config {
+    dynamic "items" {
+      for_each = var.test_oidc == null ? [] : [1]
+      content {
+        header   = "Cross-Origin-Opener-Policy"
+        value    = "same-origin-allow-popups"
+        override = true
+      }
+    }
+
     items {
       header   = "Permissions-Policy"
       value    = "camera=(), microphone=(), geolocation=(), payment=()"
@@ -239,6 +265,45 @@ resource "aws_cloudfront_response_headers_policy" "console" {
     items {
       header   = "X-Permitted-Cross-Domain-Policies"
       value    = "none"
+      override = true
+    }
+  }
+}
+
+resource "aws_cloudfront_response_headers_policy" "test_callback" {
+  count    = var.test_oidc == null ? 0 : 1
+  provider = aws.us_east_1
+  name     = "${var.name_prefix}-callback-headers"
+
+  security_headers_config {
+    content_security_policy {
+      override                = true
+      content_security_policy = "default-src 'none'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    }
+    content_type_options {
+      override = true
+    }
+    referrer_policy {
+      referrer_policy = "no-referrer"
+      override        = true
+    }
+    strict_transport_security {
+      access_control_max_age_sec = 31536000
+      include_subdomains         = true
+      preload                    = false
+      override                   = true
+    }
+  }
+
+  custom_headers_config {
+    items {
+      header   = "Cache-Control"
+      value    = "no-store"
+      override = true
+    }
+    items {
+      header   = "Cross-Origin-Opener-Policy"
+      value    = "same-origin-allow-popups"
       override = true
     }
   }
@@ -314,6 +379,24 @@ resource "aws_cloudfront_distribution" "console" {
     origin_request_policy_id   = aws_cloudfront_origin_request_policy.api_all_viewer_except_host.id
     response_headers_policy_id = aws_cloudfront_response_headers_policy.console.id
     compress                   = true
+  }
+
+  dynamic "ordered_cache_behavior" {
+    for_each = var.test_oidc == null ? [] : [1]
+    content {
+      path_pattern               = "/auth/callback"
+      target_origin_id           = local.console_origin_id
+      viewer_protocol_policy     = "https-only"
+      allowed_methods            = ["GET", "HEAD"]
+      cached_methods             = ["GET", "HEAD"]
+      cache_policy_id            = aws_cloudfront_cache_policy.api_disabled.id
+      response_headers_policy_id = aws_cloudfront_response_headers_policy.test_callback[0].id
+
+      function_association {
+        event_type   = "viewer-request"
+        function_arn = aws_cloudfront_function.spa_fallback.arn
+      }
+    }
   }
 
   # No custom_error_response blocks: CloudFront error mapping is
@@ -393,16 +476,17 @@ resource "aws_s3_object" "config" {
   key          = "config.json"
   content_type = "application/json"
 
-  content = jsonencode({
-    issuer                = var.issuer_url
-    clientId              = var.console_client_id
-    redirectUri           = "https://${var.console_fqdn}/auth/callback"
-    apiBaseUrl            = "/api"
-    apiAudience           = var.console_audience
-    wsUrl                 = "wss://${var.ws_fqdn}"
-    wsSubprotocol         = var.ws_subprotocol
-    accessTokenTtlSeconds = 900
-  })
+  cache_control = var.test_oidc == null ? null : "no-store"
+
+  content = var.test_oidc == null ? jsonencode(local.console_config) : jsonencode(merge(local.console_config, {
+    mode        = "oidc"
+    audience    = var.console_audience
+    wsAudience  = var.test_oidc.ws_audience
+    demoSubject = var.test_oidc.subject
+    scope       = "console.demo"
+    pkce        = true
+    history     = { mode = "http-only", serverReadImplemented = true }
+  }))
 
   tags = var.tags
 }
@@ -477,7 +561,7 @@ resource "aws_wafv2_web_acl" "console" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-common"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = var.test_oidc == null
     }
   }
 
@@ -499,7 +583,7 @@ resource "aws_wafv2_web_acl" "console" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-bad-inputs"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = var.test_oidc == null
     }
   }
 
@@ -536,14 +620,14 @@ resource "aws_wafv2_web_acl" "console" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-api-rate"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = var.test_oidc == null
     }
   }
 
   visibility_config {
     cloudwatch_metrics_enabled = true
     metric_name                = "${var.name_prefix}-console"
-    sampled_requests_enabled   = true
+    sampled_requests_enabled   = var.test_oidc == null
   }
 
   tags = var.tags
@@ -576,6 +660,13 @@ resource "aws_wafv2_web_acl_logging_configuration" "console" {
   redacted_fields {
     single_header {
       name = "x-origin-verify"
+    }
+  }
+
+  dynamic "redacted_fields" {
+    for_each = var.test_oidc == null ? [] : [1]
+    content {
+      query_string {}
     }
   }
 

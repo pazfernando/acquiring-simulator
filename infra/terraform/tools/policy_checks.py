@@ -572,12 +572,16 @@ def main() -> int:
                 api_var_ok = True
     env_mapped = False
     for type_name, name, body in resources(api_parsed):
-        if type_name != "aws_lambda_function":
+        if type_name != "aws_lambda_function" or name != "console":
             continue
         for environment in as_list(body.get("environment")):
             if not isinstance(environment, dict):
                 continue
             variables = environment.get("variables")
+            if isinstance(variables, str):
+                # The last merge map has precedence over all optional test variables.
+                final_map = re.search(r', (\{"ENVIRONMENT": .+\})\)\}$', variables)
+                variables = json.loads(final_map[1]) if final_map else {}
             variables = variables if isinstance(variables, dict) else {}
             if variables.get("EDGE_ORIGIN_VERIFY") == "${var.edge_origin_verify}":
                 env_mapped = True

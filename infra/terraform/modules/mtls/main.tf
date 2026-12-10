@@ -32,6 +32,26 @@ data "aws_iam_policy_document" "authorizer" {
     actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
     resources = ["${aws_cloudwatch_log_group.authorizer.arn}:*"]
   }
+
+  dynamic "statement" {
+    for_each = var.test_authority == null ? [] : [var.test_authority.registry_arn]
+    content {
+      sid       = "ReadTestCertificateBinding"
+      effect    = "Allow"
+      actions   = ["dynamodb:GetItem"]
+      resources = [statement.value]
+      condition {
+        test     = "ForAllValues:StringLike"
+        variable = "dynamodb:LeadingKeys"
+        values   = ["ENV#test#TLS#*"]
+      }
+      condition {
+        test     = "Null"
+        variable = "dynamodb:LeadingKeys"
+        values   = ["false"]
+      }
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "authorizer" {
@@ -60,11 +80,17 @@ resource "aws_lambda_function" "authorizer" {
   source_code_hash  = var.authorizer_artifact.sha256_b64
 
   environment {
-    variables = {
+    variables = merge({
       BOUNDARY          = var.name_prefix
       EXPECTED_AUDIENCE = var.expected_audience
       REQUIRED_SCOPE    = var.required_scope
-    }
+      }, var.test_authority == null ? {} : {
+      OIDC_ISSUER_URL        = var.test_authority.issuer_url
+      OTHER_SERVICE_AUDIENCE = var.test_authority.other_audience
+      SERVICE_SUBJECT        = var.test_authority.subject
+      REGISTRY_TABLE         = var.test_authority.registry_name
+      MTLS_DOMAIN            = var.api_fqdn
+    })
   }
 
   tags = var.tags
@@ -193,6 +219,7 @@ resource "aws_lambda_permission" "backend" {
   statement_id  = "AllowBackendInvoke"
   action        = "lambda:InvokeFunction"
   function_name = var.backend_lambda_name
+  qualifier     = var.test_backend_version
   principal     = "apigateway.amazonaws.com"
   source_arn    = "${aws_api_gateway_rest_api.this.execution_arn}/*/*"
 }

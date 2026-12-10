@@ -108,3 +108,25 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+variable "test_authority" {
+  description = "Test-only service identity and certificate registry binding."
+  type = object({
+    issuer_url     = string
+    other_audience = string
+    subject        = string
+    registry_name  = string
+    registry_arn   = string
+  })
+  default = null
+}
+
+variable "test_backend_version" {
+  description = "Numeric published backend version required for the test invoke permission."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.test_backend_version == null || can(regex("^[1-9][0-9]*$", var.test_backend_version))
+    error_message = "Test backend must use a numeric published Lambda version."
+  }
+}

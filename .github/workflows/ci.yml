@@ -12,8 +12,8 @@ name: ci
 # A newer commit on the same pull request or branch cancels the older run, so
 # no result recorded for a different integration result is ever reused.
 #
-# This workflow has no cloud delivery credentials. The bundle does not satisfy
-# the legacy promotion workflow or establish test deployment evidence.
+# This workflow has no cloud delivery credentials. The main-only test
+# preflight consumes only the bundle created by this run.
 
 on:
   pull_request:
@@ -91,6 +91,7 @@ jobs:
           }
           python3 scripts/check_delivery_workflows.py
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_package_candidate.py
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_verify_test_release.py
 
   build-test:
     name: Build and unit/integration tests
@@ -503,6 +504,9 @@ jobs:
     needs: [candidate, workflow-policy, build-test, secret-scan, iac-and-dependency-scan, codeql, terraform-static]
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      manifest_sha256: ${{ steps.bundle.outputs.manifest_sha256 }}
+      artifact_id: ${{ steps.store.outputs.artifact-id }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -537,6 +541,7 @@ jobs:
         run: mvn -B -ntp -DskipTests clean package
 
       - name: Package and bind the complete release bundle
+        id: bundle
         env:
           SOURCE_COMMIT: ${{ needs.candidate.outputs.sha }}
           SOURCE_REF: ${{ github.ref }}
@@ -544,9 +549,14 @@ jobs:
           WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
           WORKFLOW_REF: ${{ github.workflow_ref }}
           REPOSITORY: ${{ github.repository }}
-        run: python3 scripts/package_candidate.py candidate-output
+        run: |
+          set -euo pipefail
+          python3 scripts/package_candidate.py candidate-output
+          digest="$(sha256sum candidate-output/release-manifest.json)"
+          echo "manifest_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
 
       - name: Store complete release bundle
+        id: store
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bundle-${{ needs.candidate.outputs.sha }}-${{ github.run_id }}
@@ -587,3 +597,46 @@ jobs:
               )
           print("All required gates succeeded")
           PY
+
+  test-release-preflight:
+    name: Verify automatic test release inputs
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    needs: [candidate, release-artifact, gate-summary]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+      - name: Download and verify the bundle from this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REF_PROTECTED: ${{ github.ref_protected }}
+          SOURCE_COMMIT: ${{ needs.candidate.outputs.sha }}
+          SOURCE_REF: ${{ github.ref }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REPOSITORY: ${{ github.repository }}
+          EXPECTED_ARTIFACT_ID: ${{ needs.release-artifact.outputs.artifact_id }}
+          EXPECTED_MANIFEST_SHA256: ${{ needs.release-artifact.outputs.manifest_sha256 }}
+          APPROVED_TEST_INVENTORY_SHA256: ${{ vars.APPROVED_TEST_INVENTORY_SHA256 }}
+          TEST_AWS_ACCOUNT_ID: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_REF_PROTECTED" = true
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
+          name="bundle-${SOURCE_COMMIT}-${GITHUB_RUN_ID}"
+          [[ "$EXPECTED_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          actual_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --paginate --jq ".artifacts[] | select(.name == \"$name\" and .expired == false) | .id")"
+          test "$actual_id" = "$EXPECTED_ARTIFACT_ID"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "$name" --dir "$RUNNER_TEMP/test-release"
+          python3 scripts/verify_test_release.py "$RUNNER_TEMP/test-release" \
+            infra/terraform/test-release-inventory.json

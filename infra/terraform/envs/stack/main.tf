@@ -3,6 +3,17 @@ locals {
   realm_name  = var.realm_name == "" ? "acq-${var.environment}" : var.realm_name
   issuer_url  = "https://${var.auth_fqdn}/realms/${local.realm_name}"
 
+  versioned_test_backends = var.environment == "test" ? {
+    acl = try(regex(
+      "^arn:aws:apigateway:${var.aws_region}:lambda:path/2015-03-31/functions/arn:aws:lambda:${var.aws_region}:${var.aws_account_id}:function:([A-Za-z0-9_-]+):([1-9][0-9]*)/invocations$",
+      var.acl_backend_lambda_invoke_arn
+    ), [])
+    processor = try(regex(
+      "^arn:aws:apigateway:${var.aws_region}:lambda:path/2015-03-31/functions/arn:aws:lambda:${var.aws_region}:${var.aws_account_id}:function:([A-Za-z0-9_-]+):([1-9][0-9]*)/invocations$",
+      var.processor_backend_lambda_invoke_arn
+    ), [])
+  } : null
+
   common_tags = merge(
     {
       "app"         = "acquiring-simulator"
@@ -73,21 +84,29 @@ module "identity" {
 module "api" {
   source = "../../modules/api"
 
-  name_prefix          = local.name_prefix
-  environment          = var.environment
-  api_audience         = var.console_audience
-  issuer_url           = local.issuer_url
-  api_fqdn             = var.api_fqdn
-  certificate_arn      = var.api_certificate_arn
-  demo_subject         = var.demo_subject
-  artifact             = var.console_api_artifact
-  edge_origin_verify   = random_password.origin_verify.result
-  journal_table_name   = module.data.journal_table
-  journal_table_arn    = module.data.table_arns["journal"]
-  event_table_name     = module.data.event_table
-  event_table_arn      = module.data.table_arns["events"]
-  registry_table_name  = module.data.registry_table
-  registry_table_arn   = module.data.table_arns["registry"]
+  name_prefix         = local.name_prefix
+  environment         = var.environment
+  api_audience        = var.console_audience
+  issuer_url          = local.issuer_url
+  api_fqdn            = var.api_fqdn
+  certificate_arn     = var.api_certificate_arn
+  demo_subject        = var.demo_subject
+  artifact            = var.console_api_artifact
+  edge_origin_verify  = random_password.origin_verify.result
+  journal_table_name  = module.data.journal_table
+  journal_table_arn   = module.data.table_arns["journal"]
+  event_table_name    = module.data.event_table
+  event_table_arn     = module.data.table_arns["events"]
+  registry_table_name = module.data.registry_table
+  registry_table_arn  = module.data.table_arns["registry"]
+  test_history = var.environment == "test" && var.test_history_cursor != null ? {
+    connections_table_name = module.data.connections_table
+    connections_table_arn  = module.data.table_arns["connections"]
+    ttl_attribute          = var.connections_ttl_attribute
+    ws_audience            = var.ws_audience
+    cursor_key_id          = var.test_history_cursor.key_id
+    cursor_key_b64         = var.test_history_cursor.key_b64
+  } : null
   guardrail_policy_arn = module.identity.runtime_guardrail_policy_arn
   log_retention_days   = var.log_retention_days
   tags                 = local.common_tags
@@ -115,19 +134,29 @@ module "console" {
   waf_api_rate_limit   = var.waf_api_rate_limit
   log_retention_days   = var.log_retention_days
   tags                 = local.common_tags
+  test_oidc = var.environment == "test" ? {
+    subject     = var.demo_subject
+    ws_audience = var.ws_audience
+  } : null
 }
 
 module "ws" {
   source = "../../modules/ws"
 
-  name_prefix            = local.name_prefix
-  aws_region             = var.aws_region
-  aws_account_id         = var.aws_account_id
-  ws_fqdn                = var.ws_fqdn
-  certificate_arn        = var.ws_certificate_arn
-  ws_api_audience        = var.ws_audience
-  demo_subject           = var.demo_subject
-  allowed_origin         = "https://${var.console_fqdn}"
+  name_prefix     = local.name_prefix
+  aws_region      = var.aws_region
+  aws_account_id  = var.aws_account_id
+  ws_fqdn         = var.ws_fqdn
+  certificate_arn = var.ws_certificate_arn
+  ws_api_audience = var.ws_audience
+  demo_subject    = var.demo_subject
+  allowed_origin  = "https://${var.console_fqdn}"
+  test_authority = var.environment == "test" ? {
+    issuer_url       = local.issuer_url
+    console_audience = var.console_audience
+    registry_name    = module.data.registry_table
+    registry_arn     = module.data.table_arns["registry"]
+  } : null
   authorizer_artifact    = var.ws_authorizer_artifact
   notifier_artifact      = var.ws_notifier_artifact
   connections_table_name = module.data.connections_table
@@ -177,12 +206,24 @@ module "mtls_acl" {
   truststore_version        = var.acl_truststore_version
   backend_lambda_invoke_arn = var.acl_backend_lambda_invoke_arn
   backend_lambda_name       = var.acl_backend_lambda_name
-  authorizer_artifact       = var.mtls_authorizer_artifact
-  expected_audience         = var.acl_audience
-  required_scope            = "console.dispatch"
-  guardrail_policy_arn      = module.identity.runtime_guardrail_policy_arn
-  log_retention_days        = var.log_retention_days
-  tags                      = local.common_tags
+  test_backend_version = var.environment == "test" ? try(
+    local.versioned_test_backends.acl[0] == var.acl_backend_lambda_name &&
+    var.acl_backend_lambda_name != var.processor_backend_lambda_name ? local.versioned_test_backends.acl[1] : "",
+    ""
+  ) : null
+  authorizer_artifact = var.mtls_authorizer_artifact
+  expected_audience   = var.acl_audience
+  required_scope      = "console.dispatch"
+  test_authority = var.environment == "test" && var.test_service_subjects != null ? {
+    issuer_url     = local.issuer_url
+    other_audience = var.simulator_audience
+    subject        = var.test_service_subjects.console
+    registry_name  = module.data.registry_table
+    registry_arn   = module.data.table_arns["registry"]
+  } : null
+  guardrail_policy_arn = module.identity.runtime_guardrail_policy_arn
+  log_retention_days   = var.log_retention_days
+  tags                 = local.common_tags
 }
 
 module "mtls_processor" {
@@ -195,13 +236,26 @@ module "mtls_processor" {
   truststore_version        = var.processor_truststore_version
   backend_lambda_invoke_arn = var.processor_backend_lambda_invoke_arn
   backend_lambda_name       = var.processor_backend_lambda_name
-  authorizer_artifact       = var.mtls_authorizer_artifact
-  expected_audience         = var.simulator_audience
-  required_scope            = "sim.iso87a.authorize"
-  guardrail_policy_arn      = module.identity.runtime_guardrail_policy_arn
-  log_retention_days        = var.log_retention_days
-  tags                      = local.common_tags
+  test_backend_version = var.environment == "test" ? try(
+    local.versioned_test_backends.processor[0] == var.processor_backend_lambda_name &&
+    var.acl_backend_lambda_name != var.processor_backend_lambda_name ? local.versioned_test_backends.processor[1] : "",
+    ""
+  ) : null
+  authorizer_artifact = var.mtls_authorizer_artifact
+  expected_audience   = var.simulator_audience
+  required_scope      = "sim.iso87a.authorize"
+  test_authority = var.environment == "test" && var.test_service_subjects != null ? {
+    issuer_url     = local.issuer_url
+    other_audience = var.acl_audience
+    subject        = var.test_service_subjects.acl
+    registry_name  = module.data.registry_table
+    registry_arn   = module.data.table_arns["registry"]
+  } : null
+  guardrail_policy_arn = module.identity.runtime_guardrail_policy_arn
+  log_retention_days   = var.log_retention_days
+  tags                 = local.common_tags
 }
+
 
 module "observability" {
   source = "../../modules/observability"

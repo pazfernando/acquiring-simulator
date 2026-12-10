@@ -109,3 +109,11 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+variable "test_oidc" {
+  description = "Hosted test login configuration. Null preserves the existing non-test configuration."
+  type = object({
+    subject     = string
+    ws_audience = string
+  })
+  default = null
+}

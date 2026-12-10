@@ -140,3 +140,16 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+variable "test_history" {
+  description = "Test-only history continuation configuration; key material is supplied externally."
+  type = object({
+    connections_table_name = string
+    connections_table_arn  = string
+    ttl_attribute          = string
+    ws_audience            = string
+    cursor_key_id          = string
+    cursor_key_b64         = string
+  })
+  sensitive = true
+  default   = null
+}

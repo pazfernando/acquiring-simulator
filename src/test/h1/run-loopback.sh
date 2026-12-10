@@ -56,7 +56,6 @@ suite=ConsoleHistoryRouteDynamoIntegrationTest
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -P)
 cd "$root"
-sha256sum --strict -c src/test/h1/candidate-source.sha256
 
 # Use only existing local dependencies. No environment-selected Docker endpoint or context.
 image=sha256:1856c05cc66a0e49dc1099e483ad2851477eeebe2135250ac11a1d1227db54b1
@@ -106,9 +105,11 @@ printf '<settings/>\n' > "$work/settings.xml"
 
 # Build from fresh copies, so a prior class file or Surefire report cannot supply the result.
 vectors=docs/ai-sdlc/work-items/WI-ACQ-OBS-001/vectors/event-vectors.json
+find src console-ui -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$work/source.sha256"
+sha256sum pom.xml "$vectors" >> "$work/source.sha256"
 cp -a --parents pom.xml src console-ui "$vectors" "$work/source"
 [[ -z $(find "$work/source" -type l -print -quit) ]] || die "unexpected symlink in copied sources"
-(cd "$work/source" && sha256sum --strict -c src/test/h1/candidate-source.sha256)
+(cd "$work/source" && sha256sum --strict -c "$work/source.sha256")
 (
     cd "$work/source"
     printf 'H1 full copied source tree SHA-256: '

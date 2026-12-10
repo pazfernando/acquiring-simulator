@@ -4,9 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<!-- Local policy; hosted Terraform renders only its connect-src directive. -->
-<meta http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'">
+<!-- The serving boundary supplies CSP; the same HTML bytes work with local and hosted policy. -->
 <meta name="referrer" content="no-referrer">
 <title>Acquiring Simulator — Console</title>
 <link rel="stylesheet" href="styles.css">

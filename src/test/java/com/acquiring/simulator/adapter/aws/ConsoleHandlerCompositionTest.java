@@ -129,6 +129,15 @@ class ConsoleHandlerCompositionTest {
                 .isInstanceOf(IllegalStateException.class);
     }
 
+    @Test
+    void hostedTestWithNoIssuerDoesNotFallBackToUnavailableStub() {
+        var baseline = resolver();
+        assertThatThrownBy(() -> new ConsoleHandler(key ->
+                "ENVIRONMENT".equals(key) ? "test" : baseline.apply(key)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("OIDC_ISSUER_URL");
+    }
+
     // ------------------------------------------------------------------ composition helpers
 
     private ConsoleHandler composedHandler(int applicationStatus) {

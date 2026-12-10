@@ -7,12 +7,12 @@ import java.util.HashMap;
 import java.util.Map;
 
 /** Bounded, process-local state for HTTP-only history continuations. */
-final class ConsoleHistoryReadPasses {
+final class ConsoleHistoryReadPasses implements HistoryReadPassStore {
 
     private static final int MAX_LOCAL_PASSES = 1024;
     private final Map<String, Entry> passes = new HashMap<>();
 
-    synchronized boolean register(Binding binding, Instant now) {
+    public synchronized boolean register(Binding binding, Instant now) {
         passes.values().removeIf(entry -> !now.isBefore(entry.pass().expiresAt()));
         if (passes.size() >= MAX_LOCAL_PASSES || !now.isBefore(binding.expiresAt())) {
             return false;
@@ -20,7 +20,7 @@ final class ConsoleHistoryReadPasses {
         return passes.putIfAbsent(binding.generation(), new Entry(Pass.from(binding), false)) == null;
     }
 
-    synchronized Status status(Binding binding, Instant now) {
+    public synchronized Status status(Binding binding, Instant now) {
         Entry entry = passes.get(binding.generation());
         if (entry == null || !entry.pass().equals(Pass.from(binding))) {
             return Status.UNKNOWN;
@@ -29,15 +29,11 @@ final class ConsoleHistoryReadPasses {
                 ? Status.RETIRED : Status.ACTIVE;
     }
 
-    synchronized void retire(Binding binding) {
+    public synchronized void retire(Binding binding) {
         Entry entry = passes.get(binding.generation());
         if (entry != null && !entry.retired() && entry.pass().equals(Pass.from(binding))) {
             passes.put(binding.generation(), new Entry(entry.pass(), true));
         }
-    }
-
-    enum Status {
-        ACTIVE, UNKNOWN, RETIRED
     }
 
     private record Entry(Pass pass, boolean retired) {

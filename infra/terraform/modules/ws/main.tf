@@ -35,6 +35,26 @@ data "aws_iam_policy_document" "authorizer" {
     actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
     resources = ["${aws_cloudwatch_log_group.authorizer.arn}:*"]
   }
+
+  dynamic "statement" {
+    for_each = var.test_authority == null ? [] : [var.test_authority.registry_arn]
+    content {
+      sid       = "ReadTestDemoMandate"
+      effect    = "Allow"
+      actions   = ["dynamodb:GetItem"]
+      resources = [statement.value]
+      condition {
+        test     = "ForAllValues:StringEquals"
+        variable = "dynamodb:LeadingKeys"
+        values   = ["ENV#test#DEMO"]
+      }
+      condition {
+        test     = "Null"
+        variable = "dynamodb:LeadingKeys"
+        values   = ["false"]
+      }
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "authorizer" {
@@ -62,12 +82,17 @@ resource "aws_lambda_function" "authorizer" {
   source_code_hash  = var.authorizer_artifact.sha256_b64
 
   environment {
-    variables = {
+    variables = merge({
       WS_API_AUDIENCE  = var.ws_api_audience
       DEMO_SUBJECT     = var.demo_subject
       ALLOWED_ORIGIN   = var.allowed_origin
       SUBPROTOCOL_NAME = var.subprotocol_name
-    }
+      }, var.test_authority == null ? {} : {
+      ENVIRONMENT            = "test"
+      OIDC_ISSUER_URL        = var.test_authority.issuer_url
+      OAUTH_AUDIENCE_CONSOLE = var.test_authority.console_audience
+      REGISTRY_TABLE         = var.test_authority.registry_name
+    })
   }
 
   tags = var.tags

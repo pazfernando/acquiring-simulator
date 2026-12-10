@@ -69,8 +69,8 @@ public final class ConsoleHistoryRoute {
 
     private final ConsoleAuthorizer authorizer;
     private final ConsoleHistoryMandateRegistry contexts;
-    private final ConsoleHistoryReadPasses passes;
-    private final EventStore store;
+    private final HistoryReadPassStore passes;
+    private final java.util.function.Function<EventContext, java.util.Optional<EventHead>> heads;
     private final EventHistoryReader reader;
     private final ConsoleHistoryCursorCodec cursors;
     private final String environment;
@@ -86,12 +86,20 @@ public final class ConsoleHistoryRoute {
 
     ConsoleHistoryRoute(ConsoleAuthorizer authorizer, ConsoleHistoryMandateRegistry contexts,
             EventStore store, EventHistoryReader reader, ConsoleHistoryCursorCodec cursors,
-            String environment, int cursorTtlSeconds, Clock clock, ConsoleHistoryReadPasses passes) {
+            String environment, int cursorTtlSeconds, Clock clock, HistoryReadPassStore passes) {
+        this(authorizer, contexts, Objects.requireNonNull(store, "event store head")::head, reader, cursors,
+                environment, cursorTtlSeconds, clock, passes);
+    }
+
+    public ConsoleHistoryRoute(ConsoleAuthorizer authorizer, ConsoleHistoryMandateRegistry contexts,
+            java.util.function.Function<EventContext, java.util.Optional<EventHead>> heads,
+            EventHistoryReader reader, ConsoleHistoryCursorCodec cursors, String environment,
+            int cursorTtlSeconds, Clock clock, HistoryReadPassStore passes) {
         this.authorizer = Objects.requireNonNull(authorizer,
                 "a history route requires the token authorizer seam");
         this.contexts = Objects.requireNonNull(contexts,
                 "a history route requires the trusted context registry seam");
-        this.store = Objects.requireNonNull(store, "a history route requires the event store head");
+        this.heads = Objects.requireNonNull(heads, "a history route requires the event store head");
         this.reader = Objects.requireNonNull(reader, "a history route requires the event reader");
         this.cursors = Objects.requireNonNull(cursors, "a history route requires the cursor codec");
         if (environment == null || environment.isBlank()) {
@@ -156,6 +164,8 @@ public final class ConsoleHistoryRoute {
             };
         } catch (HistoryRefusal refusal) {
             return refusal.response();
+        } catch (HistoryReadPassStore.Unavailable unavailable) {
+            return error(503, "AUTHORIZATION_UNAVAILABLE", null);
         }
     }
 
@@ -538,7 +548,7 @@ public final class ConsoleHistoryRoute {
 
     private EventHead requireHead(EventContext context) {
         try {
-            return store.head(context).orElse(null);
+            return heads.apply(context).orElse(null);
         } catch (RuntimeException unavailable) {
             throw new HistoryRefusal(error(503, "AUTHORIZATION_UNAVAILABLE", null));
         }

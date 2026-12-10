@@ -556,7 +556,8 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
 
     release_steps = steps_of(release or {})
     producers = [step for step in release_steps
-                 if step.get("run") == "python3 scripts/package_candidate.py candidate-output"]
+                 if "python3 scripts/package_candidate.py candidate-output" in
+                 [line.strip() for line in step.get("run", "").splitlines()]]
     provenance_ok = (len(producers) == len(uploads) == 1
                      and release_steps.index(producers[0]) < release_steps.index(uploads[0])
                      and set(producers[0].get("env", {})) == {
@@ -567,6 +568,19 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         "an immutable digest and provenance are recorded for the artifact",
         provenance_ok,
         "complete bundle producer precedes the only upload",
+    )
+    test_preflight = job_map.get("test-release-preflight") or {}
+    preflight_script = run_text(test_preflight)
+    report.check(
+        "test preflight runs only after initial main producer and ties download to its output",
+        test_preflight.get("if") == release_if
+        and set(needs_of(test_preflight)) == {"candidate", RELEASE_JOB, "gate-summary"}
+        and test_preflight.get("permissions") == {"contents": "read", "actions": "read"}
+        and test_preflight.get("environment") is None
+        and "gh run download" in preflight_script
+        and 'test "$actual_id" = "$EXPECTED_ARTIFACT_ID"' in preflight_script
+        and "scripts/verify_test_release.py" in preflight_script,
+        "main-only, no OIDC, exact producer artifact",
     )
 
     offenders = []

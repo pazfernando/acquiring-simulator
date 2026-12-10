@@ -240,3 +240,21 @@ variable "alarm_topic_arn" {
   type        = string
   default     = null
 }
+variable "test_history_cursor" {
+  description = "Operator-managed history cursor signing key for test only; do not commit values."
+  type = object({
+    key_id  = string
+    key_b64 = string
+  })
+  sensitive = true
+  default   = null
+}
+
+variable "test_service_subjects" {
+  description = "Exact subject claims from approved test svc-console and svc-acl client registrations."
+  type = object({
+    console = string
+    acl     = string
+  })
+  default = null
+}

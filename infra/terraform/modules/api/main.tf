@@ -67,6 +67,26 @@ data "aws_iam_policy_document" "console" {
     actions   = ["dynamodb:GetItem", "dynamodb:Query"]
     resources = [var.registry_table_arn]
   }
+
+  dynamic "statement" {
+    for_each = var.environment == "test" && var.test_history != null ? [1] : []
+    content {
+      sid       = "TestHistoryReadPasses"
+      effect    = "Allow"
+      actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"]
+      resources = [var.test_history.connections_table_arn]
+      condition {
+        test     = "ForAllValues:StringEquals"
+        variable = "dynamodb:LeadingKeys"
+        values   = ["READPASS#test"]
+      }
+      condition {
+        test     = "Null"
+        variable = "dynamodb:LeadingKeys"
+        values   = ["false"]
+      }
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "console" {
@@ -95,7 +115,13 @@ resource "aws_lambda_function" "console" {
   source_code_hash  = var.artifact.sha256_b64
 
   environment {
-    variables = {
+    variables = merge(var.environment == "test" && var.test_history != null ? {
+      CONNECTIONS_TABLE         = var.test_history.connections_table_name
+      CONNECTIONS_TTL_ATTRIBUTE = var.test_history.ttl_attribute
+      WS_API_AUDIENCE           = var.test_history.ws_audience
+      HISTORY_CURSOR_KEY_ID     = var.test_history.cursor_key_id
+      HISTORY_CURSOR_KEY_B64    = var.test_history.cursor_key_b64
+      } : {}, {
       ENVIRONMENT                = var.environment
       JOURNAL_TABLE              = var.journal_table_name
       EVENT_TABLE                = var.event_table_name
@@ -110,6 +136,19 @@ resource "aws_lambda_function" "console" {
       # and fails closed on absent, empty, duplicated or mismatched input. The
       # application must never log the value, its length or a comparison result.
       EDGE_ORIGIN_VERIFY = var.edge_origin_verify
+    })
+  }
+
+  lifecycle {
+    precondition {
+      condition = var.environment != "test" || try(
+        can(regex("^[A-Za-z][A-Za-z0-9_]{0,63}$", var.test_history.ttl_attribute)) &&
+        length(trimspace(var.test_history.cursor_key_id)) > 0 &&
+        can(regex("^[A-Za-z0-9+/]{43,}={0,2}$", var.test_history.cursor_key_b64)) &&
+        var.test_history.ws_audience != var.api_audience,
+        false
+      )
+      error_message = "Test requires a read-pass TTL, a cursor key and a separate observation audience."
     }
   }
 

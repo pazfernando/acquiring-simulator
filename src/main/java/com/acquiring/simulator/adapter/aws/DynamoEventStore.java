@@ -186,6 +186,10 @@ public final class DynamoEventStore implements EventStore {
     /** Absolute HEAD read; absent means no event was ever committed for this partition. */
     @Override
     public Optional<EventHead> head(EventContext context) {
+        return readHead(db, table, context);
+    }
+
+    static Optional<EventHead> readHead(DynamoDbClient db, String table, EventContext context) {
         var item = db.getItem(GetItemRequest.builder()
                 .tableName(table)
                 .key(Map.of("pk", text(EventTableKeys.eventPartition(context)),

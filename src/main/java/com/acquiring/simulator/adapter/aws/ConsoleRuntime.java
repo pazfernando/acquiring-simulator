@@ -2,14 +2,21 @@ package com.acquiring.simulator.adapter.aws;
 
 import com.acquiring.simulator.console.ConsoleAuthorizationRoute;
 import com.acquiring.simulator.console.ConsoleHistoryRoute;
+import com.acquiring.simulator.console.ConsoleHistoryCursorCodec;
 import com.acquiring.simulator.console.ConsoleHttpRequest;
 import com.acquiring.simulator.console.ConsoleHttpResponse;
 import com.acquiring.simulator.console.ConsoleIntegrationEntryPoint;
 import com.acquiring.simulator.console.ConsoleOriginDenialSink;
 import com.acquiring.simulator.console.ConsoleOriginVerificationGate;
 import com.acquiring.simulator.console.StandardStreamOriginDenialSink;
+import com.acquiring.simulator.console.jwt.ConsoleTokenComposition;
+import com.acquiring.simulator.console.jwt.HttpJwksSource;
+import com.acquiring.simulator.console.jwt.TrustedIssuerConfiguration;
+import java.net.URI;
 import java.time.Clock;
+import java.util.Base64;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 
 /**
@@ -26,12 +33,8 @@ import java.util.function.Function;
  * {@code ANY /api/{proxy+}} integration is handed to
  * {@link ConsoleIntegrationEntryPoint#handle}.</p>
  *
- * <p><strong>Business routes are not composed in this revision.</strong> The submission route
- * requires real credential verification (slice K1) and the history route requires a contract-fixed
- * cursor signing-key source (advisory A-4); neither is invented here. The application below
- * recognizes the two existing route shapes and answers {@code 503 UNAVAILABLE} for them, so a
- * request that does pass the gate receives a truthful "not composed" answer and performs no
- * business action. No endpoint is added and no stub authorizer, registry or key exists.</p>
+ * <p>Test history uses the verified browser token, current registry and shared read-pass store.
+ * Payment still requires the authenticated service-hop composition.</p>
  */
 final class ConsoleRuntime {
 
@@ -55,8 +58,66 @@ final class ConsoleRuntime {
      * process environment.
      */
     static ConsoleIntegrationEntryPoint consoleEntryPoint(Function<String, String> environment) {
-        return compose(environment, deployedApplication(),
-                new StandardStreamOriginDenialSink(System.out), Clock.systemUTC());
+        Clock clock = Clock.systemUTC();
+        var gate = ConsoleOriginVerificationGate.from(environment);
+        String version = required(environment, APP_VERSION_VARIABLE);
+        return new ConsoleIntegrationEntryPoint(gate, application(environment, clock),
+                new StandardStreamOriginDenialSink(System.out), clock, version);
+    }
+
+    private static Function<ConsoleHttpRequest, ConsoleHttpResponse> application(
+            Function<String, String> environment, Clock clock) {
+        // Keep the pre-existing composition for other environments in this test-only slice.
+        if (!"test".equals(environment.apply("ENVIRONMENT"))) {
+            return deployedApplication();
+        }
+        var token = tokenConfiguration(environment, false);
+        String registry = required(environment, "REGISTRY_TABLE");
+        String passes = required(environment, "CONNECTIONS_TABLE");
+        String ttl = required(environment, "CONNECTIONS_TTL_ATTRIBUTE");
+        String events = required(environment, "EVENT_TABLE");
+        var cursors = new ConsoleHistoryCursorCodec(required(environment, "HISTORY_CURSOR_KEY_ID"),
+                Base64.getDecoder().decode(required(environment, "HISTORY_CURSOR_KEY_B64")));
+        var authorizer = ConsoleTokenComposition.bearerAccessTokenAuthorizer(token,
+                HttpJwksSource.forConfiguration(token), clock);
+        var db = AwsRuntime.db();
+        var history = new ConsoleHistoryRoute(authorizer,
+                new HostedDemoMandates(db, registry, token.issuer(), token.demoSubject()),
+                context -> DynamoEventStore.readHead(db, events, context),
+                new DynamoEventHistoryReader(db, events), cursors, "test",
+                ConsoleHistoryRoute.MAX_CURSOR_TTL_SECONDS, clock,
+                new DynamoHistoryReadPassStore(db, passes, ttl));
+
+        var unavailable = deployedApplication();
+        return request -> {
+            if (!request.path().startsWith("/api/")) {
+                return ConsoleHttpResponse.empty(404);
+            }
+            var routed = new ConsoleHttpRequest(request.method(), request.path().substring(4),
+                    request.headers(), request.body(), request.query());
+            if (ConsoleHistoryRoute.transactionIdOf(routed.path()) != null) {
+                return history.handle(routed);
+            }
+            return unavailable.apply(routed);
+        };
+    }
+
+    static TrustedIssuerConfiguration tokenConfiguration(Function<String, String> env,
+            boolean ws) {
+        String issuer = required(env, "OIDC_ISSUER_URL");
+        URI uri = URI.create(issuer);
+        if (!"https".equals(uri.getScheme()) || uri.getHost() == null
+                || uri.getRawUserInfo() != null || uri.getRawQuery() != null
+                || uri.getRawFragment() != null || issuer.endsWith("/")) {
+            throw new IllegalStateException("invalid hosted issuer URL");
+        }
+        String httpAudience = required(env, "OAUTH_AUDIENCE_CONSOLE");
+        String wsAudience = required(env, "WS_API_AUDIENCE");
+        return new TrustedIssuerConfiguration(issuer, ws ? wsAudience : httpAudience,
+                URI.create(issuer + "/protocol/openid-connect/certs"), required(env, "DEMO_SUBJECT"),
+                "console-demo", ws ? "ws.observe" : "console.demo",
+                ws ? "console.demo" : "ws.observe", ws ? httpAudience : wsAudience,
+                Set.of("RS256"), TrustedIssuerConfiguration.MAXIMUM_LIFETIME);
     }
 
     /**
@@ -96,7 +157,7 @@ final class ConsoleRuntime {
         };
     }
 
-    private static String required(Function<String, String> environment, String name) {
+    static String required(Function<String, String> environment, String name) {
         String value = environment.apply(name);
         if (value == null || value.isBlank()) {
             throw new IllegalStateException("missing environment " + name);

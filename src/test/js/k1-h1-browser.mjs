@@ -34,11 +34,12 @@ function token(claims) {
   return `${message}.${sign("RSA-SHA256", Buffer.from(message), key).toString("base64url")}`;
 }
 
-// Allow the synthetic issuer in the page CSP. Application modules are served byte-for-byte.
-const indexSource = readFileSync("console-ui/index.html", "utf8");
-const consoleConnectPolicy = "connect-src 'self';";
-assert.equal(indexSource.split(consoleConnectPolicy).length, 2);
-const index = indexSource.replace(consoleConnectPolicy, `connect-src 'self' ${new URL(issuer).origin};`);
+// Configure CSP at the serving boundary, without rewriting release bytes.
+const consoleHeaders = {
+  "content-security-policy": `default-src 'none'; script-src 'self'; style-src 'self'; `
+    + `img-src 'self' data:; connect-src 'self' ${new URL(issuer).origin}; `
+    + "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+};
 const staticFiles = new Map([
   ["/styles.css", "text/css"],
   ...["app", "form", "render", "server-history", "session-history", "token/callback-page", "token/dev-stub-provider",
@@ -80,7 +81,7 @@ try {
     }
     if (url.origin === consoleOrigin && method === "GET") {
       if (url.pathname === "/") {
-        return route.fulfill({ contentType: "text/html", body: index });
+        return route.fulfill({ path: "console-ui/index.html", contentType: "text/html", headers: consoleHeaders });
       }
       if (url.pathname === "/config.json") return route.fulfill({ json: runtimeConfig });
       if (url.pathname === "/auth/callback") {
