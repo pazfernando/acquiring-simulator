@@ -20,6 +20,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
@@ -109,11 +110,18 @@ public final class WsNotifierHandler implements RequestStreamHandler {
         JsonNode event = GatewayRequestAuthorizer.readEvent(input);
         // Internal tick. API Gateway proxy events always enter through requestContext.
         if (event.isObject() && event.size() == 1 && "idle-revocation".equals(event.path("task").asText())) {
+            var failed = new AtomicBoolean();
             forEachConnection((connection, stored) -> {
                 if (stored.state().closing() || !current(stored.state().lease())) {
-                    closeRevoked(connection, stored);
+                    try {
+                        closeRevoked(connection, stored);
+                    } catch (RuntimeException unavailable) {
+                        // Continue the sweep; any saved closing marker still blocks disclosure.
+                        failed.set(true);
+                    }
                 }
             });
+            if (failed.get()) throw new IllegalStateException("idle revocation sweep incomplete");
             write(output, Map.of());
             return;
         }

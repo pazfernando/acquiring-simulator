@@ -5,12 +5,15 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+from dataclasses import replace
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
 import deploy_test_release as release
+from cutover_test_release import RunnerSmokeEvidence, SMOKE_CHECKS, SMOKE_WINDOW_SECONDS
 from verify_test_release import CONSOLE_SWITCH, CONSOLE_FILES, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES
 
 
@@ -166,9 +169,31 @@ class FakeAdapters:
         if self.fault == "stale main" and ("tf", "show") in self.calls:
             raise ValueError("stale main")
 
+    def smoke(self, request, stage_receipt):
+        self.calls.append(("runner", "smoke"))
+        assert self.locked and self.code == OLD_CODE
+        assert self.calls.count(("tf", "apply")) == 1
+        assert ("lambda", "wait") in self.calls
+        assert request.stage_receipt_sha256 == hashlib.sha256(stage_receipt).hexdigest()
+        if self.fault == "missing smoke":
+            return None
+        evidence = RunnerSmokeEvidence(request, hashlib.sha256(b"synthetic smoke report").hexdigest(),
+                                       dict.fromkeys(SMOKE_CHECKS, True), 1000, 1000)
+        if self.fault == "failed smoke":
+            return replace(evidence, checks=evidence.checks | {"purchase_outcome": False})
+        if self.fault == "wrong smoke candidate":
+            return replace(evidence, request=replace(request, candidate_sha256="f" * 64))
+        if self.fault == "wrong smoke target":
+            return replace(evidence, request=replace(request, account="000000000000"))
+        if self.fault == "wrong smoke reservation":
+            return replace(evidence, request=replace(request, reservation="other-writer"))
+        if self.fault == "predates runtime apply":
+            return replace(evidence, started_at=999)
+        return evidence
+
 
 class TestDeployRelease(unittest.TestCase):
-    def run_release(self, adapter):
+    def run_release(self, adapter, *, through_cli=False):
         with TemporaryDirectory() as directory:
             bundle = Path(directory)
             (bundle / "lambda").mkdir()
@@ -177,25 +202,61 @@ class TestDeployRelease(unittest.TestCase):
             with ZipFile(bundle / "console/console.zip", "w") as archive:
                 for name in CONSOLE_FILES:
                     archive.writestr(name, f"synthetic {name}")
-            with patch.dict(os.environ, {"GITHUB_SHA": COMMIT, "GITHUB_RUN_ID": "1"}, clear=True), \
+            inventory = {"account_id": ACCOUNT, "region": "us-east-2", "apply_role_arn": ROLE,
+                         "backend": BACKEND, "dependencies": {}}
+            inputs = {"test_acl_identity": {"parameter_name": "/test/fixture", "parameter_version": 1}}
+            cutover_time = 1000 + SMOKE_WINDOW_SECONDS if adapter.fault == "expired smoke" else 1001
+            with patch.dict(os.environ, {"GITHUB_SHA": COMMIT, "GITHUB_RUN_ID": "1",
+                                         "GITHUB_REPOSITORY": "synthetic/repository"}, clear=True), \
                     patch.object(release, "aws", adapter.aws), \
                     patch("stage_test_release.aws", adapter.aws), \
                     patch.object(release, "command", adapter.command), \
-                    patch.object(release, "require_current_main", adapter.main):
-                release.deploy(bundle, DIGEST, {"account_id": ACCOUNT, "apply_role_arn": ROLE,
-                                                "backend": BACKEND, "dependencies": {}}, POLICY,
-                               {"test_acl_identity": {"parameter_name": "/test/fixture", "parameter_version": 1}})
+                    patch.object(release, "require_current_main", adapter.main), \
+                    patch.object(release, "time", side_effect=[1000, cutover_time]):
+                if through_cli:
+                    with patch.object(release, "load_request", return_value=(DIGEST, inventory, POLICY, inputs)), \
+                            patch.object(release, "resolve_smoke_runner", return_value=adapter.smoke), \
+                            patch.object(sys, "argv", ["deploy_test_release.py", str(bundle), "inventory", "policy"]):
+                        release.main()
+                else:
+                    release.deploy(bundle, DIGEST, inventory, POLICY, inputs, smoke_runner=adapter.smoke)
 
     def test_saved_code_plan_and_then_static_plan_are_applied(self):
         adapter = FakeAdapters()
-        self.run_release(adapter)
+        self.run_release(adapter, through_cli=True)
         self.assertEqual(adapter.code, NEW_CODE)
         self.assertFalse(adapter.locked)
         self.assertEqual([op for service, op in adapter.calls if service == "tf"],
                          ["init", "state", "state", "plan", "show", "state", "apply",
                           "state", "state", "plan", "show", "state", "apply", "state"])
         self.assertEqual(adapter.calls.count(("lambda", "wait")), len(RELEASE_FUNCTIONS))
+        self.assertEqual(adapter.calls.count(("runner", "smoke")), 1)
         self.assertFalse(adapter.saved.exists())
+
+    def test_workflow_entrypoint_rejects_missing_failed_mismatched_or_stale_smoke(self):
+        for fault in ("missing smoke", "failed smoke", "wrong smoke candidate", "wrong smoke target",
+                      "wrong smoke reservation", "predates runtime apply", "expired smoke"):
+            with self.subTest(fault=fault):
+                adapter = FakeAdapters(fault)
+                with patch("sys.stderr"), self.assertRaises(SystemExit) as refused:
+                    self.run_release(adapter, through_cli=True)
+                self.assertEqual(refused.exception.code, 1)
+                self.assertEqual(adapter.calls.count(("runner", "smoke")), 1)
+                self.assertEqual(adapter.calls.count(("tf", "apply")), 1)
+                self.assertEqual(adapter.code, OLD_CODE)
+                self.assertTrue(adapter.locked)
+                self.assertFalse(adapter.saved.exists())
+
+    def test_real_unconfigured_runner_refuses_preflight_without_cloud(self):
+        with patch.object(sys, "argv", ["deploy_test_release.py", "bundle", "inventory", "policy", "--preflight"]), \
+                patch.object(release, "load_request", return_value=(DIGEST, {}, {}, {})), \
+                patch.object(release, "aws") as aws, patch("sys.stderr") as stderr, \
+                self.assertRaises(SystemExit) as refused:
+            release.main()
+        self.assertEqual(refused.exception.code, 1)
+        self.assertIn("approved staged test smoke runner and identity are unavailable",
+                      stderr.write.call_args.args[0])
+        aws.assert_not_called()
 
     def test_preapply_rejections_never_write_state_or_activate(self):
         for fault in ("occupied lock", "wrong target", "static bytes", "plan bytes",

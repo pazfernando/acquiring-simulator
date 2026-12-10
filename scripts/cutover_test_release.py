@@ -49,6 +49,39 @@ class SmokeEvidence:
     checks: dict
 
 
+@dataclass(frozen=True)
+class RunnerSmokeRequest:
+    repository: str
+    run_id: str
+    reservation: str
+    account: str
+    region: str
+    environment: str
+    backend: str
+    lineage: str
+    serial: int
+    source_commit: str
+    candidate_sha256: str
+    stage_receipt_sha256: str
+    started_at: int
+
+
+@dataclass(frozen=True)
+class RunnerSmokeEvidence:
+    request: RunnerSmokeRequest
+    report_sha256: str
+    checks: dict
+    started_at: int
+    finished_at: int
+
+
+SMOKE_CHECKS = frozenset({
+    "login", "purchase_outcome", "redacted_live_trace", "http_recovery_during_outage",
+    "continuation", "same_authorized_context", "zero_additional_claims_and_sends",
+})
+SMOKE_WINDOW_SECONDS = 600
+
+
 def digest(value, length=64):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]+", value) and len(value) == length
 
@@ -97,6 +130,20 @@ def check_cutover(request, *, writer, lock_owner, applied_request, apply_succeed
     # The lock covers the same generation until readback and smoke finish. Advance it on sealing.
     require(replace(observed, serial=binding.serial) == binding,
             "observed deployment differs from the authorized binding")
+    check_staged_payloads(binding, stage_receipt, observed_payloads)
+    check_smoke(request, smoke, SmokeEvidence)
+
+
+def check_runner_cutover(request, *, stage_receipt, observed_payloads, smoke, now):
+    """Gate the protected-main writer after runtime install and before static apply."""
+    check_staged_payloads(request, stage_receipt, observed_payloads)
+    check_smoke(request, smoke, RunnerSmokeEvidence)
+    require(type(smoke.started_at) is int and type(smoke.finished_at) is int
+            and request.started_at <= smoke.started_at <= smoke.finished_at <= now
+            < request.started_at + SMOKE_WINDOW_SECONDS, "test smoke evidence stale or out of sequence")
+
+
+def check_staged_payloads(binding, stage_receipt, observed_payloads):
     require(isinstance(stage_receipt, bytes)
             and sha256(stage_receipt).hexdigest() == binding.stage_receipt_sha256,
             "staging receipt differs from the authorized binding")
@@ -118,8 +165,9 @@ def check_cutover(request, *, writer, lock_owner, applied_request, apply_succeed
                 and location["key"] == prefix + suffix
                 and re.fullmatch(r"[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=", location["sha256_b64"]),
                 "payload readback lacks an immutable staged location")
-    require(isinstance(smoke, SmokeEvidence) and smoke.request == request and digest(smoke.report_sha256)
-            and isinstance(smoke.checks, dict) and smoke.checks.keys() == {
-        "login", "purchase_outcome", "redacted_live_trace", "http_recovery_during_outage",
-        "continuation", "same_authorized_context", "zero_additional_claims_and_sends",
-    } and all(value is True for value in smoke.checks.values()), "test smoke evidence incomplete")
+
+
+def check_smoke(request, smoke, evidence_type):
+    require(isinstance(smoke, evidence_type) and smoke.request == request and digest(smoke.report_sha256)
+            and isinstance(smoke.checks, dict) and smoke.checks.keys() == SMOKE_CHECKS
+            and all(value is True for value in smoke.checks.values()), "test smoke evidence incomplete")

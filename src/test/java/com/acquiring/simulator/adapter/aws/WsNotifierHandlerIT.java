@@ -38,7 +38,6 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -56,6 +55,7 @@ class WsNotifierHandlerIT {
     private static final String ISSUER = "https://issuer.example.invalid";
     private static final String STREAM = "synthetic-test-stream";
     private static final String CONNECTION = "CONNECTION-1";
+    private static final String OTHER_CONNECTION = "CONNECTION-2";
     private static final EventContext TARGET = new EventContext("test", "ACQ-A", "MERCHANT-A", "TX-001");
     private static final Clock CLOCK = Clock.fixed(Instant.parse("2026-11-18T12:01:00Z"), ZoneOffset.UTC);
 
@@ -114,25 +114,40 @@ class WsNotifierHandlerIT {
     }
 
     @Test
-    void independentTickClosesIdleRevokedConnectionAndRetriesFailedClose() throws Exception {
+    void idleSweepContinuesPastFailedCloseAndRetriesWithoutDisclosing() throws Exception {
         try (var db = connect()) {
             var fixture = new Fixture(db);
             fixture.open();
+            fixture.open(OTHER_CONNECTION);
+            fixture.append(TARGET, 1);
+            assertThat(fixture.control("subscribe", "REQ-1", "SUB-1", "TX-001", 0)).isEqualTo(200);
+            assertThat(fixture.control(OTHER_CONNECTION, "subscribe", "REQ-2", "SUB-2", "TX-001", 0))
+                    .isEqualTo(200);
+            fixture.deliver(TARGET, 1);
+            assertThat(fixture.frames).hasSize(4);
+            fixture.frames.clear();
             fixture.tick();
             assertThat(fixture.closed).isEmpty();
             fixture.registry("REVOKED");
             fixture.now.set(CLOCK.instant().plusSeconds(15));
-            fixture.failClose.set(true);
-            assertThatThrownBy(fixture::tick).isInstanceOf(IllegalStateException.class);
+            fixture.failClose.set(CONNECTION);
+            assertThatThrownBy(fixture::tick).isInstanceOf(IllegalStateException.class)
+                    .hasMessage("idle revocation sweep incomplete");
+            assertThat(fixture.closed).containsExactly(OTHER_CONNECTION);
+            fixture.append(TARGET, 2);
+            fixture.deliver(TARGET, 2);
             // Even restoring the registry can't revive an epoch already marked closing.
             fixture.registry("ACTIVE");
+            fixture.deliver(TARGET, 2);
             fixture.now.set(CLOCK.instant().plusSeconds(29));
-            fixture.failClose.set(false);
+            fixture.failClose.set(null);
             fixture.tick();
             fixture.tick();
-            assertThat(fixture.closed).containsExactly(CONNECTION);
+            assertThat(fixture.closed).containsExactly(OTHER_CONNECTION, CONNECTION);
             assertThat(fixture.frames).isEmpty();
             assertThat(fixture.control("subscribe", "REQ-1", "SUB-1", "TX-001", 0)).isEqualTo(404);
+            assertThat(fixture.control(OTHER_CONNECTION, "subscribe", "REQ-2", "SUB-2", "TX-001", 0))
+                    .isEqualTo(404);
         }
     }
 
@@ -218,7 +233,7 @@ class WsNotifierHandlerIT {
         final Mandate mandate = new Mandate("M-1", 1, "ACQ-A", "MERCHANT-A", null);
         final List<JsonNode> frames = Collections.synchronizedList(new ArrayList<>());
         final List<String> closed = new ArrayList<>();
-        final AtomicBoolean failClose = new AtomicBoolean();
+        final AtomicReference<String> failClose = new AtomicReference<>();
         final AtomicReference<Instant> now = new AtomicReference<>(CLOCK.instant());
         final WsNotifierHandler handler;
         final DynamoEventStore store;
@@ -233,10 +248,12 @@ class WsNotifierHandlerIT {
             store = new DynamoEventStore(db, events, manifest, validator, CLOCK, CriticalWriteComposer.NONE);
             handler = new WsNotifierHandler(clock(ZoneOffset.UTC), db, new HostedDemoMandates(db, registry, ISSUER, "synthetic"),
                     (connection, bytes) -> {
-                        assertThat(connection).isEqualTo(CONNECTION);
+                        assertThat(connection).isIn(CONNECTION, OTHER_CONNECTION);
                         frames.add(WireJson.tree(new String(bytes, StandardCharsets.UTF_8)));
                     }, connection -> {
-                        if (failClose.get()) throw new IllegalStateException("synthetic callback unavailable");
+                        if (connection.equals(failClose.get())) {
+                            throw new IllegalStateException("synthetic callback unavailable");
+                        }
                         closed.add(connection);
                     }, table(db), events, STREAM, "expiresAt", "demo-live");
         }
@@ -260,21 +277,30 @@ class WsNotifierHandlerIT {
         }
 
         void open() throws IOException {
+            open(CONNECTION);
+        }
+
+        void open(String connection) throws IOException {
             registry("ACTIVE");
             var principal = new ConsolePrincipal(ISSUER, "synthetic", "console-demo", "ws-api", Set.of("ws.observe"));
             var lease = new WsNotifierHandler.Lease(principal, mandate, CLOCK.instant().getEpochSecond() + 60,
                     "EPOCH-1", null, null, false);
             var result = invoke(Map.of("requestContext", Map.of("routeKey", "$connect", "eventType", "CONNECT",
-                    "connectionId", CONNECTION, "authorizer", Map.of("lease", WireJson.write(lease)))));
+                    "connectionId", connection, "authorizer", Map.of("lease", WireJson.write(lease)))));
             assertThat(result.path("statusCode").asInt()).isEqualTo(200);
         }
 
         int control(String action, String request, String subscription, String tx, long generation) throws IOException {
+            return control(CONNECTION, action, request, subscription, tx, generation);
+        }
+
+        int control(String connection, String action, String request, String subscription, String tx,
+                    long generation) throws IOException {
             var body = new HashMap<String, Object>(Map.of("version", 1, "action", action, "connectionEpoch", "EPOCH-1",
                     "requestId", request, "subscriptionId", subscription, "environmentId", "test",
                     "transactionId", tx, "context", Map.of("acquirerRef", "ACQ-A", "merchantRef", "MERCHANT-A")));
             if ("unsubscribe".equals(action)) body.put("generation", generation);
-            return invoke(Map.of("requestContext", Map.of("routeKey", action, "connectionId", CONNECTION),
+            return invoke(Map.of("requestContext", Map.of("routeKey", action, "connectionId", connection),
                     "body", WireJson.write(body))).path("statusCode").asInt();
         }
 

@@ -615,6 +615,11 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         and len(preflights) == len(assumptions) == len(consumers) == 1
         and "scripts/deploy_test_release.py" in preflights[0]["run"]
         and steps.index(preflights[0]) < steps.index(assumptions[0]) < steps.index(consumers[0])
+        and consumers[0]["run"].replace("\\\n", "").split() == [
+            "set", "-euo", "pipefail", "umask", "077", "python3", "scripts/deploy_test_release.py",
+            '"$RUNNER_TEMP/test-release"', "infra/terraform/test-release-inventory.json",
+            "infra/terraform/test-stage-policy.json",
+        ]
         and assumptions[0]["with"]["role-to-assume"] == "${{ vars.AWS_ROLE_ARN }}"
         and not any(step.get("if") for step in steps)
         and not steps_using(stage, "actions/upload-artifact")

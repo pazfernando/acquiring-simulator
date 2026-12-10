@@ -644,7 +644,7 @@ jobs:
             infra/terraform/test-release-inventory.json
 
   test-stage:
-    name: Apply verified test release and activate console
+    name: Install verified test release and require smoke before console activation
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
     needs: [candidate, release-artifact, test-release-preflight]
     runs-on: ubuntu-latest
@@ -713,7 +713,7 @@ jobs:
         with:
           terraform_version: 1.17.2
           terraform_wrapper: false
-      - name: Apply private guarded plans and verify test activation
+      - name: Run staged test smoke and guarded cutover in the same writer
         env:
           TEST_STACK_INPUTS: ${{ secrets.TEST_STACK_INPUTS }}
         run: |

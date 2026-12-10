@@ -8,8 +8,10 @@ from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
+from time import time
 from zipfile import BadZipFile
 
+from cutover_test_release import RunnerSmokeRequest, check_runner_cutover, check_staged_payloads
 from stage_test_release import aws, MIME, read_stage_policy, stage, verify_dependencies
 from verify_test_release import (
     CONSOLE_SWITCH, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, check_lambda_release_plan, parse,
@@ -32,6 +34,8 @@ def load_request(bundle, inventory_path, policy_path):
     require(command("git", "rev-parse", "HEAD").decode().strip() == os.environ["GITHUB_SHA"]
             and not command("git", "status", "--porcelain"), "test checkout differs from the release")
     account = os.environ["TEST_AWS_ACCOUNT_ID"]
+    require(inventory_path.is_file(), "missing reviewed test-release-inventory.json")
+    require(policy_path.is_file(), "missing reviewed test-stage-policy.json")
     verify_target(inventory_path, os.environ["APPROVED_TEST_INVENTORY_SHA256"], account)
     inventory = parse(inventory_path.read_bytes())
     policy = read_stage_policy(policy_path, os.environ["APPROVED_TEST_STAGE_SHA256"])
@@ -121,18 +125,25 @@ def check_live_code(path, expected):
 
 
 def check_payloads(receipt, account):
+    observed_console = {}
     for name, entry in receipt["staged_console"].items():
         # CloudFront reads the current object, so check it without a version selector.
         obj = parse(aws("s3api", "head-object", "--bucket", entry["bucket"], "--key", entry["key"],
                         "--expected-bucket-owner", account, "--checksum-mode", "ENABLED"))
         require(obj["VersionId"] == entry["version"] and obj["ChecksumSHA256"] == entry["sha256_b64"]
                 and obj["ContentType"] == MIME[Path(name).suffix], "current static object differs from staging")
+        observed_console[name] = entry | {"version": obj["VersionId"], "sha256_b64": obj["ChecksumSHA256"]}
     entry = receipt["lambda_inputs"]["console_api_artifact"]
+    require(all(value == entry for value in receipt["lambda_inputs"].values()),
+            "test functions must consume the same staged package")
     obj = parse(aws("s3api", "head-object", "--bucket", entry["bucket"], "--key", entry["key"],
                     "--version-id", entry["version"], "--expected-bucket-owner", account,
                     "--checksum-mode", "ENABLED"))
     require(obj["VersionId"] == entry["version"] and obj["ChecksumSHA256"] == entry["sha256_b64"],
             "staged Lambda version differs from the candidate")
+    return {"release_sha256": receipt["release_sha256"], "staged_console": observed_console,
+            "lambda_inputs": dict.fromkeys(receipt["lambda_inputs"], entry | {
+                "version": obj["VersionId"], "sha256_b64": obj["ChecksumSHA256"]})}
 
 
 def check_lambda_readback(plan, receipt, account):
@@ -150,7 +161,14 @@ def check_lambda_readback(plan, receipt, account):
                 "test Lambda readback mismatch")
 
 
-def deploy(bundle, digest, inventory, policy, inputs):
+def resolve_smoke_runner():
+    # No reviewed staged browser origin, synthetic identity or evidence reader is bound yet.
+    # Keep preflight closed until a reviewed in-process adapter can produce fresh observations.
+    raise ReleaseRefused("approved staged test smoke runner and identity are unavailable")
+
+
+def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
+    require(callable(smoke_runner), "missing staged test smoke runner")
     account, backend = inventory["account_id"], inventory["backend"]
     role = inventory["apply_role_arn"].rsplit("/", 1)[1]
     identity = parse(aws("sts", "get-caller-identity"))
@@ -192,11 +210,18 @@ def deploy(bundle, digest, inventory, policy, inputs):
         held = parse(aws("s3api", "put-object", *lock, "--if-none-match", "*", "--body", str(marker),
                          "--server-side-encryption", "aws:kms", "--ssekms-key-id", backend["kms_key_arn"]))
         require(isinstance(held.get("ETag"), str) and held["ETag"], "writer reservation has no ETag")
+
+        def require_reservation():
+            require(parse(aws("s3api", "head-object", *lock))["ETag"] == held["ETag"],
+                    "test writer reservation changed")
+
         receipt = stage(bundle, inventory, policy, digest)
         config = inputs | receipt["lambda_inputs"]
         varfile = work / "inputs.tfvars.json"
 
-        def apply_phase(phase, expected_state, prefix, activation_only):
+        def apply_phase(phase, expected_state, prefix, *, authorize_cutover=None):
+            activation_only = phase == "static"
+            require(not activation_only or callable(authorize_cutover), "missing static cutover guard")
             require(read_state(tf, backend)[0] == expected_state, "test state changed before planning")
             varfile.write_text(json.dumps(config | {"test_console_release_sha256": prefix}))
             saved = work / f"{phase}.plan"
@@ -216,23 +241,43 @@ def deploy(bundle, digest, inventory, policy, inputs):
                     require(item["change"]["after"]["name"] == "acq-sim-test-spa-fallback",
                             "saved plan contains a non-test serving target")
             require(plan.get("applyable") is True, "test plan has no authorized changes")
-            check_payloads(receipt, account)
+            observed_payloads = check_payloads(receipt, account)
             verify_dependencies(inventory)
             verify_acl_identity(inputs, account)
             check_live_code(work / "live.js", code)
             require(read_state(tf, backend)[0] == expected_state, "test state changed after planning")
-            require(parse(aws("s3api", "head-object", *lock))["ETag"] == held["ETag"],
-                    "test writer reservation changed")
+            require_reservation()
             require_current_main()
             require(sha256(saved) == plan_hash, "saved test plan changed")
+            if activation_only:
+                authorize_cutover(observed_payloads)
             print(f"Applying guarded test {phase} plan SHA-256: {plan_hash}", flush=True)
             tf("apply", "-input=false", "-no-color", "-lock-timeout=1m", str(saved))
             return plan
 
-        installed = apply_phase("lambda", original, next(iter(active), None), False)
+        installed = apply_phase("lambda", original, next(iter(active), None))
         check_lambda_readback(installed, receipt, account)
-        post_code, _ = read_state(tf, backend)
-        activation = apply_phase("static", post_code, digest, True)
+        post_code, post_state = read_state(tf, backend)
+        stage_receipt = json.dumps(receipt, sort_keys=True).encode()
+        request = RunnerSmokeRequest(
+            repository=os.environ["GITHUB_REPOSITORY"], run_id=os.environ["GITHUB_RUN_ID"],
+            reservation=held["ETag"], account=account, region=inventory["region"], environment="test",
+            backend=backend["bucket"] + "/" + backend["key"], lineage=backend["lineage"],
+            serial=post_state["serial"], source_commit=os.environ["GITHUB_SHA"],
+            candidate_sha256=digest, stage_receipt_sha256=hash_bytes(stage_receipt).hexdigest(),
+            started_at=int(time()),
+        )
+        check_staged_payloads(request, stage_receipt, check_payloads(receipt, account))
+        check_live_code(work / "live.js", code)
+        require_reservation()
+        require_current_main()
+        smoke = smoke_runner(request, stage_receipt)
+
+        def authorize_cutover(observed_payloads):
+            check_runner_cutover(request, stage_receipt=stage_receipt, observed_payloads=observed_payloads,
+                                 smoke=smoke, now=int(time()))
+
+        activation = apply_phase("static", post_code, digest, authorize_cutover=authorize_cutover)
         expected = next(item["change"]["after"]["code"] for item in activation["resource_changes"]
                         if item["address"] == CONSOLE_SWITCH)
         _, final_state = read_state(tf, backend)
@@ -253,8 +298,9 @@ def main():
     args = parser.parse_args()
     try:
         digest, inventory, policy, inputs = load_request(args.bundle, args.inventory, args.policy)
+        smoke_runner = resolve_smoke_runner()
         if not args.preflight:
-            deploy(args.bundle, digest, inventory, policy, inputs)
+            deploy(args.bundle, digest, inventory, policy, inputs, smoke_runner=smoke_runner)
     except ReleaseRefused as exc:
         parser.exit(1, f"Test release refused: {exc}. Reconcile any retained writer marker before retry.\n")
     except ValueError:
