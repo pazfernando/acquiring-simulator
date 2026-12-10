@@ -63,7 +63,8 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -P)
 cd "$root"
 
 # Use only existing local dependencies. No environment-selected Docker endpoint or context.
-image=sha256:1856c05cc66a0e49dc1099e483ad2851477eeebe2135250ac11a1d1227db54b1
+# Resolve the same repository digest CI pulled; a bare digest is looked up as an image ID.
+image=amazon/dynamodb-local@sha256:1856c05cc66a0e49dc1099e483ad2851477eeebe2135250ac11a1d1227db54b1
 java_home=${JAVA_HOME:-"$HOME/.local/opt/jdk-25"}
 maven=${H1_MAVEN:-"$HOME/.local/opt/maven/bin/mvn"}
 maven_repo=${H1_MAVEN_REPO:-"$HOME/.m2/repository"}
