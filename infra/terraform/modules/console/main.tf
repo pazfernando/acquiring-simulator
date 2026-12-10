@@ -1,6 +1,7 @@
 locals {
-  console_origin_id = "console-s3"
-  api_origin_id     = "console-api"
+  test_release_prefix = var.test_oidc != null && var.test_release_sha256 != null ? "/releases/test/${var.test_release_sha256}" : ""
+  console_origin_id   = "console-s3"
+  api_origin_id       = "console-api"
 
   # N-02 closure (owner Option B, 2026-11-23): fixed header name CloudFront adds
   # to every /api/* origin request. Not in the CloudFront disallowed-custom-header
@@ -120,7 +121,7 @@ resource "aws_cloudfront_function" "spa_fallback" {
       var uri = request.uri;
 
       if (${var.test_oidc != null} && uri === '/auth/callback') {
-        request.uri = '/auth/callback.html';
+        request.uri = '${local.test_release_prefix}/auth/callback.html';
         request.querystring = {};
         return request;
       }
@@ -136,7 +137,11 @@ resource "aws_cloudfront_function" "spa_fallback" {
       if (lastSegment.indexOf('.') === -1) {
         request.uri = '/index.html';
       }
-
+%{if local.test_release_prefix != ""}
+      if (request.uri !== '/config.json') {
+        request.uri = '${local.test_release_prefix}' + request.uri;
+      }
+%{endif~}
       return request;
     }
   EOT
@@ -486,6 +491,10 @@ resource "aws_s3_object" "config" {
     scope       = "console.demo"
     pkce        = true
     history     = { mode = "http-only", serverReadImplemented = true }
+    }, var.test_oidc.live_context == null ? {} : {
+    environment          = "test"
+    liveTraceImplemented = true
+    demoContext          = var.test_oidc.live_context
   }))
 
   tags = var.tags

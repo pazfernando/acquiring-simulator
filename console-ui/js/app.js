@@ -10,6 +10,7 @@ import { applyDemoContext, fillDefaultReferences, readSubmission } from "./form.
 import { classifyResponse, prettyJson, shortOutcome } from "./render.js";
 import { createSessionHistory, localTime } from "./session-history.js";
 import { mountServerHistory } from "./server-history.js";
+import { mountLiveTrace } from "./live-trace.js";
 
 const SUBMISSION_PATH = "/console/v1/authorizations";
 const API_BASE_PATH = "/api";
@@ -40,6 +41,7 @@ const ui = {
 
 let tokenClient = null;
 let serverHistory = null;
+let liveTrace = null;
 
 start().catch((error) => {
   showGlobal("error", "The console could not start: " + messageOf(error));
@@ -58,6 +60,9 @@ async function start() {
   });
   if (config.history?.mode === "http-only" && config.history.serverReadImplemented === true) {
     serverHistory = mountServerHistory(tokenClient, apiBasePath);
+    if (config.mode === OIDC_MODE && config.liveTraceImplemented === true) {
+      liveTrace = mountLiveTrace(config, tokenClient);
+    }
   }
 
   applyDemoContext(ui.form, config.demoContext);
@@ -119,6 +124,7 @@ async function acquireCredential() {
 }
 
 async function submitAuthorization(submissionPath) {
+  if (ui.submit.disabled) return;
   hideFormError();
 
   if (!ui.form.checkValidity()) {
@@ -156,7 +162,8 @@ async function submitAuthorization(submissionPath) {
       },
       body: JSON.stringify(submission),
       credentials: "omit",
-      cache: "no-store"
+      cache: "no-store",
+      redirect: "error"
     });
     status = response.status;
     const text = await response.text();
@@ -280,6 +287,7 @@ function updateCredentialState() {
   if (!tokenClient) return;
   const token = tokenClient.token();
   serverHistory?.credentialChanged(token);
+  liveTrace?.credentialChanged();
   const oidc = tokenClient.mode === OIDC_MODE;
   const pending = oidc && tokenClient.pending();
   if (oidc) {

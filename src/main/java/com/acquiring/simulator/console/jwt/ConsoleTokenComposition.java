@@ -36,8 +36,12 @@ public final class ConsoleTokenComposition {
     /** Require the signed payload to identify an exact Bearer access-token type. */
     public static ConsoleAuthorizer bearerAccessTokenAuthorizer(
             TrustedIssuerConfiguration configuration, JwksSource jwksSource, Clock clock) {
-        return authorizer(configuration,
-                new JwtConsoleTokenDecoder(configuration, jwksSource, clock, true));
+        return authorizer(configuration, bearerAccessTokenDecoder(configuration, jwksSource, clock));
+    }
+
+    public static ConsoleTokenDecoder bearerAccessTokenDecoder(
+            TrustedIssuerConfiguration configuration, JwksSource jwksSource, Clock clock) {
+        return new JwtConsoleTokenDecoder(configuration, jwksSource, clock, true);
     }
 
     private static ConsoleAuthorizer authorizer(

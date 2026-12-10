@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.function.BiFunction;
 
 /**
  * The console submission route: {@code POST /console/v1/authorizations}.
@@ -77,10 +78,14 @@ public final class ConsoleAuthorizationRoute {
     public static final String MEDIA_TYPE = "application/json";
 
     private final ConsoleAuthorizer authorizer;
-    private final ConsoleContextRegistry contexts;
-    private final AuthorizationService service;
+    private final Dispatch dispatch;
     private final ConsoleRateLimitHook rateLimit;
     private final Clock clock;
+
+    private interface Dispatch {
+        ConsoleHttpResponse submit(ConsolePrincipal principal, ChannelAuthorizationRequest request,
+                byte[] body, Instant now);
+    }
 
     /**
      * All five collaborators are required. In particular there is no constructor without
@@ -92,13 +97,49 @@ public final class ConsoleAuthorizationRoute {
             ConsoleRateLimitHook rateLimit, Clock clock) {
         this.authorizer = Objects.requireNonNull(authorizer,
                 "a console route requires the token authorizer seam");
-        this.contexts = Objects.requireNonNull(contexts,
-                "a console route requires the trusted context registry seam");
-        this.service = Objects.requireNonNull(service,
-                "a console route requires the authorization service");
+        Objects.requireNonNull(contexts, "a console route requires the trusted context registry seam");
+        Objects.requireNonNull(service, "a console route requires the authorization service");
+        this.dispatch = (principal, submitted, body, now) -> {
+            AuthorizedContext context;
+            try {
+                context = contexts.contextFor(principal);
+            } catch (RuntimeException unavailable) {
+                context = null;
+            }
+            if (context == null || !trustedContextMatches(context, submitted)) {
+                return denial(Denial.CONTEXT_DENIED, now);
+            }
+            return acknowledged(service.authorize(context, purchaseRequest(submitted)),
+                    submitted.correlationId());
+        };
         this.rateLimit = Objects.requireNonNull(rateLimit,
                 "a console route requires the rate-limit hook seam");
         this.clock = Objects.requireNonNull(clock, "clock");
+    }
+
+    /** Hosted C1 edge. Only an authorized synthetic context crosses the service hop. */
+    public ConsoleAuthorizationRoute(ConsoleAuthorizer authorizer, ConsoleHistoryMandateRegistry mandates,
+            BiFunction<ChannelAuthorizationRequest, byte[], ConsoleHttpResponse> acl,
+            ConsoleRateLimitHook rateLimit, Clock clock) {
+        this.authorizer = Objects.requireNonNull(authorizer);
+        this.rateLimit = Objects.requireNonNull(rateLimit);
+        this.clock = Objects.requireNonNull(clock);
+        Objects.requireNonNull(mandates);
+        Objects.requireNonNull(acl);
+        this.dispatch = (principal, submitted, body, now) -> {
+            try {
+                var mandate = mandates.currentMandate(principal, "test");
+                if (mandate == null || !mandate.acquirerRef().equals(submitted.acquirerRef())
+                        || !mandate.merchantRef().equals(submitted.merchantRef())
+                        || (mandate.terminalRef() != null
+                            && !mandate.terminalRef().equals(submitted.terminalRef()))) {
+                    return denial(Denial.CONTEXT_DENIED, now);
+                }
+                return acl.apply(submitted, body);
+            } catch (RuntimeException unavailable) {
+                return ConsoleHttpResponse.empty(503);
+            }
+        };
     }
 
     /** Handle one console submission request. */
@@ -139,19 +180,7 @@ public final class ConsoleAuthorizationRoute {
             return preAdmission(failure, now);
         }
 
-        AuthorizedContext context;
-        try {
-            context = contexts.contextFor(principal);
-        } catch (RuntimeException registryFailure) {
-            // A registry that cannot answer yields no context, never a default one.
-            context = null;
-        }
-        if (context == null || !trustedContextMatches(context, submitted)) {
-            return denial(Denial.CONTEXT_DENIED, now);
-        }
-
-        AuthorizationResult result = service.authorize(context, purchaseRequest(submitted));
-        return acknowledged(result, submitted.correlationId());
+        return dispatch.submit(principal, submitted, request.body(), now);
     }
 
     /**

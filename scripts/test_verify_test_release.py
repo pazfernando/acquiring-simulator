@@ -3,8 +3,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 import unittest
+from unittest.mock import patch
 
-from verify_test_release import check_saved_plan, parse, sha256, verify_target
+from stage_test_release import put, read_stage_policy
+from verify_test_release import check_lambda_release_plan, check_saved_plan, parse, sha256, verify_target
 
 
 class TestReleasePreflight(unittest.TestCase):
@@ -63,6 +65,71 @@ class TestReleasePreflight(unittest.TestCase):
                     check_saved_plan(plan, {address})
         with self.assertRaisesRegex(ValueError, "detected drift"):
             check_saved_plan({**plan, "resource_drift": [change]}, {address})
+
+    def test_actual_plan_binds_static_switch_and_refuses_lambda_configuration_change(self):
+        deploy = {"bucket": "fixture-artifacts", "key": "releases/test/example/lambda.zip",
+                  "version": "version-1", "sha256_b64": "fixture-checksum"}
+        addresses = {
+            "api.aws_lambda_function.console": "console_api_artifact",
+            "ws.aws_lambda_function.authorizer": "ws_authorizer_artifact",
+            "ws.aws_lambda_function.notifier": "ws_notifier_artifact",
+            "mtls_acl.aws_lambda_function.authorizer": "mtls_authorizer_artifact",
+            "mtls_processor.aws_lambda_function.authorizer": "mtls_authorizer_artifact",
+        }
+        after = {"s3_bucket": deploy["bucket"], "s3_key": deploy["key"],
+                 "s3_object_version": deploy["version"], "source_code_hash": deploy["sha256_b64"],
+                 "handler": "VerifiedHandler::handleRequest"}
+        changes = [
+            {"address": "module." + address, "mode": "managed", "type": "aws_lambda_function",
+             "change": {"actions": ["update"], "before": {**after, "s3_key": "old"},
+                        "after": after.copy(), "after_unknown": {}}}
+            for address in addresses
+        ]
+        digest = "a" * 64
+        old_js = "request.uri = '/auth/callback.html';\nreturn request;"
+        prefix = f"/releases/test/{digest}"
+        new_js = (f"request.uri = '{prefix}/auth/callback.html';\n"
+                  "if (request.uri !== '/config.json') {\n"
+                  f"  request.uri = '{prefix}' + request.uri;\n"
+                  "}\nreturn request;")
+        console = {"address": "module.console.aws_cloudfront_function.spa_fallback",
+                   "mode": "managed", "type": "aws_cloudfront_function",
+                   "change": {"actions": ["update"], "before": {"code": old_js, "publish": True},
+                              "after": {"code": new_js, "publish": True}, "after_unknown": {}}}
+        plan = {"format_version": "1.2", "errored": False, "complete": True,
+                "resource_changes": [*changes, console]}
+        inputs = dict.fromkeys(addresses.values(), deploy)
+        check_lambda_release_plan(plan, inputs, digest)
+        changes[0]["change"]["after"]["handler"] = "DifferentHandler::handleRequest"
+        with self.assertRaisesRegex(ValueError, "restricted"):
+            check_lambda_release_plan(plan, inputs, digest)
+        changes[0]["change"]["after"]["handler"] = after["handler"]
+        console["change"]["after"]["code"] += "\nrequest.uri = '/other';"
+        with self.assertRaisesRegex(ValueError, "more than the verified prefix"):
+            check_lambda_release_plan(plan, inputs, digest)
+
+    def test_stage_policy_and_object_readback_fail_closed(self):
+        account = "123456789012"
+        policy = {
+            "publisher_arn": f"arn:aws:iam::{account}:role/publisher",
+            "planner_arn": f"arn:aws:iam::{account}:role/planner",
+            "artifact_bucket": "fixture-artifacts", "console_bucket": "fixture-console",
+        }
+        with TemporaryDirectory() as directory:
+            file = Path(directory) / "asset"
+            file.write_text(json.dumps(policy))
+            self.assertEqual(read_stage_policy(file, sha256(file), account), policy)
+            with self.assertRaisesRegex(ValueError, "unapproved"):
+                read_stage_policy(file, "0" * 64, account)
+            with patch("stage_test_release.aws", side_effect=[
+                b'{"VersionId":"version-1"}',
+                b'{"VersionId":"version-1","ChecksumSHA256":"wrong","ContentLength":5}',
+            ]) as aws:
+                with self.assertRaisesRegex(ValueError, "did not match"):
+                    put(file, policy["console_bucket"], "releases/test/example/app.js",
+                        account, "application/javascript")
+                self.assertIn("--if-none-match", aws.call_args_list[0].args)
+                self.assertIn("--version-id", aws.call_args_list[1].args)
 
 
 if __name__ == "__main__":

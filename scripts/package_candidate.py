@@ -14,7 +14,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parent.parent
 CONSOLE_FILES = {
     "index.html", "styles.css", "js/app.js", "js/form.js",
-    "js/render.js", "js/session-history.js", "js/server-history.js",
+    "js/render.js", "js/session-history.js", "js/server-history.js", "js/live-trace.js",
     "js/token/dev-stub-provider.js", "js/token/oidc-pkce-client.js",
     "auth/callback.html", "js/token/callback-page.js", "js/token/oidc-browser-flow.js",
     "js/token/oidc-callback.js", "js/token/oidc-issuer.js",
@@ -88,11 +88,12 @@ def validate_lambda(entries, mapping):
         # Inspect the exact top-level class file; do not load or run app code.
         inspection = subprocess.run(["javap", "-public", str(path)], check=False,
                                     capture_output=True, text=True, timeout=20)
-        if inspection.returncode or not re.search(
-            rf"^\s*public (?!.*\babstract\b)[^\n;]+\s{re.escape(method)}\(",
-            inspection.stdout, re.M
-        ):
-            errors.append(f"{key}: no inspectable public method for {handler}")
+        declaration = (rf"^\s*public void {re.escape(method)}\(java\.io\.InputStream, "
+                       r"java\.io\.OutputStream, com\.amazonaws\.services\.lambda\.runtime\.Context\)"
+                       r"(?: throws java\.io\.IOException)?;\s*$")
+        if (inspection.returncode or not re.search(declaration, inspection.stdout, re.M)
+                or not re.search(rf"^\s*public {re.escape(cls)}\(\);\s*$", inspection.stdout, re.M)):
+            errors.append(f"{key}: no public stream handler and zero-argument constructor for {handler}")
     if errors:
         raise ValueError("Lambda payload blocked:\n" + "\n".join(errors))
 

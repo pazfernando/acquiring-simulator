@@ -258,3 +258,30 @@ variable "test_service_subjects" {
   })
   default = null
 }
+variable "enable_test_live_trace" {
+  description = "Opt-in test WebSocket routes and EVENT stream; requires separate hosted verification."
+  type        = bool
+  default     = false
+}
+
+variable "test_live_demo_context" {
+  description = "Synthetic demo terminal represented by the current test mandate."
+  type = object({
+    acquirerRef = string
+    merchantRef = string
+    terminalRef = string
+    currency    = string
+  })
+  default = null
+}
+
+variable "test_console_release_sha256" {
+  description = "Digest of a verified staged console release. Injected by the test release planner."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.test_console_release_sha256 == null || can(regex("^[a-f0-9]{64}$", var.test_console_release_sha256))
+    error_message = "The test release digest must be a lowercase SHA-256."
+  }
+}

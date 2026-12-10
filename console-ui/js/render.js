@@ -82,11 +82,11 @@ export function classifyResponse(status, body, transportError) {
       provisional
     };
   }
-  if (status === 200 && outcome === "DECLINED") {
+  if (status === 200 && (outcome === "ISSUER_DECLINED" || outcome === "DECLINED")) {
     return {
       tone: "danger",
       badge: "200 · DECLINED",
-      headline: "HTTP 200 · synthetic DECLINED",
+      headline: "HTTP 200 · synthetic issuer decline",
       detail:
         "The deterministic simulator declined this submission. Synthetic result only; no real "
         + "issuer was contacted.",

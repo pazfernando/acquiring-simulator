@@ -125,7 +125,7 @@ jobs:
           cache: maven
 
       - name: Verify non-isolated suites
-        run: mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest' verify
+        run: mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT' verify
 
       - name: Set up Node for the pinned browser fixture
         uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
@@ -148,6 +148,7 @@ jobs:
           export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/h1-browsers"
           set -o pipefail
           bash src/test/h1/run-loopback.sh | tee "$RUNNER_TEMP/h1-loopback.log"
+          bash src/test/h1/run-loopback.sh --purchase | tee "$RUNNER_TEMP/purchase-loopback.log"
 
       - name: Verify browser JavaScript contracts
         run: node --test src/test/js/*.test.mjs
@@ -160,6 +161,7 @@ jobs:
           path: |
             target/surefire-reports/
             ${{ runner.temp }}/h1-loopback.log
+            ${{ runner.temp }}/purchase-loopback.log
           retention-days: 7
           if-no-files-found: warn
 
@@ -640,3 +642,98 @@ jobs:
             --name "$name" --dir "$RUNNER_TEMP/test-release"
           python3 scripts/verify_test_release.py "$RUNNER_TEMP/test-release" \
             infra/terraform/test-release-inventory.json
+
+  test-stage:
+    name: Stage verified test artifacts
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    needs: [candidate, release-artifact, test-release-preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: test
+    concurrency:
+      group: acquiring-simulator-test-writer
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_REF_PROTECTED: ${{ github.ref_protected }}
+      SOURCE_COMMIT: ${{ needs.candidate.outputs.sha }}
+      SOURCE_REF: ${{ github.ref }}
+      WORKFLOW_RUN_ID: ${{ github.run_id }}
+      WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
+      WORKFLOW_REF: ${{ github.workflow_ref }}
+      REPOSITORY: ${{ github.repository }}
+      EXPECTED_MANIFEST_SHA256: ${{ needs.release-artifact.outputs.manifest_sha256 }}
+      EXPECTED_ARTIFACT_ID: ${{ needs.release-artifact.outputs.artifact_id }}
+      APPROVED_TEST_INVENTORY_SHA256: ${{ vars.APPROVED_TEST_INVENTORY_SHA256 }}
+      APPROVED_TEST_STAGE_SHA256: ${{ vars.APPROVED_TEST_STAGE_SHA256 }}
+      TEST_AWS_ACCOUNT_ID: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+      - name: Verify exact inputs before requesting identity
+        id: inputs
+        env:
+          TEST_STACK_INPUTS: ${{ secrets.TEST_STACK_INPUTS }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
+          [[ "$EXPECTED_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          name="bundle-${SOURCE_COMMIT}-${GITHUB_RUN_ID}"
+          actual_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --paginate --jq ".artifacts[] | select(.name == \"$name\" and .expired == false) | .id")"
+          test "$actual_id" = "$EXPECTED_ARTIFACT_ID"
+          bundle="$RUNNER_TEMP/test-release"
+          inventory=infra/terraform/test-release-inventory.json
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$bundle"
+          python3 scripts/verify_test_release.py "$bundle" "$inventory"
+          python3 scripts/stage_test_release.py "$bundle" "$inventory" \
+            infra/terraform/test-stage-policy.json "$RUNNER_TEMP/test-stage.json" --roles-only >> "$GITHUB_OUTPUT"
+      - name: Assume the approved test publisher
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ steps.inputs.outputs.publisher }}
+          allowed-account-ids: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+          role-session-name: test-stage
+          aws-region: us-east-2
+      - name: Stage immutable ZIP and static files without activation
+        env:
+          TEST_STACK_INPUTS: ${{ secrets.TEST_STACK_INPUTS }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
+          python3 scripts/stage_test_release.py "$RUNNER_TEMP/test-release" \
+            infra/terraform/test-release-inventory.json infra/terraform/test-stage-policy.json \
+            "$RUNNER_TEMP/test-stage.json"
+      - name: Store version and checksum receipts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-stage-${{ needs.candidate.outputs.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/test-stage.json
+          if-no-files-found: error
+      - name: Assume the approved test planner
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ steps.inputs.outputs.planner }}
+          allowed-account-ids: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+          role-session-name: test-plan
+          aws-region: us-east-2
+          unset-current-credentials: true
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+      - name: Verify the saved test Terraform plan
+        env:
+          TEST_STACK_INPUTS: ${{ secrets.TEST_STACK_INPUTS }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
+          python3 scripts/plan_test_release.py infra/terraform/test-release-inventory.json \
+            infra/terraform/test-stage-policy.json "$RUNNER_TEMP/test-stage.json"

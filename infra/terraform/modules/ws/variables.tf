@@ -121,3 +121,13 @@ variable "test_authority" {
   })
   default = null
 }
+
+variable "test_live" {
+  type = object({
+    event_table  = string
+    event_arn    = string
+    event_stream = string
+    ttl          = string
+  })
+  default = null
+}

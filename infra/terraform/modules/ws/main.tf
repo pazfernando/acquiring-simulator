@@ -134,10 +134,50 @@ data "aws_iam_policy_document" "notifier" {
   }
 
   statement {
-    sid       = "ManageConnectionsOnThisApiOnly"
-    effect    = "Allow"
-    actions   = ["execute-api:ManageConnections"]
-    resources = ["arn:aws:execute-api:${var.aws_region}:${var.aws_account_id}:${aws_apigatewayv2_api.ws.id}/${var.stage_name}/POST/@connections/*"]
+    sid     = "ManageConnectionsOnThisApiOnly"
+    effect  = "Allow"
+    actions = ["execute-api:ManageConnections"]
+    resources = concat(
+      ["arn:aws:execute-api:${var.aws_region}:${var.aws_account_id}:${aws_apigatewayv2_api.ws.id}/${var.stage_name}/POST/@connections/*"],
+      var.test_live == null ? [] : ["arn:aws:execute-api:${var.aws_region}:${var.aws_account_id}:${aws_apigatewayv2_api.ws.id}/${var.stage_name}/DELETE/@connections/*"]
+    )
+  }
+
+  dynamic "statement" {
+    for_each = var.test_live == null ? [] : [var.test_live]
+    content {
+      sid       = "ReadFunctionalEventRows"
+      actions   = ["dynamodb:GetItem", "dynamodb:Query"]
+      resources = [statement.value.event_arn]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = var.test_live == null ? [] : [var.test_live]
+    content {
+      sid       = "ConsumeEventStreamKeys"
+      actions   = ["dynamodb:DescribeStream", "dynamodb:GetRecords", "dynamodb:GetShardIterator", "dynamodb:ListStreams"]
+      resources = [statement.value.event_stream]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = var.test_live == null ? [] : [var.test_authority.registry_arn]
+    content {
+      sid       = "ReauthorizeTestDemo"
+      actions   = ["dynamodb:GetItem"]
+      resources = [statement.value]
+      condition {
+        test     = "ForAllValues:StringEquals"
+        variable = "dynamodb:LeadingKeys"
+        values   = ["ENV#test#DEMO"]
+      }
+      condition {
+        test     = "Null"
+        variable = "dynamodb:LeadingKeys"
+        values   = ["false"]
+      }
+    }
   }
 }
 
@@ -169,11 +209,19 @@ resource "aws_lambda_function" "notifier" {
   # execute-api endpoint is disabled). Per the API Gateway @connections
   # documentation, a custom-domain callback URL omits the stage.
   environment {
-    variables = {
+    variables = merge({
       CONNECTIONS_TABLE      = var.connections_table_name
       WS_MANAGEMENT_ENDPOINT = "https://${var.ws_fqdn}"
-      ENVIRONMENT            = var.name_prefix
-    }
+      ENVIRONMENT            = var.test_live == null ? var.name_prefix : "test"
+      }, var.test_live == null ? {} : {
+      CONNECTIONS_TTL_ATTRIBUTE = var.test_live.ttl
+      SUBPROTOCOL_NAME          = var.subprotocol_name
+      EVENT_TABLE               = var.test_live.event_table
+      EVENT_STREAM_ARN          = var.test_live.event_stream
+      REGISTRY_TABLE            = var.test_authority.registry_name
+      OIDC_ISSUER_URL           = var.test_authority.issuer_url
+      DEMO_SUBJECT              = var.demo_subject
+    })
   }
 
   tags = var.tags
@@ -238,14 +286,50 @@ resource "aws_apigatewayv2_route" "connect" {
   route_key          = "$connect"
   authorization_type = "CUSTOM"
   authorizer_id      = aws_apigatewayv2_authorizer.connect.id
-  target             = "integrations/${aws_apigatewayv2_integration.connect_mock.id}"
+  target             = "integrations/${var.test_live == null ? aws_apigatewayv2_integration.connect_mock.id : aws_apigatewayv2_integration.lifecycle[0].id}"
 }
 
 resource "aws_apigatewayv2_route" "disconnect" {
   api_id             = aws_apigatewayv2_api.ws.id
   route_key          = "$disconnect"
   authorization_type = "NONE"
-  target             = "integrations/${aws_apigatewayv2_integration.disconnect_mock.id}"
+  target             = "integrations/${var.test_live == null ? aws_apigatewayv2_integration.disconnect_mock.id : aws_apigatewayv2_integration.lifecycle[0].id}"
+}
+
+resource "aws_apigatewayv2_integration" "lifecycle" {
+  count              = var.test_live == null ? 0 : 1
+  api_id             = aws_apigatewayv2_api.ws.id
+  integration_type   = "AWS_PROXY"
+  integration_uri    = aws_lambda_function.notifier.invoke_arn
+  integration_method = "POST"
+}
+
+resource "aws_apigatewayv2_route" "control" {
+  for_each           = var.test_live == null ? toset([]) : toset(["ready", "subscribe", "unsubscribe"])
+  api_id             = aws_apigatewayv2_api.ws.id
+  route_key          = each.key
+  authorization_type = "NONE"
+  target             = "integrations/${aws_apigatewayv2_integration.lifecycle[0].id}"
+}
+
+resource "aws_lambda_permission" "lifecycle" {
+  for_each      = var.test_live == null ? toset([]) : toset(["$connect", "$disconnect", "ready", "subscribe", "unsubscribe"])
+  statement_id  = "InvokeWsLifecycle-${replace(each.key, "$", "")}"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.notifier.function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_apigatewayv2_api.ws.execution_arn}/${var.stage_name}/${each.key}"
+}
+
+resource "aws_lambda_event_source_mapping" "events" {
+  count                         = var.test_live == null ? 0 : 1
+  event_source_arn              = var.test_live.event_stream
+  function_name                 = aws_lambda_function.notifier.arn
+  starting_position             = "LATEST"
+  batch_size                    = 10
+  maximum_retry_attempts        = 2
+  maximum_record_age_in_seconds = 120
+  depends_on                    = [aws_iam_role_policy.notifier]
 }
 
 resource "aws_cloudwatch_log_group" "access" {

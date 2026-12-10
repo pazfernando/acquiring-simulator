@@ -336,9 +336,10 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     test_commands = [step.get("run", "") for step in test_steps
                      if "if" not in step and not step.get("continue-on-error")]
     report.check(
-        "both Maven suites and browser JS contracts are required",
-        "mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest' verify" in test_commands
-        and any("bash src/test/h1/run-loopback.sh" in command for command in test_commands)
+        "general and isolated Maven suites and browser JS contracts are required",
+        "mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT' verify" in test_commands
+        and any("bash src/test/h1/run-loopback.sh |" in command
+                and "bash src/test/h1/run-loopback.sh --purchase |" in command for command in test_commands)
         and "node --test src/test/js/*.test.mjs" in test_commands,
         "H1 is excluded from the general invocation and required through the isolated harness",
     )
@@ -595,13 +596,19 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         f"offenders={offenders}" if offenders else "no deploy/release commands",
     )
 
+    stage = job_map.get("test-stage") or {}
+    stage_run = run_text(stage)
     report.check(
-        "ci.yml declares no production deployment environment",
-        not any(
-            isinstance(job, dict) and job.get("environment")
-            for job in job_map.values()
-        ),
-        "no job-level environment",
+        "only the initial main test staging job enters an environment",
+        stage.get("environment") == "test" and stage.get("if") == release_if
+        and set(needs_of(stage)) == {"candidate", RELEASE_JOB, "test-release-preflight"}
+        and all(not job.get("environment") for name, job in job_map.items() if name != "test-stage")
+        and stage.get("concurrency") == {"group": "acquiring-simulator-test-writer",
+                                         "cancel-in-progress": False}
+        and "scripts/verify_test_release.py" in stage_run and "--roles-only" in stage_run
+        and stage_run.index("scripts/verify_test_release.py") < stage_run.index("--roles-only")
+        and "scripts/plan_test_release.py" in stage_run,
+        "test staging requires verified main release and never enters production",
     )
 
     summary = job_map.get(SUMMARY_JOB)
@@ -618,9 +625,10 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
 
     report.check("Terraform checks are unconditional within CI",
                  job_map.get(TERRAFORM_GATE) == {"uses": TERRAFORM_CHECKS})
-    report.check("CI has no cloud identity or delegated secrets",
-                 all("id-token" not in (job.get("permissions") or {})
-                     and "secrets" not in job for job in job_map.values())
+    report.check("CI grants cloud identity only to the guarded test staging job",
+                 stage.get("permissions") == {"contents": "read", "actions": "read", "id-token": "write"}
+                 and all("id-token" not in (job.get("permissions") or {})
+                         and "secrets" not in job for name, job in job_map.items() if name != "test-stage")
                  and doc.get("permissions") == {"contents": "read"})
     unpinned = [use for use in all_uses(doc)
                 if use != TERRAFORM_CHECKS and not SHA40.match(use.split("@", 1)[-1])]

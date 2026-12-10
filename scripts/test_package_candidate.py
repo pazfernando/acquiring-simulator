@@ -132,16 +132,18 @@ class PackagingTest(unittest.TestCase):
         for methods, valid in [
             ("private void handleRequest();", False),
             ("public void unrelated();", False),
-            ("public void handleRequest(java.io.InputStream);", True),
+            ("public void handleRequest(java.io.InputStream);", False),
+            ("public void handleRequest(java.io.InputStream, java.io.OutputStream, "
+             "com.amazonaws.services.lambda.runtime.Context) throws java.io.IOException;", True),
         ]:
             with self.subTest(methods=methods), patch.object(
                 candidate.subprocess, "run",
-                return_value=CompletedProcess([], 0, "  " + methods, "")
+                return_value=CompletedProcess([], 0, "  public example.Handler();\n  " + methods, "")
             ) as inspect:
                 if valid:
                     candidate.validate_lambda(entries, mapping)
                 else:
-                    with self.assertRaisesRegex(ValueError, "no inspectable public method"):
+                    with self.assertRaisesRegex(ValueError, "no public stream handler"):
                         candidate.validate_lambda(entries, mapping)
                 self.assertEqual(inspect.call_args.args[0], ["javap", "-public", str(handler)])
 

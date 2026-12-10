@@ -147,7 +147,79 @@ def check_saved_plan(plan, approved_addresses):
                 and address in approved_addresses, "unapproved resource change in saved test plan")
 
 
+def check_lambda_release_plan(plan, artifact_inputs, console_digest=None):
+    """Restrict the plan to candidate code and the exact staged console prefix."""
+    functions = {
+        "module.api.aws_lambda_function.console": "console_api_artifact",
+        "module.ws.aws_lambda_function.authorizer": "ws_authorizer_artifact",
+        "module.ws.aws_lambda_function.notifier": "ws_notifier_artifact",
+        "module.mtls_acl.aws_lambda_function.authorizer": "mtls_authorizer_artifact",
+        "module.mtls_processor.aws_lambda_function.authorizer": "mtls_authorizer_artifact",
+    }
+    console = "module.console.aws_cloudfront_function.spa_fallback"
+    check_saved_plan(plan, set(functions) | ({console} if console_digest else set()))
+    fields = {"s3_bucket": "bucket", "s3_key": "key",
+              "s3_object_version": "version", "source_code_hash": "sha256_b64"}
+    seen = set()
+    for item in plan["resource_changes"]:
+        address = item["address"]
+        change = item["change"]
+        if console_digest and address == console:
+            before, after = change["before"], change["after"]
+            prefix = f"/releases/test/{console_digest}"
+            code = after["code"]
+            require(console not in seen and item["type"] == "aws_cloudfront_function"
+                    and code.count(prefix) == 2 and "publish" in after and after["publish"] is True,
+                    "console activation does not match the staged release")
+            # Compare the authored program after removing only the version switch and blank
+            # lines; no unrelated behavior can change through this automatic plan.
+            def without_prefix(source):
+                source = re.sub(
+                    r"(?m)^ *if \(request\.uri !== '/config\.json'\) \{\n"
+                    r" *request\.uri = '/releases/test/[a-f0-9]{64}' \+ request\.uri;\n *\}\n",
+                    "", source)
+                return "\n".join(line for line in re.sub(
+                    r"'/releases/test/[a-f0-9]{64}/auth/callback\.html'", "'/auth/callback.html'",
+                    source).splitlines() if line.strip())
+
+            required = (f"request.uri = '{prefix}/auth/callback.html';",
+                        f"request.uri = '{prefix}' + request.uri;")
+            require(all(line in code for line in required)
+                    and without_prefix(code) == without_prefix(before["code"])
+                    and all(key in {"code", "etag", "live_stage_etag"} or before.get(key) == after.get(key)
+                            for key in before.keys() | after.keys())
+                    and all(key in {"etag", "live_stage_etag"}
+                            for key, value in change["after_unknown"].items() if value),
+                    "console plan changes more than the verified prefix")
+            seen.add(console)
+            continue
+        if address not in functions:
+            continue
+        require(address not in seen and item["type"] == "aws_lambda_function",
+                "unexpected or repeated Lambda target")
+        seen.add(address)
+        before, after = change["before"], change["after"]
+        artifact = artifact_inputs[functions[address]]
+        require(all(after[key] == artifact[field] for key, field in fields.items()),
+                "plan does not install the verified S3 object")
+        # Computed digest is read back after applying; other unknowns must be individually reviewed.
+        computed = {"code_sha256", "last_modified", "source_code_size"}
+        allowed = fields.keys() | computed
+        require(all(key in allowed or before.get(key) == after.get(key)
+                    for key in before.keys() | after.keys())
+                and all(key in computed for key, value in change["after_unknown"].items() if value),
+                "test apply is restricted to verified Lambda code fields")
+    require(seen == (set(functions) | ({console} if console_digest else set())),
+            "plan is missing a required release target")
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "check-release-plan":
+        receipt = parse(Path(sys.argv[3]).read_bytes())
+        check_lambda_release_plan(parse(Path(sys.argv[2]).read_bytes()), receipt["lambda_inputs"],
+                                  receipt["release_sha256"])
+        print("Saved test plan changes only verified Lambda code and the static prefix")
+        return
     if len(sys.argv) == 4 and sys.argv[1] == "check-plan":
         # Plan JSON can contain sensitive values. Only report the decision, never the document.
         plan = parse(Path(sys.argv[2]).read_bytes())

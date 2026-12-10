@@ -23,3 +23,6 @@ output "registry_table" {
 output "connections_table" {
   value = aws_dynamodb_table.this["connections"].name
 }
+output "event_stream_arn" {
+  value = aws_dynamodb_table.this["events"].stream_arn
+}

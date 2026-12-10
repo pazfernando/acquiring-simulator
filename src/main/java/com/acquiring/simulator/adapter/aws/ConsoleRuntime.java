@@ -8,6 +8,7 @@ import com.acquiring.simulator.console.ConsoleHttpResponse;
 import com.acquiring.simulator.console.ConsoleIntegrationEntryPoint;
 import com.acquiring.simulator.console.ConsoleOriginDenialSink;
 import com.acquiring.simulator.console.ConsoleOriginVerificationGate;
+import com.acquiring.simulator.console.ConsoleRateLimitHook;
 import com.acquiring.simulator.console.StandardStreamOriginDenialSink;
 import com.acquiring.simulator.console.jwt.ConsoleTokenComposition;
 import com.acquiring.simulator.console.jwt.HttpJwksSource;
@@ -34,7 +35,7 @@ import java.util.function.Function;
  * {@link ConsoleIntegrationEntryPoint#handle}.</p>
  *
  * <p>Test history uses the verified browser token, current registry and shared read-pass store.
- * Payment still requires the authenticated service-hop composition.</p>
+ * The optional test purchase route requires the separate S2 service identity.</p>
  */
 final class ConsoleRuntime {
 
@@ -81,14 +82,19 @@ final class ConsoleRuntime {
         var authorizer = ConsoleTokenComposition.bearerAccessTokenAuthorizer(token,
                 HttpJwksSource.forConfiguration(token), clock);
         var db = AwsRuntime.db();
-        var history = new ConsoleHistoryRoute(authorizer,
-                new HostedDemoMandates(db, registry, token.issuer(), token.demoSubject()),
+        var mandates = new HostedDemoMandates(db, registry, token.issuer(), token.demoSubject());
+        var history = new ConsoleHistoryRoute(authorizer, mandates,
                 context -> DynamoEventStore.readHead(db, events, context),
                 new DynamoEventHistoryReader(db, events), cursors, "test",
                 ConsoleHistoryRoute.MAX_CURSOR_TTL_SECONDS, clock,
                 new DynamoHistoryReadPassStore(db, passes, ttl));
 
         var unavailable = deployedApplication();
+        var purchase = "true".equals(environment.apply("TEST_ACL_ENABLED"))
+                ? new ConsoleAuthorizationRoute(authorizer, mandates,
+                        TestAclTransport.from(environment, token.issuer(), clock)::submit,
+                        ConsoleRateLimitHook.PERMISSIVE, clock)
+                : null;
         return request -> {
             if (!request.path().startsWith("/api/")) {
                 return ConsoleHttpResponse.empty(404);
@@ -97,6 +103,9 @@ final class ConsoleRuntime {
                     request.headers(), request.body(), request.query());
             if (ConsoleHistoryRoute.transactionIdOf(routed.path()) != null) {
                 return history.handle(routed);
+            }
+            if (purchase != null && ConsoleAuthorizationRoute.PATH.equals(routed.path())) {
+                return purchase.handle(routed);
             }
             return unavailable.apply(routed);
         };

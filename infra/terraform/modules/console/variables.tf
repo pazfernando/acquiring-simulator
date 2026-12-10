@@ -114,6 +114,17 @@ variable "test_oidc" {
   type = object({
     subject     = string
     ws_audience = string
+    live_context = optional(object({
+      acquirerRef = string
+      merchantRef = string
+      terminalRef = string
+      currency    = string
+    }))
   })
+  default = null
+}
+
+variable "test_release_sha256" {
+  type    = string
   default = null
 }

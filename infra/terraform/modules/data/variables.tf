@@ -32,3 +32,7 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+variable "enable_event_stream" {
+  type    = bool
+  default = false
+}

@@ -42,7 +42,7 @@ const consoleHeaders = {
 };
 const staticFiles = new Map([
   ["/styles.css", "text/css"],
-  ...["app", "form", "render", "server-history", "session-history", "token/callback-page", "token/dev-stub-provider",
+  ...["app", "form", "live-trace", "render", "server-history", "session-history", "token/callback-page", "token/dev-stub-provider",
     "token/oidc-browser-flow", "token/oidc-callback", "token/oidc-issuer", "token/oidc-pkce-client"]
     .map((name) => [`/js/${name}.js`, "text/javascript"])
 ]);

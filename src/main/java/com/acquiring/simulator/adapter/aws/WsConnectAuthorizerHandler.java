@@ -1,7 +1,8 @@
 package com.acquiring.simulator.adapter.aws;
 
-import com.acquiring.simulator.console.ConsoleAuthorizer;
 import com.acquiring.simulator.console.ConsoleHistoryMandateRegistry;
+import com.acquiring.simulator.console.ConsolePrincipal;
+import com.acquiring.simulator.console.ConsoleTokenDecoder;
 import com.acquiring.simulator.console.jwt.ConsoleTokenComposition;
 import com.acquiring.simulator.console.jwt.HttpJwksSource;
 import com.amazonaws.services.lambda.runtime.Context;
@@ -12,10 +13,13 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import java.util.HashMap;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Authenticate only the notification socket handshake. Grants no payment authority. */
 public final class WsConnectAuthorizerHandler implements RequestStreamHandler {
-    private final ConsoleAuthorizer authorizer;
+    private final ConsoleTokenDecoder decoder;
     private final ConsoleHistoryMandateRegistry mandates;
     private final Clock clock;
     private final String origin;
@@ -24,8 +28,8 @@ public final class WsConnectAuthorizerHandler implements RequestStreamHandler {
     public WsConnectAuthorizerHandler() {
         var token = ConsoleRuntime.tokenConfiguration(System::getenv, true);
         clock = Clock.systemUTC();
-        authorizer = ConsoleTokenComposition.bearerAccessTokenAuthorizer(token,
-                HttpJwksSource.forConfiguration(token), clock);
+        var keys = HttpJwksSource.forConfiguration(token);
+        decoder = ConsoleTokenComposition.bearerAccessTokenDecoder(token, keys, clock);
         mandates = new HostedDemoMandates(AwsRuntime.db(), AwsRuntime.env("REGISTRY_TABLE"),
                 token.issuer(), token.demoSubject());
         origin = AwsRuntime.env("ALLOWED_ORIGIN");
@@ -39,11 +43,16 @@ public final class WsConnectAuthorizerHandler implements RequestStreamHandler {
     @Override
     public void handleRequest(InputStream input, OutputStream output, Context context) throws IOException {
         var event = GatewayRequestAuthorizer.readEvent(input);
-        output.write(WireJson.write(GatewayRequestAuthorizer.policy(event, this::verify))
+        var authority = new AtomicReference<String>();
+        var result = new HashMap<>(GatewayRequestAuthorizer.policy(event, attempt -> verify(attempt, authority)));
+        if (authority.get() != null) {
+            result.put("context", java.util.Map.of("lease", authority.get()));
+        }
+        output.write(WireJson.write(result)
                 .getBytes(StandardCharsets.UTF_8));
     }
 
-    private String verify(JsonNode event) {
+    private String verify(JsonNode event, AtomicReference<String> authority) {
         var request = event.path("requestContext");
         if (!"$connect".equals(request.path("routeKey").asText())
                 || !"CONNECT".equals(request.path("eventType").asText())
@@ -64,7 +73,19 @@ public final class WsConnectAuthorizerHandler implements RequestStreamHandler {
                 || !parts[1].strip().matches("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")) {
             return null;
         }
-        var principal = authorizer.authorize("Bearer " + parts[1].strip(), clock.instant());
-        return mandates.currentMandate(principal, "test") == null ? null : principal.subject();
+        var now = clock.instant();
+        var claims = decoder.decode(parts[1].strip());
+        var principal = new ConsolePrincipal(claims.issuer(), claims.subject(),
+                claims.authorizedParty(), claims.audience().getFirst(), Set.copyOf(claims.scopes()));
+        var mandate = mandates.currentMandate(principal, "test");
+        if (mandate == null || mandate.terminalRef() != null) {
+            return null;
+        }
+        var expires = claims.expiresAt();
+        var lease = new WsNotifierHandler.Lease(principal, mandate,
+                Math.min(expires.getEpochSecond(), now.plusSeconds(900).getEpochSecond()),
+                java.util.UUID.randomUUID().toString(), null, null, false);
+        authority.set(WireJson.write(lease));
+        return principal.subject();
     }
 }

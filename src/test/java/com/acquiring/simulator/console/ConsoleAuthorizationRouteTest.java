@@ -80,6 +80,30 @@ class ConsoleAuthorizationRouteTest {
     }
 
     @Test
+    void hostedSubmissionUsesTheCurrentTestMandateAndCallsAclOnlyOnce() {
+        var calls = new AtomicInteger();
+        var route = new ConsoleAuthorizationRoute(authorizer(validClaims()),
+                (principal, environment) -> {
+                    assertThat(environment).isEqualTo("test");
+                    assertThat(principal.subject()).isEqualTo(SUBJECT);
+                    return new ConsoleHistoryMandateRegistry.Mandate("DEMO-MANDATE", 1,
+                            CONTEXT.acquirerRef(), CONTEXT.merchantRef(), "TERM-SIM-001");
+                }, (submitted, body) -> {
+                    assertThat(submitted.terminalRef()).isEqualTo("TERM-SIM-001");
+                    assertThat(body).containsExactly(validBody());
+                    calls.incrementAndGet();
+                    throw new IllegalStateException("synthetic ACL transport failure");
+                }, ConsoleRateLimitHook.PERMISSIVE, CLOCK);
+        var foreign = new String(validBody(), StandardCharsets.US_ASCII)
+                .replace("TERM-SIM-001", "TERM-FOREIGN").getBytes(StandardCharsets.US_ASCII);
+        assertThat(route.handle(request(null, validBody())).status()).isEqualTo(401);
+        assertThat(route.handle(request(BEARER, foreign)).status()).isEqualTo(403);
+        assertThat(calls.get()).isZero();
+        assertThat(route.handle(request(BEARER, validBody())).status()).isEqualTo(503);
+        assertThat(calls.get()).isOne();
+    }
+
+    @Test
     void missingTokenIsRefusedBeforeAnyBusinessAction() {
         RecordingService service = new RecordingService();
         CountingRateLimit rateLimit = new CountingRateLimit(

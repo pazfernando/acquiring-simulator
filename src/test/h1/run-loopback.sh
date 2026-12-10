@@ -51,8 +51,12 @@ if [[ ${1:-} == --isolated ]]; then
     run_isolated "$2" "$3" "$4"
     exit
 fi
-[[ $# == 0 ]] || die "expected no arguments (read-only history fixture)"
-suite=ConsoleHistoryRouteDynamoIntegrationTest
+case "${1:-}" in
+    "") suite=ConsoleHistoryRouteDynamoIntegrationTest ;;
+    --purchase) suite=ConsolePurchaseBrowserIT ;;
+    *) die "expected no arguments or --purchase" ;;
+esac
+[[ $# -le 1 ]] || die "unexpected arguments"
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -P)
 cd "$root"

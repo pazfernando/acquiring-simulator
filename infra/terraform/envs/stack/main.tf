@@ -65,6 +65,7 @@ module "data" {
   journal_ttl_attribute         = var.journal_ttl_attribute
   event_ttl_attribute           = var.event_ttl_attribute
   connections_ttl_attribute     = var.connections_ttl_attribute
+  enable_event_stream           = var.environment == "test" && var.enable_test_live_trace
   tags                          = local.common_tags
 }
 
@@ -131,12 +132,14 @@ module "console" {
   ws_fqdn              = var.ws_fqdn
   issuer_url           = local.issuer_url
   console_audience     = var.console_audience
+  test_release_sha256  = var.environment == "test" ? var.test_console_release_sha256 : null
   waf_api_rate_limit   = var.waf_api_rate_limit
   log_retention_days   = var.log_retention_days
   tags                 = local.common_tags
   test_oidc = var.environment == "test" ? {
-    subject     = var.demo_subject
-    ws_audience = var.ws_audience
+    subject      = var.demo_subject
+    ws_audience  = var.ws_audience
+    live_context = var.enable_test_live_trace ? var.test_live_demo_context : null
   } : null
 }
 
@@ -157,8 +160,14 @@ module "ws" {
     registry_name    = module.data.registry_table
     registry_arn     = module.data.table_arns["registry"]
   } : null
-  authorizer_artifact    = var.ws_authorizer_artifact
-  notifier_artifact      = var.ws_notifier_artifact
+  authorizer_artifact = var.ws_authorizer_artifact
+  notifier_artifact   = var.ws_notifier_artifact
+  test_live = var.environment == "test" && var.enable_test_live_trace ? {
+    event_table  = module.data.event_table
+    event_arn    = module.data.table_arns["events"]
+    event_stream = module.data.event_stream_arn
+    ttl          = var.connections_ttl_attribute
+  } : null
   connections_table_name = module.data.connections_table
   connections_table_arn  = module.data.table_arns["connections"]
   guardrail_policy_arn   = module.identity.runtime_guardrail_policy_arn

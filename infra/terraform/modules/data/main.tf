@@ -17,10 +17,12 @@ locals {
 resource "aws_dynamodb_table" "this" {
   for_each = local.tables
 
-  name         = each.value.name
-  billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "pk"
-  range_key    = "sk"
+  name             = each.value.name
+  billing_mode     = "PAY_PER_REQUEST"
+  hash_key         = "pk"
+  range_key        = "sk"
+  stream_enabled   = each.key == "events" && var.enable_event_stream
+  stream_view_type = each.key == "events" && var.enable_event_stream ? "KEYS_ONLY" : null
 
   attribute {
     name = "pk"
