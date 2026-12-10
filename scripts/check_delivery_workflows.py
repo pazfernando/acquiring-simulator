@@ -21,7 +21,7 @@ owner-confirmed two-environment deployment model:
     debt in `docs/ai-sdlc/SECRET-SCAN-DEBT.md` with no allowlist entry added;
   * after merge, one build produces a stored artifact with an immutable
     SHA-256 digest and provenance, and is not rebuilt later;
-  * no workflow performs a deployment;
+  * the automatic test writer runs only from the protected-main build;
   * the only environment names in any workflow are `test` and `production`;
     the removed per-action names must never reappear;
   * promotion deploys the tested artifact to `test` first, verifies it there,
@@ -337,9 +337,10 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
                      if "if" not in step and not step.get("continue-on-error")]
     report.check(
         "general and isolated Maven suites and browser JS contracts are required",
-        "mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT' verify" in test_commands
+        "mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT,!WsNotifierHandlerIT' verify" in test_commands
         and any("bash src/test/h1/run-loopback.sh |" in command
-                and "bash src/test/h1/run-loopback.sh --purchase |" in command for command in test_commands)
+                and "bash src/test/h1/run-loopback.sh --purchase |" in command
+                and "bash src/test/h1/run-loopback.sh --notifier |" in command for command in test_commands)
         and "node --test src/test/js/*.test.mjs" in test_commands,
         "H1 is excluded from the general invocation and required through the isolated harness",
     )
@@ -591,24 +592,35 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         if match:
             offenders.append(match.group(0))
     report.check(
-        "no workflow step deploys, releases or mutates infrastructure",
+        "CI has no direct mutation commands outside the guarded release entry point",
         not offenders,
         f"offenders={offenders}" if offenders else "no deploy/release commands",
     )
 
     stage = job_map.get("test-stage") or {}
     stage_run = run_text(stage)
+    assumptions = steps_using(stage, "aws-actions/configure-aws-credentials@")
+    steps = steps_of(stage)
+    preflights = [step for step in steps if "--preflight" in step.get("run", "")]
+    consumers = [step for step in steps if "scripts/deploy_test_release.py" in step.get("run", "")
+                 and "--preflight" not in step["run"]]
     report.check(
-        "only the initial main test staging job enters an environment",
+        "only the serialized initial main release job writes to test using the declared role",
         stage.get("environment") == "test" and stage.get("if") == release_if
         and set(needs_of(stage)) == {"candidate", RELEASE_JOB, "test-release-preflight"}
         and all(not job.get("environment") for name, job in job_map.items() if name != "test-stage")
         and stage.get("concurrency") == {"group": "acquiring-simulator-test-writer",
                                          "cancel-in-progress": False}
-        and "scripts/verify_test_release.py" in stage_run and "--roles-only" in stage_run
-        and stage_run.index("scripts/verify_test_release.py") < stage_run.index("--roles-only")
-        and "scripts/plan_test_release.py" in stage_run,
-        "test staging requires verified main release and never enters production",
+        and doc.get("concurrency", {}).get("cancel-in-progress") == "${{ github.event_name == 'pull_request' }}"
+        and len(preflights) == len(assumptions) == len(consumers) == 1
+        and "scripts/deploy_test_release.py" in preflights[0]["run"]
+        and steps.index(preflights[0]) < steps.index(assumptions[0]) < steps.index(consumers[0])
+        and assumptions[0]["with"]["role-to-assume"] == "${{ vars.AWS_ROLE_ARN }}"
+        and not any(step.get("if") for step in steps)
+        and not steps_using(stage, "actions/upload-artifact")
+        and re.search(BUILD_PATTERN, stage_run) is None
+        and 'test "$actual_id" = "$EXPECTED_ARTIFACT_ID"' in preflights[0]["run"],
+        "exact bundle and protected test inputs validated before identity; no build or plan upload",
     )
 
     summary = job_map.get(SUMMARY_JOB)
@@ -625,7 +637,7 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
 
     report.check("Terraform checks are unconditional within CI",
                  job_map.get(TERRAFORM_GATE) == {"uses": TERRAFORM_CHECKS})
-    report.check("CI grants cloud identity only to the guarded test staging job",
+    report.check("CI grants cloud identity only to the guarded test release job",
                  stage.get("permissions") == {"contents": "read", "actions": "read", "id-token": "write"}
                  and all("id-token" not in (job.get("permissions") or {})
                          and "secrets" not in job for name, job in job_map.items() if name != "test-stage")

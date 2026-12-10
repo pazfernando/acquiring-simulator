@@ -108,6 +108,12 @@ module "api" {
     cursor_key_id          = var.test_history_cursor.key_id
     cursor_key_b64         = var.test_history_cursor.key_b64
   } : null
+  test_acl_identity = var.environment == "test" && var.test_acl_identity != null ? merge(var.test_acl_identity, {
+    fqdn          = var.acl_fqdn
+    parameter_arn = "arn:aws:ssm:${var.aws_region}:${var.aws_account_id}:parameter${var.test_acl_identity.parameter_name}"
+    region        = var.aws_region
+    account_id    = var.aws_account_id
+  }) : null
   guardrail_policy_arn = module.identity.runtime_guardrail_policy_arn
   log_retention_days   = var.log_retention_days
   tags                 = local.common_tags

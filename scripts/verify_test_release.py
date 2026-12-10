@@ -15,11 +15,43 @@ DEPENDENCIES = {
     "acl": "console.dispatch",
     "processor": "sim.iso87a.authorize",
 }
+RELEASE_FUNCTIONS = {
+    "module.api.aws_lambda_function.console": "console_api_artifact",
+    "module.ws.aws_lambda_function.authorizer": "ws_authorizer_artifact",
+    "module.ws.aws_lambda_function.notifier": "ws_notifier_artifact",
+    "module.mtls_acl.aws_lambda_function.authorizer": "mtls_authorizer_artifact",
+    "module.mtls_processor.aws_lambda_function.authorizer": "mtls_authorizer_artifact",
+}
+RELEASE_FUNCTION_NAMES = dict(zip(RELEASE_FUNCTIONS, (
+    "acq-sim-test-console-api", "acq-sim-test-ws-authorizer", "acq-sim-test-ws-notifier",
+    "acq-sim-test-acl-mtls-authorizer", "acq-sim-test-processor-mtls-authorizer",
+), strict=True))
+CONSOLE_SWITCH = "module.console.aws_cloudfront_function.spa_fallback"
+RUNTIME_CREATES = {
+    'module.api.aws_iam_policy.test_acl_identity[0]',
+    'module.api.aws_iam_role_policy_attachment.test_acl_identity[0]',
+    'module.ws.aws_sfn_state_machine.idle[0]',
+    'module.ws.aws_cloudwatch_event_rule.idle[0]',
+    'module.ws.aws_cloudwatch_event_target.idle[0]',
+    *(f'module.ws.aws_iam_{kind}.idle["{caller}"]'
+      for kind in ("role", "policy", "role_policy_attachment") for caller in ("events", "states")),
+    *(f'module.ws.aws_cloudwatch_metric_alarm.idle["{alarm}"]'
+      for alarm in ("schedule-failed", "sweep-failed", "sweep-timed-out")),
+}
+CONSOLE_API = "module.api.aws_lambda_function.console"
+CODE_FIELDS = {"s3_bucket": "bucket", "s3_key": "key",
+               "s3_object_version": "version", "source_code_hash": "sha256_b64"}
+CODE_COMPUTED = {"code_sha256", "last_modified", "source_code_size"}
+ACL_CONFIGURATION_FIELDS = {"environment", "layers"}
+
+
+class ReleaseRefused(ValueError):
+    pass
 
 
 def require(condition, label):
     if not condition:
-        raise ValueError(label)
+        raise ReleaseRefused(label)
 
 
 def unique_fields(pairs):
@@ -128,38 +160,57 @@ def verify_target(inventory, digest, account):
             "synthetic integrations must have distinct versions")
 
 
-def check_saved_plan(plan, approved_addresses):
+def check_saved_plan(plan, approved_addresses, reviewed_additions=frozenset()):
     """A test reconcile may update provisioned, explicitly reviewed resources only."""
     require(plan.get("format_version") == "1.2"
             and plan.get("errored") is False and plan.get("complete") is True
             and not plan.get("deferred_changes") and not plan.get("resource_drift"),
             "incomplete plan, unknown format, or detected drift")
     require(plan.get("resource_changes") is not None, "resource changes absent")
+    seen = set()
     for change in plan["resource_changes"]:
         address = change["address"]
         operation = change["change"]
         actions = operation["actions"]
-        require(not change.get("previous_address") and not change.get("deposed")
+        require(address not in seen and not change.get("previous_address") and not change.get("deposed")
                 and not operation.get("importing"), "cannot move or import during automatic test delivery")
+        seen.add(address)
         if actions == ["no-op"] or (change["mode"] == "data" and actions == ["read"]):
             continue
-        require(change["mode"] == "managed" and actions == ["update"]
-                and address in approved_addresses, "unapproved resource change in saved test plan")
+        require(change["mode"] == "managed" and (
+            (actions == ["update"] and address in approved_addresses)
+            or (actions == ["create"] and address in reviewed_additions)
+        ), "unapproved resource change in saved test plan")
 
 
-def check_lambda_release_plan(plan, artifact_inputs, console_digest=None):
+def check_lambda_release_plan(plan, artifact_inputs, console_digest=None, *, activation_only=False,
+                              runtime_plan_sha256=None):
     """Restrict the plan to candidate code and the exact staged console prefix."""
-    functions = {
-        "module.api.aws_lambda_function.console": "console_api_artifact",
-        "module.ws.aws_lambda_function.authorizer": "ws_authorizer_artifact",
-        "module.ws.aws_lambda_function.notifier": "ws_notifier_artifact",
-        "module.mtls_acl.aws_lambda_function.authorizer": "mtls_authorizer_artifact",
-        "module.mtls_processor.aws_lambda_function.authorizer": "mtls_authorizer_artifact",
-    }
-    console = "module.console.aws_cloudfront_function.spa_fallback"
-    check_saved_plan(plan, set(functions) | ({console} if console_digest else set()))
-    fields = {"s3_bucket": "bucket", "s3_key": "key",
-              "s3_object_version": "version", "source_code_hash": "sha256_b64"}
+    functions = RELEASE_FUNCTIONS
+    console = CONSOLE_SWITCH
+    allowed = (set() if activation_only else set(functions)) | ({console} if console_digest else set())
+    changes = plan.get("resource_changes") or []
+    runtime = [item for item in changes
+               if item["address"] in RUNTIME_CREATES and item["change"]["actions"] != ["no-op"]]
+    console_config = {}
+    for item in changes:
+        if item["address"] == CONSOLE_API:
+            change = item["change"]
+            before, after = change.get("before") or {}, change.get("after") or {}
+            console_config = {key: [before.get(key), after.get(key)]
+                              for key in ACL_CONFIGURATION_FIELDS if before.get(key) != after.get(key)}
+    # The optional protected pin authorizes just the new wiring. Code changes
+    # are independently bound to the staged ZIP, so their versions are excluded.
+    additions = set()
+    reviewed_runtime = False
+    if (runtime or console_config) and not activation_only and runtime_plan_sha256:
+        raw = json.dumps({"creates": sorted(runtime, key=lambda item: item["address"]),
+                          "console_api": console_config}, sort_keys=True, separators=(",", ":")).encode()
+        require(hashlib.sha256(raw).hexdigest() == runtime_plan_sha256,
+                "test runtime wiring differs from the approved plan changes")
+        additions = {item["address"] for item in runtime}
+        reviewed_runtime = True
+    check_saved_plan(plan, allowed, additions)
     seen = set()
     for item in plan["resource_changes"]:
         address = item["address"]
@@ -200,17 +251,39 @@ def check_lambda_release_plan(plan, artifact_inputs, console_digest=None):
         seen.add(address)
         before, after = change["before"], change["after"]
         artifact = artifact_inputs[functions[address]]
-        require(all(after[key] == artifact[field] for key, field in fields.items()),
+        require(all(after[key] == artifact[field] for key, field in CODE_FIELDS.items()),
                 "plan does not install the verified S3 object")
         # Computed digest is read back after applying; other unknowns must be individually reviewed.
-        computed = {"code_sha256", "last_modified", "source_code_size"}
-        allowed = fields.keys() | computed
+        allowed = CODE_FIELDS.keys() | CODE_COMPUTED
+        if address == CONSOLE_API and reviewed_runtime:
+            allowed |= ACL_CONFIGURATION_FIELDS
         require(all(key in allowed or before.get(key) == after.get(key)
                     for key in before.keys() | after.keys())
-                and all(key in computed for key, value in change["after_unknown"].items() if value),
+                and all(key in CODE_COMPUTED for key, value in change["after_unknown"].items() if value),
                 "test apply is restricted to verified Lambda code fields")
     require(seen == (set(functions) | ({console} if console_digest else set())),
             "plan is missing a required release target")
+
+
+def verify_run_bundle(directory):
+    provenance = {key: os.environ.get(key.upper()) for key in PROVENANCE}
+    require(os.environ.get("GITHUB_EVENT_NAME") == "push"
+            and os.environ.get("GITHUB_REF") == "refs/heads/main"
+            and os.environ.get("GITHUB_REF_PROTECTED") == "true"
+            and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
+            and provenance["source_ref"] == "refs/heads/main"
+            and provenance["workflow_run_attempt"] == "1"
+            and provenance["source_commit"] == os.environ.get("GITHUB_SHA")
+            and re.fullmatch(r"[0-9a-f]{40}", provenance["source_commit"] or "")
+            and provenance["repository"] == os.environ.get("GITHUB_REPOSITORY")
+            and provenance["workflow_ref"] ==
+            f"{provenance['repository']}/.github/workflows/ci.yml@refs/heads/main"
+            and provenance["workflow_run_id"] == os.environ.get("GITHUB_RUN_ID"),
+            "test delivery requires initial protected main CI execution")
+    digest = verify_bundle(directory, provenance)
+    require(digest == os.environ.get("EXPECTED_MANIFEST_SHA256"),
+            "release manifest differs from the trusted producer output")
+    return digest
 
 
 def main():
@@ -231,21 +304,7 @@ def main():
         print("Saved-plan change shape matches the supplied test update allowlist")
         return
     require(len(sys.argv) == 3, "expected bundle directory and approved test inventory path")
-    provenance = {key: os.environ.get(key.upper()) for key in PROVENANCE}
-    require(os.environ.get("GITHUB_EVENT_NAME") == "push"
-            and os.environ.get("GITHUB_REF_PROTECTED") == "true"
-            and provenance["source_ref"] == "refs/heads/main"
-            and provenance["workflow_run_attempt"] == "1"
-            and provenance["source_commit"] == os.environ.get("GITHUB_SHA")
-            and re.fullmatch(r"[0-9a-f]{40}", provenance["source_commit"] or "")
-            and provenance["repository"] == os.environ.get("GITHUB_REPOSITORY")
-            and provenance["workflow_ref"] ==
-            f"{provenance['repository']}/.github/workflows/ci.yml@refs/heads/main"
-            and provenance["workflow_run_id"] == os.environ.get("GITHUB_RUN_ID"),
-            "test delivery requires initial protected main CI execution")
-    digest = verify_bundle(Path(sys.argv[1]), provenance)
-    require(digest == os.environ.get("EXPECTED_MANIFEST_SHA256"),
-            "release manifest differs from the trusted producer output")
+    digest = verify_run_bundle(Path(sys.argv[1]))
     verify_target(Path(sys.argv[2]), os.environ.get("APPROVED_TEST_INVENTORY_SHA256"),
                   os.environ.get("TEST_AWS_ACCOUNT_ID"))
     print(f"Verified local release manifest SHA-256: {digest}; provider readback still required")

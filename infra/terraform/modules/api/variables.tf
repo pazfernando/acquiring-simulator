@@ -153,3 +153,30 @@ variable "test_history" {
   sensitive = true
   default   = null
 }
+variable "test_acl_identity" {
+  type = object({
+    parameter_name    = string
+    parameter_version = number
+    parameter_arn     = string
+    kms_key_arn       = string
+    extension_arn     = string
+    assertion_key_id  = string
+    fqdn              = string
+    region            = string
+    account_id        = string
+  })
+  default = null
+
+  validation {
+    condition = var.test_acl_identity == null || try(
+      can(regex("^/test(/[A-Za-z0-9_.-]+)+$", var.test_acl_identity.parameter_name)) &&
+      var.test_acl_identity.parameter_version >= 1 &&
+      floor(var.test_acl_identity.parameter_version) == var.test_acl_identity.parameter_version &&
+      can(regex("^arn:aws:kms:${var.test_acl_identity.region}:${var.test_acl_identity.account_id}:key/[a-f0-9-]{36}$", var.test_acl_identity.kms_key_arn)) &&
+      can(regex("^arn:aws:lambda:us-east-2:590474943231:layer:AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:[1-9][0-9]*$", var.test_acl_identity.extension_arn)) &&
+      can(regex("^[A-Za-z0-9_.-]{1,128}$", var.test_acl_identity.assertion_key_id)),
+      false
+    )
+    error_message = "The console needs a pinned test SecureString, its same-account KMS key and an AWS-owned Ohio ARM64 extension version."
+  }
+}

@@ -100,6 +100,39 @@ resource "aws_iam_role_policy_attachment" "console_guardrail" {
   policy_arn = var.guardrail_policy_arn
 }
 
+resource "aws_iam_policy" "test_acl_identity" {
+  count = var.environment == "test" && var.test_acl_identity != null ? 1 : 0
+  name  = "${var.name_prefix}-console-acl-identity"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = var.test_acl_identity.parameter_arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = "kms:Decrypt"
+        Resource = var.test_acl_identity.kms_key_arn
+        Condition = {
+          StringEquals = {
+            "kms:ViaService"                      = "ssm.${var.test_acl_identity.region}.amazonaws.com"
+            "kms:EncryptionContext:PARAMETER_ARN" = var.test_acl_identity.parameter_arn
+          }
+        }
+      }
+    ]
+  })
+  tags = var.tags
+}
+
+resource "aws_iam_role_policy_attachment" "test_acl_identity" {
+  count      = var.environment == "test" && var.test_acl_identity != null ? 1 : 0
+  role       = aws_iam_role.console.name
+  policy_arn = aws_iam_policy.test_acl_identity[0].arn
+}
+
 resource "aws_lambda_function" "console" {
   function_name     = "${var.name_prefix}-console-api"
   description       = "Console HTTP API for the synthetic acquiring simulator"
@@ -113,9 +146,19 @@ resource "aws_lambda_function" "console" {
   s3_key            = var.artifact.key
   s3_object_version = var.artifact.version
   source_code_hash  = var.artifact.sha256_b64
+  layers            = var.environment == "test" && var.test_acl_identity != null ? [var.test_acl_identity.extension_arn] : null
 
   environment {
-    variables = merge(var.environment == "test" && var.test_history != null ? {
+    variables = merge(var.environment == "test" && var.test_acl_identity != null ? {
+      TEST_ACL_ENABLED                       = "true"
+      TEST_ACL_FQDN                          = var.test_acl_identity.fqdn
+      TEST_ACL_IDENTITY_PARAMETER            = var.test_acl_identity.parameter_name
+      TEST_ACL_IDENTITY_VERSION              = tostring(var.test_acl_identity.parameter_version)
+      TEST_ACL_ASSERTION_KEY_ID              = var.test_acl_identity.assertion_key_id
+      SSM_PARAMETER_STORE_TTL                = "0"
+      SSM_PARAMETER_STORE_TIMEOUT_MILLIS     = "1500"
+      PARAMETERS_SECRETS_EXTENSION_LOG_LEVEL = "ERROR"
+      } : {}, var.environment == "test" && var.test_history != null ? {
       CONNECTIONS_TABLE         = var.test_history.connections_table_name
       CONNECTIONS_TTL_ATTRIBUTE = var.test_history.ttl_attribute
       WS_API_AUDIENCE           = var.test_history.ws_audience
@@ -154,7 +197,7 @@ resource "aws_lambda_function" "console" {
 
   tags = var.tags
 
-  depends_on = [aws_cloudwatch_log_group.console]
+  depends_on = [aws_cloudwatch_log_group.console, aws_iam_role_policy_attachment.test_acl_identity]
 }
 
 resource "aws_apigatewayv2_api" "console" {

@@ -258,6 +258,19 @@ variable "test_service_subjects" {
   })
   default = null
 }
+
+variable "test_acl_identity" {
+  description = "Approved test-only Parameter Store identity reference for the console-to-ACL mTLS/OAuth client."
+  type = object({
+    parameter_name    = string
+    parameter_version = number
+    kms_key_arn       = string
+    extension_arn     = string
+    assertion_key_id  = string
+  })
+  default = null
+}
+
 variable "enable_test_live_trace" {
   description = "Opt-in test WebSocket routes and EVENT stream; requires separate hosted verification."
   type        = bool

@@ -281,3 +281,44 @@ protection).
 5. No alarm notification contact exists until `alarm_topic_arn` is supplied.
 6. `aurora_engine_version` defaults to the major version `17`; a minor pin is a
    deployment input for reproducibility.
+# Automatic test release
+
+`.github/workflows/ci.yml` consumes the verified ZIP bundle from the initial
+protected-main push. The `test` job checks the existing `AWS_ROLE_ARN` against
+`apply_role_arn` in the digest-pinned `test-release-inventory.json`, along with
+the protected account, region, OIDC subject, backend and `TEST_STACK_INPUTS`.
+`test-stage-policy.json` binds `artifact_bucket` and `console_bucket`; neither
+may be the state bucket. The existing protected `APPROVED_TEST_INVENTORY_SHA256`
+and `APPROVED_TEST_STAGE_SHA256` bind the exact JSON bytes. These are test
+deployment inputs; this repository supplies no target values.
+
+The consumer reserves `<test state key>.test-release` in the existing encrypted,
+versioned state bucket before staging. It applies the private, shape-checked
+Lambda plan, verifies the five code digests, then generates and applies a separate
+static-only plan. It checks LIVE CloudFront function bytes and the current S3
+static versions before releasing the reservation. Terraform retains its own S3
+state lock for both applies. A retained marker means the attempt needs state and
+serving readback before any separately authorized recovery; the job never clears
+an orphan or rolls back automatically. The provider environment and bucket must
+enforce the single writer and prevent out-of-band overwrites to a served prefix.
+
+For initial wiring on an existing stack, the stage policy can additionally bind
+`runtime_plan_sha256`. This is SHA-256 of UTF-8 JSON with sorted keys and compact
+separators: `{"creates": [...], "console_api": {...}}`. `creates` contains the
+exact reviewed plan resource-change records for the named idle-sweep and console
+identity resources, sorted by address. `console_api` contains changed `layers`
+and `environment` values as `[before, after]` pairs. Review this projection
+privately; the console environment can contain sensitive configuration. Routine
+same-configuration delivery has no wiring diff and needs no per-release pin.
+The writer refuses first provisioning, destructive changes, drift, and changes
+to its own role. The existing pipeline role needs its reviewed test permissions
+in effect before attempting runtime wiring.
+
+The test console sends purchases through the pinned S2 ACL only after retrieving
+the exact configured version of the test `SecureString`. Its value is a JSON
+object with `tlsPkcs12B64`, `tlsPassword` and `assertionPkcs8B64`; keep the bytes
+in Parameter Store and pass only `test_acl_identity` references to Terraform.
+The versioned ACL and processor integrations are still external dependencies.
+The opt-in WebSocket idle trigger uses a minute rule and four staggered sweep
+requests. Deployment readback does not establish the hosted ≤30-second
+revocation bound, the synthetic browser journey, or independent acceptance.

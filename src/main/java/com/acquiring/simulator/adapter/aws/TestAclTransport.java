@@ -5,6 +5,7 @@ import com.acquiring.simulator.channel.C3ResponseEnvelope;
 import com.acquiring.simulator.channel.ChannelAuthorizationRequest;
 import com.acquiring.simulator.console.ConsoleAuthorizationRoute;
 import com.acquiring.simulator.console.ConsoleHttpResponse;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -12,8 +13,6 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.security.KeyFactory;
 import java.security.KeyStore;
 import java.security.PrivateKey;
@@ -34,6 +33,7 @@ record TestAclTransport(HttpClient issuer, HttpClient acl, URI tokenEndpoint, UR
         PrivateKey assertionKey, String keyId, Clock clock) {
     private static final String CLIENT = "svc-console";
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
+    private static final HttpClient PARAMETER_STORE = client().build();
 
     static TestAclTransport from(Function<String, String> env, String issuer, Clock clock) {
         String host = ConsoleRuntime.required(env, "TEST_ACL_FQDN");
@@ -42,22 +42,25 @@ record TestAclTransport(HttpClient issuer, HttpClient acl, URI tokenEndpoint, UR
             throw new IllegalStateException("invalid test ACL host");
         }
         try {
+            var identity = identity(env);
             // Separate client instances prevent the service certificate being offered to the issuer.
             var keyStore = KeyStore.getInstance("PKCS12");
-            char[] password = ConsoleRuntime.required(env, "TEST_ACL_TLS_PASSWORD").toCharArray();
+            char[] password = identity.tlsPassword().toCharArray();
+            byte[] store = Base64.getDecoder().decode(identity.tlsPkcs12B64());
             var managers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-            try (var input = Files.newInputStream(Path.of(ConsoleRuntime.required(env, "TEST_ACL_TLS_STORE")))) {
-                keyStore.load(input, password);
+            try {
+                keyStore.load(new ByteArrayInputStream(store), password);
                 if (keyStore.size() != 1 || !keyStore.isKeyEntry(keyStore.aliases().nextElement())) {
                     throw new IllegalStateException("expected one TLS identity");
                 }
                 managers.init(keyStore, password);
             } finally {
                 Arrays.fill(password, '\0');
+                Arrays.fill(store, (byte) 0);
             }
             var tls = SSLContext.getInstance("TLS");
             tls.init(managers.getKeyManagers(), null, null);
-            byte[] der = Files.readAllBytes(Path.of(ConsoleRuntime.required(env, "TEST_ACL_ASSERTION_KEY")));
+            byte[] der = Base64.getDecoder().decode(identity.assertionPkcs8B64());
             PrivateKey assertionKey;
             try {
                 assertionKey = KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(der));
@@ -68,9 +71,55 @@ record TestAclTransport(HttpClient issuer, HttpClient acl, URI tokenEndpoint, UR
                     URI.create(issuer + "/protocol/openid-connect/token"),
                     URI.create("https://" + host + ConsoleAuthorizationRoute.PATH),
                     assertionKey, ConsoleRuntime.required(env, "TEST_ACL_ASSERTION_KEY_ID"), clock);
-        } catch (IOException | java.security.GeneralSecurityException unavailable) {
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("test ACL service identity lookup interrupted");
+        } catch (IOException | java.security.GeneralSecurityException | RuntimeException unavailable) {
             throw new IllegalStateException("test ACL service identity is unavailable");
         }
+    }
+
+    record ServiceIdentity(String tlsPkcs12B64, String tlsPassword, String assertionPkcs8B64) { }
+
+    private static ServiceIdentity identity(Function<String, String> env)
+            throws IOException, InterruptedException {
+        String name = ConsoleRuntime.required(env, "TEST_ACL_IDENTITY_PARAMETER");
+        long version = Long.parseLong(ConsoleRuntime.required(env, "TEST_ACL_IDENTITY_VERSION"));
+        if (!name.matches("/test(?:/[A-Za-z0-9_.-]+)+") || version < 1) {
+            throw new IllegalArgumentException("invalid test ACL parameter reference");
+        }
+        var uri = URI.create("http://localhost:2773/systemsmanager/parameters/get?name=" + encode(name)
+                + "&version=" + version + "&withDecryption=true");
+        var request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(2))
+                .header("X-Aws-Parameters-Secrets-Token", ConsoleRuntime.required(env, "AWS_SESSION_TOKEN"))
+                .GET().build();
+        var response = PARAMETER_STORE.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        try (var body = response.body()) {
+            if (response.statusCode() != 200) {
+                throw new IOException("test parameter lookup failed");
+            }
+            var bytes = body.readNBytes(32769);
+            if (bytes.length > 32768) {
+                throw new IOException("oversized test parameter response");
+            }
+            return parameterIdentity(new String(bytes, StandardCharsets.UTF_8), name, version);
+        }
+    }
+
+    static ServiceIdentity parameterIdentity(String response, String name, long version) throws IOException {
+        var parameter = WireJson.tree(response).path("Parameter");
+        if (!name.equals(parameter.path("Name").asText()) || !"SecureString".equals(parameter.path("Type").asText())
+                || !parameter.path("Version").isIntegralNumber() || parameter.path("Version").asLong() != version
+                || !parameter.path("Value").isTextual()) {
+            throw new IOException("test parameter readback mismatch");
+        }
+        var identity = WireJson.read(parameter.path("Value").asText(), ServiceIdentity.class);
+        if (identity == null || identity.tlsPkcs12B64() == null || identity.tlsPkcs12B64().isBlank()
+                || identity.tlsPassword() == null || identity.tlsPassword().isBlank()
+                || identity.assertionPkcs8B64() == null || identity.assertionPkcs8B64().isBlank()) {
+            throw new IOException("incomplete test service identity");
+        }
+        return identity;
     }
 
     private static HttpClient.Builder client() {

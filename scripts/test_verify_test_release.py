@@ -1,12 +1,15 @@
 """Offline negative tests for the test release boundary."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import hashlib
 import json
 import unittest
 from unittest.mock import patch
 
 from stage_test_release import put, read_stage_policy
-from verify_test_release import check_lambda_release_plan, check_saved_plan, parse, sha256, verify_target
+from verify_test_release import (
+    RUNTIME_CREATES, check_lambda_release_plan, check_saved_plan, parse, sha256, verify_target,
+)
 
 
 class TestReleasePreflight(unittest.TestCase):
@@ -100,6 +103,18 @@ class TestReleasePreflight(unittest.TestCase):
                 "resource_changes": [*changes, console]}
         inputs = dict.fromkeys(addresses.values(), deploy)
         check_lambda_release_plan(plan, inputs, digest)
+        addition = {"address": sorted(RUNTIME_CREATES)[0], "mode": "managed",
+                    "change": {"actions": ["create"], "before": None, "after": {"fixture": True}}}
+        changes[0]["change"]["after"]["layers"] = ["approved-fixture-layer"]
+        runtime = {"creates": [addition], "console_api": {"layers": [None, ["approved-fixture-layer"]]}}
+        runtime_sha = hashlib.sha256(json.dumps(runtime, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        code_phase = {**plan, "resource_changes": [*changes, addition]}
+        check_lambda_release_plan(code_phase, inputs, runtime_plan_sha256=runtime_sha)
+        with self.assertRaisesRegex(ValueError, "approved plan changes"):
+            check_lambda_release_plan(code_phase, inputs, runtime_plan_sha256="0" * 64)
+        with self.assertRaisesRegex(ValueError, "unapproved resource"):
+            check_lambda_release_plan(code_phase, inputs)
+        del changes[0]["change"]["after"]["layers"]
         changes[0]["change"]["after"]["handler"] = "DifferentHandler::handleRequest"
         with self.assertRaisesRegex(ValueError, "restricted"):
             check_lambda_release_plan(plan, inputs, digest)
@@ -111,16 +126,14 @@ class TestReleasePreflight(unittest.TestCase):
     def test_stage_policy_and_object_readback_fail_closed(self):
         account = "123456789012"
         policy = {
-            "publisher_arn": f"arn:aws:iam::{account}:role/publisher",
-            "planner_arn": f"arn:aws:iam::{account}:role/planner",
             "artifact_bucket": "fixture-artifacts", "console_bucket": "fixture-console",
         }
         with TemporaryDirectory() as directory:
             file = Path(directory) / "asset"
             file.write_text(json.dumps(policy))
-            self.assertEqual(read_stage_policy(file, sha256(file), account), policy)
+            self.assertEqual(read_stage_policy(file, sha256(file)), policy)
             with self.assertRaisesRegex(ValueError, "unapproved"):
-                read_stage_policy(file, "0" * 64, account)
+                read_stage_policy(file, "0" * 64)
             with patch("stage_test_release.aws", side_effect=[
                 b'{"VersionId":"version-1"}',
                 b'{"VersionId":"version-1","ChecksumSHA256":"wrong","ContentLength":5}',

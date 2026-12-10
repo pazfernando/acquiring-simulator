@@ -209,6 +209,43 @@ data "aws_iam_policy_document" "deploy" {
     }
   }
 
+  # The existing test pipeline role manages only the idle sweep's rule and
+  # state machine. Their execution roles cannot be assumed by the pipeline.
+  dynamic "statement" {
+    for_each = var.name_prefix == "acq-sim-test" ? {
+      ManageIdleSchedule = {
+        arn = "arn:aws:events:us-east-2:${var.aws_account_id}:rule/${var.name_prefix}-ws-idle"
+        actions = ["events:DescribeRule", "events:PutRule", "events:ListTargetsByRule",
+        "events:PutTargets", "events:ListTagsForResource", "events:TagResource", "events:UntagResource"]
+      }
+      ManageIdleSweeps = {
+        arn = "arn:aws:states:us-east-2:${var.aws_account_id}:stateMachine:${var.name_prefix}-ws-idle"
+        actions = ["states:DescribeStateMachine", "states:CreateStateMachine", "states:UpdateStateMachine",
+        "states:ListTagsForResource", "states:TagResource", "states:UntagResource"]
+      }
+    } : {}
+    content {
+      sid       = statement.key
+      effect    = "Allow"
+      actions   = statement.value.actions
+      resources = [statement.value.arn]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = var.name_prefix == "acq-sim-test" ? toset(["events", "states"]) : toset([])
+    content {
+      effect    = "Allow"
+      actions   = ["iam:PassRole"]
+      resources = ["arn:aws:iam::${var.aws_account_id}:role/${var.name_prefix}-ws-idle-${statement.value}"]
+      condition {
+        test     = "StringEquals"
+        variable = "iam:PassedToService"
+        values   = ["${statement.value}.amazonaws.com"]
+      }
+    }
+  }
+
   statement {
     sid    = "DenyAccountAndIdentityEscalation"
     effect = "Deny"

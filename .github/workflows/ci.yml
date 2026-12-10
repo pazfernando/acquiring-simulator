@@ -9,11 +9,10 @@ name: ci
 #   - push -> main: the same gates re-run on the integrated revision, and the
 #     release job attempts to build one complete bundle from the initial run.
 #     Missing runtime components block publication of the entire bundle.
-# A newer commit on the same pull request or branch cancels the older run, so
-# no result recorded for a different integration result is ever reused.
+# A newer PR revision cancels older checks. Main writers finish or leave a
+# reconciliation marker; queued jobs recheck the protected main revision.
 #
-# This workflow has no cloud delivery credentials. The main-only test
-# preflight consumes only the bundle created by this run.
+# Only the guarded protected-main test job requests cloud identity.
 
 on:
   pull_request:
@@ -26,7 +25,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Single source of truth for the revision under test. Every gate job checks
@@ -90,8 +89,7 @@ jobs:
             exit 1
           }
           python3 scripts/check_delivery_workflows.py
-          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_package_candidate.py
-          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_verify_test_release.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_*.py'
 
   build-test:
     name: Build and unit/integration tests
@@ -125,7 +123,7 @@ jobs:
           cache: maven
 
       - name: Verify non-isolated suites
-        run: mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT' verify
+        run: mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT,!WsNotifierHandlerIT' verify
 
       - name: Set up Node for the pinned browser fixture
         uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
@@ -149,6 +147,7 @@ jobs:
           set -o pipefail
           bash src/test/h1/run-loopback.sh | tee "$RUNNER_TEMP/h1-loopback.log"
           bash src/test/h1/run-loopback.sh --purchase | tee "$RUNNER_TEMP/purchase-loopback.log"
+          bash src/test/h1/run-loopback.sh --notifier | tee "$RUNNER_TEMP/notifier-loopback.log"
 
       - name: Verify browser JavaScript contracts
         run: node --test src/test/js/*.test.mjs
@@ -162,6 +161,7 @@ jobs:
             target/surefire-reports/
             ${{ runner.temp }}/h1-loopback.log
             ${{ runner.temp }}/purchase-loopback.log
+            ${{ runner.temp }}/notifier-loopback.log
           retention-days: 7
           if-no-files-found: warn
 
@@ -644,11 +644,11 @@ jobs:
             infra/terraform/test-release-inventory.json
 
   test-stage:
-    name: Stage verified test artifacts
+    name: Apply verified test release and activate console
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
     needs: [candidate, release-artifact, test-release-preflight]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     environment: test
     concurrency:
       group: acquiring-simulator-test-writer
@@ -671,13 +671,20 @@ jobs:
       APPROVED_TEST_INVENTORY_SHA256: ${{ vars.APPROVED_TEST_INVENTORY_SHA256 }}
       APPROVED_TEST_STAGE_SHA256: ${{ vars.APPROVED_TEST_STAGE_SHA256 }}
       TEST_AWS_ACCOUNT_ID: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+      AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ENVIRONMENT: ${{ vars.ENVIRONMENT }}
+      OIDC_SUBJECT: ${{ vars.OIDC_SUBJECT }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+      TF_STATE_KMS_KEY_ARN: ${{ vars.TF_STATE_KMS_KEY_ARN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.candidate.outputs.sha }}
           persist-credentials: false
       - name: Verify exact inputs before requesting identity
-        id: inputs
         env:
           TEST_STACK_INPUTS: ${{ secrets.TEST_STACK_INPUTS }}
         run: |
@@ -692,48 +699,25 @@ jobs:
           bundle="$RUNNER_TEMP/test-release"
           inventory=infra/terraform/test-release-inventory.json
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$bundle"
-          python3 scripts/verify_test_release.py "$bundle" "$inventory"
-          python3 scripts/stage_test_release.py "$bundle" "$inventory" \
-            infra/terraform/test-stage-policy.json "$RUNNER_TEMP/test-stage.json" --roles-only >> "$GITHUB_OUTPUT"
-      - name: Assume the approved test publisher
+          python3 scripts/deploy_test_release.py "$bundle" "$inventory" \
+            infra/terraform/test-stage-policy.json --preflight
+      - name: Assume the existing approved test pipeline role
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
-          role-to-assume: ${{ steps.inputs.outputs.publisher }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           allowed-account-ids: ${{ vars.TEST_AWS_ACCOUNT_ID }}
-          role-session-name: test-stage
-          aws-region: us-east-2
-      - name: Stage immutable ZIP and static files without activation
-        env:
-          TEST_STACK_INPUTS: ${{ secrets.TEST_STACK_INPUTS }}
-        run: |
-          set -euo pipefail
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
-          python3 scripts/stage_test_release.py "$RUNNER_TEMP/test-release" \
-            infra/terraform/test-release-inventory.json infra/terraform/test-stage-policy.json \
-            "$RUNNER_TEMP/test-stage.json"
-      - name: Store version and checksum receipts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-stage-${{ needs.candidate.outputs.sha }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/test-stage.json
-          if-no-files-found: error
-      - name: Assume the approved test planner
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ steps.inputs.outputs.planner }}
-          allowed-account-ids: ${{ vars.TEST_AWS_ACCOUNT_ID }}
-          role-session-name: test-plan
+          role-session-name: test-release
           aws-region: us-east-2
           unset-current-credentials: true
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
           terraform_version: 1.17.2
           terraform_wrapper: false
-      - name: Verify the saved test Terraform plan
+      - name: Apply private guarded plans and verify test activation
         env:
           TEST_STACK_INPUTS: ${{ secrets.TEST_STACK_INPUTS }}
         run: |
           set -euo pipefail
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
-          python3 scripts/plan_test_release.py infra/terraform/test-release-inventory.json \
-            infra/terraform/test-stage-policy.json "$RUNNER_TEMP/test-stage.json"
+          umask 077
+          python3 scripts/deploy_test_release.py "$RUNNER_TEMP/test-release" \
+            infra/terraform/test-release-inventory.json infra/terraform/test-stage-policy.json

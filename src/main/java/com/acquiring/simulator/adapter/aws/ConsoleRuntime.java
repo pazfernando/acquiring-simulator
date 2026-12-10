@@ -92,7 +92,8 @@ final class ConsoleRuntime {
         var unavailable = deployedApplication();
         var purchase = "true".equals(environment.apply("TEST_ACL_ENABLED"))
                 ? new ConsoleAuthorizationRoute(authorizer, mandates,
-                        TestAclTransport.from(environment, token.issuer(), clock)::submit,
+                        (request, body) -> TestAclTransport.from(environment, token.issuer(), clock)
+                                .submit(request, body),
                         ConsoleRateLimitHook.PERMISSIVE, clock)
                 : null;
         return request -> {

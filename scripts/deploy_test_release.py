@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Reconcile the protected-main test release and activate its staged console."""
+import argparse
+import json
+import os
+from hashlib import sha256 as hash_bytes
+from pathlib import Path
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+from zipfile import BadZipFile
+
+from stage_test_release import aws, MIME, read_stage_policy, stage, verify_dependencies
+from verify_test_release import (
+    CONSOLE_SWITCH, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, check_lambda_release_plan, parse,
+    require, sha256, verify_run_bundle, verify_target,
+)
+
+
+def command(*args, env=None, timeout=90):
+    return subprocess.run(args, check=True, capture_output=True, env=env, timeout=timeout).stdout
+
+
+def require_current_main():
+    branch = parse(command("gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/branches/main"))
+    require(branch["protected"] is True and branch["commit"]["sha"] == os.environ["GITHUB_SHA"],
+            "test release is no longer current protected main")
+
+
+def load_request(bundle, inventory_path, policy_path):
+    digest = verify_run_bundle(bundle)
+    require(command("git", "rev-parse", "HEAD").decode().strip() == os.environ["GITHUB_SHA"]
+            and not command("git", "status", "--porcelain"), "test checkout differs from the release")
+    account = os.environ["TEST_AWS_ACCOUNT_ID"]
+    verify_target(inventory_path, os.environ["APPROVED_TEST_INVENTORY_SHA256"], account)
+    inventory = parse(inventory_path.read_bytes())
+    policy = read_stage_policy(policy_path, os.environ["APPROVED_TEST_STAGE_SHA256"])
+    backend = inventory["backend"]
+    require(os.environ["AWS_ROLE_ARN"] == inventory["apply_role_arn"]
+            and os.environ["AWS_REGION"] == inventory["region"]
+            and os.environ["AWS_ACCOUNT_ID"] == account
+            and os.environ["ENVIRONMENT"] == "test"
+            and os.environ["TF_STATE_BUCKET"] == backend["bucket"]
+            and os.environ["TF_STATE_KEY"] == backend["key"]
+            and os.environ["TF_STATE_KMS_KEY_ARN"] == backend["kms_key_arn"],
+            "pipeline variables differ from the approved test target")
+    require(backend["bucket"] not in policy.values(), "test state and publication buckets overlap")
+    raw = os.environ["TEST_STACK_INPUTS"].encode()
+    require(hash_bytes(raw).hexdigest() == inventory["stack_inputs_sha256"],
+            "stack inputs differ from the approved inventory")
+    inputs = parse(raw)
+    require(all(inputs.get(key) == value for key, value in {
+        "environment": "test", "aws_account_id": account, "aws_region": inventory["region"],
+        "console_bucket_name": policy["console_bucket"],
+        "state_bucket_arn": "arn:aws:s3:::" + backend["bucket"],
+        "state_kms_key_arn": backend["kms_key_arn"],
+        "github_oidc_subject": os.environ["OIDC_SUBJECT"],
+    }.items()) and os.environ["OIDC_SUBJECT"] == f"repo:{os.environ['GITHUB_REPOSITORY']}:environment:test",
+        "stack configuration or OIDC subject differs from the approved test target")
+    require(not inputs.keys() & (set(RELEASE_FUNCTIONS.values()) | {"test_console_release_sha256"}),
+            "release coordinates must be supplied by the verified producer")
+    require(inputs.get("enable_test_live_trace") is True
+            and all(isinstance(inputs.get(key), dict) and inputs[key] for key in (
+                "test_live_demo_context", "test_service_subjects", "test_acl_identity")),
+            "configured live trace, synthetic service subjects and ACL identity are required")
+    acl = inputs["test_acl_identity"]
+    require(acl.keys() == {"parameter_name", "parameter_version", "kms_key_arn", "extension_arn",
+                           "assertion_key_id"}
+            and re.fullmatch(r"/test(?:/[A-Za-z0-9_.-]+)+", acl["parameter_name"])
+            and type(acl["parameter_version"]) is int and acl["parameter_version"] >= 1
+            and re.fullmatch(rf"arn:aws:kms:us-east-2:{account}:key/[a-f0-9-]{{36}}", acl["kms_key_arn"])
+            and re.fullmatch(
+                r"arn:aws:lambda:us-east-2:590474943231:layer:"
+                r"AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:[1-9][0-9]*", acl["extension_arn"])
+            and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", acl["assertion_key_id"]),
+            "invalid test runtime identity reference")
+    for name, dependency in inventory["dependencies"].items():
+        arn = dependency["function_arn"]
+        require(inputs.get(f"{name}_backend_lambda_name") == arn.split(":")[-2]
+                and inputs.get(f"{name}_backend_lambda_invoke_arn") ==
+                "arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/" + arn + "/invocations",
+                "stack inputs point to a different synthetic dependency")
+    require_current_main()
+    return digest, inventory, policy, inputs
+
+
+def verify_acl_identity(inputs, account):
+    acl = inputs["test_acl_identity"]
+    name, version = acl["parameter_name"], acl["parameter_version"]
+    metadata = parse(aws("ssm", "get-parameter", "--name", f"{name}:{version}", "--no-with-decryption",
+                         "--query", "Parameter.{ARN:ARN,Version:Version,Type:Type}"))
+    require(metadata == {"ARN": f"arn:aws:ssm:us-east-2:{account}:parameter{name}",
+                         "Version": version, "Type": "SecureString"},
+            "pinned test ACL identity parameter metadata differs")
+
+
+def read_state(tf, backend):
+    raw = tf("state", "pull")
+    state = parse(raw)
+    require(state["lineage"] == backend["lineage"] and type(state["serial"]) is int
+            and state["serial"] >= 0, "unexpected lineage or unprovisioned test stack")
+    return raw, state
+
+
+def serving_code(state):
+    resources = [item for item in state["resources"]
+                 if item.get("module") == "module.console" and item["mode"] == "managed"
+                 and item["type"] == "aws_cloudfront_function" and item["name"] == "spa_fallback"]
+    (resource,) = resources
+    (instance,) = resource["instances"]
+    attributes = instance["attributes"]
+    require(attributes["name"] == "acq-sim-test-spa-fallback" and attributes["publish"] is True,
+            "unexpected test serving function")
+    return attributes["code"]
+
+
+def check_live_code(path, expected):
+    aws("cloudfront", "get-function", "--name", "acq-sim-test-spa-fallback", "--stage", "LIVE", str(path))
+    require(path.read_bytes() == expected.encode(), "live serving code differs from Terraform")
+    path.unlink()
+
+
+def check_payloads(receipt, account):
+    for name, entry in receipt["staged_console"].items():
+        # CloudFront reads the current object, so check it without a version selector.
+        obj = parse(aws("s3api", "head-object", "--bucket", entry["bucket"], "--key", entry["key"],
+                        "--expected-bucket-owner", account, "--checksum-mode", "ENABLED"))
+        require(obj["VersionId"] == entry["version"] and obj["ChecksumSHA256"] == entry["sha256_b64"]
+                and obj["ContentType"] == MIME[Path(name).suffix], "current static object differs from staging")
+    entry = receipt["lambda_inputs"]["console_api_artifact"]
+    obj = parse(aws("s3api", "head-object", "--bucket", entry["bucket"], "--key", entry["key"],
+                    "--version-id", entry["version"], "--expected-bucket-owner", account,
+                    "--checksum-mode", "ENABLED"))
+    require(obj["VersionId"] == entry["version"] and obj["ChecksumSHA256"] == entry["sha256_b64"],
+            "staged Lambda version differs from the candidate")
+
+
+def check_lambda_readback(plan, receipt, account):
+    for item in plan["resource_changes"]:
+        artifact = RELEASE_FUNCTIONS.get(item["address"])
+        if artifact is None:
+            continue
+        name = RELEASE_FUNCTION_NAMES[item["address"]]
+        arn = f"arn:aws:lambda:us-east-2:{account}:function:{name}"
+        aws("lambda", "wait", "function-updated-v2", "--function-name", arn)
+        actual = parse(aws("lambda", "get-function-configuration", "--function-name", arn))
+        require(actual["FunctionArn"] == arn and actual["State"] == "Active"
+                and actual["LastUpdateStatus"] == "Successful"
+                and actual["CodeSha256"] == receipt["lambda_inputs"][artifact]["sha256_b64"],
+                "test Lambda readback mismatch")
+
+
+def deploy(bundle, digest, inventory, policy, inputs):
+    account, backend = inventory["account_id"], inventory["backend"]
+    role = inventory["apply_role_arn"].rsplit("/", 1)[1]
+    identity = parse(aws("sts", "get-caller-identity"))
+    require(identity["Account"] == account
+            and identity["Arn"] == f"arn:aws:sts::{account}:assumed-role/{role}/test-release",
+            "unexpected AWS test pipeline session")
+    verify_dependencies(inventory)
+    verify_acl_identity(inputs, account)
+    backend_bucket = ("--bucket", backend["bucket"], "--expected-bucket-owner", account)
+    versioning = parse(aws("s3api", "get-bucket-versioning", *backend_bucket))
+    require(versioning.get("Status") == "Enabled", "test state bucket must be versioned")
+    with TemporaryDirectory(prefix="test-release-") as directory:
+        work = Path(directory)
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(("TF_", "TEST_STACK_INPUTS", "AWS_ENDPOINT_URL", "TF_LOG"))}
+        env.update(TF_DATA_DIR=str(work / "terraform"), TF_IN_AUTOMATION="true",
+                   TF_INPUT="false", TF_WORKSPACE="default", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true")
+
+        def tf(*args):
+            return command("terraform", "-chdir=infra/terraform/envs/stack", *args, env=env, timeout=900)
+
+        tf("init", "-input=false", "-lockfile=readonly", f"-backend-config=bucket={backend['bucket']}",
+           f"-backend-config=key={backend['key']}", "-backend-config=region=us-east-2",
+           f"-backend-config=kms_key_id={backend['kms_key_arn']}",
+           "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
+        original, state = read_state(tf, backend)
+        code = serving_code(state)
+        check_live_code(work / "live.js", code)
+        active = set(re.findall(r"/releases/test/([a-f0-9]{64})", code))
+        require(len(active) <= 1 and digest not in active, "release is active or serving prefixes conflict")
+        require_current_main()
+
+        # An interrupted release leaves the marker in place for state reconciliation.
+        # This lock spans both Terraform backend lock acquisitions and provider readback.
+        marker = work / "release.json"
+        marker.write_text(json.dumps({"commit": os.environ["GITHUB_SHA"], "manifest_sha256": digest,
+                                      "run": os.environ["GITHUB_RUN_ID"], "serial": state["serial"]}))
+        lock = (*backend_bucket, "--key", backend["key"] + ".test-release")
+        held = parse(aws("s3api", "put-object", *lock, "--if-none-match", "*", "--body", str(marker),
+                         "--server-side-encryption", "aws:kms", "--ssekms-key-id", backend["kms_key_arn"]))
+        require(isinstance(held.get("ETag"), str) and held["ETag"], "writer reservation has no ETag")
+        receipt = stage(bundle, inventory, policy, digest)
+        config = inputs | receipt["lambda_inputs"]
+        varfile = work / "inputs.tfvars.json"
+
+        def apply_phase(phase, expected_state, prefix, activation_only):
+            require(read_state(tf, backend)[0] == expected_state, "test state changed before planning")
+            varfile.write_text(json.dumps(config | {"test_console_release_sha256": prefix}))
+            saved = work / f"{phase}.plan"
+            tf("plan", "-input=false", "-no-color", "-lock-timeout=1m",
+               f"-var-file={varfile}", f"-out={saved}")
+            plan_hash = sha256(saved)
+            plan = parse(tf("show", "-json", str(saved)))
+            check_lambda_release_plan(plan, receipt["lambda_inputs"], prefix if activation_only else None,
+                                      activation_only=activation_only,
+                                      runtime_plan_sha256=policy.get("runtime_plan_sha256"))
+            for item in plan["resource_changes"]:
+                address = item["address"]
+                if address in RELEASE_FUNCTION_NAMES:
+                    require(item["change"]["after"]["function_name"] == RELEASE_FUNCTION_NAMES[address],
+                            "saved plan contains a non-test Lambda target")
+                elif address == CONSOLE_SWITCH:
+                    require(item["change"]["after"]["name"] == "acq-sim-test-spa-fallback",
+                            "saved plan contains a non-test serving target")
+            require(plan.get("applyable") is True, "test plan has no authorized changes")
+            check_payloads(receipt, account)
+            verify_dependencies(inventory)
+            verify_acl_identity(inputs, account)
+            check_live_code(work / "live.js", code)
+            require(read_state(tf, backend)[0] == expected_state, "test state changed after planning")
+            require(parse(aws("s3api", "head-object", *lock))["ETag"] == held["ETag"],
+                    "test writer reservation changed")
+            require_current_main()
+            require(sha256(saved) == plan_hash, "saved test plan changed")
+            print(f"Applying guarded test {phase} plan SHA-256: {plan_hash}", flush=True)
+            tf("apply", "-input=false", "-no-color", "-lock-timeout=1m", str(saved))
+            return plan
+
+        installed = apply_phase("lambda", original, next(iter(active), None), False)
+        check_lambda_readback(installed, receipt, account)
+        post_code, _ = read_state(tf, backend)
+        activation = apply_phase("static", post_code, digest, True)
+        expected = next(item["change"]["after"]["code"] for item in activation["resource_changes"]
+                        if item["address"] == CONSOLE_SWITCH)
+        _, final_state = read_state(tf, backend)
+        require(serving_code(final_state) == expected, "test state did not record the activation")
+        check_live_code(work / "live.js", expected)
+        check_payloads(receipt, account)
+        require_current_main()
+        aws("s3api", "delete-object", *lock, "--if-match", held["ETag"])
+        print(f"Test release applied and static bytes activated: {digest}; browser acceptance pending.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bundle", type=Path)
+    parser.add_argument("inventory", type=Path)
+    parser.add_argument("policy", type=Path)
+    parser.add_argument("--preflight", action="store_true")
+    args = parser.parse_args()
+    try:
+        digest, inventory, policy, inputs = load_request(args.bundle, args.inventory, args.policy)
+        if not args.preflight:
+            deploy(args.bundle, digest, inventory, policy, inputs)
+    except ReleaseRefused as exc:
+        parser.exit(1, f"Test release refused: {exc}. Reconcile any retained writer marker before retry.\n")
+    except ValueError:
+        parser.exit(1, "Test release refused; check protected inputs or reconcile any retained writer marker.\n")
+    except (OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError, BadZipFile, StopIteration):
+        parser.exit(1, "Test release failed; inspect target state before any retry. Private plans are not published.\n")
+
+
+if __name__ == "__main__":
+    main()
