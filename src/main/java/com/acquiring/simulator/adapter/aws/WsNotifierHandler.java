@@ -196,7 +196,18 @@ public final class WsNotifierHandler implements RequestStreamHandler {
         }
         long generation = request.path("generation").isIntegralNumber()
                 && request.path("generation").canConvertToLong() ? request.path("generation").asLong() : 0;
-        return control(connection, old, action, requested, generation);
+        try {
+            return control(connection, old, action, requested, generation);
+        } catch (ConditionalCheckFailedException raced) {
+            // Resolve the winner's binding instead of losing the protocol reply to a generic 409.
+            var winner = read(connection);
+            if (winner == null || !lease.equals(winner.state().lease())) return Map.of("statusCode", 409);
+            if (winner.state().closing() || !current(lease)) {
+                closeRevoked(connection, winner);
+                return Map.of("statusCode", 403);
+            }
+            return control(connection, winner, action, requested, generation);
+        }
     }
 
     private Map<String, Object> control(String connection, Stored old, String action,
@@ -260,14 +271,14 @@ public final class WsNotifierHandler implements RequestStreamHandler {
     private Map<String, Object> removed(String connection, Stored old, Control removal) {
         send(connection, old, Map.of("version", 1, "action", "unsubscribed",
                 "connectionEpoch", old.state().lease().epoch(), "requestId", removal.tuple().requestId(),
-                "subscriptionId", removal.tuple().subscriptionId(), "generation", removal.generation()));
+                "subscriptionId", removal.tuple().subscriptionId(), "generation", removal.generation()), false);
         return Map.of("statusCode", 200);
     }
 
     private Map<String, Object> reject(String connection, Stored old, Subscription requested, String code) {
         var response = frame("subscriptionRejected", old.state().lease(), requested);
         response.put("code", code);
-        send(connection, old, response);
+        send(connection, old, response, false);
         return Map.of("statusCode", 409);
     }
 
@@ -356,18 +367,32 @@ public final class WsNotifierHandler implements RequestStreamHandler {
     }
 
     private void send(String connection, Stored expected, Map<String, Object> message) {
+        send(connection, expected, message, true);
+    }
+
+    private void send(String connection, Stored expected, Map<String, Object> message, boolean bindRoute) {
         byte[] bytes = WireJson.write(message).getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > 4096 || expected.state().closing() || !expected.equals(read(connection))) return;
+        if (bytes.length > 4096) return;
+        var before = read(connection);
+        if (!matches(expected, before, bindRoute)) return;
         if (!current(expected.state().lease())) {
-            closeRevoked(connection, expected);
+            closeRevoked(connection, before);
             return;
         }
-        if (!expected.equals(read(connection)) || !live(expected.state().lease())) return;
+        var latest = read(connection);
+        if (!matches(expected, latest, bindRoute) || !live(expected.state().lease())) return;
         try {
             post.accept(connection, bytes);
         } catch (GoneException gone) {
-            retire(connection, expected);
+            retire(connection, latest);
         }
+    }
+
+    private static boolean matches(Stored expected, Stored actual, boolean bindRoute) {
+        // Rejections and removal ACKs contain only caller-known fields and survive independent
+        // routing changes. Events and subscription ACKs require the original route snapshot.
+        return actual != null && !actual.state().closing() && (bindRoute
+                ? expected.equals(actual) : expected.state().lease().equals(actual.state().lease()));
     }
 
     private void closeRevoked(String connection, Stored stored) {

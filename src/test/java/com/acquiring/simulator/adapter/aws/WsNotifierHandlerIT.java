@@ -29,11 +29,15 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
@@ -147,6 +151,45 @@ class WsNotifierHandlerIT {
         }
     }
 
+    @Test
+    void concurrentRequestsForSameSubscriptionGetOneAckAndOneConflict() throws Exception {
+        try (var db = connect(); var tasks = Executors.newVirtualThreadPerTaskExecutor()) {
+            var fixture = new Fixture(db);
+            fixture.open();
+            var start = new CountDownLatch(1);
+            var left = tasks.submit(() -> {
+                start.await();
+                return fixture.control("subscribe", "REQ-L", "SUB-1", "TX-001", 0);
+            });
+            var right = tasks.submit(() -> {
+                start.await();
+                return fixture.control("subscribe", "REQ-R", "SUB-1", "TX-001", 0);
+            });
+            start.countDown();
+            assertThat(List.of(left.get(10, TimeUnit.SECONDS), right.get(10, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(200, 409);
+            assertThat(fixture.frames).hasSize(2);
+            assertThat(fixture.frames).anySatisfy(frame ->
+                    assertThat(frame.path("action").asText()).isEqualTo("subscribed"));
+            assertThat(fixture.frames).anySatisfy(frame ->
+                    assertThat(frame.path("code").asText()).isEqualTo("SUBSCRIPTION_CONFLICT"));
+        }
+    }
+
+    @Test
+    void unavailableRegistryClosesIdleConnectionWithoutDisclosing() throws Exception {
+        try (var db = connect()) {
+            var fixture = new Fixture(db);
+            fixture.open();
+            db.deleteTable(b -> b.tableName(fixture.registry));
+            db.waiter().waitUntilTableNotExists(b -> b.tableName(fixture.registry));
+            fixture.now.set(CLOCK.instant().plusSeconds(15));
+            fixture.tick();
+            assertThat(fixture.closed).containsExactly(CONNECTION);
+            assertThat(fixture.frames).isEmpty();
+        }
+    }
+
     private static DynamoDbClient connect() throws IOException {
         assertThat(System.getenv("H1_NETWORK_NAMESPACE"))
                 .isEqualTo(Files.readSymbolicLink(Path.of("/proc/self/ns/net")).toString());
@@ -173,7 +216,7 @@ class WsNotifierHandlerIT {
         final DynamoDbClient db;
         final String registry;
         final Mandate mandate = new Mandate("M-1", 1, "ACQ-A", "MERCHANT-A", null);
-        final List<JsonNode> frames = new ArrayList<>();
+        final List<JsonNode> frames = Collections.synchronizedList(new ArrayList<>());
         final List<String> closed = new ArrayList<>();
         final AtomicBoolean failClose = new AtomicBoolean();
         final AtomicReference<Instant> now = new AtomicReference<>(CLOCK.instant());
