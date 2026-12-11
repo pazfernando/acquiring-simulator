@@ -16,3 +16,7 @@ __pycache__/
 
 # Raw secret-scan evidence may contain sensitive values.
 docs/ai-sdlc/work-items/*/evidence/gitleaks-baseline-*/
+
+# Do not version generated work-item review reports. Referenced evidence
+# already tracked by Git remains tracked.
+/docs/ai-sdlc/work-items/*/reviews/
