@@ -1,32 +1,19 @@
 name: terraform
 
-# Authored only. Nothing in this workflow has been executed.
-#
-# The deployment model is exactly two environments: `test` and `production`.
-# No other environment name exists in this repository and none may be added.
-#
-# - CI calls the same static checks on the proposed merge and main revisions.
-# - The plan job runs only on manual dispatch and enters NO environment. It
-#   mutates nothing, so it must not consume a deployment approval and must not
-#   borrow the trust of a deployment environment. It reads its inputs from
-#   repository-level variables.
-# - The apply job runs only when the dispatcher types APPLY and enters
-#   `production`, the environment that carries the required reviewers; that
-#   protection rule is the human deployment approval. It is intentionally not
-#   reachable from a pull request.
-#
-# Required provider configuration (NOT enforced by this YAML, owner-supplied):
-#   * `production` carries required reviewers and the deployment identity.
-#   * BOTH environments are restricted to deployments from the `main` branch.
-#     That is a provider branch/deployment policy setting: this file documents
-#     the requirement and cannot enforce it.
+# PRs run static checks only. The sole cloud path is a manual test plan on main.
 on:
+  pull_request:
+    paths:
+      - "infra/terraform/**"
+      - ".github/workflows/terraform.yml"
   workflow_dispatch:
     inputs:
-      confirm:
-        description: "Type PLAN to plan, or APPLY to run the gated apply job"
+      target:
+        description: "Terraform plan target"
+        type: choice
         required: true
-        default: "PLAN"
+        options:
+          - test
 
 permissions:
   contents: read
@@ -38,54 +25,249 @@ concurrency:
 env:
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "false"
-  # Required variables (none has a default in code). The plan job declares no
-  # environment, so it resolves these at repository (or organization) scope;
-  # the gated apply job enters `production` and may use environment-scoped
-  # values for the same names. Values must exist in both scopes the owner
-  # configures:
-  #   AWS_ACCOUNT_ID, AWS_REGION, AWS_ROLE_ARN, ENVIRONMENT, OIDC_SUBJECT,
-  #   TF_STATE_BUCKET, TF_STATE_KEY, TF_STATE_KMS_KEY_ARN, DNS_ZONE_ID,
-  #   CONSOLE_FQDN, API_FQDN, AUTH_FQDN, WS_FQDN, ACL_FQDN, PROCESSOR_FQDN,
-  #   and the certificate / audience / artifact / truststore variables.
-  # Missing values make the plan fail closed; none is invented in the workflow.
-  TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}
-  TF_VAR_environment: ${{ vars.ENVIRONMENT }}
-  TF_VAR_github_oidc_subject: ${{ vars.OIDC_SUBJECT }}
-  TF_VAR_state_bucket_arn: ${{ vars.TF_STATE_BUCKET_ARN }}
-  TF_VAR_state_kms_key_arn: ${{ vars.TF_STATE_KMS_KEY_ARN }}
-  TF_VAR_dns_zone_id: ${{ vars.DNS_ZONE_ID }}
-  TF_VAR_console_fqdn: ${{ vars.CONSOLE_FQDN }}
-  TF_VAR_api_fqdn: ${{ vars.API_FQDN }}
-  TF_VAR_auth_fqdn: ${{ vars.AUTH_FQDN }}
-  TF_VAR_ws_fqdn: ${{ vars.WS_FQDN }}
-  TF_VAR_acl_fqdn: ${{ vars.ACL_FQDN }}
-  TF_VAR_processor_fqdn: ${{ vars.PROCESSOR_FQDN }}
 
 jobs:
   static:
-    uses: ./.github/workflows/terraform-checks.yml
+    name: Format, validate, lint, policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+
+      - name: Format check
+        run: terraform fmt -check -recursive -diff
+        working-directory: infra/terraform
+
+      - name: Validate bootstrap root
+        run: |
+          terraform init -backend=false -input=false -no-color
+          terraform validate -no-color
+        working-directory: infra/terraform/bootstrap
+
+      - name: Validate stack root
+        run: |
+          terraform init -backend=false -input=false -no-color
+          terraform validate -no-color
+        working-directory: infra/terraform/envs/stack
+
+      - name: Set up tflint
+        uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: v0.66.0
+
+      - name: tflint
+        run: |
+          tflint --init
+          tflint --recursive --format compact
+        working-directory: infra/terraform
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Policy checks
+        run: |
+          python -m pip install --disable-pip-version-check python-hcl2==7.3.1
+          python infra/terraform/tools/policy_checks.py
 
   plan:
-    name: Plan (manual, no state change)
-    if: github.event_name == 'workflow_dispatch'
+    name: Plan (test only)
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.target == 'test'
     needs: static
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
+    env:
+      TEST_ACCOUNT_ID: ${{ vars.TF_TEST_AWS_ACCOUNT_ID }}
+      TEST_PLANNER_ROLE_ARN: ${{ vars.TF_TEST_PLANNER_ROLE_ARN }}
+      TEST_STATE_BUCKET: ${{ vars.TF_TEST_STATE_BUCKET }}
+      TEST_STATE_KMS_KEY_ARN: ${{ vars.TF_TEST_STATE_KMS_KEY_ARN }}
+      TEST_STATE_KEY: acq-sim/test/stack/terraform.tfstate
+      TEST_REGION: us-east-2
+      TF_WORKSPACE: default
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Assume the deploy role via GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          role-session-name: github-tf-plan
-          aws-region: ${{ vars.AWS_REGION }}
+      - name: Validate test configuration
+        env:
+          TEST_TARGET: ${{ inputs.target }}
+          TEST_STACK_INPUTS: ${{ vars.TF_TEST_STACK_INPUTS_JSON }}
+        run: |
+          umask 077
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          def fail(message):
+              raise SystemExit(f"::error::{message}")
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("Duplicate JSON key")
+                  result[key] = value
+              return result
+
+          # Actions expression string comparisons are case-insensitive.
+          if (os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"],
+              os.environ["TEST_TARGET"]) != ("workflow_dispatch", "refs/heads/main", "test"):
+              fail("Only a manual dispatch for literal test on main is allowed")
+          account = os.environ["TEST_ACCOUNT_ID"]
+          region = os.environ["TEST_REGION"]
+          bucket = os.environ["TEST_STATE_BUCKET"]
+          kms = os.environ["TEST_STATE_KMS_KEY_ARN"]
+          if not re.fullmatch(r"[0-9]{12}", account):
+              fail("Invalid or missing TF_TEST_AWS_ACCOUNT_ID")
+          if os.environ["TEST_PLANNER_ROLE_ARN"] != (
+              f"arn:aws:iam::{account}:role/gha-acquiring-simulator-test-planner"
+          ):
+              fail("Expected the dedicated test planner role in the test account")
+          if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", bucket):
+              fail("Invalid or missing TF_TEST_STATE_BUCKET")
+          if not re.fullmatch(
+              rf"arn:aws:kms:{region}:{account}:key/[a-f0-9]{{8}}(?:-[a-f0-9]{{4}}){{3}}-[a-f0-9]{{12}}|"
+              rf"arn:aws:kms:{region}:{account}:key/mrk-[a-f0-9]{{32}}", kms
+          ):
+              fail("Expected a test state KMS key ARN in the test account and region")
+
+          # These are the required stack inputs not bound by the workflow.
+          required = set("""
+          acl_audience
+          acl_backend_lambda_invoke_arn
+          acl_backend_lambda_name
+          acl_certificate_arn
+          acl_fqdn
+          acl_truststore_uri
+          acl_truststore_version
+          api_certificate_arn
+          api_fqdn
+          auth_certificate_arn
+          auth_fqdn
+          availability_zones
+          console_api_artifact
+          console_audience
+          console_bucket_name
+          console_certificate_arn
+          console_fqdn
+          demo_subject
+          dns_zone_id
+          keycloak_image_digest
+          mtls_authorizer_artifact
+          processor_backend_lambda_invoke_arn
+          processor_backend_lambda_name
+          processor_certificate_arn
+          processor_fqdn
+          processor_truststore_uri
+          processor_truststore_version
+          simulator_audience
+          ws_audience
+          ws_authorizer_artifact
+          ws_certificate_arn
+          ws_fqdn
+          ws_notifier_artifact
+          """.split())
+          # Existing OIDC provider reuse is the only optional input accepted here.
+          optional = {"create_oidc_provider", "existing_oidc_provider_arn"}
+          try:
+              config = json.loads(os.environ["TEST_STACK_INPUTS"], object_pairs_hook=unique_object)
+          except ValueError:
+              fail("TF_TEST_STACK_INPUTS_JSON must be a JSON object")
+          if not isinstance(config, dict) or config.keys() - required - optional:
+              fail("Unexpected test stack inputs; workflow-bound values cannot be overridden")
+          if required - config.keys():
+              fail("Missing test stack inputs: " + ", ".join(sorted(required - config.keys())))
+          for name in sorted(required):
+              value = config[name]
+              if name.endswith("_artifact"):
+                  valid = (
+                      isinstance(value, dict)
+                      and value.keys() == {"bucket", "key", "version", "sha256_b64"}
+                      and all(isinstance(v, str) and v.strip() for v in value.values())
+                      and re.fullmatch(r"[A-Za-z0-9+/]{43}=", value["sha256_b64"])
+                      and value["version"] not in {"null", "latest"}
+                  )
+              elif name.endswith("_certificate_arn"):
+                  cert_region = "us-east-1" if name == "console_certificate_arn" else region
+                  valid = isinstance(value, str) and re.fullmatch(
+                      rf"arn:aws:acm:{cert_region}:{account}:certificate/"
+                      r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", value
+                  )
+              elif name == "availability_zones":
+                  valid = (
+                      isinstance(value, list) and len(value) == 2
+                      and all(isinstance(v, str) and re.fullmatch(region + r"[a-z]", v)
+                              for v in value)
+                      and value[0] != value[1]
+                  )
+              else:
+                  valid = isinstance(value, str) and bool(value.strip())
+                  if valid and name.endswith("_truststore_version"):
+                      valid = value not in {"null", "latest"}
+              if not valid:
+                  fail("Invalid test stack input: " + name)
+          create = config.get("create_oidc_provider", True)
+          existing = config.get("existing_oidc_provider_arn")
+          if type(create) is not bool or (
+              existing != (f"arn:aws:iam::{account}:oidc-provider/"
+                           "token.actions.githubusercontent.com" if not create else None)
+          ):
+              fail("Invalid test stack OIDC provider configuration")
+          # The inventory is a separately reviewed file on protected main,
+          # not an input to dispatch or another mutable Actions variable.
+          inventory_path = Path("infra/terraform/test-plan-inventory.json")
+          try:
+              if inventory_path.is_symlink() or not inventory_path.is_file():
+                  fail("Approved test plan inventory is required")
+              inventory = json.loads(inventory_path.read_text(encoding="utf-8"),
+                                     object_pairs_hook=unique_object)
+          except (OSError, ValueError):
+              fail("Unreadable or invalid test plan inventory")
+          expected = {
+              "schema_version": 1,
+              "account_id": account,
+              "region": region,
+              "planner_role_arn": os.environ["TEST_PLANNER_ROLE_ARN"],
+              "state_bucket": bucket,
+              "state_key": os.environ["TEST_STATE_KEY"],
+              "state_kms_key_arn": kms,
+              "certificates": {name: config[name] for name in required
+                               if name.endswith("_certificate_arn")},
+          }
+          if (not isinstance(inventory, dict)
+              or type(inventory.get("schema_version")) is not int
+              or inventory != expected):
+              fail("Test configuration does not match approved test plan inventory")
+
+          config.update(
+              environment="test",
+              aws_account_id=account,
+              aws_region=region,
+              state_bucket_arn=f"arn:aws:s3:::{bucket}",
+              state_kms_key_arn=kms,
+              github_oidc_subject=f"repo:{os.environ['GITHUB_REPOSITORY']}:environment:test",
+          )
+          path = Path(os.environ["RUNNER_TEMP"]) / "acq-test.tfvars.json"
+          with path.open("x", encoding="utf-8") as stream:
+              json.dump(config, stream)
+          PYTHON
 
       - name: Set up Terraform
         uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
@@ -93,80 +275,41 @@ jobs:
           terraform_version: 1.17.2
           terraform_wrapper: false
 
-      - name: Init
-        working-directory: infra/terraform/envs/stack
-        run: |
-          terraform init -input=false -no-color \
-            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
-            -backend-config="key=${{ vars.TF_STATE_KEY }}" \
-            -backend-config="region=${{ vars.AWS_REGION }}" \
-            -backend-config="encrypt=true" \
-            -backend-config="use_lockfile=true" \
-            -backend-config="kms_key_id=${{ vars.TF_STATE_KMS_KEY_ARN }}"
-
-      - name: Plan
-        working-directory: infra/terraform/envs/stack
-        run: terraform plan -input=false -lock-timeout=5m -no-color -out=tfplan
-
-      - name: Render reviewable plan text
-        working-directory: infra/terraform/envs/stack
-        run: terraform show -no-color tfplan > plan.txt
-
-      - name: Upload plan text
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: tfplan-${{ github.sha }}
-          path: infra/terraform/envs/stack/plan.txt
-          retention-days: 7
-          if-no-files-found: error
-
-  apply:
-    name: Apply (human-gated)
-    if: github.event_name == 'workflow_dispatch' && inputs.confirm == 'APPLY'
-    needs:
-      - static
-      - plan
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    environment:
-      name: production
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Assume the deploy role via GitHub OIDC
+      - name: Assume the dedicated test planner role via GitHub OIDC
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          role-session-name: github-tf-apply
-          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: ${{ vars.TF_TEST_PLANNER_ROLE_ARN }}
+          role-session-name: github-tf-test-plan
+          aws-region: us-east-2
+          allowed-account-ids: ${{ vars.TF_TEST_AWS_ACCOUNT_ID }}
 
-      - name: Set up Terraform
-        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
-        with:
-          terraform_version: 1.17.2
-          terraform_wrapper: false
-
-      - name: Init
+      - name: Initialize the test backend
         working-directory: infra/terraform/envs/stack
         run: |
-          terraform init -input=false -no-color \
-            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
-            -backend-config="key=${{ vars.TF_STATE_KEY }}" \
-            -backend-config="region=${{ vars.AWS_REGION }}" \
+          if ! terraform init -input=false -no-color -lockfile=readonly \
+            -backend-config="bucket=$TEST_STATE_BUCKET" \
+            -backend-config="key=$TEST_STATE_KEY" \
+            -backend-config="region=$TEST_REGION" \
+            -backend-config="allowed_account_ids=[\"$TEST_ACCOUNT_ID\"]" \
             -backend-config="encrypt=true" \
             -backend-config="use_lockfile=true" \
-            -backend-config="kms_key_id=${{ vars.TF_STATE_KMS_KEY_ARN }}"
+            -backend-config="kms_key_id=$TEST_STATE_KMS_KEY_ARN" >/dev/null 2>&1; then
+            echo "::error::Test backend initialization failed; Terraform diagnostics withheld."
+            exit 1
+          fi
 
-      - name: Plan again for the applied plan file
+      - name: Plan without saving or exposing the diff
         working-directory: infra/terraform/envs/stack
-        run: terraform plan -input=false -lock-timeout=5m -no-color -out=tfplan
+        run: |
+          status=0
+          terraform plan -input=false -lock-timeout=5m -no-color -detailed-exitcode \
+            -var-file="$RUNNER_TEMP/acq-test.tfvars.json" >/dev/null 2>&1 || status=$?
+          case "$status" in
+            0) echo "Test plan: no changes." ;;
+            2) echo "Test plan: changes proposed (diff withheld)." ;;
+            *) echo "::error::Test plan failed; Terraform diagnostics withheld."; exit 1 ;;
+          esac
 
-      - name: Apply the reviewed plan
-        working-directory: infra/terraform/envs/stack
-        run: terraform apply -input=false -no-color -lock-timeout=5m tfplan
+      - name: Remove temporary input file
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/acq-test.tfvars.json"

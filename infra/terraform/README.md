@@ -82,6 +82,103 @@ terraform init \
 State is environment-separated by key, encrypted with the dedicated CMK, and
 locked with S3-native `use_lockfile`. No `dynamodb_table` (deprecated).
 
+## CI test plan only
+
+Pull requests run static checks (no AWS identity or remote backend). Manually
+dispatch `terraform.yml` from `main` with target `test` only, after authorized
+operators have configured and verified the prerequisites below. A failed static
+check or missing test configuration blocks the plan. There is no apply job or
+production Terraform route. An apply design requires separate human approval of
+execution roles and private plan custody.
+
+Configure these non-secret **repository-level** GitHub Actions variables
+(**Settings → Secrets and variables → Actions → Variables**):
+
+| Variable | Required value |
+| --- | --- |
+| `TF_TEST_AWS_ACCOUNT_ID` | The 12-digit test AWS account ID. |
+| `TF_TEST_PLANNER_ROLE_ARN` | `arn:aws:iam::<test-account-id>:role/gha-acquiring-simulator-test-planner`; never reuse a deploy role. |
+| `TF_TEST_STATE_BUCKET` | Name of the dedicated, pre-existing test state S3 bucket (no dots). |
+| `TF_TEST_STATE_KMS_KEY_ARN` | Key ARN for that backend, in the test account and `us-east-2`. |
+| `TF_TEST_STACK_INPUTS_JSON` | JSON object with all required stack inputs below except the workflow-bound fields: `aws_account_id`, `aws_region`, `environment`, `state_bucket_arn`, `state_kms_key_arn`, and `github_oidc_subject`. Use actual test-only references and no secret values. |
+
+Encode `availability_zones` as two distinct zone names and artifacts as JSON
+objects with `bucket`, `key`, `version` and `sha256_b64`. For an existing IAM
+OIDC provider, set `create_oidc_provider` to JSON `false` and supply
+`existing_oidc_provider_arn` for that account. All other optional stack inputs
+use the HCL defaults and must be omitted. The workflow fixes the region to
+`us-east-2`, workspace to `default`, state key to
+`acq-sim/test/stack/terraform.tfstate`, and stack environment to `test`.
+Confirm the bucket and key already identify the intended test backend; this
+workflow neither provisions it nor migrates state.
+
+### Independent test inventory (required before role assumption)
+
+No inventory is supplied by this change. Do not create it by copying the
+Actions variables. An authorized operator must verify the dedicated test
+resources independently (account ownership, bucket owner/region and state
+key, KMS key, planner role, and certificate identity, region and intended
+domains). Obtain explicit human approval of the exact reviewed inventory
+revision, then use a reviewed change to protected `main` to add the regular
+file `infra/terraform/test-plan-inventory.json`. Require independent owner
+review for inventory, workflow and protection changes; restrict bypasses.
+File presence is not evidence of that approval. Until those controls and the
+inventory are in place, do not dispatch.
+
+The JSON object must contain exactly:
+
+| Key | Value |
+| --- | --- |
+| `schema_version` | Integer `1`. |
+| `account_id`, `region`, `planner_role_arn` | Approved test account (string), `us-east-2`, and exact role ARN. |
+| `state_bucket`, `state_key`, `state_kms_key_arn` | Approved bucket name, exact state key described above, and KMS key ARN. |
+| `certificates` | Object with the exact approved ARN for each of `console_certificate_arn`, `api_certificate_arn`, `auth_certificate_arn`, `ws_certificate_arn`, `acl_certificate_arn`, and `processor_certificate_arn`. |
+
+All six must be commercial AWS ACM certificate ARNs with a UUID-shaped
+certificate ID in the approved test account: console in `us-east-1`, the
+other five in `us-east-2`. Preflight requires exact matches to the inventory
+before writing inputs or running the credentials action. Missing, malformed
+or mismatched inventory fails closed without printing supplied values. This
+is a reference comparison, not a resource lookup or proof of ownership. The
+inventory does not bind other stack references (for example artifacts,
+truststores, Lambda and DNS); verify their approved test-only scope and
+provider-side restrictions before any dispatch.
+
+### External controls (not established by this workflow)
+
+The planner job declares no GitHub environment. Its role trust must bind
+`aud=sts.amazonaws.com` and the exact ref-scoped subject
+`repo:pazfernando/acquiring-simulator:ref:refs/heads/main`. Protect `main` and
+review all workflows that can request that subject; the default subject does
+not identify this specific workflow, and job-wide OIDC permission means
+preflight does not prevent other job steps from requesting a token. Before
+dispatch, obtain human approval of a verified workflow-specific trust design
+if supported, or an explicit disposition of the shared subject with enforced
+compensating controls. Verify unauthorized refs, contexts and unintended
+workflows cannot reach the planner under the chosen control set. The separate Terraform stack input
+`github_oidc_subject` describes the modeled test deployment identity
+(`repo:pazfernando/acquiring-simulator:environment:test`), not the identity
+used for this plan.
+
+Restrict the planner to test resource reads, test state reads and the KMS
+permissions required by those reads and the lock. Allow S3 lockfile operations
+only at `acq-sim/test/stack/terraform.tfstate.tflock`; do not allow writes to
+the state object, infrastructure mutation, production access or deployment
+role assumption. Verify these controls in AWS and GitHub separately: the YAML
+checks configuration and account identity, but cannot prove resource ownership
+or IAM effectiveness. Enforce bucket ownership in IAM/S3 policy (for example,
+restrict access to the intended resource owner as well as the exact bucket
+and keys), keep state private, encrypted and versioned, and verify allowed
+test reads/lock operations and denial outside the approved account/resources
+before dispatch under separately scoped authorization. The STS account check
+does not validate S3 resource ownership.
+
+Only `no changes`, `changes proposed`, or a generic failure is emitted. Raw
+Terraform diagnostics and the diff are not logged; no text or binary plan is
+saved or uploaded. The temporary input file is private to the runner and removed
+at job end. The plan does not change state or infrastructure; it may create and
+remove the S3 lockfile. An outcome is not approval or deployment evidence.
+
 ## Required inputs (fail closed)
 
 Every value below is a required variable or a documented deployment input. None
@@ -165,7 +262,7 @@ inputs and credentials, and this slice is forbidden from contacting AWS.
 - Internet ingress is HTTPS/443 only; Keycloak admin is reachable only through
   an audited ECS Exec/SSM session, never a public `/admin` path.
 - GitHub OIDC trust is `StringEquals` on one exact `sub`; `id-token: write`
-  appears only in the gated plan/apply jobs.
+  appears only in the manual test plan job in `terraform.yml`.
 - CI pins Actions by 40-hex commit SHA and scans dependencies, secrets, IaC and
   Java with Trivy, gitleaks and CodeQL.
 

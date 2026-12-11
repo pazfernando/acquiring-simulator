@@ -832,50 +832,90 @@ def check_release(doc: dict, report: Report) -> None:
 
 def check_terraform(doc: dict, report: Report) -> None:
     job_map = jobs(doc)
-
     plan = job_map.get("plan")
-    plan_run = run_text(plan) if isinstance(plan, dict) else ""
+    static = job_map.get("static")
+    plan = plan if isinstance(plan, dict) else {}
+    static = static if isinstance(static, dict) else {}
+    plan_run = run_text(plan)
+    static_run = run_text(static)
     report.check(
-        "the plan job runs only on manual dispatch",
-        isinstance(plan, dict) and "workflow_dispatch" in str(plan.get("if", "")),
-        f"if: {plan.get('if') if isinstance(plan, dict) else 'MISSING'}",
+        "Terraform exposes only PR static checks and a manual test plan",
+        set(job_map) == {"static", "plan"}
+        and on_block(doc) == {
+            "pull_request": {"paths": ["infra/terraform/**", ".github/workflows/terraform.yml"]},
+            "workflow_dispatch": {"inputs": {"target": {
+                "description": "Terraform plan target",
+                "type": "choice", "required": True, "options": ["test"],
+            }}},
+        },
     )
     report.check(
-        "the plan job performs no mutation",
-        "terraform plan" in plan_run
-        and not any(re.search(pattern, plan_run) for pattern in MUTATION_PATTERNS),
-        "terraform plan only",
+        "plan requires static checks and manual dispatch for test on main",
+        plan.get("needs") == "static"
+        and plan.get("if") == (
+            "github.event_name == 'workflow_dispatch' && "
+            "github.ref == 'refs/heads/main' && inputs.target == 'test'"
+        )
+        and all("environment" not in job for job in (plan, static)),
     )
     report.check(
-        "the plan job does not consume the reviewer-bearing environment",
-        isinstance(plan, dict) and job_environment(plan) != REVIEWER_ENVIRONMENT,
-        f"environment={job_environment(plan) if isinstance(plan, dict) else 'MISSING'}",
+        "static checks are credential-free and initialize both roots without a backend",
+        doc.get("permissions") == {"contents": "read"}
+        and static.get("permissions", {"contents": "read"}) == {"contents": "read"}
+        and plan.get("permissions") == {"contents": "read", "id-token": "write"}
+        and static_run.count("terraform init -backend=false") == static_run.count("terraform init") == 2
+        and all(step.get("uses", "").startswith((
+            "actions/checkout@", "actions/setup-python@", "hashicorp/setup-terraform@",
+            "terraform-linters/setup-tflint@",
+        )) for step in steps_of(static) if "uses" in step),
+    )
+    steps = steps_of(plan)
+    preflight = [step for step in steps if step.get("name") == "Validate test configuration"]
+    credentials = [step for step in steps if step.get("uses", "").startswith(
+        "aws-actions/configure-aws-credentials@"
+    )]
+    preflight_run = preflight[0].get("run", "") if len(preflight) == 1 else ""
+    report.check(
+        "literal test and approved inventory checks precede dedicated planner credentials",
+        len(preflight) == len(credentials) == 1
+        and steps.index(preflight[0]) < steps.index(credentials[0])
+        and all(not ({"if", "continue-on-error"} & step.keys())
+                for step in (*preflight, *credentials))
+        and not plan.get("continue-on-error")
+        and all(fragment in preflight_run for fragment in (
+            '("workflow_dispatch", "refs/heads/main", "test")',
+            'Path("infra/terraform/test-plan-inventory.json")',
+            "inventory != expected", 'path.open("x"', 'environment="test"',
+            "role/gha-acquiring-simulator-test-planner",
+        ))
+        and preflight_run.index("inventory != expected") < preflight_run.index('path.open("x"')
+        and credentials[0].get("with", {}).get("role-to-assume") == "${{ vars.TF_TEST_PLANNER_ROLE_ARN }}"
+        and credentials[0].get("with", {}).get("allowed-account-ids") == "${{ vars.TF_TEST_AWS_ACCOUNT_ID }}",
+    )
+    report.check(
+        "plan uses the test backend, default workspace and an unsaved, private plan",
+        plan.get("env") == {
+            "TEST_ACCOUNT_ID": "${{ vars.TF_TEST_AWS_ACCOUNT_ID }}",
+            "TEST_PLANNER_ROLE_ARN": "${{ vars.TF_TEST_PLANNER_ROLE_ARN }}",
+            "TEST_STATE_BUCKET": "${{ vars.TF_TEST_STATE_BUCKET }}",
+            "TEST_STATE_KMS_KEY_ARN": "${{ vars.TF_TEST_STATE_KMS_KEY_ARN }}",
+            "TEST_STATE_KEY": "acq-sim/test/stack/terraform.tfstate",
+            "TEST_REGION": "us-east-2", "TF_WORKSPACE": "default",
+        }
+        and plan_run.count("terraform plan") == 1
+        and all(fragment in plan_run for fragment in (
+            "bucket=$TEST_STATE_BUCKET", "key=$TEST_STATE_KEY", "region=$TEST_REGION",
+            "kms_key_id=$TEST_STATE_KMS_KEY_ARN", "encrypt=true", "use_lockfile=true",
+            "terraform plan -input=false -lock-timeout=5m -no-color -detailed-exitcode",
+            '-var-file="$RUNNER_TEMP/acq-test.tfvars.json" >/dev/null 2>&1',
+        ))
+        and not re.search(r"(?:^|\s)-out(?:=|\s)|\bterraform\s+show\b", plan_run)
+        and not any("artifact" in use for use in all_uses(doc))
+        and not any(re.search(pattern, run) for run in (static_run, plan_run)
+                    for pattern in FORBIDDEN_COMMANDS + MUTATION_PATTERNS),
     )
 
-    apply = job_map.get("apply")
-    apply_run = run_text(apply) if isinstance(apply, dict) else ""
-    report.check(
-        "the apply job is gated behind the explicit APPLY dispatch input",
-        isinstance(apply, dict) and "inputs.confirm == 'APPLY'" in str(apply.get("if", "")),
-        f"if: {apply.get('if') if isinstance(apply, dict) else 'MISSING'}",
-    )
-    report.check(
-        "the apply job mutates infrastructure and targets the reviewer-bearing environment",
-        re.search(r"\bterraform\s+apply\b", apply_run) is not None
-        and job_environment(apply) == REVIEWER_ENVIRONMENT,
-        f"environment={job_environment(apply) if isinstance(apply, dict) else 'MISSING'}",
-    )
-    report.check(
-        "the apply job is not reachable from a pull request",
-        isinstance(apply, dict)
-        and "github.event_name == 'workflow_dispatch'" in str(apply.get("if", "")),
-        "no pull_request path into apply",
-    )
-
-    report.check("manual Terraform uses the same static checks",
-                 job_map.get("static") == {"uses": TERRAFORM_CHECKS})
-    unpinned = [use for use in all_uses(doc)
-                if use != TERRAFORM_CHECKS and not SHA40.match(use.split("@", 1)[-1])]
+    unpinned = [use for use in all_uses(doc) if not SHA40.match(use.split("@", 1)[-1])]
     report.check(
         "every third-party action is pinned to a reviewed commit SHA",
         not unpinned,

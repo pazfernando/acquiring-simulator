@@ -382,3 +382,34 @@ Owner instruction: "haz commit y push hasta acá". Authorized scope: publication
 - A second small commit recorded the outcome: `88fe42d`, three files, pushed as `3a2bb58..88fe42d`, exit 0.
 - Remote `refs/heads/feat/wi-acq-auth-001` now equals `88fe42d46167ef459aa0228817cb3618556eb2d3`, matching local HEAD; working tree clean.
 - Evidence: `evidence/publication-20261124/`. Nothing was deployed; no PR, merge, tag or release exists.
+
+## Terraform test plan — local verification, 2026-12-09
+
+DevOps authored a local, uncommitted candidate based on `fcdb15cad1f44ff273c7eda397d6af46a80690cf`. The workflow SHA-256 is `63e7df97dc4d342b27a553a0fc7266aa37c21412e6283c3f327154cdce9db207`. It permits only a manual Terraform plan for `test` from `main`. It does not apply changes, target production, or publish the raw plan. The application promotion workflow is unchanged.
+
+- [Independent QA](reviews/terraform-test-plan-63e7df97/qa-report.md): local PASS, QA-01 resolved; 46 synthetic preflight cases and six simulated initialization/plan cases passed. The HCL policy check was not rerun by QA because hcl2 was unavailable.
+- [Independent Security](reviews/terraform-test-plan-63e7df97/security-review.md): local PASS, TF-SEC-01 resolved; 42/42 synthetic preflight cases passed. TF-SEC-02 remains partial because the OIDC permission is job-wide; TF-SEC-03 remains open as a recommendation.
+- Both reports verified 61/61 workflow guard properties. Their evidence is limited to the reviewed bytes and local checks, not an assessment of an exact Linear FER-3 revision.
+
+Remote execution is blocked: the approved test inventory is absent, and effective GitHub branch/environment protections, OIDC trust, and AWS permissions and backend isolation remain unverified. No commit, push, remote workflow run, real plan, apply, or deployment occurred. Enabling apply is a separate architecture decision: approve separate planning and application identities and private, encrypted custody of the exact reviewed plan before implementing it.
+
+## Delivery sequence — owner direction and DevOps alignment audit, 2026-12-09
+
+Fernando confirmed: pull requests to `main` run checks only; integration into `main` runs CI and reconciles both infrastructure and application in `test`; after manual testing, promotion is initiated manually and reuses the tested application bytes. Production infrastructure changes are evaluated separately against production state and configuration. The previously reviewed manual test-plan candidate is historical evidence, not implementation of this sequence.
+
+Read-only DevOps audit run `553cfe87-0424-4971-b3b7-00e364fe857f`: Terraform already owns Lambda code changes, and the current CI JAR is not the complete deployable payload. Four versioned Lambda artifact inputs and the static console payload need an explicit mapping; the audit could not find three configured Lambda handlers in the Java source tree. No application or infrastructure was deployed.
+
+Construction is blocked pending an exact approved Linear FER-3 snapshot and applicable review, plus resolution of the deployable payload scope. The work-item hash observed by DevOps before this entry (`73157ac66b78d28abf8306b3629ee2e305eda3d69f0a31c18a5dde7e12add373`) was verified by the Coordinator and includes the earlier verification record. It is not a substitute for the Linear specification. Production planning permissions, approval binding, private plan custody, and operational inventories remain open before remote enablement. No credentials, publication, workflow dispatch, or deployment were authorized by the sequence decision.
+
+## Operational console delivery — local evidence and unresolved gates, 2026-12-09
+
+Fernando confirmed that the first automatic delivery to test must include the operational console. [DevOps packaging evidence](devops-candidate-packaging.md) covers the static console bundle and the Lambda packaging gate, not a deployable application. Three configured Lambda handlers were not found in the checkout or local Git history in the ACP preflight. The hosted Java routes still return 503 after origin verification because the application runtime is not composed.
+
+Independent [QA](reviews/local-console-compatibility/qa-devstub-recheck.md) and [Security](reviews/local-console-compatibility/security-devstub-recheck.md) passed the bounded local dev-stub configuration correction. These results do not verify hosted login, the complete console, automatic test delivery, or production promotion. No changes from this slice were committed, pushed, or deployed.
+
+The on-disk [domain report](reviews/automatic-test-console-requirements-f6687292/domain-review.md) matches the review completion receipt at SHA-256 `705ecb7c21f712d1d8efd4705903d2c3fd6b6452d387ef1bbc6eb57ae2d58fae`; use that value instead of the differing historical QA table entry. The report remains CONDITIONAL. A previous Linear MCP receipt ties FER-3 to document `14ddd98f-feed-4fa1-bc68-e62d6d0b8b69` and identifies the imported baseline hash, but the displayed response is truncated and does not establish exact-revision approval for integrated construction. Linear MCP is unavailable in the current turn. Obtain attributable exact-revision approval and applicable domain/security disposition before integrated construction; separately obtain issuer and environment evidence before remote execution. The history pagination clarification is not a pipeline mechanics prerequisite.
+
+
+## Owner confirmation — OIDC read-only history wiring
+
+Fernando Paz confirmed (“confirmo”, 2026-12-10, direct WebChat) the December 9 FER-3 selection for the narrow local construction scope: connect the read-only history panel after sign-in, using the exact same-origin /api base and explicit capability, preserving dev-stub behavior. The selected [Linear specification](https://linear.app/pazfernando/document/wi-acq-obs-001-requirements-specification-565b3849d73a) is bound for this scope to the pinned local requirements.md baseline (SHA-256 49c5d412e3705c320a2f78b190555f49e7e0fa4662cff9329d259f89e2b459df), adopted rev3 and DR3-01. No D6-only, payment, or pagination rule change; no hosted enablement, publication, or deployment. Retest the actual application wiring with independent QA and Security. Fixture-only evidence: [QA](reviews/h1-oidc-overlay-52139def/qa-review.md) and [Security](reviews/h1-oidc-overlay-52139def/security-review.md); corrected browser scenario [domain review](reviews/automatic-test-console-requirements-9db655ce/domain-review.md).
