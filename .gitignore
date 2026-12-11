@@ -1,0 +1,18 @@
+target/
+!.mvn/wrapper/maven-wrapper.jar
+
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project
+
+*.log
+.env
+.DS_Store
+__pycache__/
+*.py[cod]
+
+# Raw secret-scan evidence may contain sensitive values.
+docs/ai-sdlc/work-items/*/evidence/gitleaks-baseline-*/

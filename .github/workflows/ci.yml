@@ -1,0 +1,723 @@
+name: ci
+
+# Authored configuration only. Authoring or reviewing this file does not
+# authorize running it, pushing, merging or deploying.
+#
+# Delivery model (PROJECT_EXECUTION.md, trunk-based):
+#   - pull_request -> main: gates run on the proposed integration result, i.e.
+#     the merge commit GitHub creates for the pull request (`github.sha`).
+#   - push -> main: the same gates re-run on the integrated revision, and the
+#     release job attempts to build one complete bundle from the initial run.
+#     Missing runtime components block publication of the entire bundle.
+# A newer PR revision cancels older checks. Main writers finish or leave a
+# reconciliation marker; queued jobs recheck the protected main revision.
+#
+# Only the guarded protected-main test job requests cloud identity.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Single source of truth for the revision under test. Every gate job checks
+  # out this exact commit and re-verifies it before running, so a workflow can
+  # never report results for a different commit than the one it names.
+  candidate:
+    name: Resolve candidate revision
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
+    steps:
+      - name: Resolve the tested revision
+        id: resolve
+        env:
+          TESTED_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TESTED_SHA}" ]; then
+            echo "::error::github.sha is empty; the tested revision cannot be identified"
+            exit 1
+          fi
+          echo "sha=${TESTED_SHA}" >> "$GITHUB_OUTPUT"
+          echo "source_sha=${PR_HEAD_SHA:-$TESTED_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Tested revision: ${TESTED_SHA}"
+          echo "Event: ${GITHUB_EVENT_NAME} (${GITHUB_REF})"
+
+  # Local, dependency-free property checks over the delivery workflows
+  # themselves. This is the only lint-like gate the repository has: no
+  # application linter is configured in pom.xml or console-ui.
+  workflow-policy:
+    name: Delivery workflow property checks
+    needs: candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+
+      - name: Verify tested revision is the candidate
+        env:
+          EXPECTED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "${EXPECTED_SHA}" ]; then
+            echo "::error::Checked-out revision ${actual} is not the candidate ${EXPECTED_SHA}"
+            exit 1
+          fi
+
+      - name: Check workflow properties
+        run: |
+          set -euo pipefail
+          python3 -c "import yaml" || {
+            echo "::error::PyYAML is required to check the workflow properties and is missing"
+            exit 1
+          }
+          python3 scripts/check_delivery_workflows.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_*.py'
+
+  build-test:
+    name: Build and unit/integration tests
+    needs: candidate
+    # The isolated fixture needs unprivileged user and network namespaces.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+
+      - name: Verify tested revision is the candidate
+        env:
+          EXPECTED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "${EXPECTED_SHA}" ]; then
+            echo "::error::Checked-out revision ${actual} is not the candidate ${EXPECTED_SHA}"
+            exit 1
+          fi
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      - name: Verify non-isolated suites
+        run: mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT,!WsNotifierHandlerIT' verify
+
+      - name: Set up Node for the pinned browser fixture
+        uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: "24.22.2"
+          package-manager-cache: false
+
+      - name: Prepare synthetic browser fixture dependencies
+        run: |
+          mkdir -p /tmp/opencode
+          docker pull amazon/dynamodb-local@sha256:1856c05cc66a0e49dc1099e483ad2851477eeebe2135250ac11a1d1227db54b1
+          npm install --prefix "$RUNNER_TEMP/h1-tools" --ignore-scripts --no-audit --no-fund playwright@1.65.1
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/h1-browsers" \
+            node "$RUNNER_TEMP/h1-tools/node_modules/playwright/cli.js" install --with-deps --only-shell chromium
+
+      - name: Verify isolated H1 history and browser suite
+        run: |
+          export H1_MAVEN="$(command -v mvn)"
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/h1-tools/node_modules/playwright"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/h1-browsers"
+          set -o pipefail
+          bash src/test/h1/run-loopback.sh | tee "$RUNNER_TEMP/h1-loopback.log"
+          bash src/test/h1/run-loopback.sh --purchase | tee "$RUNNER_TEMP/purchase-loopback.log"
+          bash src/test/h1/run-loopback.sh --notifier | tee "$RUNNER_TEMP/notifier-loopback.log"
+
+      - name: Verify browser JavaScript contracts
+        run: node --test src/test/js/*.test.mjs
+
+      - name: Upload test evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-evidence-${{ needs.candidate.outputs.sha }}
+          path: |
+            target/surefire-reports/
+            ${{ runner.temp }}/h1-loopback.log
+            ${{ runner.temp }}/purchase-loopback.log
+            ${{ runner.temp }}/notifier-loopback.log
+          retention-days: 7
+          if-no-files-found: warn
+
+  secret-scan:
+    name: Secret scan
+    needs: candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tested revision is the candidate
+        env:
+          EXPECTED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "${EXPECTED_SHA}" ]; then
+            echo "::error::Checked-out revision is not the candidate ${EXPECTED_SHA}"
+            exit 1
+          fi
+
+      # The open-source gitleaks CLI is used directly: no licence, no
+      # organisation credential and no third-party action. The repository ships
+      # no .gitleaks.toml, so gitleaks runs with its built-in default ruleset.
+      #
+      # The release archive is pinned by version and by the SHA-256 published
+      # for that release, and the digest is verified before the binary is
+      # executed. A missing tool, a failed download, a checksum mismatch or an
+      # unexpected version fails this gate with an explicit message instead of
+      # silently skipping the scan; it is a scan, never a security exception.
+      - name: Install pinned gitleaks (checksum verified)
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_ASSET: gitleaks_8.30.1_linux_x64.tar.gz
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          for tool in curl tar sha256sum; do
+            if ! command -v "${tool}" >/dev/null 2>&1; then
+              echo "::error::Required tool ${tool} is missing; the secret scan gate cannot run and this job fails closed"
+              exit 1
+            fi
+          done
+
+          workdir="${RUNNER_TEMP}/gitleaks-${GITLEAKS_VERSION}"
+          archive="${workdir}/${GITLEAKS_ASSET}"
+          mkdir -p "${workdir}/bin"
+          rm -f "${archive}" "${archive}.sha256"
+
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${GITLEAKS_ASSET}"
+          if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 -o "${archive}" "${url}"; then
+            echo "::error::Could not download gitleaks ${GITLEAKS_VERSION} from ${url}; the secret scan gate cannot run and this job fails closed"
+            exit 1
+          fi
+
+          printf '%s  %s\n' "${GITLEAKS_SHA256}" "${archive}" > "${archive}.sha256"
+          if ! sha256sum --strict -c "${archive}.sha256"; then
+            echo "::error::Checksum verification failed for gitleaks ${GITLEAKS_VERSION}; refusing to execute an unverified binary and failing closed"
+            exit 1
+          fi
+
+          tar -xzf "${archive}" -C "${workdir}/bin" gitleaks
+          chmod 0755 "${workdir}/bin/gitleaks"
+          echo "${workdir}/bin" >> "${GITHUB_PATH}"
+
+          installed_version="$("${workdir}/bin/gitleaks" version 2>/dev/null || true)"
+          if [ "${installed_version}" != "${GITLEAKS_VERSION}" ]; then
+            echo "::error::gitleaks reported version '${installed_version}' instead of the pinned ${GITLEAKS_VERSION}; the secret scan gate fails closed"
+            exit 1
+          fi
+          echo "gitleaks ${installed_version} ready (sha256 verified)"
+
+      # Scope of the scan: only the files this change adds, copies, modifies or
+      # renames. The changed-file list is taken from the event payload SHAs,
+      # never from a branch name:
+      #   pull_request -> git diff <base sha>...<head sha>
+      #   push to main -> git diff <before>..<after>; if <before> is all zeros
+      #                   (branch creation) -> git diff <after>^ <after>.
+      #
+      # Why per-changed-file and not per-commit: on a long-lived branch the
+      # base..head range covers the whole branch history, so a commit-range scan
+      # re-reports every pre-existing finding that the repository already
+      # contains and the gate becomes unpassable noise. Scanning exactly the
+      # paths the diff touches reports only the secrets this change introduces,
+      # and still fails on a secret in any file this change adds or edits.
+      #
+      # Deletions are excluded by --diff-filter=ACMR, so removing a leaked value
+      # never re-reports it. Paths this change does not touch are out of scope:
+      # their content is already published, is recorded in
+      # docs/ai-sdlc/SECRET-SCAN-DEBT.md, and no allowlist entry exists for it.
+      #
+      # The changed paths are mirrored into a staging tree under RUNNER_TEMP and
+      # `gitleaks dir` runs from that root, so report paths stay
+      # repository-relative. A mirror is used because `gitleaks dir` takes one
+      # root and a multi-thousand-path argument list does not fit in ARG_MAX.
+      #
+      # fetch-depth: 0 is still required: either end of the diff is resolved by
+      # commit id and the base/before commit is not part of a shallow checkout,
+      # so require_commit below proves both ends exist locally before the diff
+      # is trusted (a fast-forward-only, fully present pair of endpoints).
+      #
+      # An empty changed-file list succeeds with a clear message instead of
+      # failing or falling back to scanning everything. Findings exit 1; a
+      # missing tool, an unreadable diff, a changed path missing from the tree
+      # or any other scanner failure also exits 1, so a broken scanner is never
+      # reported as a clean scan.
+      - name: Scan the files changed under review for secrets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          if ! command -v gitleaks >/dev/null 2>&1; then
+            echo "::error::gitleaks is not available on PATH; the secret scan gate cannot run and this job fails closed"
+            exit 1
+          fi
+          for tool in git cp mkdir; do
+            if ! command -v "${tool}" >/dev/null 2>&1; then
+              echo "::error::Required tool ${tool} is missing; the secret scan gate cannot run and this job fails closed"
+              exit 1
+            fi
+          done
+
+          require_commit() {
+            if ! git cat-file -e "$1^{commit}" 2>/dev/null; then
+              echo "::error::Commit $1 needed for the changed-file diff is missing from the checkout; the secret scan gate fails closed"
+              exit 1
+            fi
+          }
+
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            base="${PR_BASE_SHA}"
+            head="${PR_HEAD_SHA}"
+            if [ -z "${base}" ] || [ -z "${head}" ]; then
+              echo "::error::The pull_request payload carries no base/head sha; the secret scan gate fails closed"
+              exit 1
+            fi
+            require_commit "${base}"
+            require_commit "${head}"
+            diff_args=("${base}...${head}")
+            scope="pull request ${base}...${head}"
+          elif [ "${EVENT_NAME}" = "push" ]; then
+            before="${PUSH_BEFORE_SHA}"
+            after="${PUSH_AFTER_SHA}"
+            if [ -z "${after}" ]; then
+              echo "::error::The push payload carries no after sha; the secret scan gate fails closed"
+              exit 1
+            fi
+            require_commit "${after}"
+            if printf '%s' "${before}" | grep -qE '^0+$'; then
+              # Branch creation: before is all zeros, so there is no usable
+              # parent commit. The pushed head commit is diffed against its own
+              # parent, which is the whole content that commit introduced. A
+              # root commit has no parent, so the empty tree is used as the
+              # base and every file that commit adds is still listed.
+              if git cat-file -e "${after}^" 2>/dev/null; then
+                diff_args=("${after}^" "${after}")
+              else
+                empty_tree="$(git hash-object -t tree /dev/null)"
+                diff_args=("${empty_tree}" "${after}")
+              fi
+              scope="pushed head commit ${after} (before is all zeros)"
+            else
+              require_commit "${before}"
+              diff_args=("${before}..${after}")
+              scope="push ${before}..${after}"
+            fi
+          else
+            echo "::error::Event '${EVENT_NAME}' is not supported by the changed-file diff; the secret scan gate fails closed"
+            exit 1
+          fi
+
+          # The working tree must be exactly the checked-out commit tree: the
+          # changed paths are read from it, so uncommitted content would enter
+          # the scan as unproven content and the gate fails closed instead.
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::The working tree differs from the checked-out commit; uncommitted content is outside the scanned change and the secret scan gate fails closed"
+            exit 1
+          fi
+
+          changed="${RUNNER_TEMP}/changed-files.z"
+          if ! git diff --name-only -z --diff-filter=ACMR "${diff_args[@]}" > "${changed}"; then
+            echo "::error::Could not compute the changed-file list for ${scope}; the secret scan gate fails closed"
+            exit 1
+          fi
+
+          stage="${RUNNER_TEMP}/changed-tree"
+          rm -rf "${stage}"
+          mkdir -p "${stage}"
+          count=0
+          while IFS= read -r -d '' path; do
+            [ -n "${path}" ] || continue
+            case "${path}" in
+              /*|..|../*|*/../*)
+                echo "::error::Computed changed path '${path}' escapes the repository; the secret scan gate fails closed"
+                exit 1
+                ;;
+            esac
+            if [ -L "${path}" ]; then
+              # Git stores a symlink as its target text, so the link itself is
+              # mirrored; gitleaks does not follow symlinks and scans nothing
+              # behind it, exactly as a tree scan would.
+              mkdir -p "${stage}/$(dirname "${path}")"
+              cp -P -p -- "${path}" "${stage}/${path}"
+              count=$((count + 1))
+            elif [ -f "${path}" ]; then
+              mkdir -p "${stage}/$(dirname "${path}")"
+              cp -p -- "${path}" "${stage}/${path}"
+              count=$((count + 1))
+            elif [ -d "${path}" ]; then
+              # A gitlink/submodule carries no file content in this tree.
+              echo "Not a regular file, no content to scan: ${path}"
+            else
+              echo "::error::Changed path '${path}' is missing from the checked-out tree; the secret scan gate fails closed"
+              exit 1
+            fi
+          done < "${changed}"
+
+          if [ "${count}" -eq 0 ]; then
+            echo "The changed-file list for ${scope} is empty: this change adds, copies, modifies and renames no files, so there is nothing to scan."
+          fi
+
+          report="${RUNNER_TEMP}/gitleaks-report.sarif"
+          rc=0
+          ( cd "${stage}" && gitleaks dir . --redact --no-banner --exit-code 1 \
+              --report-format sarif --report-path "${report}" ) || rc=$?
+          if [ "${rc}" -eq 1 ]; then
+            echo "::error::gitleaks found leaked secrets in the files changed by ${scope}; the secret scan gate fails"
+            exit 1
+          fi
+          if [ "${rc}" -ne 0 ]; then
+            echo "::error::gitleaks could not complete the scan (exit ${rc}); the secret scan gate fails closed"
+            exit 1
+          fi
+          echo "No leaked secrets detected in the ${count} file(s) changed by ${scope}; report: ${report}"
+
+  iac-and-dependency-scan:
+    name: IaC and dependency scan
+    needs: candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+
+      - name: Verify tested revision is the candidate
+        env:
+          EXPECTED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "${EXPECTED_SHA}" ]; then
+            echo "::error::Checked-out revision is not the candidate ${EXPECTED_SHA}"
+            exit 1
+          fi
+
+      - name: Require the scan target
+        run: |
+          set -euo pipefail
+          if [ ! -d infra/terraform ]; then
+            echo "::error::Expected scan target infra/terraform is missing; the gateway-side IaC misconfiguration gate cannot run"
+            exit 1
+          fi
+
+      - name: Trivy filesystem scan (dependencies, secrets, misconfiguration)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+      - name: Trivy Terraform misconfiguration scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: infra/terraform
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          format: table
+
+  codeql:
+    name: SAST (CodeQL)
+    needs: candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+
+      - name: Verify tested revision is the candidate
+        env:
+          EXPECTED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "${EXPECTED_SHA}" ]; then
+            echo "::error::Checked-out revision is not the candidate ${EXPECTED_SHA}"
+            exit 1
+          fi
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@d2aacf54c2fbc910db8d7ec338fdb54ea48c692d # v3.39.4
+        with:
+          languages: java-kotlin
+          build-mode: autobuild
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@d2aacf54c2fbc910db8d7ec338fdb54ea48c692d # v3.39.4
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@d2aacf54c2fbc910db8d7ec338fdb54ea48c692d # v3.39.4
+
+  terraform-static:
+    uses: ./.github/workflows/terraform-checks.yml
+
+  # A rerun cannot create another release artifact for this push. A failed
+  # initial producer requires a new reviewed main revision to publish.
+  release-artifact:
+    name: Build release artifact (main only)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    needs: [candidate, workflow-policy, build-test, secret-scan, iac-and-dependency-scan, codeql, terraform-static]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      manifest_sha256: ${{ steps.bundle.outputs.manifest_sha256 }}
+      artifact_id: ${{ steps.store.outputs.artifact-id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+
+      - name: Verify built revision is the candidate
+        env:
+          EXPECTED_SHA: ${{ needs.candidate.outputs.sha }}
+          EXPECTED_REF: refs/heads/main
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "${EXPECTED_SHA}" ]; then
+            echo "::error::Checked-out revision ${actual} is not the candidate ${EXPECTED_SHA}"
+            exit 1
+          fi
+          if [ "${GITHUB_REF}" != "${EXPECTED_REF}" ]; then
+            echo "::error::Release artifact must be built from ${EXPECTED_REF}, not ${GITHUB_REF}"
+            exit 1
+          fi
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      - name: Stage Lambda runtime layout
+        run: mvn -B -ntp -DskipTests clean package
+
+      - name: Package and bind the complete release bundle
+        id: bundle
+        env:
+          SOURCE_COMMIT: ${{ needs.candidate.outputs.sha }}
+          SOURCE_REF: ${{ github.ref }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/package_candidate.py candidate-output
+          digest="$(sha256sum candidate-output/release-manifest.json)"
+          echo "manifest_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Store complete release bundle
+        id: store
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-${{ needs.candidate.outputs.sha }}-${{ github.run_id }}
+          path: candidate-output/
+          retention-days: 90
+          if-no-files-found: error
+
+  # Fails the workflow if any required gate did not succeed. A skipped,
+  # cancelled or failed gate is never treated as a pass.
+  gate-summary:
+    name: Required checks summary
+    if: always()
+    needs: [candidate, workflow-policy, build-test, secret-scan, iac-and-dependency-scan, codeql, terraform-static, release-artifact]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless every required gate succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+
+          needs = json.loads(os.environ["NEEDS"])
+          failures = []
+          for name, info in needs.items():
+              result = info.get("result")
+              # main-only job; legitimately skipped on pull_request runs
+              if (name == "release-artifact" and result == "skipped"
+                   and os.environ["GITHUB_EVENT_NAME"] == "pull_request"):
+                  continue
+              if result != "success":
+                  failures.append(f"{name}={result}")
+          if failures:
+              raise SystemExit(
+                  "::error::Required gate(s) did not succeed: " + ", ".join(failures)
+              )
+          print("All required gates succeeded")
+          PY
+
+  test-release-preflight:
+    name: Verify automatic test release inputs
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    needs: [candidate, release-artifact, gate-summary]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+      - name: Download and verify the bundle from this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REF_PROTECTED: ${{ github.ref_protected }}
+          SOURCE_COMMIT: ${{ needs.candidate.outputs.sha }}
+          SOURCE_REF: ${{ github.ref }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REPOSITORY: ${{ github.repository }}
+          EXPECTED_ARTIFACT_ID: ${{ needs.release-artifact.outputs.artifact_id }}
+          EXPECTED_MANIFEST_SHA256: ${{ needs.release-artifact.outputs.manifest_sha256 }}
+          APPROVED_TEST_INVENTORY_SHA256: ${{ vars.APPROVED_TEST_INVENTORY_SHA256 }}
+          TEST_AWS_ACCOUNT_ID: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_REF_PROTECTED" = true
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
+          name="bundle-${SOURCE_COMMIT}-${GITHUB_RUN_ID}"
+          [[ "$EXPECTED_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          actual_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --paginate --jq ".artifacts[] | select(.name == \"$name\" and .expired == false) | .id")"
+          test "$actual_id" = "$EXPECTED_ARTIFACT_ID"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "$name" --dir "$RUNNER_TEMP/test-release"
+          python3 scripts/verify_test_release.py "$RUNNER_TEMP/test-release" \
+            infra/terraform/test-release-inventory.json
+
+  test-stage:
+    name: Install verified test release and require smoke before console activation
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    needs: [candidate, release-artifact, test-release-preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: test
+    concurrency:
+      group: acquiring-simulator-test-writer
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_REF_PROTECTED: ${{ github.ref_protected }}
+      SOURCE_COMMIT: ${{ needs.candidate.outputs.sha }}
+      SOURCE_REF: ${{ github.ref }}
+      WORKFLOW_RUN_ID: ${{ github.run_id }}
+      WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
+      WORKFLOW_REF: ${{ github.workflow_ref }}
+      REPOSITORY: ${{ github.repository }}
+      EXPECTED_MANIFEST_SHA256: ${{ needs.release-artifact.outputs.manifest_sha256 }}
+      EXPECTED_ARTIFACT_ID: ${{ needs.release-artifact.outputs.artifact_id }}
+      APPROVED_TEST_INVENTORY_SHA256: ${{ vars.APPROVED_TEST_INVENTORY_SHA256 }}
+      APPROVED_TEST_STAGE_SHA256: ${{ vars.APPROVED_TEST_STAGE_SHA256 }}
+      TEST_AWS_ACCOUNT_ID: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+      AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ENVIRONMENT: ${{ vars.ENVIRONMENT }}
+      OIDC_SUBJECT: ${{ vars.OIDC_SUBJECT }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+      TF_STATE_KMS_KEY_ARN: ${{ vars.TF_STATE_KMS_KEY_ARN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+      - name: Verify exact inputs before requesting identity
+        env:
+          TEST_STACK_INPUTS: ${{ secrets.TEST_STACK_INPUTS }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
+          [[ "$EXPECTED_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          name="bundle-${SOURCE_COMMIT}-${GITHUB_RUN_ID}"
+          actual_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --paginate --jq ".artifacts[] | select(.name == \"$name\" and .expired == false) | .id")"
+          test "$actual_id" = "$EXPECTED_ARTIFACT_ID"
+          bundle="$RUNNER_TEMP/test-release"
+          inventory=infra/terraform/test-release-inventory.json
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$bundle"
+          python3 scripts/deploy_test_release.py "$bundle" "$inventory" \
+            infra/terraform/test-stage-policy.json --preflight
+      - name: Assume the existing approved test pipeline role
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          allowed-account-ids: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+          role-session-name: test-release
+          aws-region: us-east-2
+          unset-current-credentials: true
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+      - name: Run staged test smoke and guarded cutover in the same writer
+        env:
+          TEST_STACK_INPUTS: ${{ secrets.TEST_STACK_INPUTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 scripts/deploy_test_release.py "$RUNNER_TEMP/test-release" \
+            infra/terraform/test-release-inventory.json infra/terraform/test-stage-policy.json
