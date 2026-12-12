@@ -831,7 +831,9 @@ def check_release(doc: dict, report: Report) -> None:
 
 
 def check_terraform(doc: dict, report: Report) -> None:
-    from terraform_test_plan import OPTIONAL, SUPPLIED, input_name
+    from terraform_test_plan import (
+        BACKEND_VARIABLES, JOB_MINUTES, OPTIONAL, SENSITIVE_INPUTS, SESSION_SECONDS, SUPPLIED, input_name,
+    )
 
     job_map = jobs(doc)
     dispatch = on_block(doc)
@@ -884,7 +886,7 @@ def check_terraform(doc: dict, report: Report) -> None:
         and sorted(needs_of(plan)) == ["readiness", "route", "static"]
         and readiness.get("environment") == plan.get("environment") == "test"
         and readiness.get("runs-on") == plan.get("runs-on") == "ubuntu-latest"
-        and type(plan.get("timeout-minutes")) is int and 0 < plan["timeout-minutes"] <= 22,
+        and plan.get("timeout-minutes") == JOB_MINUTES,
     )
 
     def action(step):
@@ -895,13 +897,16 @@ def check_terraform(doc: dict, report: Report) -> None:
         "with": {"ref": "${{ github.sha }}", "persist-credentials": False},
     }
     verify = {"run": 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'}
-    input_names = sorted(input_name(field) for field in SUPPLIED | OPTIONAL)
-    secrets = {name: "${{ secrets." + name + " }}" for name in input_names}
+    enrolled = {name: "${{ vars." + name + " }}" for name in BACKEND_VARIABLES}
+    for field in SUPPLIED | OPTIONAL:
+        name = input_name(field)
+        context = "secrets" if field in SENSITIVE_INPUTS else "vars"
+        enrolled[name] = "${{ " + context + "." + name + " }}"
     helper = "python3 -I scripts/terraform_test_plan.py "
     report.check(
         "readiness uses exact checkout and only the dedicated test inputs",
         list(map(action, steps_of(readiness))) == [
-            checkout, verify, {"run": helper + "check", "env": secrets},
+            checkout, verify, {"run": helper + "check", "env": enrolled},
         ],
     )
     report.check(
@@ -909,7 +914,7 @@ def check_terraform(doc: dict, report: Report) -> None:
         list(map(action, steps_of(plan))) == [
             checkout,
             verify,
-            {"run": helper + "bind", "env": secrets, "id": "binding"},
+            {"run": helper + "bind", "env": enrolled, "id": "binding"},
             {
                 "uses": "hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e",
                 "with": {"terraform_version": "1.17.2", "terraform_wrapper": False},
@@ -919,19 +924,18 @@ def check_terraform(doc: dict, report: Report) -> None:
                 "with": {
                     "role-to-assume": "${{ steps.binding.outputs.role }}",
                     "allowed-account-ids": "${{ steps.binding.outputs.account }}",
-                    "managed-session-policies": "${{ steps.binding.outputs.policy }}",
-                    "inline-session-policy": "${{ steps.binding.outputs.guard }}",
+                    "inline-session-policy": "${{ steps.binding.outputs.policy }}",
                     "aws-region": "us-east-2",
                     "audience": "sts.amazonaws.com",
                     "role-session-name": "terraform-test-plan",
-                    "role-duration-seconds": 1200,
+                    "role-duration-seconds": SESSION_SECONDS,
                     "mask-aws-account-id": True,
                     "unset-current-credentials": True,
                     "translate-env-variables": False,
                     "action-timeout-s": 60,
                 },
             },
-            {"run": helper + "plan", "env": secrets},
+            {"run": helper + "plan", "env": enrolled},
         ],
     )
     report.check(

@@ -10,24 +10,43 @@ import shutil
 import signal
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 
 
 REGION = "us-east-2"
-STATE_KEY = "acq-sim/test/stack/terraform.tfstate"
 SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
 SESSION = "terraform-test-plan"
+MAX_STATE_BYTES = 16 * 1024 * 1024
+SESSION_SECONDS = 1200
+JOB_MINUTES = 24
+AWS_TIMEOUT = 30
+INIT_TIMEOUT = 120
+PLAN_TIMEOUT = 600
+LOCK_CLEANUP_TIMEOUT = 20
 
-# Fill these independently of GitHub input enrollment, in reviewed source,
-# from the AWS custodian's evidence. An observed Actions value is not approval.
+# Populate only in a subsequent reviewed revision with independent evidence.
+# The evidence must cover effective writer exclusion, environment provenance,
+# trust and all role consumers/direct grants, as well as the policy and state.
 APPROVED = {
     "account": None,
     "role": None,
     "state_bucket": None,
     "state_kms": None,
-    "policy": None,
-    "policy_version": None,
+    "state_key": None,
+    "state_version": None,
+    "state_lineage": None,
+    "control_evidence_sha256": None,
 }
+APPROVED_INLINE_POLICY = None
+BACKEND_VARIABLES = {
+    "AWS_ACCOUNT_ID": "account",
+    "AWS_ROLE_ARN": "role",
+    "AWS_REGION": "region",
+    "TF_STATE_BUCKET": "state_bucket",
+    "TF_STATE_KEY": "state_key",
+    "TF_STATE_KMS_KEY_ARN": "state_kms",
+}
+SENSITIVE_INPUTS = {"test_history_cursor"}
 
 DOMAINS = ("console", "auth", "ws", "api", "acl", "processor")
 AUDIENCES = ("console", "acl", "simulator", "ws")
@@ -114,13 +133,39 @@ def binding_errors(binding):
         "role": rf"arn:aws:iam::{account}:role/(?:{NAME}/)*{NAME}",
         "state_bucket": BUCKET,
         "state_kms": rf"arn:aws:kms:{REGION}:{account}:key/(?:{UUID}|mrk-[0-9a-f]{{32}})",
-        "policy": rf"arn:aws:iam::{account}:policy/(?:{NAME}/)*{NAME}",
-        "policy_version": r"v[1-9][0-9]*",
+        "state_lineage": UUID,
+        "control_evidence_sha256": r"[0-9a-f]{64}",
     }
-    return [
+    failures = [
         f"{'invalid' if binding[field] else 'missing'} reviewed test binding: {field}"
         for field, pattern in patterns.items() if not matches(pattern, binding[field])
     ]
+    key = binding["state_key"]
+    if not key:
+        failures.append("missing reviewed test binding: state_key")
+    elif (not matches(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", key)
+          or len(key) > 1017 or key.endswith(".tflock") or {".", ".."} & set(key.split("/"))):
+        failures.append("invalid reviewed test binding: state_key")
+    version = binding["state_version"]
+    if not object_version(version):
+        failures.append(f"{'invalid' if version else 'missing'} reviewed test binding: state_version")
+    return failures
+
+
+def verify_enrollment(environ, binding, *, policy):
+    failures = binding_errors(binding)
+    if not failures:
+        expected = binding | {"region": REGION}
+        for name, field in BACKEND_VARIABLES.items():
+            if environ.get(name) != expected[field]:
+                failures.append(f"missing or mismatched test variable: {name}")
+    try:
+        wire_policy = inline_session_policy(policy)
+    except PlanError as exc:
+        failures.append(str(exc))
+    if failures:
+        raise PlanError("\n".join(failures))
+    return wire_policy
 
 
 def fields(value, validators):
@@ -225,50 +270,85 @@ def stack_inputs(environ, binding):
     }
 
 
-def session_guard(binding):
-    lock_arn = f"arn:aws:s3:::{binding['state_bucket']}/{STATE_KEY}.tflock"
-    # The version-pinned managed session policy grants reviewed refresh and
-    # backend reads. These additional explicit denials also constrain grants
-    # made directly to the assumed-role session by a resource policy.
-    return {
-        "Version": "2012-10-17",
-        "Statement": [
-            {"Effect": "Deny", "Action": ["s3:PutObject*", "s3:DeleteObject*"],
-             "NotResource": lock_arn},
-            {"Effect": "Deny", "Action": "s3:*", "Resource": "*",
-             "Condition": {"StringNotEquals": {"s3:ResourceAccount": binding["account"]}}},
-            {"Effect": "Deny",
-             "Action": ["sts:AssumeRole*", "iam:PassRole", "secretsmanager:GetSecretValue",
-                        "secretsmanager:BatchGetSecretValue", "ssm:GetParameter*"],
-             "Resource": "*"},
-        ],
-    }
+def inline_session_policy(policy):
+    # This is a wire-format check. Security must review the complete policy
+    # and its effectiveness before it can be pinned in source.
+    if policy is None:
+        raise PlanError("missing reviewed inline test session policy")
+    if (not isinstance(policy, dict) or policy.get("Version") != "2012-10-17"
+            or not isinstance(policy.get("Statement"), list) or not policy["Statement"]):
+        raise PlanError("invalid reviewed inline test session policy")
+    encoded = json.dumps(policy, separators=(",", ":"), allow_nan=False)
+    if len(encoded) > 2048:
+        raise PlanError("reviewed inline test session policy exceeds the STS plaintext limit")
+    return encoded
 
 
-def aws_json(env, stage, *args):
+def aws_json(env, stage, *args, pass_fds=()):
     result = subprocess.run(
-        ["aws", "--region", REGION, "--no-cli-pager", "--output", "json", *args],
+        ["aws", "--region", REGION, "--output", "json", *args],
         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        timeout=30, check=False,
+        timeout=AWS_TIMEOUT, check=False, pass_fds=pass_fds,
     )
     if result.returncode:
         raise PlanError(f"{stage} request failed")
     try:
-        return json.loads(result.stdout)
+        metadata = strict_json(result.stdout)
+        if not isinstance(metadata, dict):
+            raise ValueError
+        return metadata
     except (ValueError, UnicodeError):
         raise PlanError(f"{stage} returned invalid metadata") from None
 
 
-def verify_backend(env, binding):
+def state_object_args(binding):
+    return ("--bucket", binding["state_bucket"], "--expected-bucket-owner", binding["account"],
+            "--key", binding["state_key"])
+
+
+def verify_current_state(env, binding):
+    state = aws_json(env, "Existing test state", "s3api", "head-object", *state_object_args(binding))
+    if (state.get("DeleteMarker") or state.get("VersionId") != binding["state_version"]
+            or state.get("ServerSideEncryption") != "aws:kms"
+            or state.get("SSEKMSKeyId") != binding["state_kms"]
+            or type(state.get("ContentLength")) is not int
+            or not 0 < state["ContentLength"] <= MAX_STATE_BYTES):
+        raise PlanError("current test state does not match the reviewed version, encryption or size bounds")
+    return state["ContentLength"]
+
+
+def verify_state_lineage(env, binding, work):
+    size = verify_current_state(env, binding)
+    # Linux runner: an anonymous file means there is no state pathname to
+    # recover even if the verifier is killed. Request only the attested version.
+    with TemporaryFile(dir=work) as state:
+        fd = state.fileno()
+        metadata = aws_json(
+            env, "Versioned test state read", "s3api", "get-object", *state_object_args(binding),
+            "--version-id", binding["state_version"], "--range", f"bytes=0-{size - 1}",
+            f"/proc/self/fd/{fd}", pass_fds=(fd,),
+        )
+        if (metadata.get("VersionId") != binding["state_version"]
+                or metadata.get("ContentRange") != f"bytes 0-{size - 1}/{size}"
+                or metadata.get("ContentLength") != size
+                or metadata.get("ServerSideEncryption") != "aws:kms"
+                or metadata.get("SSEKMSKeyId") != binding["state_kms"]
+                or os.fstat(fd).st_size != size):
+            raise PlanError("versioned test state read did not match the requested object")
+        try:
+            snapshot = strict_json(state.read(size))
+        except (ValueError, RecursionError):
+            raise PlanError("versioned test state is not valid JSON") from None
+        if not isinstance(snapshot, dict) or snapshot.get("lineage") != binding["state_lineage"]:
+            raise PlanError("test state lineage does not match the reviewed lineage")
+
+
+def verify_backend(env, binding, work):
     account, role = binding["account"], binding["role"].rsplit("/", 1)[1]
     expected_session = f"arn:aws:sts::{account}:assumed-role/{role}/{SESSION}"
     identity = aws_json(env, "Test identity", "sts", "get-caller-identity")
     if identity.get("Account") != account or identity.get("Arn") != expected_session:
         raise PlanError("unexpected AWS test role session")
-
-    policy = aws_json(env, "Plan session policy", "iam", "get-policy", "--policy-arn", binding["policy"])
-    if policy.get("Policy", {}).get("DefaultVersionId") != binding["policy_version"]:
-        raise PlanError("plan session policy is not at the reviewed version")
 
     bucket = ("--bucket", binding["state_bucket"], "--expected-bucket-owner", account)
     region = aws_json(env, "State bucket ownership and region", "s3api", "get-bucket-location", *bucket)
@@ -282,12 +362,11 @@ def verify_backend(env, binding):
     expected = {"SSEAlgorithm": "aws:kms", "KMSMasterKeyID": binding["state_kms"]}
     if len(rules) != 1 or rules[0].get("ApplyServerSideEncryptionByDefault") != expected:
         raise PlanError("test state bucket encryption does not match the reviewed CMK")
-    state = aws_json(env, "Existing test state", "s3api", "head-object", *bucket, "--key", STATE_KEY)
-    if (state.get("DeleteMarker") or not object_version(state.get("VersionId"))
-            or state.get("ServerSideEncryption") != "aws:kms"
-            or state.get("SSEKMSKeyId") != binding["state_kms"]
-            or not isinstance(state.get("ContentLength"), int) or state["ContentLength"] <= 0):
-        raise PlanError("expected a nonempty, versioned test state object encrypted by the reviewed CMK")
+    verify_state_lineage(env, binding, work)
+
+
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
 
 
 def run_plan(environ, binding, inputs):
@@ -299,10 +378,10 @@ def run_plan(environ, binding, inputs):
         env = {key: environ[key] for key in ("PATH", *aws_keys)}
         env.update(
             HOME=directory, AWS_EC2_METADATA_DISABLED="true", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true",
-            AWS_REGION=REGION, TF_IN_AUTOMATION="true", TF_INPUT="false", TF_WORKSPACE="default",
-            TF_DATA_DIR=str(work / "data"),
+            AWS_REGION=REGION, AWS_PAGER="", TF_IN_AUTOMATION="true", TF_INPUT="false", TF_WORKSPACE="default",
+            TF_DATA_DIR=str(work / "data"), TMPDIR=directory,
         )
-        verify_backend(env, binding)
+        verify_backend(env, binding, work)
 
         # Copy only the checked-out HCL and dependency lock. Keep provider
         # caches, local backend data and any crash file in the private directory.
@@ -314,58 +393,68 @@ def run_plan(environ, binding, inputs):
             output.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, output)
 
-        def terraform(*args, timeout):
+        def terraform(*args, timeout, command_env=env):
             with subprocess.Popen(
-                ["terraform", *args], cwd=work / stack, env=env,
+                ["terraform", *args], cwd=work / stack, env=command_env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
             ) as process:
                 try:
                     return process.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    # Give Terraform a chance to release its own backend lock.
+                except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+                    # Let Terraform release the native lock before stopping its process group.
                     process.send_signal(signal.SIGINT)
                     try:
-                        process.wait(timeout=15)
+                        process.wait(timeout=LOCK_CLEANUP_TIMEOUT)
                     except subprocess.TimeoutExpired:
-                        process.kill()
+                        os.killpg(process.pid, signal.SIGKILL)
+                    if isinstance(exc, KeyboardInterrupt):
+                        raise
                     raise PlanError(f"test Terraform {args[0]} timed out") from None
 
+        verify_current_state(env, binding)
         if terraform(
             "init", "-input=false", "-lockfile=readonly", "-no-color",
             f"-backend-config=bucket={binding['state_bucket']}",
-            f"-backend-config=key={STATE_KEY}", f"-backend-config=region={REGION}",
+            f"-backend-config=key={binding['state_key']}", f"-backend-config=region={REGION}",
             f"-backend-config=kms_key_id={binding['state_kms']}",
             f'-backend-config=allowed_account_ids=["{binding["account"]}"]',
             "-backend-config=encrypt=true", "-backend-config=use_lockfile=true",
-            timeout=240,
+            timeout=INIT_TIMEOUT,
         ):
             raise PlanError("test Terraform init failed")
 
+        plan_env = env.copy()
         for name, value in inputs.items():
             # Primitive strings are literal. HCL parses structured TF_VARs as
             # expressions, so escape template openers inside their JSON strings.
-            env[f"TF_VAR_{name}"] = value if isinstance(value, str) else (
+            plan_env[f"TF_VAR_{name}"] = value if isinstance(value, str) else (
                 json.dumps(value, ensure_ascii=False, separators=(",", ":"))
                 .replace("${", "$${").replace("%{", "%%{")
             )
+        verify_current_state(env, binding)
         code = terraform(
             "plan", "-input=false", "-no-color", "-lock=true", "-lock-timeout=60s",
-            "-detailed-exitcode", timeout=780,
+            "-detailed-exitcode", timeout=PLAN_TIMEOUT, command_env=plan_env,
         )
         if code not in (0, 2):
             raise PlanError("test Terraform plan failed")
-        print("Test plan succeeded: changes proposed." if code == 2 else "Test plan succeeded: no changes.")
+        # A changed version invalidates the result. These observations cannot
+        # rule out write-and-restore; the external writer gate is mandatory.
+        verify_current_state(env, binding)
+    print("Test plan succeeded: changes proposed." if code == 2 else "Test plan succeeded: no changes.")
 
 
 def main():
     try:
         (mode,) = sys.argv[1:]
+        policy = verify_enrollment(os.environ, APPROVED, policy=APPROVED_INLINE_POLICY)
         inputs = stack_inputs(os.environ, APPROVED)
         if mode == "bind":
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                for name in ("role", "account", "policy"):
+                for name in ("role", "account"):
                     print(f"{name}={APPROVED[name]}", file=output)
-                print("guard=" + json.dumps(session_guard(APPROVED), separators=(",", ":")), file=output)
+                print(f"policy={policy}", file=output)
         elif mode == "plan":
             run_plan(os.environ, APPROVED, inputs)
         elif mode != "check":
@@ -381,4 +470,5 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupted)
     sys.exit(main())

@@ -61,52 +61,59 @@ jobs:
       - &verify_revision
         name: Verify checked-out revision
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      # Enroll these names only in Environment test. Never define them at
-      # repository or organization scope. Ordinary vars are a merged view.
+      # Use Environment test. The shared AWS names can fall back to
+      # repository values; the helper requires exact independent pins.
+      # Test-only workload names require reviewed environment provenance.
       - name: Check reviewed binding and enrolled inputs
         env: &test_inputs
-          TF_TEST_AVAILABILITY_ZONES: ${{ secrets.TF_TEST_AVAILABILITY_ZONES }}
-          TF_TEST_CONSOLE_FQDN: ${{ secrets.TF_TEST_CONSOLE_FQDN }}
-          TF_TEST_AUTH_FQDN: ${{ secrets.TF_TEST_AUTH_FQDN }}
-          TF_TEST_WS_FQDN: ${{ secrets.TF_TEST_WS_FQDN }}
-          TF_TEST_API_FQDN: ${{ secrets.TF_TEST_API_FQDN }}
-          TF_TEST_ACL_FQDN: ${{ secrets.TF_TEST_ACL_FQDN }}
-          TF_TEST_PROCESSOR_FQDN: ${{ secrets.TF_TEST_PROCESSOR_FQDN }}
-          TF_TEST_DNS_ZONE_ID: ${{ secrets.TF_TEST_DNS_ZONE_ID }}
-          TF_TEST_CONSOLE_BUCKET_NAME: ${{ secrets.TF_TEST_CONSOLE_BUCKET_NAME }}
-          TF_TEST_CONSOLE_CERTIFICATE_ARN: ${{ secrets.TF_TEST_CONSOLE_CERTIFICATE_ARN }}
-          TF_TEST_AUTH_CERTIFICATE_ARN: ${{ secrets.TF_TEST_AUTH_CERTIFICATE_ARN }}
-          TF_TEST_WS_CERTIFICATE_ARN: ${{ secrets.TF_TEST_WS_CERTIFICATE_ARN }}
-          TF_TEST_API_CERTIFICATE_ARN: ${{ secrets.TF_TEST_API_CERTIFICATE_ARN }}
-          TF_TEST_ACL_CERTIFICATE_ARN: ${{ secrets.TF_TEST_ACL_CERTIFICATE_ARN }}
-          TF_TEST_PROCESSOR_CERTIFICATE_ARN: ${{ secrets.TF_TEST_PROCESSOR_CERTIFICATE_ARN }}
-          TF_TEST_CONSOLE_AUDIENCE: ${{ secrets.TF_TEST_CONSOLE_AUDIENCE }}
-          TF_TEST_ACL_AUDIENCE: ${{ secrets.TF_TEST_ACL_AUDIENCE }}
-          TF_TEST_SIMULATOR_AUDIENCE: ${{ secrets.TF_TEST_SIMULATOR_AUDIENCE }}
-          TF_TEST_WS_AUDIENCE: ${{ secrets.TF_TEST_WS_AUDIENCE }}
-          TF_TEST_DEMO_SUBJECT: ${{ secrets.TF_TEST_DEMO_SUBJECT }}
-          TF_TEST_CONSOLE_API_ARTIFACT: ${{ secrets.TF_TEST_CONSOLE_API_ARTIFACT }}
-          TF_TEST_MTLS_AUTHORIZER_ARTIFACT: ${{ secrets.TF_TEST_MTLS_AUTHORIZER_ARTIFACT }}
-          TF_TEST_WS_AUTHORIZER_ARTIFACT: ${{ secrets.TF_TEST_WS_AUTHORIZER_ARTIFACT }}
-          TF_TEST_WS_NOTIFIER_ARTIFACT: ${{ secrets.TF_TEST_WS_NOTIFIER_ARTIFACT }}
-          TF_TEST_ACL_BACKEND_LAMBDA_INVOKE_ARN: ${{ secrets.TF_TEST_ACL_BACKEND_LAMBDA_INVOKE_ARN }}
-          TF_TEST_ACL_BACKEND_LAMBDA_NAME: ${{ secrets.TF_TEST_ACL_BACKEND_LAMBDA_NAME }}
-          TF_TEST_PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN: ${{ secrets.TF_TEST_PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN }}
-          TF_TEST_PROCESSOR_BACKEND_LAMBDA_NAME: ${{ secrets.TF_TEST_PROCESSOR_BACKEND_LAMBDA_NAME }}
-          TF_TEST_ACL_TRUSTSTORE_URI: ${{ secrets.TF_TEST_ACL_TRUSTSTORE_URI }}
-          TF_TEST_ACL_TRUSTSTORE_VERSION: ${{ secrets.TF_TEST_ACL_TRUSTSTORE_VERSION }}
-          TF_TEST_PROCESSOR_TRUSTSTORE_URI: ${{ secrets.TF_TEST_PROCESSOR_TRUSTSTORE_URI }}
-          TF_TEST_PROCESSOR_TRUSTSTORE_VERSION: ${{ secrets.TF_TEST_PROCESSOR_TRUSTSTORE_VERSION }}
-          TF_TEST_KEYCLOAK_IMAGE_DIGEST: ${{ secrets.TF_TEST_KEYCLOAK_IMAGE_DIGEST }}
-          TF_TEST_BOOTSTRAP_ADMIN_SECRET_ARN: ${{ secrets.TF_TEST_BOOTSTRAP_ADMIN_SECRET_ARN }}
-          TF_TEST_ALARM_TOPIC_ARN: ${{ secrets.TF_TEST_ALARM_TOPIC_ARN }}
+          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+          TF_STATE_KMS_KEY_ARN: ${{ vars.TF_STATE_KMS_KEY_ARN }}
+          TF_TEST_AVAILABILITY_ZONES: ${{ vars.TF_TEST_AVAILABILITY_ZONES }}
+          TF_TEST_CONSOLE_FQDN: ${{ vars.TF_TEST_CONSOLE_FQDN }}
+          TF_TEST_AUTH_FQDN: ${{ vars.TF_TEST_AUTH_FQDN }}
+          TF_TEST_WS_FQDN: ${{ vars.TF_TEST_WS_FQDN }}
+          TF_TEST_API_FQDN: ${{ vars.TF_TEST_API_FQDN }}
+          TF_TEST_ACL_FQDN: ${{ vars.TF_TEST_ACL_FQDN }}
+          TF_TEST_PROCESSOR_FQDN: ${{ vars.TF_TEST_PROCESSOR_FQDN }}
+          TF_TEST_DNS_ZONE_ID: ${{ vars.TF_TEST_DNS_ZONE_ID }}
+          TF_TEST_CONSOLE_BUCKET_NAME: ${{ vars.TF_TEST_CONSOLE_BUCKET_NAME }}
+          TF_TEST_CONSOLE_CERTIFICATE_ARN: ${{ vars.TF_TEST_CONSOLE_CERTIFICATE_ARN }}
+          TF_TEST_AUTH_CERTIFICATE_ARN: ${{ vars.TF_TEST_AUTH_CERTIFICATE_ARN }}
+          TF_TEST_WS_CERTIFICATE_ARN: ${{ vars.TF_TEST_WS_CERTIFICATE_ARN }}
+          TF_TEST_API_CERTIFICATE_ARN: ${{ vars.TF_TEST_API_CERTIFICATE_ARN }}
+          TF_TEST_ACL_CERTIFICATE_ARN: ${{ vars.TF_TEST_ACL_CERTIFICATE_ARN }}
+          TF_TEST_PROCESSOR_CERTIFICATE_ARN: ${{ vars.TF_TEST_PROCESSOR_CERTIFICATE_ARN }}
+          TF_TEST_CONSOLE_AUDIENCE: ${{ vars.TF_TEST_CONSOLE_AUDIENCE }}
+          TF_TEST_ACL_AUDIENCE: ${{ vars.TF_TEST_ACL_AUDIENCE }}
+          TF_TEST_SIMULATOR_AUDIENCE: ${{ vars.TF_TEST_SIMULATOR_AUDIENCE }}
+          TF_TEST_WS_AUDIENCE: ${{ vars.TF_TEST_WS_AUDIENCE }}
+          TF_TEST_DEMO_SUBJECT: ${{ vars.TF_TEST_DEMO_SUBJECT }}
+          TF_TEST_CONSOLE_API_ARTIFACT: ${{ vars.TF_TEST_CONSOLE_API_ARTIFACT }}
+          TF_TEST_MTLS_AUTHORIZER_ARTIFACT: ${{ vars.TF_TEST_MTLS_AUTHORIZER_ARTIFACT }}
+          TF_TEST_WS_AUTHORIZER_ARTIFACT: ${{ vars.TF_TEST_WS_AUTHORIZER_ARTIFACT }}
+          TF_TEST_WS_NOTIFIER_ARTIFACT: ${{ vars.TF_TEST_WS_NOTIFIER_ARTIFACT }}
+          TF_TEST_ACL_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.TF_TEST_ACL_BACKEND_LAMBDA_INVOKE_ARN }}
+          TF_TEST_ACL_BACKEND_LAMBDA_NAME: ${{ vars.TF_TEST_ACL_BACKEND_LAMBDA_NAME }}
+          TF_TEST_PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.TF_TEST_PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN }}
+          TF_TEST_PROCESSOR_BACKEND_LAMBDA_NAME: ${{ vars.TF_TEST_PROCESSOR_BACKEND_LAMBDA_NAME }}
+          TF_TEST_ACL_TRUSTSTORE_URI: ${{ vars.TF_TEST_ACL_TRUSTSTORE_URI }}
+          TF_TEST_ACL_TRUSTSTORE_VERSION: ${{ vars.TF_TEST_ACL_TRUSTSTORE_VERSION }}
+          TF_TEST_PROCESSOR_TRUSTSTORE_URI: ${{ vars.TF_TEST_PROCESSOR_TRUSTSTORE_URI }}
+          TF_TEST_PROCESSOR_TRUSTSTORE_VERSION: ${{ vars.TF_TEST_PROCESSOR_TRUSTSTORE_VERSION }}
+          TF_TEST_KEYCLOAK_IMAGE_DIGEST: ${{ vars.TF_TEST_KEYCLOAK_IMAGE_DIGEST }}
+          TF_TEST_BOOTSTRAP_ADMIN_SECRET_ARN: ${{ vars.TF_TEST_BOOTSTRAP_ADMIN_SECRET_ARN }}
+          TF_TEST_ALARM_TOPIC_ARN: ${{ vars.TF_TEST_ALARM_TOPIC_ARN }}
           TF_TEST_TEST_HISTORY_CURSOR: ${{ secrets.TF_TEST_TEST_HISTORY_CURSOR }}
-          TF_TEST_CONNECTIONS_TTL_ATTRIBUTE: ${{ secrets.TF_TEST_CONNECTIONS_TTL_ATTRIBUTE }}
-          TF_TEST_TEST_SERVICE_SUBJECTS: ${{ secrets.TF_TEST_TEST_SERVICE_SUBJECTS }}
-          TF_TEST_TEST_ACL_IDENTITY: ${{ secrets.TF_TEST_TEST_ACL_IDENTITY }}
-          TF_TEST_ENABLE_TEST_LIVE_TRACE: ${{ secrets.TF_TEST_ENABLE_TEST_LIVE_TRACE }}
-          TF_TEST_TEST_LIVE_DEMO_CONTEXT: ${{ secrets.TF_TEST_TEST_LIVE_DEMO_CONTEXT }}
-          TF_TEST_TEST_CONSOLE_RELEASE_SHA256: ${{ secrets.TF_TEST_TEST_CONSOLE_RELEASE_SHA256 }}
+          TF_TEST_CONNECTIONS_TTL_ATTRIBUTE: ${{ vars.TF_TEST_CONNECTIONS_TTL_ATTRIBUTE }}
+          TF_TEST_TEST_SERVICE_SUBJECTS: ${{ vars.TF_TEST_TEST_SERVICE_SUBJECTS }}
+          TF_TEST_TEST_ACL_IDENTITY: ${{ vars.TF_TEST_TEST_ACL_IDENTITY }}
+          TF_TEST_ENABLE_TEST_LIVE_TRACE: ${{ vars.TF_TEST_ENABLE_TEST_LIVE_TRACE }}
+          TF_TEST_TEST_LIVE_DEMO_CONTEXT: ${{ vars.TF_TEST_TEST_LIVE_DEMO_CONTEXT }}
+          TF_TEST_TEST_CONSOLE_RELEASE_SHA256: ${{ vars.TF_TEST_TEST_CONSOLE_RELEASE_SHA256 }}
         run: python3 -I scripts/terraform_test_plan.py check
 
   plan:
@@ -114,7 +121,7 @@ jobs:
     needs: [route, static, readiness]
     environment: test
     runs-on: ubuntu-latest
-    timeout-minutes: 22
+    timeout-minutes: 24
     concurrency:
       group: acquiring-simulator-test-writer
       cancel-in-progress: false
@@ -137,8 +144,7 @@ jobs:
         with:
           role-to-assume: ${{ steps.binding.outputs.role }}
           allowed-account-ids: ${{ steps.binding.outputs.account }}
-          managed-session-policies: ${{ steps.binding.outputs.policy }}
-          inline-session-policy: ${{ steps.binding.outputs.guard }}
+          inline-session-policy: ${{ steps.binding.outputs.policy }}
           aws-region: us-east-2
           audience: sts.amazonaws.com
           role-session-name: terraform-test-plan
