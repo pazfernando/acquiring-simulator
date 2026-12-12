@@ -1,6 +1,7 @@
 """Offline workflow, input and backend fixtures. Never invoke AWS or Terraform."""
 
 import copy
+import hashlib
 import io
 import json
 import os
@@ -35,7 +36,7 @@ POLICY = {"Version": "2012-10-17", "Statement": [{
 STACK = delivery.REPO_ROOT / "infra/terraform/envs/stack"
 
 
-def enrolled():
+def workload_fixture():
     values = {
         "availability_zones": ["us-east-2a", "us-east-2b"],
         "connections_ttl_attribute": "expiresAt",
@@ -65,10 +66,52 @@ def enrolled():
         )
         values[f"{backend}_truststore_uri"] = f"s3://fixture-test-truststores/{backend}.pem"
         values[f"{backend}_truststore_version"] = "truststore-v1"
+    return values
+
+
+def enrolled(overrides=None):
+    values = workload_fixture() | (overrides or {})
     binding = BINDING | {"region": plan.REGION}
     return ({plan.input_name(key): value if isinstance(value, str) else json.dumps(value)
              for key, value in values.items()}
             | {name: binding[field] for name, field in plan.BACKEND_VARIABLES.items()})
+
+
+OPTIONAL_FIXTURE = {
+    "bootstrap_admin_secret_arn": f"arn:aws:secretsmanager:us-east-2:{ACCOUNT}:secret:fixture-admin",
+    "alarm_topic_arn": f"arn:aws:sns:us-east-2:{ACCOUNT}:fixture-alarms",
+    "test_service_subjects": {"console": "fixture-console", "acl": "fixture-acl"},
+    "test_acl_identity": {
+        "parameter_name": "/test/fixture-identity",
+        "parameter_version": 3,
+        "kms_key_arn": BINDING["state_kms"],
+        "extension_arn": ("arn:aws:lambda:us-east-2:590474943231:"
+                          "layer:AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:1"),
+        "assertion_key_id": "fixture-key",
+    },
+    "enable_test_live_trace": False,
+    "test_live_demo_context": {
+        "acquirerRef": "fixture-acquirer", "merchantRef": "fixture-merchant",
+        "terminalRef": "fixture-terminal", "currency": "USD",
+    },
+    "test_console_release_sha256": "b" * 64,
+}
+
+
+def reviewed_fixture(**optional):
+    # Build the pin from the separate synthetic inventory, never from the
+    # environment passed to the helper or by calling its verifier.
+    values = workload_fixture()
+    del values["test_history_cursor"]
+    values.update(dict.fromkeys(OPTIONAL_FIXTURE))
+    values.update(optional)
+    declarations = {
+        name: hashlib.sha256((STACK / name).read_bytes()).hexdigest()
+        for name in ("variables.tf", "variables_inputs.tf")
+    }
+    payload = json.dumps({"inputs": values, "variable_files": declarations},
+                         sort_keys=True, separators=(",", ":")).encode("ascii")
+    return BINDING | {"workload_sha256": hashlib.sha256(payload).hexdigest()}
 
 
 class InputTests(unittest.TestCase):
@@ -76,8 +119,9 @@ class InputTests(unittest.TestCase):
         declared = set()
         for path in STACK.glob("*.tf"):
             declared.update(re.findall(r'^variable "([^"]+)"', path.read_text(), re.MULTILINE))
-        inputs = plan.stack_inputs(enrolled(), BINDING)
+        inputs = plan.stack_inputs(enrolled(), reviewed_fixture())
         self.assertEqual(declared, set(inputs) | plan.HCL_DEFAULTS | plan.OPTIONAL)
+        self.assertEqual(plan.OPTIONAL, set(OPTIONAL_FIXTURE))
         self.assertEqual(inputs["github_oidc_subject"], plan.SUBJECT)
         self.assertIs(inputs["create_oidc_provider"], False)
         self.assertEqual(inputs["state_bucket_arn"], "arn:aws:s3:::fixture-test-state")
@@ -92,7 +136,7 @@ class InputTests(unittest.TestCase):
                 self.assertEqual(plan.main(), 1)
             self.assertFalse(output.exists())
             command.assert_not_called()
-            for field in BINDING:
+            for field in reviewed_fixture():
                 self.assertIn(f"missing reviewed test binding: {field}", stderr.getvalue())
             self.assertIn("missing reviewed inline test session policy", stderr.getvalue())
             self.assertNotIn(env["TF_TEST_DEMO_SUBJECT"], stderr.getvalue())
@@ -103,7 +147,7 @@ class InputTests(unittest.TestCase):
                 env = enrolled()
                 env[field.upper()] = env.pop(plan.input_name(field))
                 with self.assertRaisesRegex(plan.PlanError, f"missing {plan.input_name(field)}"):
-                    plan.stack_inputs(env, BINDING)
+                    plan.stack_inputs(env, reviewed_fixture())
 
     def test_rejects_bad_sensitive_and_account_bound_data(self):
         cases = {
@@ -120,11 +164,11 @@ class InputTests(unittest.TestCase):
         for field, value in cases.items():
             with self.subTest(field=field):
                 with self.assertRaises(plan.PlanError) as error:
-                    plan.stack_inputs(enrolled() | {plan.input_name(field): value}, BINDING)
+                    plan.stack_inputs(enrolled() | {plan.input_name(field): value}, reviewed_fixture())
                 self.assertNotIn("LEAK-MARKER", str(error.exception))
         kms = BINDING["state_kms"].replace(ACCOUNT, "000000000001")
         with self.assertRaisesRegex(plan.PlanError, "invalid reviewed test binding: state_kms"):
-            plan.stack_inputs(enrolled(), BINDING | {"state_kms": kms})
+            plan.stack_inputs(enrolled(), reviewed_fixture() | {"state_kms": kms})
 
     def test_bind_rejects_well_formed_fallbacks_and_bad_policy_before_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -144,7 +188,7 @@ class InputTests(unittest.TestCase):
             cases.extend((env, policy) for policy in (None, {}, POLICY | {"Id": "x" * 2048}))
             for inputs, policy in cases + [(env, POLICY)]:
                 stderr = io.StringIO()
-                with (patch.dict(os.environ, inputs, clear=True), patch.object(plan, "APPROVED", BINDING),
+                with (patch.dict(os.environ, inputs, clear=True), patch.object(plan, "APPROVED", reviewed_fixture()),
                       patch.object(plan, "APPROVED_INLINE_POLICY", policy),
                       patch.object(plan.sys, "argv", ["helper", "bind"]), redirect_stderr(stderr),
                       patch.object(plan.subprocess, "run") as command):
@@ -158,6 +202,101 @@ class InputTests(unittest.TestCase):
                 else:
                     self.assertFalse(output.exists())
                     self.assertNotIn("other-state-bucket", stderr.getvalue())
+
+    def invoke(self, mode, env, binding, *, succeeds, diagnostic=None):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "outputs"
+            env = env | {"GITHUB_OUTPUT": str(output)}
+            stderr = io.StringIO()
+            with (patch.dict(os.environ, env, clear=True), patch.object(plan, "APPROVED", binding),
+                  patch.object(plan, "APPROVED_INLINE_POLICY", POLICY),
+                  patch.object(plan.sys, "argv", ["helper", mode]), redirect_stderr(stderr),
+                  patch.object(plan, "run_plan") as run, patch.object(plan.subprocess, "run") as command):
+                self.assertEqual(plan.main(), 0 if succeeds else 1, stderr.getvalue())
+                command.assert_not_called()
+                if mode == "plan" and succeeds:
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[2], plan.stack_inputs(env, binding))
+                else:
+                    run.assert_not_called()
+            if succeeds:
+                self.assertEqual(stderr.getvalue(), "")
+            else:
+                self.assertIn(diagnostic, stderr.getvalue())
+            self.assertEqual(output.exists(), mode == "bind" and succeeds)
+            return stderr.getvalue()
+
+    def test_workload_substitutions_rejected_before_credentials(self):
+        artifact = workload_fixture()["console_api_artifact"] | {"bucket": "other-artifacts"}
+        replacements = {
+            "api_certificate_arn": f"arn:aws:acm:us-east-2:{ACCOUNT}:certificate/{KEY_ID[:-1]}9",
+            "api_fqdn": "other-api.test.example",
+            "console_api_artifact": artifact,
+            "acl_truststore_uri": "s3://other-truststores/acl.pem",
+            "dns_zone_id": "ZOTHER",
+        }
+        for field, value in replacements.items():
+            with self.subTest(field=field):
+                drifted = enrolled({field: value})
+                # Show the replacement passes the existing shape checks.
+                self.assertEqual(plan.stack_inputs(drifted, reviewed_fixture())[field], value)
+                stderr = self.invoke("bind", drifted, reviewed_fixture(), succeeds=False,
+                                     diagnostic="do not match the reviewed test binding")
+                self.assertNotIn(str(value), stderr)
+
+    def test_all_phases_revalidate_independent_workload_pin(self):
+        binding = reviewed_fixture()
+        original = enrolled()
+        drifted = enrolled({"dns_zone_id": "ZOTHER"})
+        for mode in ("check", "bind", "plan"):
+            with self.subTest(mode=mode):
+                self.invoke(mode, original, binding, succeeds=True)
+                self.invoke(mode, drifted, binding, succeeds=False,
+                            diagnostic="do not match the reviewed test binding")
+        for missing in (None, "", "invalid"):
+            with self.subTest(pin=missing):
+                self.invoke("bind", original, binding | {"workload_sha256": missing}, succeeds=False,
+                            diagnostic="reviewed test binding: workload_sha256")
+        without_zone = original.copy()
+        del without_zone["TF_TEST_DNS_ZONE_ID"]
+        self.invoke("bind", without_zone, binding, succeeds=False, diagnostic="missing TF_TEST_DNS_ZONE_ID")
+
+    def test_every_optional_input_presence_is_bound_in_both_directions(self):
+        for field, value in OPTIONAL_FIXTURE.items():
+            with self.subTest(field=field):
+                opted_in = enrolled({field: value})
+                approved = reviewed_fixture(**{field: value})
+                self.invoke("bind", opted_in, approved, succeeds=True)
+                self.invoke("bind", opted_in, reviewed_fixture(), succeeds=False,
+                            diagnostic="do not match the reviewed test binding")
+                self.invoke("plan", enrolled(), approved, succeeds=False,
+                            diagnostic="do not match the reviewed test binding")
+
+    def test_reviewed_hcl_default_drift_stops_plan(self):
+        binding = reviewed_fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stack = root / STACK.relative_to(delivery.REPO_ROOT)
+            stack.mkdir(parents=True)
+            for name in plan.STACK_VARIABLE_FILES:
+                (stack / name).write_bytes((STACK / name).read_bytes())
+            declarations = stack / "variables_inputs.tf"
+            before = declarations.read_bytes()
+            after = re.sub(
+                rb'(variable "enable_test_live_trace" \{[^}]*default\s*=\s*)false',
+                rb"\g<1>true", before, count=1,
+            )
+            self.assertNotEqual(before, after)
+            declarations.write_bytes(after)
+            with patch.object(plan, "__file__", str(root / "scripts/terraform_test_plan.py")):
+                self.invoke("plan", enrolled(), binding, succeeds=False,
+                            diagnostic="do not match the reviewed test binding")
+
+    def test_structured_formatting_and_secret_rotation_do_not_change_workload_pin(self):
+        artifact = workload_fixture()["console_api_artifact"]
+        env = enrolled({"test_history_cursor": {"key_id": "rotated", "key_b64": "B" * 42 + "A="}})
+        env["TF_TEST_CONSOLE_API_ARTIFACT"] = json.dumps(dict(reversed(list(artifact.items()))), indent=2)
+        self.invoke("plan", env, reviewed_fixture(), succeeds=True)
 
 
 class WorkflowTests(unittest.TestCase):
@@ -204,6 +343,7 @@ class WorkflowTests(unittest.TestCase):
                 {"managed-session-policies": "${{ vars.MUTABLE_POLICY }}"}),
             lambda doc: job(doc, "plan")["steps"][4]["with"].update(
                 {"inline-session-policy": "${{ vars.UNREVIEWED_POLICY }}"}),
+            lambda doc: job(doc, "plan")["steps"][5].update(run="terraform plan"),
             lambda doc: job(doc, "plan")["steps"].append({"run": "terraform apply"}),
             lambda doc: job(doc, "plan")["steps"].reverse(),
         ):

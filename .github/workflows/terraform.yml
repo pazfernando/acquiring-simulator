@@ -63,8 +63,9 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       # Use Environment test. The shared AWS names can fall back to
       # repository values; the helper requires exact independent pins.
-      # Test-only workload names require reviewed environment provenance.
-      - name: Check reviewed binding and enrolled inputs
+      # Nonsecret workload values are checked against the reviewed source pin.
+      # Environment provenance and secret custody require separate evidence.
+      - name: Check reviewed backend and workload bindings
         env: &test_inputs
           AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
           AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
@@ -131,7 +132,7 @@ jobs:
     steps:
       - *checkout
       - *verify_revision
-      - name: Recheck inputs before requesting AWS identity
+      - name: Recheck reviewed bindings before requesting AWS identity
         id: binding
         env: *test_inputs
         run: python3 -I scripts/terraform_test_plan.py bind
@@ -153,6 +154,6 @@ jobs:
           unset-current-credentials: true
           translate-env-variables: false
           action-timeout-s: 60
-      - name: Verify test identity and backend, then plan
+      - name: Recheck reviewed bindings, verify test identity and backend, then plan
         env: *test_inputs
         run: python3 -I scripts/terraform_test_plan.py plan

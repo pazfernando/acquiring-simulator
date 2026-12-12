@@ -904,13 +904,13 @@ def check_terraform(doc: dict, report: Report) -> None:
         enrolled[name] = "${{ " + context + "." + name + " }}"
     helper = "python3 -I scripts/terraform_test_plan.py "
     report.check(
-        "readiness uses exact checkout and only the dedicated test inputs",
+        "readiness verifies source bindings using exact checkout and only the dedicated test inputs",
         list(map(action, steps_of(readiness))) == [
             checkout, verify, {"run": helper + "check", "env": enrolled},
         ],
     )
     report.check(
-        "plan uses the exact gated sequence, restricted OIDC and no extra steps",
+        "plan rechecks source bindings before restricted OIDC and before AWS or Terraform consumption",
         list(map(action, steps_of(plan))) == [
             checkout,
             verify,

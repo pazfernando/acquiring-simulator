@@ -2,6 +2,7 @@
 """Prepare and run the manual test plan. Diagnostics never contain input values."""
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,7 +27,8 @@ LOCK_CLEANUP_TIMEOUT = 20
 
 # Populate only in a subsequent reviewed revision with independent evidence.
 # The evidence must cover effective writer exclusion, environment provenance,
-# trust and all role consumers/direct grants, as well as the policy and state.
+# trust and all role consumers/direct grants, as well as the policy, state,
+# independently attested nonsecret workload inputs and reviewed HCL defaults.
 APPROVED = {
     "account": None,
     "role": None,
@@ -36,6 +38,7 @@ APPROVED = {
     "state_version": None,
     "state_lineage": None,
     "control_evidence_sha256": None,
+    "workload_sha256": None,
 }
 APPROVED_INLINE_POLICY = None
 BACKEND_VARIABLES = {
@@ -76,6 +79,7 @@ HCL_DEFAULTS = {
     "waf_api_rate_limit", "waf_login_rate_limit", "journal_ttl_attribute",
     "event_ttl_attribute", "log_retention_days",
 }
+STACK_VARIABLE_FILES = ("variables.tf", "variables_inputs.tf")
 
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 NAME = r"[A-Za-z0-9_+=,.@-]+"
@@ -135,6 +139,7 @@ def binding_errors(binding):
         "state_kms": rf"arn:aws:kms:{REGION}:{account}:key/(?:{UUID}|mrk-[0-9a-f]{{32}})",
         "state_lineage": UUID,
         "control_evidence_sha256": r"[0-9a-f]{64}",
+        "workload_sha256": r"[0-9a-f]{64}",
     }
     failures = [
         f"{'invalid' if binding[field] else 'missing'} reviewed test binding: {field}"
@@ -171,6 +176,22 @@ def verify_enrollment(environ, binding, *, policy):
 def fields(value, validators):
     return (isinstance(value, dict) and value.keys() == validators.keys()
             and all(check(value[key]) for key, check in validators.items()))
+
+
+def verify_workload(inputs, binding):
+    # Only hash parsed, nonsecret workload values. Null records omission
+    # (and use of the reviewed HCL default), distinct from an explicit value.
+    stack = Path(__file__).resolve().parents[1] / "infra/terraform/envs/stack"
+    payload = {
+        "inputs": {field: inputs.get(field) for field in (SUPPLIED | OPTIONAL) - SENSITIVE_INPUTS},
+        "variable_files": {
+            name: hashlib.sha256((stack / name).read_bytes()).hexdigest()
+            for name in STACK_VARIABLE_FILES
+        },
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    if hashlib.sha256(canonical.encode("ascii")).hexdigest() != binding["workload_sha256"]:
+        raise PlanError("nonsecret workload inputs or HCL defaults do not match the reviewed test binding")
 
 
 def stack_inputs(environ, binding):
@@ -450,6 +471,7 @@ def main():
         (mode,) = sys.argv[1:]
         policy = verify_enrollment(os.environ, APPROVED, policy=APPROVED_INLINE_POLICY)
         inputs = stack_inputs(os.environ, APPROVED)
+        verify_workload(inputs, APPROVED)
         if mode == "bind":
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 for name in ("role", "account"):
