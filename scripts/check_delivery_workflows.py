@@ -904,7 +904,7 @@ def check_terraform(doc: dict, report: Report) -> None:
         enrolled[name] = "${{ " + context + "." + name + " }}"
     helper = "python3 -I scripts/terraform_test_plan.py "
     report.check(
-        "readiness verifies source bindings using exact checkout and only the dedicated test inputs",
+        "readiness checks direct test variables and workload inputs against independent evidence",
         list(map(action, steps_of(readiness))) == [
             checkout, verify, {"run": helper + "check", "env": enrolled},
         ],
@@ -925,7 +925,7 @@ def check_terraform(doc: dict, report: Report) -> None:
                     "role-to-assume": "${{ steps.binding.outputs.role }}",
                     "allowed-account-ids": "${{ steps.binding.outputs.account }}",
                     "inline-session-policy": "${{ steps.binding.outputs.policy }}",
-                    "aws-region": "us-east-2",
+                    "aws-region": "${{ steps.binding.outputs.region }}",
                     "audience": "sts.amazonaws.com",
                     "role-session-name": "terraform-test-plan",
                     "role-duration-seconds": SESSION_SECONDS,

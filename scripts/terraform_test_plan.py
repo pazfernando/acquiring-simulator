@@ -25,19 +25,11 @@ INIT_TIMEOUT = 120
 PLAN_TIMEOUT = 600
 LOCK_CLEANUP_TIMEOUT = 20
 
-# Populate only in a subsequent reviewed revision with independent evidence.
-# The evidence must cover effective writer exclusion, environment provenance,
-# trust and all role consumers/direct grants, as well as the policy, state,
-# independently attested nonsecret workload inputs and reviewed HCL defaults.
-APPROVED = {
-    "account": None,
-    "role": None,
-    "state_bucket": None,
-    "state_kms": None,
-    "state_key": None,
+# Independent security inputs. The six AWS coordinates come from the job;
+# the reviewed digest must cover them without storing a second copy here.
+REVIEWED_EVIDENCE = {
     "state_version": None,
     "state_lineage": None,
-    "control_evidence_sha256": None,
     "workload_sha256": None,
 }
 APPROVED_INLINE_POLICY = None
@@ -130,40 +122,41 @@ def parse_input(field, raw, validator, inputs, failures, *, structured=False):
         failures.append(f"invalid {input_name(field)}")
 
 
-def binding_errors(binding):
-    account = re.escape(binding["account"]) if matches(r"[0-9]{12}", binding["account"]) else r"[0-9]{12}"
-    patterns = {
-        "account": r"[0-9]{12}",
-        "role": rf"arn:aws:iam::{account}:role/(?:{NAME}/)*{NAME}",
-        "state_bucket": BUCKET,
-        "state_kms": rf"arn:aws:kms:{REGION}:{account}:key/(?:{UUID}|mrk-[0-9a-f]{{32}})",
-        "state_lineage": UUID,
-        "control_evidence_sha256": r"[0-9a-f]{64}",
-        "workload_sha256": r"[0-9a-f]{64}",
+def backend_binding(environ):
+    binding = {field: environ.get(name, "") for name, field in BACKEND_VARIABLES.items()}
+    account = re.escape(binding["account"])
+    validators = {
+        "account": lambda value: matches(r"[0-9]{12}", value),
+        "role": lambda value: matches(rf"arn:aws:iam::{account}:role/(?:{NAME}/)*{NAME}", value),
+        "region": lambda value: value == REGION,
+        "state_kms": lambda value: matches(rf"arn:aws:kms:{REGION}:{account}:key/(?:{UUID}|mrk-[0-9a-f]{{32}})", value),
+        "state_bucket": lambda value: (
+            matches(BUCKET, value) and ".." not in value and not matches(r"(?:[0-9]+\.){3}[0-9]+", value)
+        ),
+        "state_key": lambda value: (
+            matches(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", value)
+            and len(value) <= 1017 and not value.endswith(".tflock") and not {".", ".."} & set(value.split("/"))
+        ),
     }
     failures = [
-        f"{'invalid' if binding[field] else 'missing'} reviewed test binding: {field}"
-        for field, pattern in patterns.items() if not matches(pattern, binding[field])
+        f"{'invalid' if binding[field] else 'missing'} test variable: {name}"
+        for name, field in BACKEND_VARIABLES.items() if not validators[field](binding[field])
     ]
-    key = binding["state_key"]
-    if not key:
-        failures.append("missing reviewed test binding: state_key")
-    elif (not matches(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", key)
-          or len(key) > 1017 or key.endswith(".tflock") or {".", ".."} & set(key.split("/"))):
-        failures.append("invalid reviewed test binding: state_key")
-    version = binding["state_version"]
-    if not object_version(version):
-        failures.append(f"{'invalid' if version else 'missing'} reviewed test binding: state_version")
-    return failures
+    if failures:
+        raise PlanError("\n".join(failures))
+    return binding
 
 
-def verify_enrollment(environ, binding, *, policy):
-    failures = binding_errors(binding)
-    if not failures:
-        expected = binding | {"region": REGION}
-        for name, field in BACKEND_VARIABLES.items():
-            if environ.get(name) != expected[field]:
-                failures.append(f"missing or mismatched test variable: {name}")
+def verify_evidence(evidence, *, policy):
+    validators = {
+        "state_version": object_version,
+        "state_lineage": lambda value: matches(UUID, value),
+        "workload_sha256": lambda value: matches(r"[0-9a-f]{64}", value),
+    }
+    failures = [
+        f"{'invalid' if evidence[field] else 'missing'} reviewed test binding: {field}"
+        for field, valid in validators.items() if not valid(evidence[field])
+    ]
     try:
         wire_policy = inline_session_policy(policy)
     except PlanError as exc:
@@ -178,11 +171,13 @@ def fields(value, validators):
             and all(check(value[key]) for key, check in validators.items()))
 
 
-def verify_workload(inputs, binding):
+def verify_workload(inputs, backend, expected_digest):
     # Only hash parsed, nonsecret workload values. Null records omission
     # (and use of the reviewed HCL default), distinct from an explicit value.
     stack = Path(__file__).resolve().parents[1] / "infra/terraform/envs/stack"
     payload = {
+        "environment": inputs["environment"],
+        "backend": backend,
         "inputs": {field: inputs.get(field) for field in (SUPPLIED | OPTIONAL) - SENSITIVE_INPUTS},
         "variable_files": {
             name: hashlib.sha256((stack / name).read_bytes()).hexdigest()
@@ -190,13 +185,13 @@ def verify_workload(inputs, binding):
         },
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-    if hashlib.sha256(canonical.encode("ascii")).hexdigest() != binding["workload_sha256"]:
-        raise PlanError("nonsecret workload inputs or HCL defaults do not match the reviewed test binding")
+    if hashlib.sha256(canonical.encode("ascii")).hexdigest() != expected_digest:
+        raise PlanError("backend, nonsecret workload inputs or HCL defaults do not match the reviewed test binding")
 
 
 def stack_inputs(environ, binding):
-    failures = binding_errors(binding)
-    account = re.escape(binding["account"]) if matches(r"[0-9]{12}", binding["account"]) else r"[0-9]{12}"
+    failures = []
+    account = re.escape(binding["account"])
     validators = {
         "dns_zone_id": lambda v: matches(r"Z[A-Z0-9]{1,32}", v),
         "console_bucket_name": lambda v: matches(BUCKET, v) and v != binding["state_bucket"],
@@ -281,7 +276,7 @@ def stack_inputs(environ, binding):
         raise PlanError("\n".join(failures))
 
     return inputs | {
-        "environment": "test", "aws_region": REGION, "aws_account_id": binding["account"],
+        "environment": "test", "aws_region": binding["region"], "aws_account_id": binding["account"],
         "github_oidc_subject": SUBJECT, "create_oidc_provider": False,
         "existing_oidc_provider_arn": (
             f"arn:aws:iam::{binding['account']}:oidc-provider/token.actions.githubusercontent.com"
@@ -373,7 +368,7 @@ def verify_backend(env, binding, work):
 
     bucket = ("--bucket", binding["state_bucket"], "--expected-bucket-owner", account)
     region = aws_json(env, "State bucket ownership and region", "s3api", "get-bucket-location", *bucket)
-    if region.get("LocationConstraint") != REGION:
+    if region.get("LocationConstraint") != binding["region"]:
         raise PlanError("unexpected test state bucket region")
     versioning = aws_json(env, "State bucket versioning", "s3api", "get-bucket-versioning", *bucket)
     if versioning.get("Status") != "Enabled":
@@ -399,7 +394,8 @@ def run_plan(environ, binding, inputs):
         env = {key: environ[key] for key in ("PATH", *aws_keys)}
         env.update(
             HOME=directory, AWS_EC2_METADATA_DISABLED="true", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true",
-            AWS_REGION=REGION, AWS_PAGER="", TF_IN_AUTOMATION="true", TF_INPUT="false", TF_WORKSPACE="default",
+            AWS_REGION=binding["region"], AWS_PAGER="", TF_IN_AUTOMATION="true", TF_INPUT="false",
+            TF_WORKSPACE="default",
             TF_DATA_DIR=str(work / "data"), TMPDIR=directory,
         )
         verify_backend(env, binding, work)
@@ -437,7 +433,7 @@ def run_plan(environ, binding, inputs):
         if terraform(
             "init", "-input=false", "-lockfile=readonly", "-no-color",
             f"-backend-config=bucket={binding['state_bucket']}",
-            f"-backend-config=key={binding['state_key']}", f"-backend-config=region={REGION}",
+            f"-backend-config=key={binding['state_key']}", f"-backend-config=region={binding['region']}",
             f"-backend-config=kms_key_id={binding['state_kms']}",
             f'-backend-config=allowed_account_ids=["{binding["account"]}"]',
             "-backend-config=encrypt=true", "-backend-config=use_lockfile=true",
@@ -469,16 +465,20 @@ def run_plan(environ, binding, inputs):
 def main():
     try:
         (mode,) = sys.argv[1:]
-        policy = verify_enrollment(os.environ, APPROVED, policy=APPROVED_INLINE_POLICY)
-        inputs = stack_inputs(os.environ, APPROVED)
-        verify_workload(inputs, APPROVED)
+        backend = backend_binding(os.environ)
+        policy = verify_evidence(REVIEWED_EVIDENCE, policy=APPROVED_INLINE_POLICY)
+        inputs = stack_inputs(os.environ, backend)
+        verify_workload(inputs, backend, REVIEWED_EVIDENCE["workload_sha256"])
         if mode == "bind":
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                for name in ("role", "account"):
-                    print(f"{name}={APPROVED[name]}", file=output)
+                for name in ("role", "account", "region"):
+                    print(f"{name}={backend[name]}", file=output)
                 print(f"policy={policy}", file=output)
         elif mode == "plan":
-            run_plan(os.environ, APPROVED, inputs)
+            run_plan(os.environ, backend | {
+                "state_version": REVIEWED_EVIDENCE["state_version"],
+                "state_lineage": REVIEWED_EVIDENCE["state_lineage"],
+            }, inputs)
         elif mode != "check":
             raise PlanError("unsupported Terraform test plan step")
     except PlanError as exc:
