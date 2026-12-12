@@ -15,6 +15,7 @@ from zipfile import ZipFile
 
 import deploy_test_release as release
 import package_candidate as candidate
+from terraform_test_plan import SUBJECT as MANUAL_TEST_SUBJECT
 from cutover_test_release import RunnerSmokeEvidence, SMOKE_CHECKS, SMOKE_WINDOW_SECONDS
 from verify_test_release import (
     CONSOLE_SWITCH, CONSOLE_FILES, DEPENDENCIES, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, sha256,
@@ -24,6 +25,8 @@ from verify_test_release import (
 ACCOUNT = "123456789012"
 DIGEST = "a" * 64
 COMMIT = "b" * 40
+REPOSITORY = "pazfernando/acquiring-simulator"
+IMMUTABLE_SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
 ROLE = f"arn:aws:iam::{ACCOUNT}:role/synthetic-role"
 BACKEND = {"bucket": "fixture-state", "key": "test/stack.tfstate", "lineage": "c" * 36,
            "kms_key_arn": f"arn:aws:kms:us-east-2:{ACCOUNT}:key/" + "d" * 36}
@@ -201,11 +204,10 @@ class TestReleaseInputs(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         work = Path(directory.name)
-        repository = "synthetic/repository"
         provenance = {
             "source_commit": COMMIT, "source_ref": "refs/heads/main", "workflow_run_id": "1",
-            "workflow_run_attempt": "1", "repository": repository,
-            "workflow_ref": f"{repository}/.github/workflows/ci.yml@refs/heads/main",
+            "workflow_run_attempt": "1", "repository": REPOSITORY,
+            "workflow_ref": f"{REPOSITORY}/.github/workflows/ci.yml@refs/heads/main",
         }
         self.bundle = work / "bundle"
         shutil.copytree(candidate.ROOT / "console-ui", work / "console-ui")
@@ -220,11 +222,10 @@ class TestReleaseInputs(unittest.TestCase):
         self.inventory = work / "test-release-inventory.json"
         self.policy = work / "test-stage-policy.json"
         self.policy.write_text(json.dumps(POLICY))
-        subject = f"repo:{repository}:environment:test"
         inputs = {
             "environment": "test", "aws_account_id": ACCOUNT, "aws_region": "us-east-2",
             "console_bucket_name": POLICY["console_bucket"], "state_bucket_arn": "arn:aws:s3:::fixture-state",
-            "state_kms_key_arn": BACKEND["kms_key_arn"], "github_oidc_subject": subject,
+            "state_kms_key_arn": BACKEND["kms_key_arn"], "github_oidc_subject": IMMUTABLE_SUBJECT,
             "enable_test_live_trace": True, "test_live_demo_context": {"fixture": True},
             "test_service_subjects": {"fixture": True},
             "test_acl_identity": {
@@ -251,11 +252,11 @@ class TestReleaseInputs(unittest.TestCase):
         self.env = {
             **{key.upper(): value for key, value in provenance.items()},
             "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true",
-            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REPOSITORY": repository, "GITHUB_RUN_ID": "1",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_RUN_ID": "1",
             "GITHUB_SHA": COMMIT, "EXPECTED_MANIFEST_SHA256": sha256(self.bundle / "release-manifest.json"),
             "APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory), "APPROVED_TEST_STAGE_SHA256": sha256(self.policy),
             "OUTSIDE_TEST_NAMES": "none", "AWS_ACCOUNT_ID": ACCOUNT, "AWS_ROLE_ARN": ROLE,
-            "AWS_REGION": "us-east-2", "ENVIRONMENT": "test", "OIDC_SUBJECT": subject,
+            "AWS_REGION": "us-east-2", "ENVIRONMENT": "test", "OIDC_SUBJECT": IMMUTABLE_SUBJECT,
             "TF_STATE_BUCKET": BACKEND["bucket"], "TF_STATE_KEY": BACKEND["key"],
             "TF_STATE_KMS_KEY_ARN": BACKEND["kms_key_arn"], "TEST_STACK_INPUTS": raw,
         }
@@ -270,7 +271,7 @@ class TestReleaseInputs(unittest.TestCase):
             return COMMIT.encode()
         if args == ("git", "status", "--porcelain"):
             return b""
-        self.assertEqual(args, ("gh", "api", "repos/synthetic/repository/branches/main"))
+        self.assertEqual(args, ("gh", "api", f"repos/{REPOSITORY}/branches/main"))
         return json.dumps(self.branch).encode()
 
     def test_valid_public_inputs_then_writer_stops_before_identity_without_smoke(self):
@@ -280,15 +281,55 @@ class TestReleaseInputs(unittest.TestCase):
             digest, inventory, policy = release.load_approved_release(*self.args)
         self.assertEqual((digest, inventory["account_id"], policy),
                          (self.env["EXPECTED_MANIFEST_SHA256"], ACCOUNT, POLICY))
+        with patch.dict(os.environ, self.env, clear=True):
+            _, _, _, inputs = release.load_request(*self.args)
+        self.assertEqual(inputs["github_oidc_subject"], MANUAL_TEST_SUBJECT)
+
         output = self.bundle.parent / "step-output"
         argv = ["deploy_test_release.py", *map(str, self.args), "--preflight"]
         with patch.dict(os.environ, self.env | {"GITHUB_OUTPUT": str(output)}, clear=True), \
                 patch.object(sys, "argv", argv), patch.object(release, "deploy") as deploy, \
-                self.assertRaises(SystemExit) as error:
+                patch("sys.stderr") as stderr, self.assertRaises(SystemExit) as error:
             release.main()
         self.assertEqual(error.exception.code, 1)
+        self.assertIn("approved staged test smoke runner and identity are unavailable",
+                      stderr.write.call_args.args[0])
         self.assertFalse(output.exists())
         deploy.assert_not_called()
+
+    def test_rejects_noncanonical_repinned_stack_subject(self):
+        inventory = json.loads(self.inventory.read_text())
+        inputs = json.loads(self.env["TEST_STACK_INPUTS"])
+        for subject in (
+            "repo:pazfernando/acquiring-simulator:environment:test",
+            IMMUTABLE_SUBJECT.replace("acquiring-simulator", "other-repository"),
+            IMMUTABLE_SUBJECT.replace("pazfernando", "other-owner"),
+            IMMUTABLE_SUBJECT.replace("@819418/", "@1/"),
+            IMMUTABLE_SUBJECT.replace("@1464183820:", "@1:"),
+            IMMUTABLE_SUBJECT.replace(":environment:test", ":environment:production"),
+            IMMUTABLE_SUBJECT.replace(":environment:test", ":ref:refs/heads/main"),
+        ):
+            raw = json.dumps(inputs | {"github_oidc_subject": subject})
+            self.inventory.write_text(json.dumps(inventory | {
+                "stack_inputs_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+            }))
+            for variable_subject in (subject, IMMUTABLE_SUBJECT):
+                with self.subTest(subject=subject, variable_subject=variable_subject), patch.dict(os.environ, self.env | {
+                    "OIDC_SUBJECT": variable_subject, "TEST_STACK_INPUTS": raw,
+                    "APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory),
+                }, clear=True), self.assertRaisesRegex(ValueError, "canonical immutable test environment"):
+                    release.load_request(*self.args)
+
+    def test_rejects_noncanonical_environment_variable_with_approved_stack(self):
+        with patch.dict(os.environ, self.env | {
+            "OIDC_SUBJECT": "repo:pazfernando/acquiring-simulator:environment:test",
+        }, clear=True), self.assertRaisesRegex(ValueError, "canonical immutable test environment"):
+            release.load_request(*self.args)
+
+    def test_rejects_non_main_release_even_with_canonical_environment_subject(self):
+        with patch.dict(os.environ, self.env | {"GITHUB_REF": "refs/heads/other"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "initial protected main"):
+                release.load_request(*self.args)
 
     def test_missing_inputs_report_together_without_values(self):
         self.inventory.unlink()

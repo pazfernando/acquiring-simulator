@@ -21,6 +21,8 @@ from verify_test_release import (
 APPROVAL_VARIABLES = ("APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256")
 TARGET_VARIABLES = ("AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "AWS_REGION", "ENVIRONMENT", "OIDC_SUBJECT",
                     "TF_STATE_BUCKET", "TF_STATE_KEY", "TF_STATE_KMS_KEY_ARN")
+# Match the immutable GitHub environment subject used by the manual test plan.
+TEST_OIDC_SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
 
 
 def command(*args, env=None, timeout=90):
@@ -92,16 +94,17 @@ def load_request(bundle, inventory_path, policy_path):
     require(not mismatches, "variables differ from the approved test target: " + ", ".join(mismatches))
     raw = os.environ["TEST_STACK_INPUTS"].encode()
     require(hash_bytes(raw).hexdigest() == inventory["stack_inputs_sha256"],
-             "TEST_STACK_INPUTS differs from the approved inventory")
+              "TEST_STACK_INPUTS differs from the approved inventory")
     inputs = parse(raw)
+    require(os.environ["GITHUB_REPOSITORY"] == "pazfernando/acquiring-simulator"
+            and os.environ["OIDC_SUBJECT"] == inputs.get("github_oidc_subject") == TEST_OIDC_SUBJECT,
+            "OIDC subject must match the canonical immutable test environment")
     require(all(inputs.get(key) == value for key, value in {
         "environment": "test", "aws_account_id": account, "aws_region": inventory["region"],
         "console_bucket_name": policy["console_bucket"],
         "state_bucket_arn": "arn:aws:s3:::" + backend["bucket"],
         "state_kms_key_arn": backend["kms_key_arn"],
-        "github_oidc_subject": os.environ["OIDC_SUBJECT"],
-    }.items()) and os.environ["OIDC_SUBJECT"] == f"repo:{os.environ['GITHUB_REPOSITORY']}:environment:test",
-        "stack configuration or OIDC subject differs from the approved test target")
+    }.items()), "stack configuration differs from the approved test target")
     require(not inputs.keys() & (set(RELEASE_FUNCTIONS.values()) | {"test_console_release_sha256"}),
             "release coordinates must be supplied by the verified producer")
     require(inputs.get("enable_test_live_trace") is True
