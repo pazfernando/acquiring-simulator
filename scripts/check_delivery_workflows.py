@@ -105,6 +105,7 @@ RELEASE_JOB = "release-artifact"
 SUMMARY_JOB = "gate-summary"
 TERRAFORM_GATE = "terraform-static"
 TERRAFORM_CHECKS = "./.github/workflows/terraform-checks.yml"
+TERRAFORM_TARGET = "${{ needs.route.outputs.target }}"
 
 SHA40 = re.compile(r"^[a-f0-9]{40}$")
 
@@ -832,59 +833,129 @@ def check_release(doc: dict, report: Report) -> None:
 
 def check_terraform(doc: dict, report: Report) -> None:
     job_map = jobs(doc)
-
-    plan = job_map.get("plan")
-    plan_run = run_text(plan) if isinstance(plan, dict) else ""
+    dispatch = on_block(doc)
+    inputs = ((dispatch or {}).get("workflow_dispatch") or {}).get("inputs") or {}
     report.check(
-        "the plan job runs only on manual dispatch",
-        isinstance(plan, dict) and "workflow_dispatch" in str(plan.get("if", "")),
-        f"if: {plan.get('if') if isinstance(plan, dict) else 'MISSING'}",
-    )
-    report.check(
-        "the plan job performs no mutation",
-        "terraform plan" in plan_run
-        and not any(re.search(pattern, plan_run) for pattern in MUTATION_PATTERNS),
-        "terraform plan only",
-    )
-    report.check(
-        "the plan job does not consume the reviewer-bearing environment",
-        isinstance(plan, dict) and job_environment(plan) != REVIEWER_ENVIRONMENT,
-        f"environment={job_environment(plan) if isinstance(plan, dict) else 'MISSING'}",
+        "Terraform dispatch accepts only the two targets and explicit operations",
+        set(dispatch or {}) == {"workflow_dispatch"}
+        and set(inputs) == {"target", "operation"}
+        and all(
+            {key: value for key, value in (inputs.get(name) or {}).items() if key != "description"}
+            == {"type": "choice", "required": True, "options": options, "default": options[0]}
+            for name, options in (("target", ["test", "production"]), ("operation", ["PLAN", "APPLY"]))
+        ),
     )
 
-    apply = job_map.get("apply")
-    apply_run = run_text(apply) if isinstance(apply, dict) else ""
+    route = job_map.get("route") or {}
+    route_run = run_text(route).strip()
     report.check(
-        "the apply job is gated behind the explicit APPLY dispatch input",
-        isinstance(apply, dict) and "inputs.confirm == 'APPLY'" in str(apply.get("if", "")),
-        f"if: {apply.get('if') if isinstance(apply, dict) else 'MISSING'}",
+        "the unbound resolver checks dispatch, immutable repo identity and protected main",
+        set(route) == {"name", "runs-on", "timeout-minutes", "permissions", "outputs", "steps"}
+        and route.get("outputs") == {"target": "${{ steps.route.outputs.target }}"}
+        and len(steps_of(route)) == 1
+        and all(
+            set(step) == {"id", "shell", "env", "run"}
+            and step["id"] == "route"
+            and step["shell"] == "bash"
+            and step["env"] == {
+                "TARGET": "${{ inputs.target }}",
+                "OPERATION": "${{ inputs.operation }}",
+                "REPOSITORY_OWNER_ID": "${{ github.repository_owner_id }}",
+                "REF_PROTECTED": "${{ github.ref_protected }}",
+            }
+            for step in steps_of(route)
+        )
+        and all(token in route_run for token in (
+            '"$GITHUB_EVENT_NAME" != workflow_dispatch',
+            '"$GITHUB_REPOSITORY" != pazfernando/acquiring-simulator',
+            '"$GITHUB_REPOSITORY_ID" != 1464183820',
+            '"$REPOSITORY_OWNER_ID" != 819418',
+            '"$GITHUB_REF" != refs/heads/main',
+            '"$REF_PROTECTED" != true',
+        )),
     )
     report.check(
-        "the apply job mutates infrastructure and targets the reviewer-bearing environment",
-        re.search(r"\bterraform\s+apply\b", apply_run) is not None
-        and job_environment(apply) == REVIEWER_ENVIRONMENT,
-        f"environment={job_environment(apply) if isinstance(apply, dict) else 'MISSING'}",
+        "only validated test PLAN can emit a target; production and apply are held",
+        all(guard in route_run for guard in (
+            'case "$TARGET" in\n  test|production) ;;\n'
+            '  *) echo "::error::Unsupported Terraform target."; exit 1 ;;',
+            'case "$OPERATION" in\n  PLAN|APPLY) ;;\n'
+            '  *) echo "::error::Unsupported Terraform operation."; exit 1 ;;',
+        ))
+        and all(re.search(rf'if \[\[ "\${variable}" == {value} \]\]; then\n'
+                          r'  echo "::error::[^"\n]+"\n  exit 1\nfi', route_run)
+                for variable, value in (("TARGET", "production"), ("OPERATION", "APPLY")))
+        and route_run.count("GITHUB_OUTPUT") == 1
+        and route_run.endswith(r"""printf 'target=%s\n' "$TARGET" >> "$GITHUB_OUTPUT" """.rstrip()),
+    )
+
+    preflight = job_map.get("preflight") or {}
+    report.check(
+        "bound preflight uses only the validated target after successful routing and static checks",
+        set(preflight) == {"name", "needs", "environment", "runs-on", "timeout-minutes",
+                           "permissions", "steps"}
+        and sorted(needs_of(preflight)) == ["route", "static"]
+        and preflight.get("environment") == {"name": TERRAFORM_TARGET},
+    )
+
+    hold, config = (steps_of(preflight) + [{}, {}])[:2]
+    report.check(
+        "the source-controlled hold fails before bound variables can be resolved",
+        len(steps_of(preflight)) == 2
+        and set(hold) == {"name", "shell", "run"}
+        and hold["shell"] == "bash"
+        and re.fullmatch(
+            r'echo "::error::Terraform test plan is on hold:[^"\n]+"\nexit 1',
+            hold["run"].strip(),
+        ) is not None
+        and set(config) == {"name", "shell", "env", "run"}
+        and config["shell"] == "bash",
     )
     report.check(
-        "the apply job is not reachable from a pull request",
-        isinstance(apply, dict)
-        and "github.event_name == 'workflow_dispatch'" in str(apply.get("if", "")),
-        "no pull_request path into apply",
+        "target configuration is scoped to the held step with immutable desired trust",
+        "env" not in doc
+        and config.get("env") == {
+            "TF_VAR_environment": TERRAFORM_TARGET,
+            "TF_VAR_github_oidc_subject": (
+                "${{ format('repo:pazfernando@819418/acquiring-simulator@1464183820:"
+                "environment:{0}', needs.route.outputs.target) }}"
+            ),
+            "AWS_ROLE_ARN": "${{ vars.AWS_ROLE_ARN }}",
+            "AWS_ACCOUNT_ID": "${{ vars.AWS_ACCOUNT_ID }}",
+            "TF_VAR_aws_region": "${{ vars.AWS_REGION }}",
+            "TF_STATE_BUCKET": "${{ vars.TF_STATE_BUCKET }}",
+            "TF_STATE_KEY": "${{ vars.TF_STATE_KEY }}",
+            "TF_STATE_KMS_KEY_ARN": "${{ vars.TF_STATE_KMS_KEY_ARN }}",
+        }
+        and "${{" not in all_run_text(doc),
+    )
+    report.check(
+        "no OIDC, backend execution, apply or alternate Terraform job exists",
+        set(job_map) == {"static", "route", "preflight"}
+        and doc.get("permissions") == {"contents": "read"}
+        and route.get("permissions") == preflight.get("permissions") == {}
+        and not all_uses(doc)
+        and not re.search(r"\b(?:aws|terraform)\s+(?:sts|s3api|s3|init|plan|show|workspace)\s",
+                          all_run_text(doc), re.IGNORECASE)
+        and not any(re.search(pattern, all_run_text(doc)) for pattern in FORBIDDEN_COMMANDS),
     )
 
     report.check("manual Terraform uses the same static checks",
                  job_map.get("static") == {"uses": TERRAFORM_CHECKS})
-    unpinned = [use for use in all_uses(doc)
-                if use != TERRAFORM_CHECKS and not SHA40.match(use.split("@", 1)[-1])]
     report.check(
-        "every third-party action is pinned to a reviewed commit SHA",
-        not unpinned,
-        f"unpinned={unpinned}" if unpinned else "all pinned",
+        "Terraform dispatches on a ref remain serialized",
+        doc.get("concurrency") == {"group": "terraform-${{ github.ref }}", "cancel-in-progress": False},
     )
 
 
 def check_environments(files: dict, report: Report) -> None:
     found = {label: sorted(set(environment_names(doc))) for label, (doc, _) in files.items()}
+    # Only this preflight may use this expression; check_terraform proves
+    # its resolver, success dependencies and closed mapping separately.
+    terraform = jobs(files["terraform.yml"][0])
+    if [name for name, job in terraform.items() if job_environment(job) == TERRAFORM_TARGET] == ["preflight"]:
+        found["terraform.yml"].remove(TERRAFORM_TARGET)
+        found["terraform.yml"].append("test")
     unapproved = {
         label: [name for name in names if name not in ALLOWED_ENVIRONMENTS]
         for label, names in found.items()

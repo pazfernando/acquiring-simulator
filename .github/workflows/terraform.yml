@@ -1,32 +1,20 @@
 name: terraform
 
-# Authored only. Nothing in this workflow has been executed.
-#
-# The deployment model is exactly two environments: `test` and `production`.
-# No other environment name exists in this repository and none may be added.
-#
-# - CI calls the same static checks on the proposed merge and main revisions.
-# - The plan job runs only on manual dispatch and enters NO environment. It
-#   mutates nothing, so it must not consume a deployment approval and must not
-#   borrow the trust of a deployment environment. It reads its inputs from
-#   repository-level variables.
-# - The apply job runs only when the dispatcher types APPLY and enters
-#   `production`, the environment that carries the required reviewers; that
-#   protection rule is the human deployment approval. It is intentionally not
-#   reachable from a pull request.
-#
-# Required provider configuration (NOT enforced by this YAML, owner-supplied):
-#   * `production` carries required reviewers and the deployment identity.
-#   * BOTH environments are restricted to deployments from the `main` branch.
-#     That is a provider branch/deployment policy setting: this file documents
-#     the requirement and cannot enforce it.
 on:
   workflow_dispatch:
     inputs:
-      confirm:
-        description: "Type PLAN to plan, or APPLY to run the gated apply job"
+      target:
+        description: "Terraform environment"
+        type: choice
         required: true
-        default: "PLAN"
+        default: test
+        options: [test, production]
+      operation:
+        description: "Terraform operation (live execution is held)"
+        type: choice
+        required: true
+        default: PLAN
+        options: [PLAN, APPLY]
 
 permissions:
   contents: read
@@ -35,138 +23,103 @@ concurrency:
   group: terraform-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  TF_IN_AUTOMATION: "true"
-  TF_INPUT: "false"
-  # Required variables (none has a default in code). The plan job declares no
-  # environment, so it resolves these at repository (or organization) scope;
-  # the gated apply job enters `production` and may use environment-scoped
-  # values for the same names. Values must exist in both scopes the owner
-  # configures:
-  #   AWS_ACCOUNT_ID, AWS_REGION, AWS_ROLE_ARN, ENVIRONMENT, OIDC_SUBJECT,
-  #   TF_STATE_BUCKET, TF_STATE_KEY, TF_STATE_KMS_KEY_ARN, DNS_ZONE_ID,
-  #   CONSOLE_FQDN, API_FQDN, AUTH_FQDN, WS_FQDN, ACL_FQDN, PROCESSOR_FQDN,
-  #   and the certificate / audience / artifact / truststore variables.
-  # Missing values make the plan fail closed; none is invented in the workflow.
-  TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}
-  TF_VAR_environment: ${{ vars.ENVIRONMENT }}
-  TF_VAR_github_oidc_subject: ${{ vars.OIDC_SUBJECT }}
-  TF_VAR_state_bucket_arn: ${{ vars.TF_STATE_BUCKET_ARN }}
-  TF_VAR_state_kms_key_arn: ${{ vars.TF_STATE_KMS_KEY_ARN }}
-  TF_VAR_dns_zone_id: ${{ vars.DNS_ZONE_ID }}
-  TF_VAR_console_fqdn: ${{ vars.CONSOLE_FQDN }}
-  TF_VAR_api_fqdn: ${{ vars.API_FQDN }}
-  TF_VAR_auth_fqdn: ${{ vars.AUTH_FQDN }}
-  TF_VAR_ws_fqdn: ${{ vars.WS_FQDN }}
-  TF_VAR_acl_fqdn: ${{ vars.ACL_FQDN }}
-  TF_VAR_processor_fqdn: ${{ vars.PROCESSOR_FQDN }}
-
 jobs:
   static:
     uses: ./.github/workflows/terraform-checks.yml
 
-  plan:
-    name: Plan (manual, no state change)
-    if: github.event_name == 'workflow_dispatch'
-    needs: static
+  route:
+    name: Validate Terraform dispatch
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      target: ${{ steps.route.outputs.target }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Assume the deploy role via GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          role-session-name: github-tf-plan
-          aws-region: ${{ vars.AWS_REGION }}
-
-      - name: Set up Terraform
-        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
-        with:
-          terraform_version: 1.17.2
-          terraform_wrapper: false
-
-      - name: Init
-        working-directory: infra/terraform/envs/stack
+      - id: route
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+          OPERATION: ${{ inputs.operation }}
+          REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
+          REF_PROTECTED: ${{ github.ref_protected }}
         run: |
-          terraform init -input=false -no-color \
-            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
-            -backend-config="key=${{ vars.TF_STATE_KEY }}" \
-            -backend-config="region=${{ vars.AWS_REGION }}" \
-            -backend-config="encrypt=true" \
-            -backend-config="use_lockfile=true" \
-            -backend-config="kms_key_id=${{ vars.TF_STATE_KMS_KEY_ARN }}"
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ||
+                "$GITHUB_REPOSITORY" != pazfernando/acquiring-simulator ||
+                "$GITHUB_REPOSITORY_ID" != 1464183820 ||
+                "$REPOSITORY_OWNER_ID" != 819418 ||
+                "$GITHUB_REF" != refs/heads/main || "$REF_PROTECTED" != true ]]; then
+            echo "::error::Terraform requires manual dispatch on protected main in the canonical repository."
+            exit 1
+          fi
+          case "$TARGET" in
+            test|production) ;;
+            *) echo "::error::Unsupported Terraform target."; exit 1 ;;
+          esac
+          case "$OPERATION" in
+            PLAN|APPLY) ;;
+            *) echo "::error::Unsupported Terraform operation."; exit 1 ;;
+          esac
+          if [[ "$TARGET" == production ]]; then
+            echo "::error::Production Terraform operations are on hold pending verified environment protections and AWS isolation."
+            exit 1
+          fi
+          if [[ "$OPERATION" == APPLY ]]; then
+            echo "::error::Terraform apply is on hold pending approved custody of the exact reviewed saved plan."
+            exit 1
+          fi
+          printf 'target=%s\n' "$TARGET" >> "$GITHUB_OUTPUT"
 
-      - name: Plan
-        working-directory: infra/terraform/envs/stack
-        run: terraform plan -input=false -lock-timeout=5m -no-color -out=tfplan
-
-      - name: Render reviewable plan text
-        working-directory: infra/terraform/envs/stack
-        run: terraform show -no-color tfplan > plan.txt
-
-      - name: Upload plan text
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: tfplan-${{ github.sha }}
-          path: infra/terraform/envs/stack/plan.txt
-          retention-days: 7
-          if-no-files-found: error
-
-  apply:
-    name: Apply (human-gated)
-    if: github.event_name == 'workflow_dispatch' && inputs.confirm == 'APPLY'
-    needs:
-      - static
-      - plan
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+  preflight:
+    name: Validate bound Terraform configuration (no AWS access)
+    needs: [route, static]
     environment:
-      name: production
-    permissions:
-      contents: read
-      id-token: write
+      name: ${{ needs.route.outputs.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Assume the deploy role via GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          role-session-name: github-tf-apply
-          aws-region: ${{ vars.AWS_REGION }}
-
-      - name: Set up Terraform
-        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
-        with:
-          terraform_version: 1.17.2
-          terraform_wrapper: false
-
-      - name: Init
-        working-directory: infra/terraform/envs/stack
+      # Hold before resolving vars: the runner can log a run step's env.
+      # Enablement must verify provenance and coordinate safe log handling
+      # before allowing the configuration check below to run on GitHub.
+      - name: Hold live Terraform access
+        shell: bash
         run: |
-          terraform init -input=false -no-color \
-            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
-            -backend-config="key=${{ vars.TF_STATE_KEY }}" \
-            -backend-config="region=${{ vars.AWS_REGION }}" \
-            -backend-config="encrypt=true" \
-            -backend-config="use_lockfile=true" \
-            -backend-config="kms_key_id=${{ vars.TF_STATE_KMS_KEY_ARN }}"
+          echo "::error::Terraform test plan is on hold: environment-only inputs, independent AWS coordinates and full workload mappings are unverified."
+          exit 1
 
-      - name: Plan again for the applied plan file
-        working-directory: infra/terraform/envs/stack
-        run: terraform plan -input=false -lock-timeout=5m -no-color -out=tfplan
-
-      - name: Apply the reviewed plan
-        working-directory: infra/terraform/envs/stack
-        run: terraform apply -input=false -no-color -lock-timeout=5m tfplan
+      # Enablement must verify the account, exact role, state coordinates,
+      # and full stack inputs independently, with no generic vars fallback.
+      # Derive the stack's state_bucket_arn from the verified bucket; keep
+      # encrypted, locked state in the default workspace with readonly
+      # provider locks. Plan and eventual apply must use the same target
+      # configuration and role. Production apply also needs separate
+      # approval after review of the exact saved plan.
+      - name: Check target configuration before AWS access
+        shell: bash
+        env:
+          TF_VAR_environment: ${{ needs.route.outputs.target }}
+          # Desired IAM trust input from the attested immutable identities.
+          # GitHub issues the claim; this value does not configure the token.
+          TF_VAR_github_oidc_subject: ${{ format('repo:pazfernando@819418/acquiring-simulator@1464183820:environment:{0}', needs.route.outputs.target) }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+          TF_STATE_KMS_KEY_ARN: ${{ vars.TF_STATE_KMS_KEY_ARN }}
+        run: |
+          # The vars view cannot establish environment-only provenance.
+          # These checks establish syntax and internal consistency only.
+          if [[ ! "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ||
+                ! "$AWS_ROLE_ARN" =~ ^"arn:aws:iam::${AWS_ACCOUNT_ID}:role/"[A-Za-z0-9_+=,.@/-]+$ ||
+                "$TF_VAR_aws_region" != us-east-2 ]]; then
+            echo "::error::Missing or inconsistent Terraform account, role or region."
+            exit 1
+          fi
+          kms_key_id='([a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}|mrk-[a-f0-9]{32})'
+          if [[ ! "$TF_STATE_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ||
+                ! "$TF_STATE_KEY" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ||
+                ! "$TF_STATE_KMS_KEY_ARN" =~ ^"arn:aws:kms:${TF_VAR_aws_region}:${AWS_ACCOUNT_ID}:key/"${kms_key_id}$ ]]; then
+            echo "::error::Missing or inconsistent Terraform state bucket, key or CMK."
+            exit 1
+          fi
