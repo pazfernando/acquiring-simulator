@@ -14,7 +14,28 @@ on:
         type: choice
         required: true
         default: PLAN
-        options: [PLAN]
+        options: [PLAN, BOOTSTRAP_PLAN, FIRST_PLAN, APPLY]
+      candidate_run:
+        description: Successful initial main CI run ID (FIRST_PLAN)
+        type: string
+      candidate_artifact:
+        description: Immutable CI artifact ID (FIRST_PLAN)
+        type: string
+      candidate_manifest:
+        description: CI manifest SHA-256 (FIRST_PLAN)
+        type: string
+      lambda_object_version:
+        description: Version of the verified Lambda ZIP in the test artifact bucket (FIRST_PLAN)
+        type: string
+      acl_code_sha256:
+        description: Reviewed ACL synthetic dependency code SHA-256 in hex (FIRST_PLAN)
+        type: string
+      processor_code_sha256:
+        description: Reviewed processor synthetic dependency code SHA-256 in hex (FIRST_PLAN)
+        type: string
+      approval:
+        description: "Owner only: APPROVE:test:phase:plan-run:review-sha256 (APPLY)"
+        type: string
 
 permissions:
   contents: read
@@ -29,6 +50,10 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+    outputs:
+      outside_account_id: ${{ steps.scope.outputs.outside_account_id }}
+      outside_role_arn: ${{ steps.scope.outputs.outside_role_arn }}
+      outside_private: ${{ steps.scope.outputs.outside_private }}
     steps:
       - shell: bash
         env:
@@ -42,8 +67,8 @@ jobs:
                 "$GITHUB_REPOSITORY_ID" != 1464183820 ||
                 "$REPOSITORY_OWNER_ID" != 819418 ||
                 "$GITHUB_REF" != refs/heads/main || "$REF_PROTECTED" != true ||
-                "$TARGET" != test || "$OPERATION" != PLAN ]]; then
-            echo "::error::Terraform requires manual test PLAN on protected main in the canonical repository."
+                "$TARGET" != test || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            echo "::error::Terraform requires manual test dispatch on protected main in the canonical repository."
             exit 1
           fi
       - &checkout
@@ -54,8 +79,22 @@ jobs:
       - &verify_revision
         name: Verify checked-out revision
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Require enrolled test lifecycle
-        run: python3 -I scripts/test_lifecycle.py --require-ready
+      - name: Require the lifecycle for the requested operation
+        env:
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          mode="$(python3 -I scripts/test_lifecycle.py)"
+          case "$OPERATION:$mode" in
+            PLAN:ready|BOOTSTRAP_PLAN:pending-first-provisioning|FIRST_PLAN:pending-first-provisioning|APPLY:pending-first-provisioning) ;;
+            *) echo "::error::Invalid lifecycle or operation. APPLY requires verified private plan custody and prior approval."; exit 1 ;;
+          esac
+      - name: Capture the non-environment view for scope verification
+        id: scope
+        env:
+          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          TF_TEST_PRIVATE_BUCKET: ${{ vars.TF_TEST_PRIVATE_BUCKET }}
+        run: python3 -B scripts/test_aws_binding.py
 
   readiness:
     name: Check enrolled test inputs without AWS access
@@ -66,11 +105,23 @@ jobs:
     steps:
       - *checkout
       - *verify_revision
-      # Use the existing test variables directly. The reviewed digest checks
-      # resolved values, including backend coordinates, across all phases.
-      # The merged vars context does not prove Environment provenance.
       - name: Check reviewed backend and workload bindings
+        if: inputs.operation == 'PLAN'
         env: &test_inputs
+          OPERATION: ${{ inputs.operation }}
+          GH_TOKEN: ${{ github.token }}
+          APPROVAL: ${{ inputs.approval }}
+          TF_TEST_PRIVATE_BUCKET: ${{ vars.TF_TEST_PRIVATE_BUCKET }}
+          OUTSIDE_PRIVATE: ${{ needs.route.outputs.outside_private }}
+          GITHUB_REF_PROTECTED: ${{ github.ref_protected }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          CANDIDATE_ARTIFACT: ${{ inputs.candidate_artifact }}
+          CANDIDATE_MANIFEST: ${{ inputs.candidate_manifest }}
+          LAMBDA_OBJECT_VERSION: ${{ inputs.lambda_object_version }}
+          ACL_CODE_SHA256: ${{ inputs.acl_code_sha256 }}
+          PROCESSOR_CODE_SHA256: ${{ inputs.processor_code_sha256 }}
+          OUTSIDE_AWS_ACCOUNT_ID: ${{ needs.route.outputs.outside_account_id }}
+          OUTSIDE_AWS_ROLE_ARN: ${{ needs.route.outputs.outside_role_arn }}
           AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
           AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
           AWS_REGION: ${{ vars.AWS_REGION }}
@@ -120,10 +171,10 @@ jobs:
           TF_TEST_ENABLE_TEST_LIVE_TRACE: ${{ vars.TF_TEST_ENABLE_TEST_LIVE_TRACE }}
           TF_TEST_TEST_LIVE_DEMO_CONTEXT: ${{ vars.TF_TEST_TEST_LIVE_DEMO_CONTEXT }}
           TF_TEST_TEST_CONSOLE_RELEASE_SHA256: ${{ vars.TF_TEST_TEST_CONSOLE_RELEASE_SHA256 }}
-        run: python3 -I scripts/terraform_test_plan.py check
+        run: python3 -B scripts/terraform_test_plan.py check
 
   plan:
-    name: Plan the existing test stack
+    name: Run the selected test phase
     needs: [route, static, readiness]
     environment: test
     runs-on: ubuntu-latest
@@ -133,19 +184,27 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      actions: read
       id-token: write
     steps:
       - *checkout
       - *verify_revision
       - name: Recheck reviewed bindings before requesting AWS identity
         id: binding
+        if: inputs.operation == 'PLAN'
         env: *test_inputs
-        run: python3 -I scripts/terraform_test_plan.py bind
+        run: python3 -B scripts/terraform_test_plan.py bind
+      - name: Verify first-provisioning inputs before requesting AWS identity
+        if: inputs.operation == 'BOOTSTRAP_PLAN' || inputs.operation == 'FIRST_PLAN' || inputs.operation == 'APPLY'
+        id: first
+        env: *test_inputs
+        run: python3 -B scripts/provision_test.py bind
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
           terraform_version: 1.17.2
           terraform_wrapper: false
       - name: Assume the existing test role with a restricted session
+        if: inputs.operation == 'PLAN'
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: ${{ steps.binding.outputs.role }}
@@ -160,5 +219,24 @@ jobs:
           translate-env-variables: false
           action-timeout-s: 60
       - name: Recheck reviewed bindings, verify test identity and backend, then plan
+        if: inputs.operation == 'PLAN'
         env: *test_inputs
-        run: python3 -I scripts/terraform_test_plan.py plan
+        run: python3 -B scripts/terraform_test_plan.py plan
+      - name: Assume the existing test role for first provisioning
+        if: inputs.operation == 'BOOTSTRAP_PLAN' || inputs.operation == 'FIRST_PLAN' || inputs.operation == 'APPLY'
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ steps.first.outputs.role }}
+          allowed-account-ids: ${{ steps.first.outputs.account }}
+          aws-region: ${{ steps.first.outputs.region }}
+          audience: sts.amazonaws.com
+          role-session-name: terraform-test-plan
+          role-duration-seconds: 1200
+          mask-aws-account-id: true
+          unset-current-credentials: true
+          translate-env-variables: false
+          action-timeout-s: 60
+      - name: Plan privately or consume the approved first plan
+        if: inputs.operation == 'BOOTSTRAP_PLAN' || inputs.operation == 'FIRST_PLAN' || inputs.operation == 'APPLY'
+        env: *test_inputs
+        run: python3 -B scripts/provision_test.py execute

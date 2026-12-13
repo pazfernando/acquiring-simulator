@@ -9,7 +9,7 @@ import re
 import sys
 from tempfile import TemporaryDirectory
 
-from deploy_test_release import APPROVAL_VARIABLES, TEST_OIDC_SUBJECT
+from deploy_test_release import APPROVAL_VARIABLES
 from stage_test_release import read_stage_policy
 from terraform_test_plan import strict_json, valid_bucket_separation
 from verify_test_release import RELEASE_FUNCTIONS, ReleaseRefused, require, require_live_trace_inputs, validate_target
@@ -44,18 +44,16 @@ def check_stack(inputs, inventory, policy):
     # checks the live run and protected main, so it is exercised only in tests here.
     account = inventory["account_id"]
     backend = inventory["backend"]
-    require(all(inputs.get(key) == value for key, value in {
+    require(not inputs.keys() & {"github_oidc_subject", "create_oidc_provider", "existing_oidc_provider_arn"}
+            and all(inputs.get(key) == value for key, value in {
         "environment": inventory["environment"],
         "aws_account_id": account,
         "aws_region": inventory["region"],
-        "github_oidc_subject": TEST_OIDC_SUBJECT,
         "console_bucket_name": policy["console_bucket"],
         "release_artifact_bucket_name": policy["artifact_bucket"],
         "state_bucket_arn": "arn:aws:s3:::" + backend["bucket"],
         "state_key": backend["key"],
-        "existing_oidc_provider_arn": f"arn:aws:iam::{account}:oidc-provider/token.actions.githubusercontent.com",
     }.items()), "TEST_STACK_INPUTS differs from the test identity, backend or publication policy")
-    require(inputs.get("create_oidc_provider") is False, "Reuse the existing test OIDC provider")
     require("state_kms_key_arn" not in inputs, "Remove obsolete test state CMK input")
     require(valid_bucket_separation(inputs, backend["bucket"]),
             "Fresh state, historical state and application bucket bindings must be separate")

@@ -1,0 +1,12 @@
+variable "environment" {
+  type = string
+
+  validation {
+    condition     = var.environment == "test"
+    error_message = "The isolated root is for test only."
+  }
+}
+
+output "deploy_role_arn" {
+  value = null
+}

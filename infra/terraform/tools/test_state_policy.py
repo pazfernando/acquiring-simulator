@@ -1,12 +1,18 @@
 """Local checks on the authored state policy, using synthetic ARNs only."""
 from copy import deepcopy
 from fnmatch import fnmatchcase
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import hcl2
 
 import policy_checks as checks
+
+sys.path.insert(0, str(checks.ROOT.parents[1] / "scripts"))
+from test_terraform_root import materialize
 
 
 def load(relative):
@@ -64,6 +70,23 @@ class BucketPolicyTests(unittest.TestCase):
 
 
 class RolePolicyTests(unittest.TestCase):
+    def test_materialized_test_root_has_runtime_guardrail_only(self):
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            materialize(work)
+            identity = work / "modules/identity"
+            documents = [hcl2.loads(path.read_text()) for path in identity.glob("*.tf")]
+            self.assertEqual([(kind, name) for doc in documents for kind, name, _ in checks.resources(doc)],
+                             [("aws_iam_policy", "runtime_guardrail")])
+            self.assertEqual([(kind, name) for doc in documents for kind, name, _ in checks.datas(doc)],
+                             [("aws_iam_policy_document", "runtime_guardrail")])
+            for path in work.rglob("*.tf"):
+                self.assertNotIn('resource "aws_iam_openid_connect_provider"', path.read_text())
+                self.assertNotIn('import {', path.read_text())
+            bootstrap = materialize(work, "bootstrap", remote_bootstrap=True)
+            self.assertEqual((bootstrap / "backend_override.tf").read_bytes(),
+                             (checks.ROOT / "envs/stack/backend.tf").read_bytes())
+
     def test_existing_identity_attachment_and_replacement_guards(self):
         identity = load("modules/identity/main.tf")
         root = load("envs/stack/main.tf")

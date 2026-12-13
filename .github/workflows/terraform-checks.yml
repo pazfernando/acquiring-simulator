@@ -47,6 +47,16 @@ jobs:
           terraform validate -no-color
         working-directory: infra/terraform/envs/stack
 
+      - name: Validate isolated test stack root
+        run: |
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          python3 -B scripts/test_terraform_root.py "$work"
+          terraform -chdir="$work/envs/stack" init -backend=false -lockfile=readonly -input=false -no-color
+          terraform -chdir="$work/envs/stack" validate -no-color
+          terraform -chdir="$work/bootstrap-sse-s3" init -backend=false -lockfile=readonly -input=false -no-color
+          terraform -chdir="$work/bootstrap-sse-s3" validate -no-color
+
       - name: Set up tflint
         uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
         with:

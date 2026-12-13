@@ -1,3 +1,13 @@
+variable "environment" {
+  description = "Environment used in the reviewed publication prefix."
+  type        = string
+
+  validation {
+    condition     = var.environment != "test"
+    error_message = "Use the isolated test root: test cannot manage the GitHub deployment identity."
+  }
+}
+
 locals {
   oidc_provider_arn = var.create_oidc_provider ? aws_iam_openid_connect_provider.github[0].arn : var.oidc_provider_arn
   deploy_role_name  = "${var.name_prefix}-github-deploy"
@@ -350,50 +360,4 @@ resource "aws_iam_role_policy_attachment" "deploy" {
   lifecycle {
     prevent_destroy = true
   }
-}
-
-# Guardrail attached to runtime roles. It makes the SR2-02 shape explicit:
-# an invocation outside a Lambda execution context, or from another account,
-# is denied rather than merely absent from an allow list.
-data "aws_iam_policy_document" "runtime_guardrail" {
-  statement {
-    sid       = "DenyInvokeOutsideFunctionContext"
-    effect    = "Deny"
-    actions   = ["lambda:InvokeFunction"]
-    resources = ["*"]
-
-    condition {
-      test     = "Null"
-      variable = "lambda:SourceFunctionArn"
-      values   = ["true"]
-    }
-  }
-
-  statement {
-    sid       = "DenyCrossAccountAccess"
-    effect    = "Deny"
-    actions   = ["*"]
-    resources = ["*"]
-
-    condition {
-      test     = "StringNotEquals"
-      variable = "aws:PrincipalAccount"
-      values   = [var.aws_account_id]
-    }
-  }
-
-  statement {
-    sid       = "DenySecurityServiceTampering"
-    effect    = "Deny"
-    actions   = ["cloudtrail:StopLogging", "cloudtrail:DeleteTrail", "guardduty:DeleteDetector"]
-    resources = ["*"]
-  }
-}
-
-resource "aws_iam_policy" "runtime_guardrail" {
-  name        = "${var.name_prefix}-runtime-guardrail"
-  description = "Explicit-deny guardrail for simulator runtime roles"
-  policy      = data.aws_iam_policy_document.runtime_guardrail.json
-
-  tags = var.tags
 }

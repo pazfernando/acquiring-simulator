@@ -3,11 +3,6 @@ variable "name_prefix" {
   type        = string
 }
 
-variable "environment" {
-  description = "Environment used in the reviewed publication prefix."
-  type        = string
-}
-
 variable "aws_account_id" {
   description = "Account that owns the resources."
   type        = string

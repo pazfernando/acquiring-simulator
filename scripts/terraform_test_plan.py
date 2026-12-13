@@ -8,14 +8,15 @@ from math import isfinite
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 
+from test_aws_binding import BindingError, test_identity
+from test_terraform_root import guard_plan, guard_state, materialize
+
 REGION = "us-east-2"
-SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
 SESSION = "terraform-test-plan"
 MAX_STATE_BYTES = 16 * 1024 * 1024
 STATE_LOCK_SUFFIX = ".tflock"
@@ -93,10 +94,6 @@ def matches(pattern, value):
     return isinstance(value, str) and re.fullmatch(pattern, value) is not None
 
 
-def test_deploy_role_arn(account):
-    return f"arn:aws:iam::{account}:role/acq-sim-test-github-deploy"
-
-
 def valid_state_key(value):
     return (
         matches(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", value)
@@ -163,18 +160,22 @@ def backend_binding(environ):
     if environ.get("TF_STATE_KMS_KEY_ARN"):
         raise PlanError("obsolete test variable: TF_STATE_KMS_KEY_ARN")
     binding = {field: environ.get(name, "") for name, field in BACKEND_VARIABLES.items()}
+    try:
+        test_identity(environ)
+    except BindingError as exc:
+        raise PlanError(str(exc)) from None
     validators = {
-        "account": lambda value: matches(r"[0-9]{12}", value),
-        "role": lambda value: value == test_deploy_role_arn(binding["account"]),
         "region": lambda value: value == REGION,
         "state_bucket": lambda value: (
             matches(BUCKET, value) and ".." not in value and not matches(r"(?:[0-9]+\.){3}[0-9]+", value)
         ),
-        "state_key": valid_state_key,
+        "state_key": lambda value: valid_state_key(value) and matches(
+            r"(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate", value
+        ),
     }
     failures = [
         f"{'invalid' if binding[field] else 'missing'} test variable: {name}"
-        for name, field in BACKEND_VARIABLES.items() if not validators[field](binding[field])
+        for name, field in BACKEND_VARIABLES.items() if field in validators and not validators[field](binding[field])
     ]
     if failures:
         raise PlanError("\n".join(failures))
@@ -243,7 +244,7 @@ def live_trace_validators(account):
     }
 
 
-def stack_inputs(environ, binding):
+def stack_inputs(environ, binding, *, first_artifact=None):
     failures = []
     account = re.escape(binding["account"])
     validators = {
@@ -293,6 +294,9 @@ def stack_inputs(environ, binding):
 
     inputs = {}
     for field in sorted(SUPPLIED | OPTIONAL):
+        if first_artifact is not None and (field == "test_console_release_sha256" or
+                                           field in {f"{name}_artifact" for name in ARTIFACTS}):
+            continue
         raw = environ.get(input_name(field), "")
         if raw:
             validator = structured.get(field) or validators.get(field, text)
@@ -319,13 +323,13 @@ def stack_inputs(environ, binding):
         failures.append("fresh state, historical state and application bucket bindings must be separate")
     if failures:
         raise PlanError("\n".join(failures))
+    if first_artifact is not None:
+        if inputs.get("enable_test_live_trace"):
+            raise PlanError("first provisioning does not enable LIVE")
+        inputs.update({f"{name}_artifact": first_artifact for name in ARTIFACTS})
 
     return inputs | {
         "environment": "test", "aws_region": binding["region"], "aws_account_id": binding["account"],
-        "github_oidc_subject": SUBJECT, "create_oidc_provider": False,
-        "existing_oidc_provider_arn": (
-            f"arn:aws:iam::{binding['account']}:oidc-provider/token.actions.githubusercontent.com"
-        ),
         "state_bucket_arn": f"arn:aws:s3:::{binding['state_bucket']}",
         "state_key": binding["state_key"],
     }
@@ -423,6 +427,7 @@ def verify_state_lineage(env, binding, work):
             raise PlanError("versioned test state is not valid JSON") from None
         if not isinstance(snapshot, dict) or snapshot.get("lineage") != binding["state_lineage"]:
             raise PlanError("test state lineage does not match the reviewed lineage")
+        guard_state(snapshot, binding["role"], PlanError)
 
 
 def verify_backend(env, binding, work):
@@ -459,18 +464,12 @@ def run_plan(environ, binding, inputs):
 
         # Copy only the checked-out HCL and dependency lock. Keep provider
         # caches, local backend data and any crash file in the private directory.
-        source = Path("infra/terraform")
-        stack = Path("envs/stack")
-        for path in (*source.joinpath(stack).glob("*.tf"), *source.joinpath("modules").rglob("*.tf"),
-                     source / stack / ".terraform.lock.hcl"):
-            output = work / path.relative_to(source)
-            output.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, output)
+        stack = materialize(work)
 
-        def terraform(*args, timeout, command_env=env):
+        def terraform(*args, timeout, command_env=env, stdout=subprocess.DEVNULL):
             with subprocess.Popen(
-                ["terraform", *args], cwd=work / stack, env=command_env,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                ["terraform", *args], cwd=stack, env=command_env,
+                stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.DEVNULL,
                 start_new_session=True,
             ) as process:
                 try:
@@ -508,10 +507,15 @@ def run_plan(environ, binding, inputs):
         verify_current_state(env, binding)
         code = terraform(
             "plan", "-input=false", "-no-color", "-lock=true", "-lock-timeout=60s",
-            "-detailed-exitcode", timeout=PLAN_TIMEOUT, command_env=plan_env,
+            "-detailed-exitcode", f"-out={work / 'tfplan'}", timeout=PLAN_TIMEOUT, command_env=plan_env,
         )
         if code not in (0, 2):
             raise PlanError("test Terraform plan failed")
+        with TemporaryFile(dir=work) as rendered:
+            if terraform("show", "-json", str(work / "tfplan"), timeout=INIT_TIMEOUT, stdout=rendered):
+                raise PlanError("could not inspect test plan")
+            rendered.seek(0)
+            guard_plan(strict_json(rendered.read()), binding["role"], PlanError)
         # A changed version invalidates the result. These observations cannot
         # rule out write-and-restore; the external writer gate is mandatory.
         verify_current_state(env, binding)

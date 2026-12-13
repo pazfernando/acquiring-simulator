@@ -13,6 +13,8 @@ from zipfile import BadZipFile
 
 from cutover_test_release import RunnerSmokeRequest, check_runner_cutover, check_staged_payloads
 from stage_test_release import aws, MIME, read_stage_policy, stage, verify_dependencies
+from test_aws_binding import BindingError, test_identity
+from test_terraform_root import guard_plan, guard_state, materialize
 from terraform_test_plan import (
     MAX_STATE_BYTES, RELEASE_MARKER_SUFFIX, is_sse_s3, object_version, strict_json, valid_bucket_separation,
     verify_bucket,
@@ -23,10 +25,8 @@ from verify_test_release import (
 )
 
 APPROVAL_VARIABLES = ("APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256")
-TEST_VARIABLES = ("AWS_ACCOUNT_ID", *APPROVAL_VARIABLES)
+TEST_VARIABLES = APPROVAL_VARIABLES
 TEST_REPOSITORY = "pazfernando/acquiring-simulator"
-# Match the immutable GitHub environment subject used by the manual test plan.
-TEST_OIDC_SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
 
 
 def command(*args, env=None, timeout=90):
@@ -59,6 +59,10 @@ def require_current_main():
 
 
 def require_release_inputs(inventory_path, policy_path, *, writer):
+    try:
+        account, role = test_identity(os.environ)
+    except BindingError as exc:
+        raise ReleaseRefused(str(exc)) from None
     required = TEST_VARIABLES
     if writer:
         required = (*required, "TEST_STACK_INPUTS")
@@ -69,9 +73,6 @@ def require_release_inputs(inventory_path, policy_path, *, writer):
         value = os.environ.get(name, "")
         if value.strip() and not re.fullmatch(r"[0-9a-f]{64}", value):
             issues.append(f"invalid {name}: expected a lowercase SHA-256")
-    account = os.environ.get("AWS_ACCOUNT_ID", "")
-    if account.strip() and not re.fullmatch(r"[0-9]{12}", account):
-        issues.append("invalid AWS_ACCOUNT_ID: expected 12 digits")
     issues.extend(f"missing reviewed file {path}" for path in (inventory_path, policy_path)
                   if not path.is_file())
     scope = os.environ.get("OUTSIDE_TEST_NAMES", "").split()
@@ -81,17 +82,19 @@ def require_release_inputs(inventory_path, policy_path, *, writer):
         else:
             issues.append("missing or invalid repository/organization variable scope check")
     require(not issues, "; ".join(issues))
+    return account, role
 
 
 def load_approved_release(bundle, inventory_path, policy_path, *, writer=False):
+    require(os.environ.get("GITHUB_REPOSITORY") == TEST_REPOSITORY, "unexpected test release repository")
     digest = verify_run_bundle(bundle)
     require(command("git", "rev-parse", "HEAD").decode().strip() == os.environ["GITHUB_SHA"]
              and not command("git", "status", "--porcelain"), "test checkout differs from the release")
     require_current_main()
-    require_release_inputs(inventory_path, policy_path, writer=writer)
+    account, role = require_release_inputs(inventory_path, policy_path, writer=writer)
     try:
         inventory = verify_target(inventory_path, os.environ["APPROVED_TEST_INVENTORY_SHA256"],
-                                  os.environ["AWS_ACCOUNT_ID"])
+                                  account, role)
     except ReleaseRefused as exc:
         raise ReleaseRefused(f"{inventory_path}: {exc}") from exc
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -119,18 +122,15 @@ def load_request(bundle, inventory_path, policy_path):
     except (ValueError, RecursionError):
         raise ReleaseRefused("invalid TEST_STACK_INPUTS JSON") from None
     require(isinstance(inputs, dict), "TEST_STACK_INPUTS must be a JSON object")
-    require(os.environ["GITHUB_REPOSITORY"] == TEST_REPOSITORY
-            and inputs.get("github_oidc_subject") == TEST_OIDC_SUBJECT,
-            "OIDC subject must match the canonical immutable test environment")
+    require(not inputs.keys() & {"github_oidc_subject", "create_oidc_provider", "existing_oidc_provider_arn"},
+            "omit deployment identity inputs from the test stack")
     require(all(inputs.get(key) == value for key, value in {
         "environment": "test", "aws_account_id": account, "aws_region": inventory["region"],
         "console_bucket_name": policy["console_bucket"],
         "release_artifact_bucket_name": policy["artifact_bucket"],
         "state_bucket_arn": "arn:aws:s3:::" + backend["bucket"],
         "state_key": backend["key"],
-        "existing_oidc_provider_arn": f"arn:aws:iam::{account}:oidc-provider/token.actions.githubusercontent.com",
     }.items()), "stack configuration differs from the approved test target")
-    require(inputs.get("create_oidc_provider") is False, "reuse the approved test OIDC provider")
     require(valid_bucket_separation(inputs, backend["bucket"]),
             "fresh state, historical state and application bucket bindings must be separate")
     require("state_kms_key_arn" not in inputs, "obsolete test stack state CMK input")
@@ -230,7 +230,10 @@ def resolve_smoke_runner():
 def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
     require(callable(smoke_runner), "missing staged test smoke runner")
     account, backend = inventory["account_id"], inventory["backend"]
-    role = inventory["apply_role_arn"].rsplit("/", 1)[1]
+    bound_account, bound_role = test_identity(os.environ)
+    require((account, inventory["apply_role_arn"]) == (bound_account, bound_role),
+            "release evidence does not match the bound test role")
+    role = bound_role.rsplit("/", 1)[1]
     identity = parse(aws("sts", "get-caller-identity"))
     require(identity["Account"] == account
             and identity["Arn"] == f"arn:aws:sts::{account}:assumed-role/{role}/test-release",
@@ -251,19 +254,21 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
     version = current_state_version()
     with TemporaryDirectory(prefix="test-release-") as directory:
         work = Path(directory)
+        root = materialize(work)
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("TF_", "TEST_STACK_INPUTS", "AWS_ENDPOINT_URL", "AWS_SSE_CUSTOMER_KEY"))}
         env.update(TF_DATA_DIR=str(work / "terraform"), TF_IN_AUTOMATION="true",
                    TF_INPUT="false", TF_WORKSPACE="default", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true")
 
         def tf(*args):
-            return command("terraform", "-chdir=infra/terraform/envs/stack", *args, env=env, timeout=900)
+            return command("terraform", f"-chdir={root}", *args, env=env, timeout=900)
 
         tf("init", "-input=false", "-lockfile=readonly", f"-backend-config=bucket={backend['bucket']}",
            f"-backend-config=key={backend['key']}", f"-backend-config=region={inventory['region']}",
            f'-backend-config=allowed_account_ids=["{account}"]',
            "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
         original, state = read_state(tf, backend)
+        guard_state(state, bound_role, ReleaseRefused)
         require(current_state_version() == version, "test state changed during initialization")
         code = serving_code(state)
         check_live_code(work / "live.js", code)
@@ -302,6 +307,7 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
                f"-var-file={varfile}", f"-out={saved}")
             plan_hash = sha256(saved)
             plan = parse(tf("show", "-json", str(saved)))
+            guard_plan(plan, bound_role, ReleaseRefused)
             check_lambda_release_plan(plan, receipt["lambda_inputs"], prefix if activation_only else None,
                                       activation_only=activation_only,
                                       runtime_plan_sha256=policy.get("runtime_plan_sha256"))
@@ -383,8 +389,9 @@ def main():
         smoke_runner = resolve_smoke_runner()
         if args.preflight:
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                output.write(f"account_id={inventory['account_id']}\n")
-                output.write(f"role_arn={inventory['apply_role_arn']}\n")
+                account, role = test_identity(os.environ)
+                output.write(f"account_id={account}\n")
+                output.write(f"role_arn={role}\n")
                 output.write(f"region={inventory['region']}\n")
         else:
             deploy(args.bundle, digest, inventory, policy, inputs, smoke_runner=smoke_runner)
