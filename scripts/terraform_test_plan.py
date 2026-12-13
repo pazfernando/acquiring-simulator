@@ -39,7 +39,7 @@ ARTIFACTS = ("console_api", "mtls_authorizer", "ws_authorizer", "ws_notifier")
 BACKENDS = ("acl", "processor")
 SUPPLIED = {
     "availability_zones", "dns_zone_id", "console_bucket_name", "demo_subject",
-    "release_artifact_bucket_name", "legacy_state_bucket_names",
+    "release_artifact_bucket_name",
     "keycloak_image_digest", "test_history_cursor", "connections_ttl_attribute",
     *(f"{name}_fqdn" for name in DOMAINS),
     *(f"{name}_certificate_arn" for name in DOMAINS),
@@ -50,6 +50,7 @@ SUPPLIED = {
     )),
 }
 OPTIONAL = {
+    "legacy_state_bucket_names",
     "bootstrap_admin_secret_arn", "alarm_topic_arn",
     "test_service_subjects", "test_acl_identity", "enable_test_live_trace",
     "test_live_demo_context", "test_console_release_sha256",
@@ -91,19 +92,21 @@ def valid_state_key(value):
     )
 
 
-def valid_bucket_separation(inputs, state_bucket):
+def valid_bucket_separation(inputs, state_bucket, *, allow_missing_history=False):
     legacy = inputs.get("legacy_state_bucket_names")
     console = inputs.get("console_bucket_name")
     artifacts = inputs.get("release_artifact_bucket_name")
     truststores = [inputs.get(f"{name}_truststore_uri") for name in BACKENDS]
-    if (not isinstance(legacy, list) or not all(matches(BUCKET, bucket) for bucket in legacy)
-            or not matches(BUCKET, console) or not matches(BUCKET, artifacts)
+    if not (allow_missing_history and "legacy_state_bucket_names" not in inputs):
+        if not isinstance(legacy, list) or not all(matches(BUCKET, bucket) for bucket in legacy):
+            return False
+    if (not matches(BUCKET, console) or not matches(BUCKET, artifacts)
             or not all(matches(TRUSTSTORE_URI, uri) for uri in truststores)):
         return False
     publication = {console, artifacts}
     truststore_buckets = {uri.split("/")[2] for uri in truststores}
     return (len(publication) == 2 and state_bucket not in publication | truststore_buckets
-            and not set(legacy) & (publication | truststore_buckets | {state_bucket}))
+            and (legacy is None or not set(legacy) & (publication | truststore_buckets | {state_bucket})))
 
 
 def text(value):
@@ -266,7 +269,7 @@ def stack_inputs(environ, binding):
         failures.append("test observation and console audiences must be distinct")
     if inputs.get("enable_test_live_trace") and "test_live_demo_context" not in inputs:
         failures.append(f"live trace requires {input_name('test_live_demo_context')}")
-    if not valid_bucket_separation(inputs, binding["state_bucket"]):
+    if not valid_bucket_separation(inputs, binding["state_bucket"], allow_missing_history=True):
         failures.append("fresh state, historical state and application bucket bindings must be separate")
     if failures:
         raise PlanError("\n".join(failures))
@@ -277,11 +280,11 @@ def stack_inputs(environ, binding):
     }
 
 
-def aws_json(env, stage, *args, pass_fds=()):
+def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
     result = subprocess.run(
         ["aws", "--region", REGION, "--output", "json", *args],
         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        timeout=AWS_TIMEOUT, check=False, pass_fds=pass_fds,
+        timeout=timeout, check=False, pass_fds=pass_fds,
     )
     if result.returncode:
         raise PlanError(f"{stage} request failed")

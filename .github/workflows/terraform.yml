@@ -165,6 +165,8 @@ jobs:
       actions: read
       id-token: write
     steps:
+      - name: Start conservative job and session budget before setup and OIDC
+        run: echo "TEST_BUDGET_START=$(cut -d. -f1 /proc/uptime)" >> "$GITHUB_ENV"
       - *checkout
       - *verify_revision
       - name: Recheck reviewed bindings before requesting AWS identity

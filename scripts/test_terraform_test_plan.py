@@ -81,6 +81,7 @@ def enrolled(overrides=None):
 
 
 OPTIONAL_FIXTURE = {
+    "legacy_state_bucket_names": ["fixture-historical-state"],
     "bootstrap_admin_secret_arn": f"arn:aws:secretsmanager:us-east-2:{ACCOUNT}:secret:fixture-admin",
     "alarm_topic_arn": f"arn:aws:sns:us-east-2:{ACCOUNT}:fixture-alarms",
     "test_service_subjects": {"console": "fixture-console", "acl": "fixture-acl"},
@@ -102,6 +103,19 @@ OPTIONAL_FIXTURE = {
 
 
 class InputTests(unittest.TestCase):
+    def test_only_manual_diagnostic_can_omit_recovery_input(self):
+        env = enrolled()
+        del env["TF_TEST_LEGACY_STATE_BUCKET_NAMES"]
+        inputs = plan.stack_inputs(env, BACKEND)
+        self.assertNotIn("legacy_state_bucket_names", inputs)
+        self.assertFalse(plan.valid_bucket_separation(inputs, BACKEND["state_bucket"]))
+        for field in ("CONSOLE_BUCKET_NAME", "RELEASE_ARTIFACT_BUCKET_NAME", "ACL_TRUSTSTORE_URI"):
+            value = BACKEND["state_bucket"]
+            if field.endswith("_URI"):
+                value = f"s3://{value}/trust.pem"
+            with self.assertRaises(plan.PlanError):
+                plan.stack_inputs(env | {"TF_TEST_"+field: value}, BACKEND)
+
     def test_backend_accepts_custom_role_and_refuses_scope_fallback(self):
         self.assertEqual(plan.backend_binding(enrolled())["role"], BACKEND["role"])
         for override in (
@@ -211,19 +225,20 @@ class WorkflowTests(unittest.TestCase):
             lambda doc: job(doc, "plan").update(needs=["route", "readiness"]),
             lambda doc: job(doc, "plan").update({"if": "${{ always() }}"}),
             lambda doc: job(doc, "readiness").update(permissions={"id-token": "write"}),
-            lambda doc: job(doc, "plan")["steps"][2]["env"].update(TF_TEST_DNS_ZONE_ID="${{ vars.DNS_ZONE_ID }}"),
-            lambda doc: job(doc, "plan")["steps"][2]["env"].update(
+            lambda doc: job(doc, "plan")["steps"].pop(0),
+            lambda doc: job(doc, "plan")["steps"][3]["env"].update(TF_TEST_DNS_ZONE_ID="${{ vars.DNS_ZONE_ID }}"),
+            lambda doc: job(doc, "plan")["steps"][3]["env"].update(
                 AWS_ROLE_ARN="${{ vars.AWS_ROLE_ARN || vars.PRODUCTION_ROLE }}"),
-            lambda doc: job(doc, "plan")["steps"][4]["with"].update(
+            lambda doc: job(doc, "plan")["steps"][5]["with"].update(
                 {"role-to-assume": "${{ vars.AWS_ROLE_ARN }}"}),
-            lambda doc: job(doc, "plan")["steps"][4]["with"].update(
+            lambda doc: job(doc, "plan")["steps"][5]["with"].update(
                 {"aws-region": "${{ vars.AWS_REGION }}"}),
-            lambda doc: job(doc, "plan")["steps"][4]["with"].pop("allowed-account-ids"),
-            lambda doc: job(doc, "plan")["steps"][4]["with"].update(
+            lambda doc: job(doc, "plan")["steps"][5]["with"].pop("allowed-account-ids"),
+            lambda doc: job(doc, "plan")["steps"][5]["with"].update(
                 {"managed-session-policies": "${{ vars.MUTABLE_POLICY }}"}),
-            lambda doc: job(doc, "plan")["steps"][4]["with"].update(
+            lambda doc: job(doc, "plan")["steps"][5]["with"].update(
                 {"inline-session-policy": "${{ vars.UNREVIEWED_POLICY }}"}),
-            lambda doc: job(doc, "plan")["steps"][5].update(run="terraform plan"),
+            lambda doc: job(doc, "plan")["steps"][6].update(run="terraform plan"),
             lambda doc: job(doc, "readiness")["steps"][2].update({"if": "false"}),
             lambda doc: job(doc, "route")["steps"][3].update(run="true"),
             lambda doc: job(doc, "plan")["steps"].append({"run": "terraform apply"}),

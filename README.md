@@ -53,7 +53,8 @@ Defaults are local-development placeholders only; no credentials are committed.
 The delivery model has `test` and `production`. The checked-in lifecycle is
 `pending-first-provisioning`: CI builds the immutable candidate but automatic
 deployment stays disabled. On protected `main`, use `PLAN` for both a new
-test stack and updates. The state bucket already exists outside the pipeline.
+test stack and updates. Existing state permits a change/no-change diagnostic
+only. The state bucket already exists outside the pipeline.
 `APPLY` requires private custody of the exact saved plan and a separate
 digest-bound owner dispatch after review. It does not change the lifecycle.
 

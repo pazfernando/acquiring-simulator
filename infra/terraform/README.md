@@ -57,7 +57,9 @@ uses only `envs/stack`. The test state bucket and its settings are externally
 managed. Both initial and subsequent `PLAN` runs check ownership, region,
 versioning, privacy, [SSE-S3](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/state-encryption-sse-s3.md)
 and exact key history. Only confirmed absence of state permits a new stack.
-Existing state is read by version. A missing bucket, ambiguous history,
+Existing state is read by version for an unsaved diagnostic only (N-02 §8.3).
+Only a fresh stack with verified custody and a locked absence check can
+produce a review file. A missing bucket, ambiguous history,
 active lock or changed state stops the run. `APPLY` consumes only a privately
 saved plan approved by the owner in a separate dispatch. Manual runs neither
 require nor change automatic release readiness.
@@ -93,7 +95,8 @@ has a fabricated default. `terraform plan` fails rather than improvising.
 | Account/region/environment | `aws_account_id`, `environment`, `availability_zones` (region defaults to `us-east-2` and is validated) |
 | Domains/DNS | `console_fqdn`, `api_fqdn`, `auth_fqdn`, `ws_fqdn`, `acl_fqdn`, `processor_fqdn`, `dns_zone_id`, `console_bucket_name` |
 | Certificates | `console_certificate_arn` (us-east-1), `api_certificate_arn`, `auth_certificate_arn`, `ws_certificate_arn`, `acl_certificate_arn`, `processor_certificate_arn` (us-east-2) |
-| State and publication isolation | `state_bucket_arn`, `state_key`, `legacy_state_bucket_names` (explicit reviewed set; empty only if no historical state buckets exist), `release_artifact_bucket_name` |
+| State and publication isolation | `state_bucket_arn`, `state_key`, `release_artifact_bucket_name`; `legacy_state_bucket_names` (reviewed set for custody and release enrollment; optional for manual diagnostic PLAN, empty only if none exist) |
+| Connections and history | `connections_ttl_attribute` (`TF_TEST_CONNECTIONS_TTL_ATTRIBUTE`, `[A-Za-z][A-Za-z0-9_]{0,63}`); `test_history_cursor` (Environment secret `TF_TEST_TEST_HISTORY_CURSOR`, JSON object with exactly `key_id` and `key_b64`, nonempty identifier and base64 encoding of at least 32 bytes) |
 | Deployment identity | Test: the GitHub `test` Environment's existing `AWS_ROLE_ARN` and same-account `AWS_ACCOUNT_ID`. Base production root: `github_oidc_subject`, `create_oidc_provider`, `existing_oidc_provider_arn`. |
 | Audiences/identity | `console_audience`, `acl_audience`, `simulator_audience`, `ws_audience`, `demo_subject` |
 | Test live trace (reviewed normal updates) | `enable_test_live_trace`: JSON `true`; `test_live_demo_context`: `acquirerRef`, `merchantRef`, `terminalRef`, `currency` from the approved synthetic demo context; `test_service_subjects`: `console`, `acl` with exact approved service subjects; `test_acl_identity`: `parameter_name` (under `/test/`), `parameter_version` (positive integer), `kms_key_arn` (test-account key in `us-east-2`), `extension_arn` (versioned ARM64 Parameters and Secrets Lambda extension), `assertion_key_id` (approved key identifier). First provisioning leaves LIVE disabled. |
@@ -103,7 +106,8 @@ has a fabricated default. `terraform plan` fails rather than improvising.
 | Keycloak | `keycloak_image_digest` (`@sha256:` required), optional `bootstrap_admin_secret_arn` |
 | Operations | optional `alarm_topic_arn`; sizing/proposal defaults are variables and are confirmed in the cost statement |
 
-Use references only for the ACL identity. The manual stack workflow consumes
+Manual `TF_STATE_KEY` must fully match `(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate`
+and fit in 1024 bytes including the `.test-release` suffix. Use references only for the ACL identity. The manual stack workflow consumes
 direct test settings, not an inventory. Prepare the private stack JSON only
 for release enrollment after independent readback of actual state.
 

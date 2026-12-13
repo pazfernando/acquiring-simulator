@@ -1,5 +1,6 @@
 """Materialize only the test stack. Keep deployment trust and state storage external."""
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -8,7 +9,7 @@ DEPLOY_TYPES = {"aws_iam_role", "aws_iam_policy", "aws_iam_role_policy_attachmen
 OIDC_TYPE = "aws_iam_openid_connect_provider"
 
 
-def materialize(destination):
+def materialize(destination, *, omit_recovery_input=False):
     root = destination / "envs/stack"
     root.mkdir(parents=True)
     source = SOURCE / root.relative_to(destination)
@@ -23,11 +24,27 @@ def materialize(destination):
         shutil.copyfile(path, target)
     shutil.copyfile(SOURCE / "modules/identity/test/outputs.tftpl",
                     modules / "identity/outputs.tf")
+    if omit_recovery_input:
+        # The deployment policy that consumes this set is absent in test.
+        # Remove its unused wiring rather than asserting an empty inventory.
+        for path, pattern in (
+            (root / "main.tf", r"^  legacy_state_bucket_names += var\.legacy_state_bucket_names\n"),
+            *((directory / "variables.tf", r'^variable "legacy_state_bucket_names" \{.*?^\}\n')
+              for directory in (root, modules / "identity")),
+        ):
+            text, count = re.subn(pattern, "", path.read_text(), flags=re.M | re.S)
+            if count != 1 or "legacy_state_bucket_names" in text:
+                raise ValueError("unexpected recovery input wiring")
+            path.write_text(text)
+    records = re.findall(r'^resource "aws_route53_record" "(\w+)" \{$', (root / "dns.tf").read_text(), re.M)
+    if len(set(records)) != 7:
+        raise ValueError("unexpected test DNS records")
     (root / "test_override.tf").write_text(
         '# The private test module never constructs deployment trust.\n'
         'variable "github_oidc_subject" {\n'
         '  default = "unused-by-test"\n'
-        '}\n'
+        '}\n' + "".join(f'\nresource "aws_route53_record" "{name}" {{\n  allow_overwrite = false\n}}\n'
+                        for name in records)
     )
     return root
 

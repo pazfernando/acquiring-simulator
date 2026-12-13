@@ -1064,6 +1064,7 @@ def check_terraform(doc: dict, report: Report) -> None:
     report.check(
         "both operations bind the same Environment role before OIDC and use only the guarded helper",
         list(map(action, steps_of(plan))) == [
+            {"run": 'echo "TEST_BUDGET_START=$(cut -d. -f1 /proc/uptime)" >> "$GITHUB_ENV"'},
             checkout,
             verify,
             {"run": helper + "bind", "env": enrolled, "id": "binding"},
