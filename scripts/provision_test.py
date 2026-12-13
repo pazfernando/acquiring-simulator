@@ -288,13 +288,28 @@ def put_once(read, bucket, key, path):
 
 
 def plan_retention(read, private, prefix):
-    """Require unconditional expiry, including abandoned and noncurrent versions."""
+    """Require plan expiry without expiring reservations, audit or recovery records."""
     try:
         rules = read("s3api", "get-bucket-lifecycle-configuration", *private)["Rules"]
+        protected = (prefix + "/attempt", prefix + "/incidents/")
         current = noncurrent = False
         for rule in rules:
+            if rule["Status"] == "Disabled":
+                continue
+            if rule["Status"] != "Enabled" or ("Filter" in rule and "Prefix" in rule):
+                return False
+            if "Expiration" not in rule and "NoncurrentVersionExpiration" not in rule:
+                continue
             scope = rule.get("Filter", {"Prefix": rule.get("Prefix")})
-            if rule["Status"] != "Enabled" or scope != {"Prefix": prefix + "/plans/"}:
+            # Only a disjoint key prefix proves safety. Tags and sizes cannot
+            # exclude future records; /attempt covers the legacy marker and /attempts/.
+            if "And" in scope and len(scope) != 1:
+                return False
+            selector = scope.get("And", scope).get("Prefix")
+            if not isinstance(selector, str) or any(
+                    key.startswith(selector) or selector.startswith(key) for key in protected):
+                return False
+            if scope != {"Prefix": prefix + "/plans/"}:
                 continue
             days = rule.get("Expiration", {}).get("Days")
             old = rule.get("NoncurrentVersionExpiration", {})

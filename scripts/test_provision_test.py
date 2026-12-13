@@ -261,6 +261,7 @@ class StackDispatch(unittest.TestCase):
         self.expiration = 'expiry-date="Fri, 01 Jan 2100 00:00:00 GMT", rule-id="fixture"'
         self.rule = {"Status": "Enabled", "Filter": {"Prefix": self.prefix + "plans/"},
                      "Expiration": {"Days": 1}, "NoncurrentVersionExpiration": {"NoncurrentDays": 1}}
+        self.extra_rules = []
         self.dns = {"allow_overwrite": False}
         self.unknown = {}
         self.noop = False
@@ -288,7 +289,7 @@ class StackDispatch(unittest.TestCase):
             return {"FunctionArn": args[-1], "State": "Active", "CodeSha256": "A"*43 + "="}
         bucket = args[args.index("--bucket")+1]
         if action == "get-bucket-lifecycle-configuration":
-            return {"Rules": [self.rule]}
+            return {"Rules": [self.rule, *self.extra_rules]}
         if action == "list-object-versions":
             prefix = args[args.index("--prefix")+1] if "--prefix" in args else ""
             listing = {"Name": bucket, "Prefix": prefix, "IsTruncated": False}
@@ -537,6 +538,39 @@ class StackDispatch(unittest.TestCase):
         self.plan()
         self.rule = {}
         self.assertIn("APPLY unavailable", self.dispatch("execute", 1))
+
+    def test_overlapping_expiry_prevents_custody(self):
+        for scope in ({"Filter": {"Prefix": self.prefix}}, {"Prefix": ""},
+                      {"Prefix": self.prefix + "attempt"},
+                      {"Filter": {"Prefix": self.prefix + "attempts/202/start"}},
+                      {"Filter": {"And": {"Prefix": self.prefix + "incidents/303/",
+                                          "ObjectSizeGreaterThan": 0}}},
+                      {"Filter": {"Prefix": self.prefix, "And": {"Prefix": "other/"}}},
+                      {"Filter": {"Tag": {"Key": "scope", "Value": "fixture"}}},
+                      {"Filter": {}}, {}):
+            with self.subTest(scope=scope):
+                self.extra_rules = [{"Status": "Enabled", "Expiration": {"Days": 1}, **scope}]
+                self.assertIn("Diagnostic only", self.dispatch("execute"))
+                self.assertFalse(self.objects)
+
+    def test_new_noncurrent_expiry_blocks_apply_before_reservation(self):
+        self.plan()
+        before = self.objects.copy()
+        self.extra_rules = [{"Status": "Enabled", "Prefix": self.prefix + "incidents/",
+                             "NoncurrentVersionExpiration": {"NoncurrentDays": 1}}]
+        self.assertIn("APPLY unavailable", self.dispatch("execute", 1))
+        self.assertEqual(self.objects, before)
+        self.assertEqual(self.verbs, ["init", "plan", "show"])
+
+    def test_safe_extra_rules_allow_exact_plan_and_apply(self):
+        self.extra_rules = [
+            self.rule | {"Status": "Disabled", "Filter": {}},
+            self.rule | {"Filter": {"Prefix": "first-test/other/stack/"}},
+            {"Status": "Enabled", "Filter": {}, "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}},
+        ]
+        self.plan()
+        self.dispatch("execute")
+        self.assertEqual(self.verbs[-1], "apply")
 
     def test_absent_or_denied_state_bucket_never_reaches_init(self):
         for reason in ("NoSuchBucket", "AccessDenied"):
