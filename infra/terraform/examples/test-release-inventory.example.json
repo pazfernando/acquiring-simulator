@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "environment": "test",
+  "region": "us-east-2",
+  "account_id": "<verified 12-digit test account>",
+  "apply_role_arn": "<existing test deploy role ARN>",
+  "backend": {
+    "bucket": "<versioned SSE-S3 test state bucket>",
+    "key": "<exact test state key ending in .tfstate>",
+    "lineage": "<verified test state lineage>"
+  },
+  "dependencies": {
+    "acl": {
+      "function_arn": "<test ACL Lambda numeric version ARN>",
+      "code_sha256": "<ACL version code SHA-256 in lowercase hex>",
+      "scope": "console.dispatch",
+      "owner_ref": "<reviewed ACL dependency reference>"
+    },
+    "processor": {
+      "function_arn": "<test processor Lambda numeric version ARN>",
+      "code_sha256": "<processor version code SHA-256 in lowercase hex>",
+      "scope": "sim.iso87a.authorize",
+      "owner_ref": "<reviewed processor dependency reference>"
+    }
+  }
+}

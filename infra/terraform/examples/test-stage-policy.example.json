@@ -1,0 +1,4 @@
+{
+  "artifact_bucket": "<versioned test artifact bucket>",
+  "console_bucket": "<distinct versioned test console bucket>"
+}
