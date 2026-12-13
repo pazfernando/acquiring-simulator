@@ -62,10 +62,14 @@ jobs:
         with:
           tflint_version: v0.66.0
 
+      - name: Initialize tflint plugins
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: tflint --init
+        working-directory: infra/terraform
+
       - name: tflint
-        run: |
-          tflint --init
-          tflint --recursive --format compact
+        run: tflint --recursive --format compact
         working-directory: infra/terraform
 
       - name: Set up Python
