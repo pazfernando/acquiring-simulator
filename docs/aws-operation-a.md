@@ -21,7 +21,9 @@ A deployment requires separate human authorization and isolated account/region, 
 
 The test custodian supplies the exact non-secret bytes for `infra/terraform/test-release-inventory.json` and `infra/terraform/test-stage-policy.json`. The [predecessor handoff](ai-sdlc/work-items/WI-ACQ-DELIVERY/local-candidate-handoff-successor.md#existing-protected-test-input-contract) shows the historical input shapes. Use the SSE-S3 backend and identity fields below in place of its backend and role example. After independent review, record each file's exact lowercase SHA-256 in the `test` environment: `APPROVED_TEST_INVENTORY_SHA256` and `APPROVED_TEST_STAGE_SHA256`, respectively. CI compares against these independent pins.
 
-The account binding is `test` variable `AWS_ACCOUNT_ID`. Keep `AWS_ROLE_ARN`, `AWS_REGION`, `ENVIRONMENT`, `OIDC_SUBJECT`, `TF_STATE_BUCKET` and `TF_STATE_KEY` at that same scope. Before enabling, have an authorized operator verify names and scopes of all release variables and `TEST_STACK_INPUTS`; keep those names exclusive to `test` and coordinate any removal of broader definitions with their owners. Store only the exact stack JSON bytes approved by `stack_inputs_sha256` under the `test` secret `TEST_STACK_INPUTS`. Do not publish or log those bytes. CI rejects visible broader variable collisions; the secret's scope requires independent metadata readback.
+For the automatic release, provision only three configuration variables in the GitHub `test` environment: `AWS_ACCOUNT_ID` as the independent account binding and the two approval SHA-256 values above. Also store the exact stack JSON bytes approved by `stack_inputs_sha256` in the `test` secret `TEST_STACK_INPUTS`. Before enabling, have an authorized operator attest by metadata readback that these four names are exclusive to `test`, including the absence of broader definitions accessible to the repository. CI rejects visible repository/organization variable collisions by name and rejects missing scope evidence; that check does not establish the secret's scope. Do not publish or log the stack JSON.
+
+The automatic release no longer reads `AWS_ROLE_ARN`, `AWS_REGION`, `ENVIRONMENT`, `OIDC_SUBJECT`, `TF_STATE_BUCKET` or `TF_STATE_KEY` from GitHub variables. It reads the existing role ARN, region and backend from the independently verified inventory and fixes the environment to `test`. Leave names used by manual Terraform or other workflows in their required scopes; this change does not require changing those settings.
 
 ### SSE-S3 state input and approval pins
 
@@ -56,9 +58,10 @@ reviewed workload digest. Both routes reject overlaps between the historical
 inventory and fresh state, publication or truststore buckets. State keys must
 be literal ASCII paths and leave space for both suffixes (at most 1,011 bytes).
 
-Both routes reuse the exact existing `test` Environment `AWS_ROLE_ARN`, with
-release matching the reviewed inventory and PLAN matching the reviewed workload
-digest. For manual planning, re-review the backend/workload digest (five AWS coordinates
+Both routes reuse the exact existing test role, with the automatic release
+deriving its ARN from the approved inventory and manual PLAN still using the
+`test` environment's `AWS_ROLE_ARN` matched to the reviewed workload digest.
+For manual planning, re-review the backend/workload digest (five AWS coordinates
 plus the workload and HCL defaults), state version and lineage, and the inline
 session policy in `scripts/terraform_test_plan.py`. The policy needs bucket
 location/versioning/encryption readback, version-specific state read and the
@@ -71,7 +74,7 @@ and ETag on its conditional `.test-release` reservation and retains it after a
 failure for reconciliation. Follow the [fresh bootstrap and recovery
 boundaries](../infra/terraform/README.md#backend-bootstrap-human-once-separate-from-the-stack).
 
-The writer requires the exact immutable subject `repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test` in both `OIDC_SUBJECT` and the reviewed stack JSON's `github_oidc_subject`. The variable is a configuration check; GitHub's repository settings determine the issued subject. The stack inputs must set `create_oidc_provider` to `false` and bind the account's existing `token.actions.githubusercontent.com` provider ARN. Before enabling, have the custodian verify exact subject and `sts.amazonaws.com` audience in the existing role trust and verify the `test` deployment branch policy separately. Review any environment protection requiring per-run approval with the Coordinator. Hosted smoke still needs an approved isolated preview, synthetic identity and authoritative admission/dispatch reader.
+The writer checks the reviewed stack JSON's `github_oidc_subject` against the canonical immutable subject `repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test`. GitHub's repository settings determine the issued subject. The stack inputs must set `create_oidc_provider` to `false` and bind the account's existing `token.actions.githubusercontent.com` provider ARN. Before enabling, have the custodian verify exact subject and `sts.amazonaws.com` audience in the existing role trust and verify the `test` deployment branch policy separately. Review any environment protection requiring per-run approval with the Coordinator. Hosted smoke still needs an approved isolated preview, synthetic identity and authoritative admission/dispatch reader.
 
 Rollout remains blocked until independent readback verifies the prior backend,
 historical recovery, all effective role policies and grants, and absence of
