@@ -128,6 +128,11 @@ def verify_target(inventory, digest, account):
     raw = inventory.read_bytes()
     require(hashlib.sha256(raw).hexdigest() == digest, "unapproved test inventory bytes")
     config = parse(raw)
+    validate_target(config, account)
+    return config
+
+
+def validate_target(config, account):
     require(config.keys() == {"schema_version", "environment", "region", "account_id",
                               "backend", "apply_role_arn", "dependencies", "stack_inputs_sha256"},
             "unknown inventory fields")
@@ -153,12 +158,14 @@ def verify_target(inventory, digest, account):
                     rf"arn:aws:lambda:us-east-2:{account}:function:[A-Za-z0-9_-]+:[1-9][0-9]*",
                     record["function_arn"])
                 and re.fullmatch(r"[0-9a-f]{64}", record["code_sha256"])
-                and record["scope"] == scope
-                and isinstance(record["owner_ref"], str) and record["owner_ref"].strip(),
+                and record["scope"] == scope,
                 "dependency must pin exact same-account numeric version, bytes and contract")
+        owner_ref = record["owner_ref"]
+        require(isinstance(owner_ref, str) and 1 <= len(owner_ref) <= 32
+                and re.fullmatch(r"[A-Za-z]+(?:-[A-Za-z0-9]+)*", owner_ref),
+                "dependency owner_ref must be a short public ID")
     require(len({r["function_arn"] for r in config["dependencies"].values()}) == len(DEPENDENCIES),
             "synthetic integrations must have distinct versions")
-    return config
 
 
 def check_saved_plan(plan, approved_addresses, reviewed_additions=frozenset()):

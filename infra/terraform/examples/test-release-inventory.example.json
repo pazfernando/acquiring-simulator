@@ -14,13 +14,13 @@
       "function_arn": "<test ACL Lambda numeric version ARN>",
       "code_sha256": "<ACL version code SHA-256 in lowercase hex>",
       "scope": "console.dispatch",
-      "owner_ref": "<reviewed ACL dependency reference>"
+      "owner_ref": "<reviewed public ACL dependency ID such as ACL-123>"
     },
     "processor": {
       "function_arn": "<test processor Lambda numeric version ARN>",
       "code_sha256": "<processor version code SHA-256 in lowercase hex>",
       "scope": "sim.iso87a.authorize",
-      "owner_ref": "<reviewed processor dependency reference>"
+      "owner_ref": "<reviewed public processor dependency ID such as SIM-123>"
     }
   }
 }

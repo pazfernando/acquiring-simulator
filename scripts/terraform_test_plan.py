@@ -4,6 +4,7 @@
 import base64
 import hashlib
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import re
@@ -139,7 +140,13 @@ def strict_json(raw):
     def reject_constant(_):
         raise ValueError
 
-    return json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant)
+    def finite_float(token):
+        value = float(token)
+        if not isfinite(value):
+            raise ValueError
+        return value
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant, parse_float=finite_float)
 
 
 def parse_input(field, raw, validator, inputs, failures, *, structured=False):

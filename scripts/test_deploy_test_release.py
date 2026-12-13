@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 from dataclasses import replace
@@ -315,16 +316,20 @@ class TestReleaseInputs(unittest.TestCase):
         private.write_bytes(self.env["TEST_STACK_INPUTS"].encode() + b"\r\n")
         return draft, private, root / "review"
 
-    def run_preparation(self, draft, private, output, *, policy=None, account=ACCOUNT):
+    def run_preparation(self, draft, private, output, *, policy=None, account=ACCOUNT, umask=-1):
         return subprocess.run([
             sys.executable, "-B", prepare.__file__, "--inventory", str(draft),
             "--stage-policy", str(policy or self.policy), "--stack-inputs", str(private),
             "--output-dir", str(output), "--test-account", account,
-        ], capture_output=True, text=True, timeout=10)
+        ], capture_output=True, text=True, timeout=10, umask=umask)
 
     def test_preparation_generates_exact_deterministic_inputs_for_public_and_writer_validators(self):
         draft, private, output = self.preparation_files()
-        result = self.run_preparation(draft, private, output)
+        inventory_draft = json.loads(draft.read_bytes())
+        inventory_draft["dependencies"]["acl"]["owner_ref"] = "ACL-123"
+        draft.write_text(json.dumps(inventory_draft))
+        private.write_bytes(private.read_bytes().rstrip()[:-1] + b', "finite": [{"number": 1e300}]}\r\n')
+        result = self.run_preparation(draft, private, output, umask=0o022)
         self.assertEqual(result.returncode, 0, result.stderr)
         inventory, policy = output / prepare.INVENTORY, output / prepare.POLICY
         self.assertEqual({p.name for p in output.iterdir()}, {prepare.INVENTORY, prepare.POLICY})
@@ -338,19 +343,74 @@ class TestReleaseInputs(unittest.TestCase):
             del os.environ["TEST_STACK_INPUTS"]
             _, approved_inventory, approved_policy = release.load_approved_release(self.bundle, inventory, policy)
             self.assertEqual(approved_inventory["stack_inputs_sha256"], sha256(private))
+            self.assertEqual(approved_inventory["dependencies"], inventory_draft["dependencies"])
             self.assertEqual(approved_policy, POLICY)
             os.environ["TEST_STACK_INPUTS"] = private.read_bytes().decode()
-            release.load_request(self.bundle, inventory, policy)
+            _, _, _, config = release.load_request(self.bundle, inventory, policy)
+            self.assertEqual(config["finite"], [{"number": 1e300}])
             os.environ["TEST_STACK_INPUTS"] = self.env["TEST_STACK_INPUTS"]
             with self.assertRaisesRegex(ValueError, "differs from the approved inventory"):
                 release.load_request(self.bundle, inventory, policy)
         second = output.with_name("second")
-        self.assertEqual(self.run_preparation(draft, private, second).stdout, result.stdout)
-        for path in (inventory, policy):
-            self.assertEqual((second / path.name).read_bytes(), path.read_bytes())
+        self.assertEqual(self.run_preparation(draft, private, second, umask=0o077).stdout, result.stdout)
+        for directory in (output, second):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+            for path in (inventory, policy):
+                candidate_file = directory / path.name
+                self.assertEqual(stat.S_IMODE(candidate_file.stat().st_mode), 0o600)
+                self.assertEqual(candidate_file.read_bytes(), path.read_bytes())
         self.assertNotEqual(self.run_preparation(draft, private, output).returncode, 0)
         self.assertEqual(sha256(inventory), env["APPROVED_TEST_INVENTORY_SHA256"])
         self.assertEqual(sha256(policy), env["APPROVED_TEST_STAGE_SHA256"])
+
+    def test_preparation_and_release_reject_invalid_public_owner_ids(self):
+        draft, private, output = self.preparation_files()
+        inventory = json.loads(self.inventory.read_bytes())
+        stack_pin = inventory.pop("stack_inputs_sha256")
+        sentinel = "private-fixture-do-not-echo"
+        for owner_ref in (
+            "", 123, "A" * 33, f"private reference {sentinel}", f"https://example.invalid/{sentinel}",
+            f"ACL-123\n{sentinel}", "ACL-é", "ACL_123", "ACL--123", "ExamplePassword=fixture",
+            "AKIA" + "0" * 16,
+        ):
+            with self.subTest(owner_ref=owner_ref):
+                inventory["dependencies"]["acl"]["owner_ref"] = owner_ref
+                draft.write_text(json.dumps(inventory))
+                result = self.run_preparation(draft, private, output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("dependency owner_ref must be a short public ID", result.stderr)
+                self.assertNotIn(sentinel, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertFalse(output.exists())
+                self.inventory.write_text(json.dumps(inventory | {"stack_inputs_sha256": stack_pin}))
+                env = self.env | {"APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory)}
+                with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(
+                    ValueError, r"dependency owner_ref must be a short public ID$"
+                ):
+                    release.load_approved_release(*self.args)
+
+    def test_preparation_and_writer_reject_nonfinite_nested_stack_numbers(self):
+        draft, private, output = self.preparation_files()
+        inventory = json.loads(self.inventory.read_bytes())
+        raw = private.read_bytes().rstrip()
+        sentinel = "private-fixture-do-not-echo"
+        for number in ("1e400", "-1e400", "NaN", "Infinity", "-Infinity"):
+            with self.subTest(number=number):
+                invalid = raw[:-1] + f', "{sentinel}": [{{"number": {number}}}]}}\r\n'.encode()
+                private.write_bytes(invalid)
+                result = self.run_preparation(draft, private, output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("invalid TEST_STACK_INPUTS JSON", result.stderr)
+                self.assertNotIn(sentinel, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertFalse(output.exists())
+                self.inventory.write_text(json.dumps(inventory | {"stack_inputs_sha256": sha256(private)}))
+                env = self.env | {"APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory),
+                                  "TEST_STACK_INPUTS": invalid.decode()}
+                with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(
+                    ValueError, r"^invalid TEST_STACK_INPUTS JSON$"
+                ):
+                    release.load_request(*self.args)
 
     def test_preparation_rejects_wrong_bindings_and_never_echoes_private_data(self):
         draft, private, output = self.preparation_files()

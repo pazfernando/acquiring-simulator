@@ -3,6 +3,7 @@
 import argparse
 import json
 from hashlib import sha256
+import os
 from pathlib import Path
 import re
 import sys
@@ -11,7 +12,7 @@ from tempfile import TemporaryDirectory
 from deploy_test_release import APPROVAL_VARIABLES, TEST_OIDC_SUBJECT
 from stage_test_release import read_stage_policy
 from terraform_test_plan import strict_json, valid_bucket_separation
-from verify_test_release import RELEASE_FUNCTIONS, ReleaseRefused, require, verify_target
+from verify_test_release import RELEASE_FUNCTIONS, ReleaseRefused, require, validate_target
 
 INVENTORY = "test-release-inventory.json"
 POLICY = "test-stage-policy.json"
@@ -89,17 +90,17 @@ def prepare(args):
     raw, inputs = read_input(args.stack_inputs, "TEST_STACK_INPUTS")
     require("stack_inputs_sha256" not in inventory, "Omit stack_inputs_sha256; it is computed")
     inventory["stack_inputs_sha256"] = sha256(raw).hexdigest()
+    validate_target(inventory, args.test_account)
     payloads = {name: (json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
                 for name, value in ((INVENTORY, inventory), (POLICY, policy))}
     digests = {name: sha256(raw).hexdigest() for name, raw in payloads.items()}
     with TemporaryDirectory(prefix="test-release-inputs-") as directory:
-        for name, payload in payloads.items():
-            (Path(directory) / name).write_bytes(payload)
-        inventory = verify_target(Path(directory) / INVENTORY, digests[INVENTORY], args.test_account)
-        policy = read_stage_policy(Path(directory) / POLICY, digests[POLICY])
-        require(inventory["backend"]["bucket"] not in (policy["artifact_bucket"], policy["console_bucket"]),
-                "Test state and publication buckets overlap")
-        check_stack(inputs, inventory, policy)
+        policy_path = Path(directory) / POLICY
+        policy_path.write_bytes(payloads[POLICY])
+        policy = read_stage_policy(policy_path, digests[POLICY])
+    require(inventory["backend"]["bucket"] not in (policy["artifact_bucket"], policy["console_bucket"]),
+            "Test state and publication buckets overlap")
+    check_stack(inputs, inventory, policy)
 
     # Reserve a new directory so an existing input or prior candidate cannot be overwritten.
     args.output_dir.mkdir(mode=0o700)
@@ -107,7 +108,7 @@ def prepare(args):
     try:
         for name, payload in payloads.items():
             path = args.output_dir / name
-            with path.open("xb") as stream:
+            with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
                 created.append(path)
                 stream.write(payload)
     except OSError:
