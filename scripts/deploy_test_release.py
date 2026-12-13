@@ -29,9 +29,14 @@ TEST_VARIABLES = APPROVAL_VARIABLES
 TEST_REPOSITORY = "pazfernando/acquiring-simulator"
 
 
+def provenance_env(tool):
+    keys = ("PATH", "HOME", "GH_TOKEN") if tool == "gh" else ("PATH", "HOME")
+    return {key: os.environ[key] for key in keys}
+
+
 def command(*args, env=None, timeout=90):
-    if env is None:
-        env = {key: value for key, value in os.environ.items() if key != "TEST_STACK_INPUTS"}
+    if env is None or args[0] == "gh":
+        env = provenance_env(args[0])
     return subprocess.run(args, check=True, capture_output=True, env=env, timeout=timeout).stdout
 
 

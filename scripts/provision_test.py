@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """Plan the two first-provisioning phases on protected main, in GitHub Actions."""
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import signal
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 from zipfile import BadZipFile
 
-from deploy_test_release import TEST_REPOSITORY, require_current_main
+from deploy_test_release import TEST_REPOSITORY, provenance_env, require_current_main
 from terraform_test_plan import (
-    BUCKET, DOMAINS, PlanError, REGION, SESSION, aws_json, backend_binding, is_sse_s3, matches, object_version,
-    stack_inputs, strict_json, valid_bucket_separation, verify_bucket,
+    BACKENDS, BUCKET, DOMAINS, LOCK_CLEANUP_TIMEOUT, PlanError, REGION, SESSION, TRUSTSTORE_URI,
+    aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, stack_inputs, strict_json,
+    verify_bucket,
 )
 from test_aws_binding import scope_digest
 from test_lifecycle import PENDING, read_mode
@@ -29,12 +33,10 @@ BOOTSTRAP_CREATES = {f"aws_s3_bucket{suffix}.state" for suffix in (
 )}
 
 
-def command(*args, env=None, timeout=90):
-    if env is None:
-        env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]}
-        if args[0] == "gh":
-            env["GH_TOKEN"] = os.environ["GH_TOKEN"]
-    result = subprocess.run(args, env=env, timeout=timeout, check=False, stdin=subprocess.DEVNULL,
+def command(*args, env=None, timeout=90, cwd=None):
+    if env is None or args[0] == "gh":
+        env = provenance_env(args[0])
+    result = subprocess.run(args, env=env, cwd=cwd, timeout=timeout, check=False, stdin=subprocess.DEVNULL,
                             capture_output=True)
     require(result.returncode == 0, f"{args[0]} did not complete successfully")
     return result.stdout
@@ -232,16 +234,101 @@ def put_once(read, bucket, key, path):
             "private conditional write could not be verified")
 
 
-def run_phase(environ, binding, phase, candidate, run, approval):
+def custody_bucket(environ, binding):
+    custody = environ.get("TF_TEST_PRIVATE_BUCKET", "")
+    if not custody:
+        return ""
+    legacy = strict_json(environ.get("TF_TEST_LEGACY_STATE_BUCKET_NAMES") or "null")
+    require(isinstance(legacy, list) and all(matches(BUCKET, name) for name in legacy),
+            "declare historical state buckets explicitly (use [] for none)")
+    excluded = set(legacy)
+    for field in ("TF_TEST_RELEASE_ARTIFACT_BUCKET_NAME", "TF_TEST_CONSOLE_BUCKET_NAME"):
+        if name := environ.get(field):
+            require(matches(BUCKET, name), "invalid application bucket")
+            excluded.add(name)
+    for backend in BACKENDS:
+        if uri := environ.get(f"TF_TEST_{backend.upper()}_TRUSTSTORE_URI"):
+            require(matches(TRUSTSTORE_URI, uri), "invalid test truststore")
+            excluded.add(uri.split("/")[2])
+    require(environ.get("OUTSIDE_PRIVATE") == scope_digest("") and matches(BUCKET, custody)
+            and custody != binding["state_bucket"] and not excluded & {custody, binding["state_bucket"]},
+            "invalid or overlapping private test custody or state bucket")
+    return custody
+
+
+@contextmanager
+def private_root(environ, phase, custody):
+    work = Path(mkdtemp(prefix="first-provisioning-", dir=environ["RUNNER_TEMP"]))
+    root = None
+    try:
+        root = materialize(work, phase, remote_bootstrap=bool(custody))
+        yield work, root
+    finally:
+        # Never let temporary-directory cleanup destroy the last known copy.
+        if root is not None and (root / "errored.tfstate").exists():
+            # Same filesystem, private sibling. If the move fails, leave
+            # the original private directory intact rather than deleting it.
+            recovery = Path(mkdtemp(prefix="first-recovery-", dir=work.parent))
+            (root / "errored.tfstate").replace(recovery / "errored.tfstate")
+        shutil.rmtree(work)
+
+
+def apply_process(plan, root, env):
+    args = ["terraform", "apply", "-input=false", "-lock=true", "-lock-timeout=60s", str(plan)]
+    with subprocess.Popen(args, env=env, cwd=root, start_new_session=True, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+        try:
+            require(process.wait(timeout=600) == 0, "apply failed")
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            # Allow Terraform to finish persisting state before checking for
+            # its emergency file. Never retry the apply.
+            process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=LOCK_CLEANUP_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
+
+
+def apply_saved(env, plan, root, read, private, stack, prefix, apply_run):
+    require(matches(r"[1-9][0-9]*", apply_run), "invalid apply run")
+    emergency = root / "errored.tfstate"
+    previous = signal.signal(signal.SIGTERM, interrupted)
+    try:
+        apply_process(plan, root, env)
+    except (ReleaseRefused, OSError, subprocess.SubprocessError, KeyboardInterrupt):
+        raise ReleaseRefused(f"Apply incident {apply_run}: stop and reconcile the reserved attempt privately") from None
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if emergency.exists() or emergency.is_symlink():
+            # Neither destination is the live backend key. A partially created
+            # bootstrap bucket is ineligible unless its privacy checks pass.
+            key = f"{prefix}/incidents/{apply_run}/errored.tfstate"
+            location = "runner only; durable storage unconfirmed"
+            if not emergency.is_symlink() and emergency.is_file():
+                emergency.chmod(0o600)
+                for label, bucket in (("private custody", private), ("test state bucket", stack)):
+                    try:
+                        verify_private_bucket(read, bucket)
+                        put_once(read, bucket, key, emergency)
+                    except (PlanError, ReleaseRefused, OSError, subprocess.SubprocessError,
+                            KeyError, TypeError, ValueError, AttributeError, KeyboardInterrupt):
+                        continue
+                    location = label
+                    emergency.unlink()
+                    break
+            raise ReleaseRefused(f"Apply incident {apply_run}: emergency state ({location}); "
+                                 "stop and reconcile privately") from None
+
+
+def run_phase(environ, binding, phase, candidate, plan_run, approval):
     keys = ("PATH", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
     require(all(environ.get(key) for key in keys), "missing temporary GitHub OIDC session")
     account, role = binding["account"], binding["role"]
-    with TemporaryDirectory(prefix="first-provisioning-", dir=environ["RUNNER_TEMP"]) as directory:
-        work = Path(directory)
-        custody = binding["custody"]
-        root = materialize(work, phase, remote_bootstrap=bool(custody))
+    custody = binding["custody"]
+    with private_root(environ, phase, custody) as (work, root):
         env = {key: environ[key] for key in keys}
-        env.update(HOME=directory, AWS_REGION=REGION, AWS_PAGER="", AWS_EC2_METADATA_DISABLED="true",
+        env.update(HOME=str(work), AWS_REGION=REGION, AWS_PAGER="", AWS_EC2_METADATA_DISABLED="true",
                    AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true", TF_IN_AUTOMATION="true",
                    TF_WORKSPACE="default", CHECKPOINT_DISABLE="1")
 
@@ -249,7 +336,7 @@ def run_phase(environ, binding, phase, candidate, run, approval):
             return aws_json(env, "Test provisioning readback", *args)
 
         def tf(*args):
-            return command("terraform", f"-chdir={root}", *args, env=env, timeout=600)
+            return command("terraform", f"-chdir={root}", *args, env=env, timeout=600, cwd=root)
 
         identity = read("sts", "get-caller-identity")
         require(identity["Account"] == account and identity["Arn"] ==
@@ -259,7 +346,7 @@ def run_phase(environ, binding, phase, candidate, run, approval):
         bucket_args = ("--bucket", bucket, "--expected-bucket-owner", account)
         private = ("--bucket", custody, "--expected-bucket-owner", account)
         prefix = f"first-test/{bucket}/{phase}"
-        saved_key = f"{prefix}/plans/{run}.tfplan"
+        saved_key = f"{prefix}/plans/{plan_run}.tfplan"
         if custody:
             verify_private_bucket(read, private)
             history = read("s3api", "list-object-versions", *private, "--prefix", f"{prefix}/attempt",
@@ -270,10 +357,10 @@ def run_phase(environ, binding, phase, candidate, run, approval):
         state_bucket, state_key = bucket, key
         artifact = None
         if phase == "stack":
-            commit, run, artifact_id, manifest, coordinates, pins, inputs = candidate
+            commit, candidate_run, artifact_id, manifest, coordinates, pins, inputs = candidate
             verify_fresh_backend(read, bucket_args, key)
             verify_dependencies(read, inputs, pins)
-            artifact = verify_artifact(read, candidate_zip(work, commit, run, artifact_id, manifest),
+            artifact = verify_artifact(read, candidate_zip(work, commit, candidate_run, artifact_id, manifest),
                                        coordinates, account)
             inputs.update(dict.fromkeys(RELEASE_FUNCTIONS.values(), artifact))
             verify_absent_bucket(env, ("--bucket", inputs["console_bucket_name"], "--expected-bucket-owner", account))
@@ -294,7 +381,7 @@ def run_phase(environ, binding, phase, candidate, run, approval):
         else:
             path.write_text(json.dumps(inputs, allow_nan=False))
             tf("plan", "-input=false", "-lock=true", "-lock-timeout=60s", f"-var-file={path}", f"-out={plan}")
-        digest = review_digest(phase, run, environ["GITHUB_SHA"], binding, candidate, plan)
+        digest = review_digest(phase, plan_run, environ["GITHUB_SHA"], binding, candidate, plan)
         require(not approval or digest == approval, "saved plan or reviewed inputs changed")
         changes = check_create_plan(strict_json(tf("show", "-json", str(plan))), phase, binding, artifact)
         if phase == "stack":
@@ -308,19 +395,19 @@ def run_phase(environ, binding, phase, candidate, run, approval):
             print(f"Checked {phase} create-only plan ({len(changes)} resources); SHA-256: {sha256(plan)}")
             if custody:
                 put_once(read, private, saved_key, plan)
-                print(f"Private review reference: test:{phase}:{run}:{digest}")
+                print(f"Private review reference: test:{phase}:{plan_run}:{digest}")
             else:
                 print("Diagnostic only: no private custody; plan discarded, APPLY unavailable.")
             return
-        require(operation(environ) == (phase, run, digest), "approval changed")
+        require(operation(environ) == (phase, plan_run, digest), "approval changed")
         # Reserve the entire phase, not just this plan. Even a failed or
         # interrupted apply must be reconciled before any subsequent attempt.
         marker = work / "attempt"
         marker.write_text(f"{environ['GITHUB_RUN_ID']}:{digest}")
         put_once(read, private, f"{prefix}/attempt", marker)
-        require(review_digest(phase, run, environ["GITHUB_SHA"], binding, candidate, plan) == approval,
+        require(review_digest(phase, plan_run, environ["GITHUB_SHA"], binding, candidate, plan) == approval,
                 "approved bytes changed")
-        tf("apply", "-input=false", "-lock=true", "-lock-timeout=60s", str(plan))
+        apply_saved(env, plan, root, read, private, bucket_args, prefix, environ["GITHUB_RUN_ID"])
 
 
 def main():
@@ -330,22 +417,18 @@ def main():
         os.umask(0o077)
         verify_source(os.environ)
         binding = backend_binding(os.environ)
-        phase, run, approval = operation(os.environ)
-        custody = os.environ.get("TF_TEST_PRIVATE_BUCKET", "")
-        require(not custody or (os.environ.get("OUTSIDE_PRIVATE") == scope_digest("")
-                and matches(BUCKET, custody) and custody not in {
-            binding["state_bucket"], os.environ.get("TF_TEST_RELEASE_ARTIFACT_BUCKET_NAME"),
-            os.environ.get("TF_TEST_CONSOLE_BUCKET_NAME")}), "invalid private test custody bucket")
-        binding["custody"] = custody
+        phase, plan_run, approval = operation(os.environ)
+        binding["custody"] = custody_bucket(os.environ, binding)
         candidate = candidate_inputs(os.environ, binding) if phase == "stack" else None
-        if candidate and custody:
-            require(valid_bucket_separation(candidate[-1], custody), "private custody overlaps another bucket")
+        if candidate:
+            require(candidate[1] not in {plan_run, os.environ["GITHUB_RUN_ID"]},
+                    "candidate must be a separate CI run")
         if mode == "bind":
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 for name in ("role", "account", "region"):
                     print(f"{name}={binding[name]}", file=output)
         else:
-            run_phase(os.environ, binding, phase, candidate, run, approval)
+            run_phase(os.environ, binding, phase, candidate, plan_run, approval)
     except (PlanError, ReleaseRefused) as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
