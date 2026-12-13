@@ -13,7 +13,6 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 
-
 REGION = "us-east-2"
 SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
 SESSION = "terraform-test-plan"
@@ -25,7 +24,7 @@ INIT_TIMEOUT = 120
 PLAN_TIMEOUT = 600
 LOCK_CLEANUP_TIMEOUT = 20
 
-# Independent security inputs. The six AWS coordinates come from the job;
+# Independent security inputs. The five AWS coordinates come from the job;
 # the reviewed digest must cover them without storing a second copy here.
 REVIEWED_EVIDENCE = {
     "state_version": None,
@@ -39,7 +38,6 @@ BACKEND_VARIABLES = {
     "AWS_REGION": "region",
     "TF_STATE_BUCKET": "state_bucket",
     "TF_STATE_KEY": "state_key",
-    "TF_STATE_KMS_KEY_ARN": "state_kms",
 }
 SENSITIVE_INPUTS = {"test_history_cursor"}
 
@@ -123,19 +121,21 @@ def parse_input(field, raw, validator, inputs, failures, *, structured=False):
 
 
 def backend_binding(environ):
+    if environ.get("TF_STATE_KMS_KEY_ARN"):
+        raise PlanError("obsolete test variable: TF_STATE_KMS_KEY_ARN")
     binding = {field: environ.get(name, "") for name, field in BACKEND_VARIABLES.items()}
     account = re.escape(binding["account"])
     validators = {
         "account": lambda value: matches(r"[0-9]{12}", value),
         "role": lambda value: matches(rf"arn:aws:iam::{account}:role/(?:{NAME}/)*{NAME}", value),
         "region": lambda value: value == REGION,
-        "state_kms": lambda value: matches(rf"arn:aws:kms:{REGION}:{account}:key/(?:{UUID}|mrk-[0-9a-f]{{32}})", value),
         "state_bucket": lambda value: (
             matches(BUCKET, value) and ".." not in value and not matches(r"(?:[0-9]+\.){3}[0-9]+", value)
         ),
         "state_key": lambda value: (
             matches(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", value)
-            and len(value) <= 1017 and not value.endswith(".tflock") and not {".", ".."} & set(value.split("/"))
+            and len(value) <= 1017 and not value.endswith((".tflock", ".test-release"))
+            and not {".", ".."} & set(value.split("/"))
         ),
     }
     failures = [
@@ -282,7 +282,6 @@ def stack_inputs(environ, binding):
             f"arn:aws:iam::{binding['account']}:oidc-provider/token.actions.githubusercontent.com"
         ),
         "state_bucket_arn": f"arn:aws:s3:::{binding['state_bucket']}",
-        "state_kms_key_arn": binding["state_kms"],
     }
 
 
@@ -322,11 +321,33 @@ def state_object_args(binding):
             "--key", binding["state_key"])
 
 
+def is_sse_s3(metadata):
+    return (isinstance(metadata, dict) and metadata.get("ServerSideEncryption") == "AES256"
+            and metadata.get("BucketKeyEnabled", False) is False
+            and not metadata.keys() & {"SSEKMSKeyId", "SSECustomerAlgorithm", "SSECustomerKeyMD5"})
+
+
+def verify_bucket(read, bucket_args, region, error):
+    """Fail closed on the shared owner, region, versioning and SSE-S3 contract."""
+    location = read("s3api", "get-bucket-location", *bucket_args)
+    if location.get("LocationConstraint") != region:
+        raise error("unexpected test state bucket region")
+    versioning = read("s3api", "get-bucket-versioning", *bucket_args)
+    if versioning.get("Status") != "Enabled":
+        raise error("test state bucket is not versioned")
+    encryption = read("s3api", "get-bucket-encryption", *bucket_args)
+    configuration = encryption.get("ServerSideEncryptionConfiguration")
+    rules = configuration.get("Rules") if isinstance(configuration, dict) else None
+    if (not isinstance(rules, list) or len(rules) != 1 or not isinstance(rules[0], dict)
+            or rules[0].get("ApplyServerSideEncryptionByDefault") != {"SSEAlgorithm": "AES256"}
+            or rules[0].get("BucketKeyEnabled", False) is not False):
+        raise error("test state bucket must default to SSE-S3 (AES256)")
+
+
 def verify_current_state(env, binding):
     state = aws_json(env, "Existing test state", "s3api", "head-object", *state_object_args(binding))
     if (state.get("DeleteMarker") or state.get("VersionId") != binding["state_version"]
-            or state.get("ServerSideEncryption") != "aws:kms"
-            or state.get("SSEKMSKeyId") != binding["state_kms"]
+            or not is_sse_s3(state)
             or type(state.get("ContentLength")) is not int
             or not 0 < state["ContentLength"] <= MAX_STATE_BYTES):
         raise PlanError("current test state does not match the reviewed version, encryption or size bounds")
@@ -347,8 +368,7 @@ def verify_state_lineage(env, binding, work):
         if (metadata.get("VersionId") != binding["state_version"]
                 or metadata.get("ContentRange") != f"bytes 0-{size - 1}/{size}"
                 or metadata.get("ContentLength") != size
-                or metadata.get("ServerSideEncryption") != "aws:kms"
-                or metadata.get("SSEKMSKeyId") != binding["state_kms"]
+                or not is_sse_s3(metadata)
                 or os.fstat(fd).st_size != size):
             raise PlanError("versioned test state read did not match the requested object")
         try:
@@ -367,17 +387,8 @@ def verify_backend(env, binding, work):
         raise PlanError("unexpected AWS test role session")
 
     bucket = ("--bucket", binding["state_bucket"], "--expected-bucket-owner", account)
-    region = aws_json(env, "State bucket ownership and region", "s3api", "get-bucket-location", *bucket)
-    if region.get("LocationConstraint") != binding["region"]:
-        raise PlanError("unexpected test state bucket region")
-    versioning = aws_json(env, "State bucket versioning", "s3api", "get-bucket-versioning", *bucket)
-    if versioning.get("Status") != "Enabled":
-        raise PlanError("test state bucket is not versioned")
-    encryption = aws_json(env, "State bucket encryption", "s3api", "get-bucket-encryption", *bucket)
-    rules = encryption.get("ServerSideEncryptionConfiguration", {}).get("Rules", [])
-    expected = {"SSEAlgorithm": "aws:kms", "KMSMasterKeyID": binding["state_kms"]}
-    if len(rules) != 1 or rules[0].get("ApplyServerSideEncryptionByDefault") != expected:
-        raise PlanError("test state bucket encryption does not match the reviewed CMK")
+    verify_bucket(lambda *args: aws_json(env, "State bucket metadata", *args),
+                  bucket, binding["region"], PlanError)
     verify_state_lineage(env, binding, work)
 
 
@@ -434,7 +445,6 @@ def run_plan(environ, binding, inputs):
             "init", "-input=false", "-lockfile=readonly", "-no-color",
             f"-backend-config=bucket={binding['state_bucket']}",
             f"-backend-config=key={binding['state_key']}", f"-backend-config=region={binding['region']}",
-            f"-backend-config=kms_key_id={binding['state_kms']}",
             f'-backend-config=allowed_account_ids=["{binding["account"]}"]',
             "-backend-config=encrypt=true", "-backend-config=use_lockfile=true",
             timeout=INIT_TIMEOUT,

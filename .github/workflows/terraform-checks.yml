@@ -35,11 +35,11 @@ jobs:
         run: terraform fmt -check -recursive -diff
         working-directory: infra/terraform
 
-      - name: Validate bootstrap root
+      - name: Validate fresh SSE-S3 bootstrap root
         run: |
           terraform init -backend=false -input=false -no-color
           terraform validate -no-color
-        working-directory: infra/terraform/bootstrap
+        working-directory: infra/terraform/bootstrap-sse-s3
 
       - name: Validate stack root
         run: |

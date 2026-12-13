@@ -75,7 +75,6 @@ module "identity" {
   name_prefix          = local.name_prefix
   aws_account_id       = var.aws_account_id
   state_bucket_arn     = var.state_bucket_arn
-  state_kms_key_arn    = var.state_kms_key_arn
   github_oidc_subject  = var.github_oidc_subject
   create_oidc_provider = var.create_oidc_provider
   oidc_provider_arn    = var.existing_oidc_provider_arn

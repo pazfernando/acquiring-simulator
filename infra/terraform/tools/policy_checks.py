@@ -120,6 +120,43 @@ def load_all():
     return files
 
 
+def check_state_bootstrap(files):
+    bootstrap = files.get(ROOT / "bootstrap-sse-s3" / "main.tf", {})
+    state = {kind: body for kind, name, body in resources(bootstrap) if name == "state"}
+    rule = as_list(state.get("aws_s3_bucket_server_side_encryption_configuration", {}).get("rule"))
+    if rule != [{"apply_server_side_encryption_by_default": [{"sse_algorithm": "AES256"}]}]:
+        fail("state-encryption", "fresh state bucket must default to AES256 without KMS")
+    if any(kind.startswith("aws_kms_") for kind, _, _ in resources(bootstrap)):
+        fail("state-key", "fresh state bootstrap must not manage any KMS resources")
+
+    statements = {statement["sid"]: statement
+                  for kind, name, body in datas(bootstrap)
+                  if kind == "aws_iam_policy_document" and name == "state_bucket"
+                  for statement in body.get("statement", [])}
+    for sid, test, header, value in (
+        ("RequireExplicitSSES3", "StringNotEquals", "s3:x-amz-server-side-encryption", "AES256"),
+        ("DenySSEC", "Null", "s3:x-amz-server-side-encryption-customer-algorithm", "false"),
+    ):
+        expected = {"sid": sid, "effect": "Deny", "actions": ["s3:PutObject"],
+                    "resources": ["${local.state_bucket_arn}/*"],
+                    "principals": [{"type": "*", "identifiers": ["*"]}],
+                    "condition": [{"test": test, "variable": header, "values": [value]}]}
+        if statements.get(sid) != expected:
+            fail("state-write-encryption", f"fresh state bucket must enforce {sid} on every object write")
+    if not {"DenyInsecureTransport", "DenyPrincipalsOutsideTheApprovedSet"} <= statements.keys():
+        fail("state-access", "fresh state bucket must restrict transport and principals")
+    if (state.get("aws_s3_bucket", {}).get("lifecycle") != [{"prevent_destroy": True}]
+            or state.get("aws_s3_bucket_versioning", {}).get("versioning_configuration")
+            != [{"status": "Enabled"}]
+            or state.get("aws_s3_bucket_ownership_controls", {}).get("rule")
+            != [{"object_ownership": "BucketOwnerEnforced"}]
+            or not all(state.get("aws_s3_bucket_public_access_block", {}).get(flag) is True
+                       for flag in ("block_public_acls", "block_public_policy",
+                                    "ignore_public_acls", "restrict_public_buckets"))):
+        fail("state-recovery", "fresh state bucket must retain privacy, ownership and recovery protections")
+    ok("fresh state bootstrap: AES256 on every write, no SSE-C, private versioned state")
+
+
 def main() -> int:
     files = load_all()
     if not files:
@@ -131,6 +168,9 @@ def main() -> int:
         for tf in parsed.get("terraform", []) or []:
             for backend in tf.get("backend", []) or []:
                 for kind, body in backend.items():
+                    if (path == ROOT / "bootstrap-sse-s3" / "versions.tf"
+                            and kind == "local" and body == {"path": "bootstrap-sse-s3.tfstate"}):
+                        continue
                     if kind != "s3":
                         fail("backend-type", f"{path.name}: unexpected backend {kind}")
                         continue
@@ -140,7 +180,10 @@ def main() -> int:
                         fail("backend-encrypt", f"{path.relative_to(ROOT)}: encrypt must be true")
                     if "dynamodb_table" in body:
                         fail("backend-legacy-lock", f"{path.relative_to(ROOT)}: deprecated dynamodb_table present")
-    ok("backend: s3 + use_lockfile + encrypt, no dynamodb_table")
+                    if {"kms_key_id", "sse_customer_key"} & body.keys():
+                        fail("backend-encryption-mode", f"{path.relative_to(ROOT)}: only SSE-S3 is supported")
+    ok("backend: S3 + use_lockfile + SSE-S3, no dynamodb_table")
+    check_state_bootstrap(files)
 
     raw_text = {p: p.read_text() for p in files}
 
@@ -262,7 +305,7 @@ def main() -> int:
     ok("no *.tfstate, *.tfplan or *.tfvars in the tree")
 
     # 9. Providers pinned exactly and account allow-list present in every root provider.
-    for path in [ROOT / "bootstrap" / "versions.tf", ROOT / "envs" / "stack" / "versions.tf"]:
+    for path in [ROOT / "bootstrap-sse-s3" / "versions.tf", ROOT / "envs" / "stack" / "versions.tf"]:
         parsed = hcl2.loads(path.read_text())
         for tf in parsed.get("terraform", []) or []:
             for required in tf.get("required_providers", []) or []:

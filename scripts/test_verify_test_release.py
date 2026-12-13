@@ -26,7 +26,6 @@ class TestReleasePreflight(unittest.TestCase):
             "account_id": account,
             "apply_role_arn": f"arn:aws:iam::{account}:role/synthetic-test-fixture",
             "backend": {"bucket": "synthetic-fixture", "key": "test/stack.tfstate",
-                        "kms_key_arn": f"arn:aws:kms:us-east-2:{account}:key/" + "a" * 36,
                         "lineage": "b" * 36},
             "stack_inputs_sha256": "c" * 64,
             "dependencies": {},
@@ -45,6 +44,11 @@ class TestReleasePreflight(unittest.TestCase):
             verify_target(path, digest, account)
             with self.assertRaisesRegex(ValueError, "unknown test account"):
                 verify_target(path, digest, "111111111111")
+            inventory["backend"]["kms_key_arn"] = "obsolete"
+            path.write_text(json.dumps(inventory))
+            with self.assertRaisesRegex(ValueError, "invalid test backend binding"):
+                verify_target(path, sha256(path), account)
+            del inventory["backend"]["kms_key_arn"]
             inventory["dependencies"]["acl"]["function_arn"] = (
                 f"arn:aws:lambda:us-east-2:{account}:function:acl-fixture:live")
             path.write_text(json.dumps(inventory))

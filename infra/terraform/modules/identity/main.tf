@@ -64,6 +64,7 @@ data "aws_iam_policy_document" "deploy" {
       "s3:ListBucket",
       "s3:GetBucketLocation",
       "s3:GetBucketVersioning",
+      "s3:GetEncryptionConfiguration",
     ]
     resources = [var.state_bucket_arn]
   }
@@ -73,22 +74,24 @@ data "aws_iam_policy_document" "deploy" {
     effect = "Allow"
     actions = [
       "s3:GetObject",
+      "s3:GetObjectVersion",
       "s3:PutObject",
-      "s3:DeleteObject",
     ]
     resources = ["${var.state_bucket_arn}/*"]
   }
 
   statement {
-    sid    = "TerraformStateKeyUse"
-    effect = "Allow"
-    actions = [
-      "kms:Decrypt",
-      "kms:Encrypt",
-      "kms:GenerateDataKey",
-      "kms:DescribeKey",
-    ]
-    resources = [var.state_kms_key_arn]
+    sid       = "DeleteTransientTerraformLocks"
+    effect    = "Allow"
+    actions   = ["s3:DeleteObject"]
+    resources = ["${var.state_bucket_arn}/*.tflock", "${var.state_bucket_arn}/*.test-release"]
+  }
+
+  statement {
+    sid           = "ManageApplicationBuckets"
+    effect        = "Allow"
+    actions       = ["s3:*"]
+    not_resources = [var.state_bucket_arn, "${var.state_bucket_arn}/*"]
   }
 
   # Resource creation for the authored module set. Resource "*" is unavoidable
@@ -125,7 +128,6 @@ data "aws_iam_policy_document" "deploy" {
       "logs:*",
       "rds:*",
       "route53:*",
-      "s3:*",
       "secretsmanager:CreateSecret",
       "secretsmanager:DescribeSecret",
       "secretsmanager:GetResourcePolicy",
@@ -271,13 +273,6 @@ data "aws_iam_policy_document" "deploy" {
     effect    = "Deny"
     actions   = ["s3:DeleteBucket"]
     resources = [var.state_bucket_arn]
-  }
-
-  statement {
-    sid       = "DenyStateKeyDeletion"
-    effect    = "Deny"
-    actions   = ["kms:ScheduleKeyDeletion", "kms:DisableKey"]
-    resources = [var.state_kms_key_arn]
   }
 }
 

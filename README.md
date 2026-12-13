@@ -69,7 +69,6 @@ reads the automatic `secrets.GITHUB_TOKEN`). Every value below is a
 | `TF_STATE_BUCKET` | `acq-sim-tfstate-123456789012` | `acq-sim-tfstate-123456789012` | S3 bucket for remote state (`-backend-config bucket`). |
 | `TF_STATE_BUCKET_ARN` | `arn:aws:s3:::acq-sim-tfstate-123456789012` | `arn:aws:s3:::acq-sim-tfstate-123456789012` | State bucket ARN from the bootstrap root (`TF_VAR_state_bucket_arn`). |
 | `TF_STATE_KEY` | `env/test/terraform.tfstate` | `env/production/terraform.tfstate` | State object key inside the bucket; keeps the two environments apart. |
-| `TF_STATE_KMS_KEY_ARN` | `arn:aws:kms:us-east-2:123456789012:key/PLACEHOLDER-KEY-ID` | `arn:aws:kms:us-east-2:123456789012:key/PLACEHOLDER-KEY-ID` | State CMK from the bootstrap root, used for backend encryption (`TF_VAR_state_kms_key_arn`). |
 | `DNS_ZONE_ID` | `ZPLACEHOLDER0000000000` | `ZPLACEHOLDER0000000001` | Route 53 hosted zone containing every FQDN below (`TF_VAR_dns_zone_id`). |
 | `CONSOLE_FQDN` | `console.test.example.org` | `console.production.example.org` | Public console hostname (`TF_VAR_console_fqdn`). |
 | `API_FQDN` | `api.test.example.org` | `api.production.example.org` | Regional custom-domain hostname for the console HTTP API, also the CloudFront `/api/*` origin (`TF_VAR_api_fqdn`). |
@@ -100,7 +99,7 @@ exactly these three subject strings:
 The `plan` job declares no environment, so GitHub resolves its `vars.*` only at
 repository (or organization) scope, never from an environment. Its
 `AWS_ACCOUNT_ID`, `AWS_REGION`, `AWS_ROLE_ARN`, `ENVIRONMENT`, `OIDC_SUBJECT`,
-`TF_STATE_BUCKET`, `TF_STATE_BUCKET_ARN`, `TF_STATE_KEY`, `TF_STATE_KMS_KEY_ARN`
+`TF_STATE_BUCKET`, `TF_STATE_BUCKET_ARN`, `TF_STATE_KEY`
 and `*_FQDN` variables must therefore exist as repository-level Actions
 variables, and whichever role is configured there must also trust the
 `ref:refs/heads/main` subject.
@@ -113,7 +112,7 @@ stored candidate artifact), and no cloud credential is stored in GitHub; AWS
 access is obtained only through OIDC at run time.
 
 > **Warning — placeholders.** Every value in the table above is an example. A
-> real deployment requires a real account, region, role, state bucket, KMS key
+> real deployment requires a real account, region, role, SSE-S3 state bucket
 > and DNS zone/records. The environment variables must be created per
 > environment in GitHub under **Settings → Environments → <name> → Environment
 > variables**; the `plan` job's values go under **Settings → Secrets and

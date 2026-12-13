@@ -615,7 +615,6 @@ jobs:
             ${{ vars.OIDC_SUBJECT != '' && 'OIDC_SUBJECT' || '' }}
             ${{ vars.TF_STATE_BUCKET != '' && 'TF_STATE_BUCKET' || '' }}
             ${{ vars.TF_STATE_KEY != '' && 'TF_STATE_KEY' || '' }}
-            ${{ vars.TF_STATE_KMS_KEY_ARN != '' && 'TF_STATE_KMS_KEY_ARN' || '' }}
         run: |
           set -euo pipefail
           read -r -a names <<< "$OUTSIDE_TEST_NAMES"
@@ -710,7 +709,6 @@ jobs:
           OIDC_SUBJECT: ${{ vars.OIDC_SUBJECT }}
           TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
           TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
-          TF_STATE_KMS_KEY_ARN: ${{ vars.TF_STATE_KMS_KEY_ARN }}
           TEST_STACK_INPUTS: ${{ secrets.TEST_STACK_INPUTS }}
         run: |
           set -euo pipefail

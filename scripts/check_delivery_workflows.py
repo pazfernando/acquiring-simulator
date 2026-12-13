@@ -576,7 +576,7 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     input_paths = ["infra/terraform/test-release-inventory.json", "infra/terraform/test-stage-policy.json"]
     public_vars = {"AWS_ACCOUNT_ID", "APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256"}
     writer_vars = public_vars | {"AWS_ROLE_ARN", "AWS_REGION", "ENVIRONMENT", "OIDC_SUBJECT",
-                                 "TF_STATE_BUCKET", "TF_STATE_KEY", "TF_STATE_KMS_KEY_ARN"}
+                                 "TF_STATE_BUCKET", "TF_STATE_KEY"}
     scope_binding = "${{ needs.gate-summary.outputs.outside_test_names }}"
     public_steps = steps_of(test_preflight)
     public_env = public_steps[-1].get("env", {}) if public_steps else {}
@@ -1083,13 +1083,16 @@ def main(argv: list[str]) -> int:
     static = static_jobs.get("static", {})
     static_run = run_text(static)
     terraform_report.check(
-        "reusable Terraform job is static, exact-revision and read-only",
+        "reusable Terraform job is static, exact-revision and validates the fresh SSE-S3 root",
         on_block(static_doc) == {"workflow_call": None}
         and static_doc.get("permissions") == {"contents": "read"}
         and set(static_jobs) == {"static"}
         and not ({"environment", "if", "secrets", "permissions"} & static.keys())
         and 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"' in static_run
         and static_run.count("terraform init -backend=false") == 2
+        and {step.get("working-directory") for step in steps_of(static)
+             if "terraform validate" in step.get("run", "")}
+        == {"infra/terraform/bootstrap-sse-s3", "infra/terraform/envs/stack"}
         and not any(re.search(pattern, static_run) for pattern in MUTATION_PATTERNS)
         and all(use.startswith(("actions/", "hashicorp/setup-terraform@",
                                 "terraform-linters/setup-tflint@"))

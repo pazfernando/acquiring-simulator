@@ -13,6 +13,7 @@ from zipfile import BadZipFile
 
 from cutover_test_release import RunnerSmokeRequest, check_runner_cutover, check_staged_payloads
 from stage_test_release import aws, MIME, read_stage_policy, stage, verify_dependencies
+from terraform_test_plan import MAX_STATE_BYTES, is_sse_s3, object_version, verify_bucket
 from verify_test_release import (
     CONSOLE_SWITCH, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, check_lambda_release_plan, parse,
     require, sha256, verify_run_bundle, verify_target,
@@ -20,7 +21,7 @@ from verify_test_release import (
 
 APPROVAL_VARIABLES = ("APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256")
 TARGET_VARIABLES = ("AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "AWS_REGION", "ENVIRONMENT", "OIDC_SUBJECT",
-                    "TF_STATE_BUCKET", "TF_STATE_KEY", "TF_STATE_KMS_KEY_ARN")
+                    "TF_STATE_BUCKET", "TF_STATE_KEY")
 # Match the immutable GitHub environment subject used by the manual test plan.
 TEST_OIDC_SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
 
@@ -40,6 +41,8 @@ def require_release_inputs(inventory_path, policy_path, *, writer):
     if writer:
         required = (*APPROVAL_VARIABLES, *TARGET_VARIABLES, "TEST_STACK_INPUTS")
     issues = [f"missing {name} in test" for name in required if not os.environ.get(name, "").strip()]
+    if writer and os.environ.get("TF_STATE_KMS_KEY_ARN"):
+        issues.append("obsolete test variable: TF_STATE_KMS_KEY_ARN")
     for name in APPROVAL_VARIABLES:
         value = os.environ.get(name, "")
         if value.strip() and not re.fullmatch(r"[0-9a-f]{64}", value):
@@ -89,7 +92,6 @@ def load_request(bundle, inventory_path, policy_path):
     mismatches = [name for name, expected in {
         "AWS_ROLE_ARN": inventory["apply_role_arn"], "AWS_REGION": inventory["region"],
         "ENVIRONMENT": "test", "TF_STATE_BUCKET": backend["bucket"], "TF_STATE_KEY": backend["key"],
-        "TF_STATE_KMS_KEY_ARN": backend["kms_key_arn"],
     }.items() if os.environ[name] != expected]
     require(not mismatches, "variables differ from the approved test target: " + ", ".join(mismatches))
     raw = os.environ["TEST_STACK_INPUTS"].encode()
@@ -103,8 +105,8 @@ def load_request(bundle, inventory_path, policy_path):
         "environment": "test", "aws_account_id": account, "aws_region": inventory["region"],
         "console_bucket_name": policy["console_bucket"],
         "state_bucket_arn": "arn:aws:s3:::" + backend["bucket"],
-        "state_kms_key_arn": backend["kms_key_arn"],
     }.items()), "stack configuration differs from the approved test target")
+    require("state_kms_key_arn" not in inputs, "obsolete test stack state CMK input")
     require(not inputs.keys() & (set(RELEASE_FUNCTIONS.values()) | {"test_console_release_sha256"}),
             "release coordinates must be supplied by the verified producer")
     require(inputs.get("enable_test_live_trace") is True
@@ -223,12 +225,21 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
     verify_dependencies(inventory)
     verify_acl_identity(inputs, account)
     backend_bucket = ("--bucket", backend["bucket"], "--expected-bucket-owner", account)
-    versioning = parse(aws("s3api", "get-bucket-versioning", *backend_bucket))
-    require(versioning.get("Status") == "Enabled", "test state bucket must be versioned")
+    verify_bucket(lambda *args: parse(aws(*args)), backend_bucket, inventory["region"], ReleaseRefused)
+
+    def current_state_version():
+        obj = parse(aws("s3api", "head-object", *backend_bucket, "--key", backend["key"]))
+        version = obj.get("VersionId")
+        require(is_sse_s3(obj) and not obj.get("DeleteMarker") and object_version(version)
+                and type(obj.get("ContentLength")) is int and 0 < obj["ContentLength"] <= MAX_STATE_BYTES,
+                "current test state is not a versioned SSE-S3 object")
+        return version
+
+    version = current_state_version()
     with TemporaryDirectory(prefix="test-release-") as directory:
         work = Path(directory)
         env = {key: value for key, value in os.environ.items()
-               if not key.startswith(("TF_", "TEST_STACK_INPUTS", "AWS_ENDPOINT_URL", "TF_LOG"))}
+               if not key.startswith(("TF_", "TEST_STACK_INPUTS", "AWS_ENDPOINT_URL", "AWS_SSE_CUSTOMER_KEY"))}
         env.update(TF_DATA_DIR=str(work / "terraform"), TF_IN_AUTOMATION="true",
                    TF_INPUT="false", TF_WORKSPACE="default", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true")
 
@@ -237,9 +248,10 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
 
         tf("init", "-input=false", "-lockfile=readonly", f"-backend-config=bucket={backend['bucket']}",
            f"-backend-config=key={backend['key']}", "-backend-config=region=us-east-2",
-           f"-backend-config=kms_key_id={backend['kms_key_arn']}",
+           f'-backend-config=allowed_account_ids=["{account}"]',
            "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
         original, state = read_state(tf, backend)
+        require(current_state_version() == version, "test state changed during initialization")
         code = serving_code(state)
         check_live_code(work / "live.js", code)
         active = set(re.findall(r"/releases/test/([a-f0-9]{64})", code))
@@ -253,13 +265,16 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
                                       "run": os.environ["GITHUB_RUN_ID"], "serial": state["serial"]}))
         lock = (*backend_bucket, "--key", backend["key"] + ".test-release")
         held = parse(aws("s3api", "put-object", *lock, "--if-none-match", "*", "--body", str(marker),
-                         "--server-side-encryption", "aws:kms", "--ssekms-key-id", backend["kms_key_arn"]))
-        require(isinstance(held.get("ETag"), str) and held["ETag"], "writer reservation has no ETag")
+                         "--server-side-encryption", "AES256"))
+        require(is_sse_s3(held) and isinstance(held.get("ETag"), str) and held["ETag"],
+                "writer reservation has invalid encryption or no ETag")
 
         def require_reservation():
-            require(parse(aws("s3api", "head-object", *lock))["ETag"] == held["ETag"],
+            obj = parse(aws("s3api", "head-object", *lock))
+            require(is_sse_s3(obj) and not obj.get("DeleteMarker") and obj.get("ETag") == held["ETag"],
                     "test writer reservation changed")
 
+        require_reservation()
         receipt = stage(bundle, inventory, policy, digest)
         config = inputs | receipt["lambda_inputs"]
         varfile = work / "inputs.tfvars.json"
@@ -330,6 +345,7 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
         check_live_code(work / "live.js", expected)
         check_payloads(receipt, account)
         require_current_main()
+        require_reservation()
         aws("s3api", "delete-object", *lock, "--if-match", held["ETag"])
         print(f"Test release applied and static bytes activated: {digest}; browser acceptance pending.")
 

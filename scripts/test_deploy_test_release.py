@@ -28,8 +28,8 @@ COMMIT = "b" * 40
 REPOSITORY = "pazfernando/acquiring-simulator"
 IMMUTABLE_SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
 ROLE = f"arn:aws:iam::{ACCOUNT}:role/synthetic-role"
-BACKEND = {"bucket": "fixture-state", "key": "test/stack.tfstate", "lineage": "c" * 36,
-           "kms_key_arn": f"arn:aws:kms:us-east-2:{ACCOUNT}:key/" + "d" * 36}
+BACKEND = {"bucket": "fixture-state", "key": "test/stack.tfstate", "lineage": "c" * 36}
+ACL_KEY = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/" + "d" * 36
 POLICY = {"artifact_bucket": "fixture-artifacts", "console_bucket": "fixture-console"}
 OLD_CODE = "request.uri = '/auth/callback.html';\nreturn request;"
 PREFIX = f"/releases/test/{DIGEST}"
@@ -77,19 +77,40 @@ class FakeAdapters:
                                "CodeSha256": self.checksum if self.fault != "Lambda readback" else "wrong"})
         if action == "get-bucket-versioning":
             return '{"Status":"Enabled"}'
+        if action == "get-bucket-location":
+            assert arg("--expected-bucket-owner") == ACCOUNT and arg("--bucket") == BACKEND["bucket"]
+            return json.dumps({"LocationConstraint": "us-east-1" if self.fault == "backend region" else "us-east-2"})
+        if action == "get-bucket-encryption":
+            assert arg("--expected-bucket-owner") == ACCOUNT
+            algorithm = "aws:kms" if self.fault == "bucket KMS" else "AES256"
+            return json.dumps({"ServerSideEncryptionConfiguration": {"Rules": [
+                {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": algorithm}}
+            ]}})
         if action == "put-object" and arg("--key").endswith(".test-release"):
-            assert arg("--if-none-match") == "*"
+            assert arg("--if-none-match") == "*" and arg("--server-side-encryption") == "AES256"
+            assert "--ssekms-key-id" not in args and arg("--expected-bucket-owner") == ACCOUNT
             if self.locked:
                 raise subprocess.CalledProcessError(1, "fake lock")
             self.locked = True
-            return '{"ETag":"fixture-token"}'
+            return '{"ETag":"fixture-token","ServerSideEncryption":"AES256"}'
         if action == "delete-object":
             assert self.locked and arg("--if-match") == "fixture-token"
             self.locked = False
             return "{}"
         if action == "head-object" and arg("--key").endswith(".test-release"):
             assert self.locked
-            return '{"ETag":"fixture-token"}'
+            return json.dumps({"ETag": "other" if self.fault == "marker ETag" else "fixture-token",
+                               "ServerSideEncryption": "aws:kms" if self.fault == "marker KMS" else "AES256"})
+        if action == "head-object" and arg("--key") == BACKEND["key"]:
+            assert arg("--expected-bucket-owner") == ACCOUNT
+            obj = {"VersionId": "state-v1", "ContentLength": 200, "ServerSideEncryption": "AES256"}
+            if self.fault == "state KMS":
+                obj["ServerSideEncryption"] = "aws:kms"
+            if self.fault == "state missing encryption":
+                del obj["ServerSideEncryption"]
+            if self.fault == "state encryption conflict":
+                obj["SSEKMSKeyId"] = ACL_KEY
+            return json.dumps(obj)
         location = (arg("--bucket"), arg("--key"))
         if action == "put-object":
             assert self.locked and arg("--if-none-match") == "*" and location not in self.objects
@@ -114,6 +135,10 @@ class FakeAdapters:
         self.calls.append(("tf", operation))
         if operation == "init":
             assert "-backend-config=use_lockfile=true" in options and "-lockfile=readonly" in options
+            assert "-backend-config=encrypt=true" in options
+            assert f'-backend-config=allowed_account_ids=["{ACCOUNT}"]' in options
+            assert not any("kms_key_id" in option for option in options)
+            assert "AWS_SSE_CUSTOMER_KEY" not in kwargs["env"]
             return b""
         if operation == "state":
             assert options == ["pull"]
@@ -225,12 +250,12 @@ class TestReleaseInputs(unittest.TestCase):
         inputs = {
             "environment": "test", "aws_account_id": ACCOUNT, "aws_region": "us-east-2",
             "console_bucket_name": POLICY["console_bucket"], "state_bucket_arn": "arn:aws:s3:::fixture-state",
-            "state_kms_key_arn": BACKEND["kms_key_arn"], "github_oidc_subject": IMMUTABLE_SUBJECT,
+            "github_oidc_subject": IMMUTABLE_SUBJECT,
             "enable_test_live_trace": True, "test_live_demo_context": {"fixture": True},
             "test_service_subjects": {"fixture": True},
             "test_acl_identity": {
                 "parameter_name": "/test/fixture", "parameter_version": 1,
-                "kms_key_arn": BACKEND["kms_key_arn"], "assertion_key_id": "fixture",
+                "kms_key_arn": ACL_KEY, "assertion_key_id": "fixture",
                 "extension_arn": "arn:aws:lambda:us-east-2:590474943231:layer:"
                                  "AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:1",
             },
@@ -258,7 +283,7 @@ class TestReleaseInputs(unittest.TestCase):
             "OUTSIDE_TEST_NAMES": "none", "AWS_ACCOUNT_ID": ACCOUNT, "AWS_ROLE_ARN": ROLE,
             "AWS_REGION": "us-east-2", "ENVIRONMENT": "test", "OIDC_SUBJECT": IMMUTABLE_SUBJECT,
             "TF_STATE_BUCKET": BACKEND["bucket"], "TF_STATE_KEY": BACKEND["key"],
-            "TF_STATE_KMS_KEY_ARN": BACKEND["kms_key_arn"], "TEST_STACK_INPUTS": raw,
+            "TEST_STACK_INPUTS": raw,
         }
         self.branch = {"protected": True, "commit": {"sha": COMMIT}}
         command = patch.object(release, "command", side_effect=self.local_readback)
@@ -325,6 +350,20 @@ class TestReleaseInputs(unittest.TestCase):
             "OIDC_SUBJECT": "repo:pazfernando/acquiring-simulator:environment:test",
         }, clear=True), self.assertRaisesRegex(ValueError, "canonical immutable test environment"):
             release.load_request(*self.args)
+
+    def test_rejects_obsolete_state_key_inputs(self):
+        with patch.dict(os.environ, self.env | {"TF_STATE_KMS_KEY_ARN": ACL_KEY}, clear=True):
+            with self.assertRaisesRegex(ValueError, "obsolete test variable"):
+                release.load_request(*self.args)
+        inventory = json.loads(self.inventory.read_text())
+        raw = json.dumps(json.loads(self.env["TEST_STACK_INPUTS"]) | {"state_kms_key_arn": ACL_KEY})
+        self.inventory.write_text(json.dumps(inventory | {
+            "stack_inputs_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+        }))
+        with patch.dict(os.environ, self.env | {"TEST_STACK_INPUTS": raw,
+                        "APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory)}, clear=True):
+            with self.assertRaisesRegex(ValueError, "obsolete test stack state CMK input"):
+                release.load_request(*self.args)
 
     def test_rejects_non_main_release_even_with_canonical_environment_subject(self):
         with patch.dict(os.environ, self.env | {"GITHUB_REF": "refs/heads/other"}, clear=True):
@@ -458,7 +497,7 @@ class TestDeployRelease(unittest.TestCase):
 
     def test_preapply_rejections_never_write_state_or_activate(self):
         for fault in ("occupied lock", "wrong target", "static bytes", "plan bytes",
-                      "drift", "stale state", "stale main", "unapproved create"):
+                      "drift", "stale state", "stale main", "unapproved create", "marker ETag", "marker KMS"):
             with self.subTest(fault=fault):
                 adapter = FakeAdapters(fault)
                 with self.assertRaises((ValueError, subprocess.CalledProcessError)):
@@ -466,6 +505,16 @@ class TestDeployRelease(unittest.TestCase):
                 self.assertNotIn(("tf", "apply"), adapter.calls)
                 self.assertEqual(adapter.code, OLD_CODE)
                 self.assertTrue(adapter.locked)
+
+    def test_non_sse_s3_or_wrong_target_is_refused_before_init(self):
+        for fault in ("backend region", "bucket KMS", "state KMS", "state missing encryption",
+                      "state encryption conflict"):
+            with self.subTest(fault=fault):
+                adapter = FakeAdapters(fault)
+                with self.assertRaises(ValueError):
+                    self.run_release(adapter)
+                self.assertNotIn(("tf", "init"), adapter.calls)
+                self.assertNotIn(("s3api", "put-object"), adapter.calls)
 
     def test_partial_failure_blocks_activation_and_leaves_durable_marker(self):
         for fault in ("apply failure", "Lambda readback"):

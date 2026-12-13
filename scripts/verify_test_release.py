@@ -135,12 +135,10 @@ def verify_target(inventory, digest, account):
              and re.fullmatch(r"[0-9]{12}", account or "") and config["account_id"] == account,
              "unknown test account, region or environment; check AWS_ACCOUNT_ID against the inventory")
     backend = config["backend"]
-    require(backend.keys() == {"bucket", "key", "kms_key_arn", "lineage"}
+    require(backend.keys() == {"bucket", "key", "lineage"}
             and re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", backend["bucket"])
             and re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate",
                              backend["key"])
-            and re.fullmatch(
-                rf"arn:aws:kms:us-east-2:{account}:key/[a-f0-9-]{{36}}", backend["kms_key_arn"])
             and re.fullmatch(r"[a-f0-9-]{36}", backend["lineage"]), "invalid test backend binding")
     require(re.fullmatch(rf"arn:aws:iam::{account}:role/[A-Za-z0-9_+=,.@/-]+",
                          config["apply_role_arn"])

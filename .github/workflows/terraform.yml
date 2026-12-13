@@ -71,7 +71,6 @@ jobs:
           AWS_REGION: ${{ vars.AWS_REGION }}
           TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
           TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
-          TF_STATE_KMS_KEY_ARN: ${{ vars.TF_STATE_KMS_KEY_ARN }}
           TF_TEST_AVAILABILITY_ZONES: ${{ vars.TF_TEST_AVAILABILITY_ZONES }}
           TF_TEST_CONSOLE_FQDN: ${{ vars.TF_TEST_CONSOLE_FQDN }}
           TF_TEST_AUTH_FQDN: ${{ vars.TF_TEST_AUTH_FQDN }}

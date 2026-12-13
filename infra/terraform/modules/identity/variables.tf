@@ -13,11 +13,6 @@ variable "state_bucket_arn" {
   type        = string
 }
 
-variable "state_kms_key_arn" {
-  description = "ARN of the state CMK created by the bootstrap root."
-  type        = string
-}
-
 variable "github_oidc_subject" {
   description = "Exact OIDC subject GitHub emits for this repository and environment (classic or immutable form). No wildcard is accepted."
   type        = string
