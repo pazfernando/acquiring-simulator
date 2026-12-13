@@ -13,10 +13,19 @@ from zipfile import BadZipFile
 
 from cutover_test_release import RunnerSmokeRequest, check_runner_cutover, check_staged_payloads
 from stage_test_release import aws, MIME, read_stage_policy, stage, verify_dependencies
+from terraform_test_plan import (
+    MAX_STATE_BYTES, RELEASE_MARKER_SUFFIX, is_sse_s3, object_version, valid_bucket_separation, verify_bucket,
+)
 from verify_test_release import (
     CONSOLE_SWITCH, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, check_lambda_release_plan, parse,
     require, sha256, verify_run_bundle, verify_target,
 )
+
+APPROVAL_VARIABLES = ("APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256")
+TARGET_VARIABLES = ("AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "AWS_REGION", "ENVIRONMENT", "OIDC_SUBJECT",
+                    "TF_STATE_BUCKET", "TF_STATE_KEY")
+# Match the immutable GitHub environment subject used by the manual test plan.
+TEST_OIDC_SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
 
 
 def command(*args, env=None, timeout=90):
@@ -29,38 +38,83 @@ def require_current_main():
             "test release is no longer current protected main")
 
 
-def load_request(bundle, inventory_path, policy_path):
+def require_release_inputs(inventory_path, policy_path, *, writer):
+    required = (*APPROVAL_VARIABLES, "AWS_ACCOUNT_ID")
+    if writer:
+        required = (*APPROVAL_VARIABLES, *TARGET_VARIABLES, "TEST_STACK_INPUTS")
+    issues = [f"missing {name} in test" for name in required if not os.environ.get(name, "").strip()]
+    if writer and os.environ.get("TF_STATE_KMS_KEY_ARN"):
+        issues.append("obsolete test variable: TF_STATE_KMS_KEY_ARN")
+    for name in APPROVAL_VARIABLES:
+        value = os.environ.get(name, "")
+        if value.strip() and not re.fullmatch(r"[0-9a-f]{64}", value):
+            issues.append(f"invalid {name}: expected a lowercase SHA-256")
+    account = os.environ.get("AWS_ACCOUNT_ID", "")
+    if account.strip() and not re.fullmatch(r"[0-9]{12}", account):
+        issues.append("invalid AWS_ACCOUNT_ID: expected 12 digits")
+    issues.extend(f"missing reviewed file {path}" for path in (inventory_path, policy_path)
+                  if not path.is_file())
+    scope = os.environ.get("OUTSIDE_TEST_NAMES", "").split()
+    if scope != ["none"]:
+        if scope and set(scope) <= set((*APPROVAL_VARIABLES, *TARGET_VARIABLES)):
+            issues.append("remove repository/organization variable collisions: " + ", ".join(sorted(set(scope))))
+        else:
+            issues.append("missing or invalid repository/organization variable scope check")
+    require(not issues, "; ".join(issues))
+
+
+def load_approved_release(bundle, inventory_path, policy_path, *, writer=False):
     digest = verify_run_bundle(bundle)
     require(command("git", "rev-parse", "HEAD").decode().strip() == os.environ["GITHUB_SHA"]
-            and not command("git", "status", "--porcelain"), "test checkout differs from the release")
-    account = os.environ["TEST_AWS_ACCOUNT_ID"]
-    require(inventory_path.is_file(), "missing reviewed test-release-inventory.json")
-    require(policy_path.is_file(), "missing reviewed test-stage-policy.json")
-    verify_target(inventory_path, os.environ["APPROVED_TEST_INVENTORY_SHA256"], account)
-    inventory = parse(inventory_path.read_bytes())
-    policy = read_stage_policy(policy_path, os.environ["APPROVED_TEST_STAGE_SHA256"])
+             and not command("git", "status", "--porcelain"), "test checkout differs from the release")
+    require_current_main()
+    require_release_inputs(inventory_path, policy_path, writer=writer)
+    try:
+        inventory = verify_target(inventory_path, os.environ["APPROVED_TEST_INVENTORY_SHA256"],
+                                  os.environ["AWS_ACCOUNT_ID"])
+    except ReleaseRefused as exc:
+        raise ReleaseRefused(f"{inventory_path}: {exc}") from exc
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ReleaseRefused(f"invalid or unreadable inventory: {inventory_path}") from exc
+    try:
+        policy = read_stage_policy(policy_path, os.environ["APPROVED_TEST_STAGE_SHA256"])
+    except ReleaseRefused as exc:
+        raise ReleaseRefused(f"{policy_path}: {exc}") from exc
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ReleaseRefused(f"invalid or unreadable stage policy: {policy_path}") from exc
+    require(inventory["backend"]["bucket"] not in (policy["artifact_bucket"], policy["console_bucket"]),
+            "test state and publication buckets overlap")
+    return digest, inventory, policy
+
+
+def load_request(bundle, inventory_path, policy_path):
+    digest, inventory, policy = load_approved_release(bundle, inventory_path, policy_path, writer=True)
+    account = inventory["account_id"]
     backend = inventory["backend"]
-    require(os.environ["AWS_ROLE_ARN"] == inventory["apply_role_arn"]
-            and os.environ["AWS_REGION"] == inventory["region"]
-            and os.environ["AWS_ACCOUNT_ID"] == account
-            and os.environ["ENVIRONMENT"] == "test"
-            and os.environ["TF_STATE_BUCKET"] == backend["bucket"]
-            and os.environ["TF_STATE_KEY"] == backend["key"]
-            and os.environ["TF_STATE_KMS_KEY_ARN"] == backend["kms_key_arn"],
-            "pipeline variables differ from the approved test target")
-    require(backend["bucket"] not in policy.values(), "test state and publication buckets overlap")
+    mismatches = [name for name, expected in {
+        "AWS_ROLE_ARN": inventory["apply_role_arn"], "AWS_REGION": inventory["region"],
+        "ENVIRONMENT": "test", "TF_STATE_BUCKET": backend["bucket"], "TF_STATE_KEY": backend["key"],
+    }.items() if os.environ[name] != expected]
+    require(not mismatches, "variables differ from the approved test target: " + ", ".join(mismatches))
     raw = os.environ["TEST_STACK_INPUTS"].encode()
     require(hash_bytes(raw).hexdigest() == inventory["stack_inputs_sha256"],
-            "stack inputs differ from the approved inventory")
+              "TEST_STACK_INPUTS differs from the approved inventory")
     inputs = parse(raw)
+    require(os.environ["GITHUB_REPOSITORY"] == "pazfernando/acquiring-simulator"
+            and os.environ["OIDC_SUBJECT"] == inputs.get("github_oidc_subject") == TEST_OIDC_SUBJECT,
+            "OIDC subject must match the canonical immutable test environment")
     require(all(inputs.get(key) == value for key, value in {
         "environment": "test", "aws_account_id": account, "aws_region": inventory["region"],
         "console_bucket_name": policy["console_bucket"],
+        "release_artifact_bucket_name": policy["artifact_bucket"],
         "state_bucket_arn": "arn:aws:s3:::" + backend["bucket"],
-        "state_kms_key_arn": backend["kms_key_arn"],
-        "github_oidc_subject": os.environ["OIDC_SUBJECT"],
-    }.items()) and os.environ["OIDC_SUBJECT"] == f"repo:{os.environ['GITHUB_REPOSITORY']}:environment:test",
-        "stack configuration or OIDC subject differs from the approved test target")
+        "state_key": backend["key"],
+        "existing_oidc_provider_arn": f"arn:aws:iam::{account}:oidc-provider/token.actions.githubusercontent.com",
+    }.items()), "stack configuration differs from the approved test target")
+    require(inputs.get("create_oidc_provider") is False, "reuse the approved test OIDC provider")
+    require(valid_bucket_separation(inputs, backend["bucket"]),
+            "fresh state, historical state and application bucket bindings must be separate")
+    require("state_kms_key_arn" not in inputs, "obsolete test stack state CMK input")
     require(not inputs.keys() & (set(RELEASE_FUNCTIONS.values()) | {"test_console_release_sha256"}),
             "release coordinates must be supplied by the verified producer")
     require(inputs.get("enable_test_live_trace") is True
@@ -179,12 +233,21 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
     verify_dependencies(inventory)
     verify_acl_identity(inputs, account)
     backend_bucket = ("--bucket", backend["bucket"], "--expected-bucket-owner", account)
-    versioning = parse(aws("s3api", "get-bucket-versioning", *backend_bucket))
-    require(versioning.get("Status") == "Enabled", "test state bucket must be versioned")
+    verify_bucket(lambda *args: parse(aws(*args)), backend_bucket, inventory["region"], ReleaseRefused)
+
+    def current_state_version():
+        obj = parse(aws("s3api", "head-object", *backend_bucket, "--key", backend["key"]))
+        version = obj.get("VersionId")
+        require(is_sse_s3(obj) and not obj.get("DeleteMarker") and object_version(version)
+                and type(obj.get("ContentLength")) is int and 0 < obj["ContentLength"] <= MAX_STATE_BYTES,
+                "current test state is not a versioned SSE-S3 object")
+        return version
+
+    version = current_state_version()
     with TemporaryDirectory(prefix="test-release-") as directory:
         work = Path(directory)
         env = {key: value for key, value in os.environ.items()
-               if not key.startswith(("TF_", "TEST_STACK_INPUTS", "AWS_ENDPOINT_URL", "TF_LOG"))}
+               if not key.startswith(("TF_", "TEST_STACK_INPUTS", "AWS_ENDPOINT_URL", "AWS_SSE_CUSTOMER_KEY"))}
         env.update(TF_DATA_DIR=str(work / "terraform"), TF_IN_AUTOMATION="true",
                    TF_INPUT="false", TF_WORKSPACE="default", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true")
 
@@ -193,9 +256,10 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
 
         tf("init", "-input=false", "-lockfile=readonly", f"-backend-config=bucket={backend['bucket']}",
            f"-backend-config=key={backend['key']}", "-backend-config=region=us-east-2",
-           f"-backend-config=kms_key_id={backend['kms_key_arn']}",
+           f'-backend-config=allowed_account_ids=["{account}"]',
            "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
         original, state = read_state(tf, backend)
+        require(current_state_version() == version, "test state changed during initialization")
         code = serving_code(state)
         check_live_code(work / "live.js", code)
         active = set(re.findall(r"/releases/test/([a-f0-9]{64})", code))
@@ -207,15 +271,18 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
         marker = work / "release.json"
         marker.write_text(json.dumps({"commit": os.environ["GITHUB_SHA"], "manifest_sha256": digest,
                                       "run": os.environ["GITHUB_RUN_ID"], "serial": state["serial"]}))
-        lock = (*backend_bucket, "--key", backend["key"] + ".test-release")
+        lock = (*backend_bucket, "--key", backend["key"] + RELEASE_MARKER_SUFFIX)
         held = parse(aws("s3api", "put-object", *lock, "--if-none-match", "*", "--body", str(marker),
-                         "--server-side-encryption", "aws:kms", "--ssekms-key-id", backend["kms_key_arn"]))
-        require(isinstance(held.get("ETag"), str) and held["ETag"], "writer reservation has no ETag")
+                         "--server-side-encryption", "AES256"))
+        require(is_sse_s3(held) and isinstance(held.get("ETag"), str) and held["ETag"],
+                "writer reservation has invalid encryption or no ETag")
 
         def require_reservation():
-            require(parse(aws("s3api", "head-object", *lock))["ETag"] == held["ETag"],
+            obj = parse(aws("s3api", "head-object", *lock))
+            require(is_sse_s3(obj) and not obj.get("DeleteMarker") and obj.get("ETag") == held["ETag"],
                     "test writer reservation changed")
 
+        require_reservation()
         receipt = stage(bundle, inventory, policy, digest)
         config = inputs | receipt["lambda_inputs"]
         varfile = work / "inputs.tfvars.json"
@@ -286,6 +353,7 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
         check_live_code(work / "live.js", expected)
         check_payloads(receipt, account)
         require_current_main()
+        require_reservation()
         aws("s3api", "delete-object", *lock, "--if-match", held["ETag"])
         print(f"Test release applied and static bytes activated: {digest}; browser acceptance pending.")
 
@@ -295,12 +363,22 @@ def main():
     parser.add_argument("bundle", type=Path)
     parser.add_argument("inventory", type=Path)
     parser.add_argument("policy", type=Path)
-    parser.add_argument("--preflight", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--public-preflight", action="store_true")
+    mode.add_argument("--preflight", action="store_true")
     args = parser.parse_args()
     try:
+        if args.public_preflight:
+            digest, _, _ = load_approved_release(args.bundle, args.inventory, args.policy)
+            print(f"Verified local release manifest SHA-256: {digest}; provider readback still required")
+            return
         digest, inventory, policy, inputs = load_request(args.bundle, args.inventory, args.policy)
         smoke_runner = resolve_smoke_runner()
-        if not args.preflight:
+        if args.preflight:
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                output.write(f"account_id={inventory['account_id']}\n")
+                output.write(f"role_arn={inventory['apply_role_arn']}\n")
+        else:
             deploy(args.bundle, digest, inventory, policy, inputs, smoke_runner=smoke_runner)
     except ReleaseRefused as exc:
         parser.exit(1, f"Test release refused: {exc}. Reconcile any retained writer marker before retry.\n")

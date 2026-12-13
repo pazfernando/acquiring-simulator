@@ -10,6 +10,7 @@ import sys
 from zipfile import ZipFile
 
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS, PROVENANCE, ROOT, files, handlers
+from terraform_test_plan import test_deploy_role_arn, valid_state_key
 
 DEPENDENCIES = {
     "acl": "console.dispatch",
@@ -123,26 +124,25 @@ def verify_bundle(directory, provenance):
 
 
 def verify_target(inventory, digest, account):
-    require(re.fullmatch(r"[0-9a-f]{64}", digest or ""), "missing approved inventory digest")
-    require(sha256(inventory) == digest, "unapproved test inventory bytes")
-    config = parse(inventory.read_bytes())
+    require(re.fullmatch(r"[0-9a-f]{64}", digest or ""), "invalid APPROVED_TEST_INVENTORY_SHA256")
+    raw = inventory.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == digest, "unapproved test inventory bytes")
+    config = parse(raw)
     require(config.keys() == {"schema_version", "environment", "region", "account_id",
                               "backend", "apply_role_arn", "dependencies", "stack_inputs_sha256"},
             "unknown inventory fields")
     require(type(config["schema_version"]) is int and config["schema_version"] == 1
-            and config["environment"] == "test" and config["region"] == "us-east-2"
-            and re.fullmatch(r"[0-9]{12}", account or "") and config["account_id"] == account,
-            "unknown test account, region or environment")
+             and config["environment"] == "test" and config["region"] == "us-east-2"
+             and re.fullmatch(r"[0-9]{12}", account or "") and config["account_id"] == account,
+             "unknown test account, region or environment; check AWS_ACCOUNT_ID against the inventory")
     backend = config["backend"]
-    require(backend.keys() == {"bucket", "key", "kms_key_arn", "lineage"}
+    require(backend.keys() == {"bucket", "key", "lineage"}
             and re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", backend["bucket"])
+            and valid_state_key(backend["key"])
             and re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate",
                              backend["key"])
-            and re.fullmatch(
-                rf"arn:aws:kms:us-east-2:{account}:key/[a-f0-9-]{{36}}", backend["kms_key_arn"])
             and re.fullmatch(r"[a-f0-9-]{36}", backend["lineage"]), "invalid test backend binding")
-    require(re.fullmatch(rf"arn:aws:iam::{account}:role/[A-Za-z0-9_+=,.@/-]+",
-                         config["apply_role_arn"])
+    require(config["apply_role_arn"] == test_deploy_role_arn(account)
             and re.fullmatch(r"[0-9a-f]{64}", config["stack_inputs_sha256"]),
             "missing test role or exact configuration binding")
     require(config["dependencies"].keys() == DEPENDENCIES.keys(), "incomplete synthetic dependency inventory")
@@ -158,6 +158,7 @@ def verify_target(inventory, digest, account):
                 "dependency must pin exact same-account numeric version, bytes and contract")
     require(len({r["function_arn"] for r in config["dependencies"].values()}) == len(DEPENDENCIES),
             "synthetic integrations must have distinct versions")
+    return config
 
 
 def check_saved_plan(plan, approved_addresses, reviewed_additions=frozenset()):
@@ -306,7 +307,7 @@ def main():
     require(len(sys.argv) == 3, "expected bundle directory and approved test inventory path")
     digest = verify_run_bundle(Path(sys.argv[1]))
     verify_target(Path(sys.argv[2]), os.environ.get("APPROVED_TEST_INVENTORY_SHA256"),
-                  os.environ.get("TEST_AWS_ACCOUNT_ID"))
+                  os.environ.get("AWS_ACCOUNT_ID"))
     print(f"Verified local release manifest SHA-256: {digest}; provider readback still required")
 
 

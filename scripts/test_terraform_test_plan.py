@@ -21,10 +21,9 @@ ACCOUNT = "123456789012"
 KEY_ID = "12345678-0000-0000-0000-000000000001"
 BACKEND = {
     "account": ACCOUNT,
-    "role": f"arn:aws:iam::{ACCOUNT}:role/fixture-test-deploy",
+    "role": f"arn:aws:iam::{ACCOUNT}:role/acq-sim-test-github-deploy",
     "region": "us-east-2",
     "state_bucket": "fixture-test-state",
-    "state_kms": f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}",
     "state_key": "separately-attested/test-state",
 }
 STATE_EVIDENCE = {
@@ -45,6 +44,8 @@ def workload_fixture():
         "connections_ttl_attribute": "expiresAt",
         "dns_zone_id": "ZFIXTURE",
         "console_bucket_name": "fixture-test-console",
+        "release_artifact_bucket_name": "fixture-artifacts",
+        "legacy_state_bucket_names": ["fixture-historical-state"],
         "demo_subject": "synthetic-test-subject",
         "keycloak_image_digest": f"fixture.invalid/keycloak@sha256:{'a' * 64}",
         "test_history_cursor": {"key_id": "fixture", "key_b64": "A" * 43 + "="},
@@ -86,7 +87,7 @@ OPTIONAL_FIXTURE = {
     "test_acl_identity": {
         "parameter_name": "/test/fixture-identity",
         "parameter_version": 3,
-        "kms_key_arn": BINDING["state_kms"],
+        "kms_key_arn": f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}",
         "extension_arn": ("arn:aws:lambda:us-east-2:590474943231:"
                           "layer:AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:1"),
         "assertion_key_id": "fixture-key",
@@ -118,6 +119,35 @@ def reviewed_fixture(**optional):
 
 
 class InputTests(unittest.TestCase):
+    def test_backend_accepts_existing_role_and_refuses_substitutions(self):
+        self.assertEqual(plan.backend_binding(enrolled())["role"], BACKEND["role"])
+        for role in (
+            BACKEND["role"] + "-sse-s3",
+            BACKEND["role"].replace("-test-", "-prod-"),
+            BACKEND["role"].replace("github-deploy", "planner"),
+            BACKEND["role"].replace(ACCOUNT, "999999999999"),
+        ):
+            with self.subTest(role=role), self.assertRaisesRegex(plan.PlanError, "AWS_ROLE_ARN"):
+                plan.backend_binding(enrolled() | {"AWS_ROLE_ARN": role})
+
+    def test_backend_rejects_keys_that_cannot_be_reserved(self):
+        for overrides in (
+            {"TF_STATE_KEY": "a" * 1012},
+            {"TF_STATE_KEY": "é" * 511},
+        ):
+            with self.subTest(fields=list(overrides)), self.assertRaises(plan.PlanError):
+                plan.backend_binding(enrolled() | overrides)
+        self.assertEqual(plan.backend_binding(enrolled() | {"TF_STATE_KEY": "a" * 1011})["state_key"],
+                         "a" * 1011)
+
+    def test_historical_buckets_cannot_overlap_state_or_application_buckets(self):
+        for bucket in ("fixture-test-state", "fixture-test-console", "fixture-artifacts",
+                       "fixture-test-truststores"):
+            with self.subTest(bucket=bucket), self.assertRaisesRegex(plan.PlanError, "must be separate"):
+                plan.stack_inputs(enrolled({"legacy_state_bucket_names": [bucket]}), BACKEND)
+        self.assertEqual(plan.stack_inputs(enrolled({"legacy_state_bucket_names": []}), BACKEND)
+                         ["legacy_state_bucket_names"], [])
+
     def test_exact_hcl_coverage(self):
         declared = set()
         for path in STACK.glob("*.tf"):
@@ -128,6 +158,7 @@ class InputTests(unittest.TestCase):
         self.assertEqual(inputs["github_oidc_subject"], plan.SUBJECT)
         self.assertIs(inputs["create_oidc_provider"], False)
         self.assertEqual(inputs["state_bucket_arn"], "arn:aws:s3:::fixture-test-state")
+        self.assertEqual(inputs["state_key"], BACKEND["state_key"])
 
     def test_missing_bindings_report_fields_and_do_not_emit_action_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -182,7 +213,7 @@ class InputTests(unittest.TestCase):
                     "AWS_REGION": "us-east-1",
                     "TF_STATE_BUCKET": "other-state-bucket",
                     "TF_STATE_KEY": "other/state",
-                    "TF_STATE_KMS_KEY_ARN": BINDING["state_kms"].replace(ACCOUNT, "999999999999"),
+                    "TF_STATE_KMS_KEY_ARN": f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}",
                 }.items()
             ]
             cases.extend((env, policy) for policy in (None, {}, POLICY | {"Id": "x" * 2048}))
@@ -235,7 +266,6 @@ class InputTests(unittest.TestCase):
             "AWS_REGION": "us-east-1",
             "TF_STATE_BUCKET": "bad..bucket",
             "TF_STATE_KEY": "path/../state",
-            "TF_STATE_KMS_KEY_ARN": BACKEND["state_kms"].replace(ACCOUNT, "999999999999"),
         }
         original = enrolled()
         evidence = reviewed_fixture()
@@ -256,13 +286,12 @@ class InputTests(unittest.TestCase):
             if name != "TF_TEST_TEST_HISTORY_CURSOR" else value
             for name, value in original.items()
         }
+        production["AWS_ROLE_ARN"] = BACKEND["role"].replace(ACCOUNT, "999999999999")
         # Check a backend-only substitution in the same account as well.
         # The workload values and defaults alone cannot detect this case.
         other_backend = original | {
-            "AWS_ROLE_ARN": f"arn:aws:iam::{ACCOUNT}:role/production-deploy",
             "TF_STATE_BUCKET": "fixture-production-state",
             "TF_STATE_KEY": "other/production-state",
-            "TF_STATE_KMS_KEY_ARN": BACKEND["state_kms"].replace(KEY_ID, KEY_ID[:-1] + "9"),
         }
         evidence = reviewed_fixture()
         for candidate in (production, other_backend):
@@ -410,13 +439,13 @@ class WorkflowTests(unittest.TestCase):
 class BackendTests(unittest.TestCase):
     def setUp(self):
         self.body = json.dumps({"lineage": BINDING["state_lineage"], "payload": "PRIVATE-STATE"}).encode()
-        self.head = {"VersionId": BINDING["state_version"], "ServerSideEncryption": "aws:kms",
-                     "SSEKMSKeyId": BINDING["state_kms"], "ContentLength": len(self.body)}
+        self.head = {"VersionId": BINDING["state_version"], "ServerSideEncryption": "AES256",
+                     "ContentLength": len(self.body)}
         self.replies = [
-            {"Account": ACCOUNT, "Arn": f"arn:aws:sts::{ACCOUNT}:assumed-role/fixture-test-deploy/{plan.SESSION}"},
+            {"Account": ACCOUNT, "Arn": f"arn:aws:sts::{ACCOUNT}:assumed-role/acq-sim-test-github-deploy/{plan.SESSION}"},
             {"LocationConstraint": "us-east-2"}, {"Status": "Enabled"},
             {"ServerSideEncryptionConfiguration": {"Rules": [{"ApplyServerSideEncryptionByDefault": {
-                "SSEAlgorithm": "aws:kms", "KMSMasterKeyID": BINDING["state_kms"],
+                "SSEAlgorithm": "AES256",
             }}]}},
             self.head,
         ]
@@ -469,6 +498,8 @@ class BackendTests(unittest.TestCase):
             init, planning = terraform.call_args_list
             self.assertIn(f"-backend-config=bucket={BACKEND['state_bucket']}", init.args[0])
             self.assertIn("-backend-config=use_lockfile=true", init.args[0])
+            self.assertIn("-backend-config=encrypt=true", init.args[0])
+            self.assertFalse(any("kms_key_id" in arg for arg in init.args[0]))
             self.assertEqual(planning.args[0][1], "plan")
             self.assertEqual(planning.kwargs["env"]["TF_VAR_environment"], "test")
             self.assertEqual(list(Path(directory).iterdir()), [])
@@ -478,6 +509,13 @@ class BackendTests(unittest.TestCase):
             (0, {"Account": ACCOUNT, "Arn": "unrelated-role"}),
             (1, {"LocationConstraint": "us-east-1"}),
             (2, {"Status": "Suspended"}), (3, {}),
+            (3, {"ServerSideEncryptionConfiguration": {"Rules": [None]}}),
+            (3, {"ServerSideEncryptionConfiguration": {"Rules": [{"ApplyServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "aws:kms",
+            }}]}}),
+            (4, {key: value for key, value in self.head.items() if key != "ServerSideEncryption"}),
+            (4, self.head | {"ServerSideEncryption": "aws:kms"}),
+            (4, self.head | {"SSECustomerAlgorithm": "AES256"}),
             (4, self.head | {"SSEKMSKeyId": "wrong-key"}),
             (4, self.head | {"ContentLength": plan.MAX_STATE_BYTES + 1}),
             (4, self.head | {"VersionId": "null"}), (4, plan.PlanError("test state unavailable")),
@@ -491,6 +529,21 @@ class BackendTests(unittest.TestCase):
                 self.assertEqual(aws.call_count, index + 1)
                 terraform.assert_not_called()
                 self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_versioned_get_must_also_report_sse_s3(self):
+        respond = self.responses()
+
+        def wrong_encryption(*args, **kwargs):
+            metadata = respond(*args, **kwargs)
+            return metadata | {"ServerSideEncryption": "aws:kms"} if "get-object" in args else metadata
+
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(plan, "aws_json", side_effect=wrong_encryption),
+              patch.object(plan.subprocess, "Popen") as terraform):
+            with self.assertRaisesRegex(plan.PlanError, "versioned test state read did not match"):
+                plan.run_plan(self.session(directory), BINDING, {})
+            terraform.assert_not_called()
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_valid_metadata_wrong_lineage_suppresses_state_and_stops_before_init(self):
         self.body = self.body.replace(BINDING["state_lineage"].encode(), b"a" * 36)

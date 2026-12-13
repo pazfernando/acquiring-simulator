@@ -13,11 +13,12 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 
-
 REGION = "us-east-2"
 SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
 SESSION = "terraform-test-plan"
 MAX_STATE_BYTES = 16 * 1024 * 1024
+STATE_LOCK_SUFFIX = ".tflock"
+RELEASE_MARKER_SUFFIX = ".test-release"
 SESSION_SECONDS = 1200
 JOB_MINUTES = 24
 AWS_TIMEOUT = 30
@@ -25,7 +26,7 @@ INIT_TIMEOUT = 120
 PLAN_TIMEOUT = 600
 LOCK_CLEANUP_TIMEOUT = 20
 
-# Independent security inputs. The six AWS coordinates come from the job;
+# Independent security inputs. The five AWS coordinates come from the job;
 # the reviewed digest must cover them without storing a second copy here.
 REVIEWED_EVIDENCE = {
     "state_version": None,
@@ -39,7 +40,6 @@ BACKEND_VARIABLES = {
     "AWS_REGION": "region",
     "TF_STATE_BUCKET": "state_bucket",
     "TF_STATE_KEY": "state_key",
-    "TF_STATE_KMS_KEY_ARN": "state_kms",
 }
 SENSITIVE_INPUTS = {"test_history_cursor"}
 
@@ -49,6 +49,7 @@ ARTIFACTS = ("console_api", "mtls_authorizer", "ws_authorizer", "ws_notifier")
 BACKENDS = ("acl", "processor")
 SUPPLIED = {
     "availability_zones", "dns_zone_id", "console_bucket_name", "demo_subject",
+    "release_artifact_bucket_name", "legacy_state_bucket_names",
     "keycloak_image_digest", "test_history_cursor", "connections_ttl_attribute",
     *(f"{name}_fqdn" for name in DOMAINS),
     *(f"{name}_certificate_arn" for name in DOMAINS),
@@ -74,8 +75,8 @@ HCL_DEFAULTS = {
 STACK_VARIABLE_FILES = ("variables.tf", "variables_inputs.tf")
 
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-NAME = r"[A-Za-z0-9_+=,.@-]+"
 BUCKET = r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]"
+TRUSTSTORE_URI = rf"s3://{BUCKET}/[A-Za-z0-9_.+/-]+"
 FQDN = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+"
 
 
@@ -89,6 +90,35 @@ def input_name(field):
 
 def matches(pattern, value):
     return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def test_deploy_role_arn(account):
+    return f"arn:aws:iam::{account}:role/acq-sim-test-github-deploy"
+
+
+def valid_state_key(value):
+    return (
+        matches(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", value)
+        and not {".", ".."} & set(value.split("/"))
+        and not value.endswith((STATE_LOCK_SUFFIX, RELEASE_MARKER_SUFFIX))
+        and all(len((value + suffix).encode("utf-8")) <= 1024
+                for suffix in (STATE_LOCK_SUFFIX, RELEASE_MARKER_SUFFIX))
+    )
+
+
+def valid_bucket_separation(inputs, state_bucket):
+    legacy = inputs.get("legacy_state_bucket_names")
+    console = inputs.get("console_bucket_name")
+    artifacts = inputs.get("release_artifact_bucket_name")
+    truststores = [inputs.get(f"{name}_truststore_uri") for name in BACKENDS]
+    if (not isinstance(legacy, list) or not all(matches(BUCKET, bucket) for bucket in legacy)
+            or not matches(BUCKET, console) or not matches(BUCKET, artifacts)
+            or not all(matches(TRUSTSTORE_URI, uri) for uri in truststores)):
+        return False
+    publication = {console, artifacts}
+    truststore_buckets = {uri.split("/")[2] for uri in truststores}
+    return (len(publication) == 2 and state_bucket not in publication | truststore_buckets
+            and not set(legacy) & (publication | truststore_buckets | {state_bucket}))
 
 
 def text(value):
@@ -123,20 +153,17 @@ def parse_input(field, raw, validator, inputs, failures, *, structured=False):
 
 
 def backend_binding(environ):
+    if environ.get("TF_STATE_KMS_KEY_ARN"):
+        raise PlanError("obsolete test variable: TF_STATE_KMS_KEY_ARN")
     binding = {field: environ.get(name, "") for name, field in BACKEND_VARIABLES.items()}
-    account = re.escape(binding["account"])
     validators = {
         "account": lambda value: matches(r"[0-9]{12}", value),
-        "role": lambda value: matches(rf"arn:aws:iam::{account}:role/(?:{NAME}/)*{NAME}", value),
+        "role": lambda value: value == test_deploy_role_arn(binding["account"]),
         "region": lambda value: value == REGION,
-        "state_kms": lambda value: matches(rf"arn:aws:kms:{REGION}:{account}:key/(?:{UUID}|mrk-[0-9a-f]{{32}})", value),
         "state_bucket": lambda value: (
             matches(BUCKET, value) and ".." not in value and not matches(r"(?:[0-9]+\.){3}[0-9]+", value)
         ),
-        "state_key": lambda value: (
-            matches(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", value)
-            and len(value) <= 1017 and not value.endswith(".tflock") and not {".", ".."} & set(value.split("/"))
-        ),
+        "state_key": valid_state_key,
     }
     failures = [
         f"{'invalid' if binding[field] else 'missing'} test variable: {name}"
@@ -195,6 +222,7 @@ def stack_inputs(environ, binding):
     validators = {
         "dns_zone_id": lambda v: matches(r"Z[A-Z0-9]{1,32}", v),
         "console_bucket_name": lambda v: matches(BUCKET, v) and v != binding["state_bucket"],
+        "release_artifact_bucket_name": lambda v: matches(BUCKET, v),
         "keycloak_image_digest": lambda v: matches(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}", v),
         "bootstrap_admin_secret_arn": lambda v: matches(
             rf"arn:aws:secretsmanager:{REGION}:{account}:secret:[A-Za-z0-9/_+=.@-]+", v),
@@ -203,6 +231,7 @@ def stack_inputs(environ, binding):
         "connections_ttl_attribute": lambda v: matches(r"[A-Za-z][A-Za-z0-9_]{0,63}", v),
     }
     structured = {
+        "legacy_state_bucket_names": lambda v: isinstance(v, list) and all(matches(BUCKET, b) for b in v),
         "availability_zones": lambda v: (isinstance(v, list) and len(v) == 2
                                          and all(matches(rf"{REGION}[a-z]", az) for az in v)
                                          and v[0] != v[1]),
@@ -242,7 +271,7 @@ def stack_inputs(environ, binding):
         })
     for backend in BACKENDS:
         validators[f"{backend}_backend_lambda_name"] = lambda v: matches(r"[A-Za-z0-9_-]{1,64}", v)
-        validators[f"{backend}_truststore_uri"] = lambda v: matches(rf"s3://{BUCKET}/[^\s?#]+", v)
+        validators[f"{backend}_truststore_uri"] = lambda v: matches(TRUSTSTORE_URI, v)
         validators[f"{backend}_truststore_version"] = object_version
         validators[f"{backend}_backend_lambda_invoke_arn"] = lambda v: matches(
             rf"arn:aws:apigateway:{REGION}:lambda:path/2015-03-31/functions/"
@@ -272,6 +301,8 @@ def stack_inputs(environ, binding):
         failures.append("test observation and console audiences must be distinct")
     if inputs.get("enable_test_live_trace") and "test_live_demo_context" not in inputs:
         failures.append(f"live trace requires {input_name('test_live_demo_context')}")
+    if not valid_bucket_separation(inputs, binding["state_bucket"]):
+        failures.append("fresh state, historical state and application bucket bindings must be separate")
     if failures:
         raise PlanError("\n".join(failures))
 
@@ -282,7 +313,7 @@ def stack_inputs(environ, binding):
             f"arn:aws:iam::{binding['account']}:oidc-provider/token.actions.githubusercontent.com"
         ),
         "state_bucket_arn": f"arn:aws:s3:::{binding['state_bucket']}",
-        "state_kms_key_arn": binding["state_kms"],
+        "state_key": binding["state_key"],
     }
 
 
@@ -322,11 +353,33 @@ def state_object_args(binding):
             "--key", binding["state_key"])
 
 
+def is_sse_s3(metadata):
+    return (isinstance(metadata, dict) and metadata.get("ServerSideEncryption") == "AES256"
+            and metadata.get("BucketKeyEnabled", False) is False
+            and not metadata.keys() & {"SSEKMSKeyId", "SSECustomerAlgorithm", "SSECustomerKeyMD5"})
+
+
+def verify_bucket(read, bucket_args, region, error):
+    """Fail closed on the shared owner, region, versioning and SSE-S3 contract."""
+    location = read("s3api", "get-bucket-location", *bucket_args)
+    if location.get("LocationConstraint") != region:
+        raise error("unexpected test state bucket region")
+    versioning = read("s3api", "get-bucket-versioning", *bucket_args)
+    if versioning.get("Status") != "Enabled":
+        raise error("test state bucket is not versioned")
+    encryption = read("s3api", "get-bucket-encryption", *bucket_args)
+    configuration = encryption.get("ServerSideEncryptionConfiguration")
+    rules = configuration.get("Rules") if isinstance(configuration, dict) else None
+    if (not isinstance(rules, list) or len(rules) != 1 or not isinstance(rules[0], dict)
+            or rules[0].get("ApplyServerSideEncryptionByDefault") != {"SSEAlgorithm": "AES256"}
+            or rules[0].get("BucketKeyEnabled", False) is not False):
+        raise error("test state bucket must default to SSE-S3 (AES256)")
+
+
 def verify_current_state(env, binding):
     state = aws_json(env, "Existing test state", "s3api", "head-object", *state_object_args(binding))
     if (state.get("DeleteMarker") or state.get("VersionId") != binding["state_version"]
-            or state.get("ServerSideEncryption") != "aws:kms"
-            or state.get("SSEKMSKeyId") != binding["state_kms"]
+            or not is_sse_s3(state)
             or type(state.get("ContentLength")) is not int
             or not 0 < state["ContentLength"] <= MAX_STATE_BYTES):
         raise PlanError("current test state does not match the reviewed version, encryption or size bounds")
@@ -347,8 +400,7 @@ def verify_state_lineage(env, binding, work):
         if (metadata.get("VersionId") != binding["state_version"]
                 or metadata.get("ContentRange") != f"bytes 0-{size - 1}/{size}"
                 or metadata.get("ContentLength") != size
-                or metadata.get("ServerSideEncryption") != "aws:kms"
-                or metadata.get("SSEKMSKeyId") != binding["state_kms"]
+                or not is_sse_s3(metadata)
                 or os.fstat(fd).st_size != size):
             raise PlanError("versioned test state read did not match the requested object")
         try:
@@ -367,17 +419,8 @@ def verify_backend(env, binding, work):
         raise PlanError("unexpected AWS test role session")
 
     bucket = ("--bucket", binding["state_bucket"], "--expected-bucket-owner", account)
-    region = aws_json(env, "State bucket ownership and region", "s3api", "get-bucket-location", *bucket)
-    if region.get("LocationConstraint") != binding["region"]:
-        raise PlanError("unexpected test state bucket region")
-    versioning = aws_json(env, "State bucket versioning", "s3api", "get-bucket-versioning", *bucket)
-    if versioning.get("Status") != "Enabled":
-        raise PlanError("test state bucket is not versioned")
-    encryption = aws_json(env, "State bucket encryption", "s3api", "get-bucket-encryption", *bucket)
-    rules = encryption.get("ServerSideEncryptionConfiguration", {}).get("Rules", [])
-    expected = {"SSEAlgorithm": "aws:kms", "KMSMasterKeyID": binding["state_kms"]}
-    if len(rules) != 1 or rules[0].get("ApplyServerSideEncryptionByDefault") != expected:
-        raise PlanError("test state bucket encryption does not match the reviewed CMK")
+    verify_bucket(lambda *args: aws_json(env, "State bucket metadata", *args),
+                  bucket, binding["region"], PlanError)
     verify_state_lineage(env, binding, work)
 
 
@@ -434,7 +477,6 @@ def run_plan(environ, binding, inputs):
             "init", "-input=false", "-lockfile=readonly", "-no-color",
             f"-backend-config=bucket={binding['state_bucket']}",
             f"-backend-config=key={binding['state_key']}", f"-backend-config=region={binding['region']}",
-            f"-backend-config=kms_key_id={binding['state_kms']}",
             f'-backend-config=allowed_account_ids=["{binding["account"]}"]',
             "-backend-config=encrypt=true", "-backend-config=use_lockfile=true",
             timeout=INIT_TIMEOUT,

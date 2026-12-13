@@ -16,7 +16,8 @@ provenance; it is not the target topology and is not deployable as such.
 
 ```text
 infra/terraform/
-  bootstrap/            # one-time, separate root, local state: S3 state bucket + CMK
+  bootstrap-sse-s3/     # fresh state bucket only, separate local bootstrap state
+  bootstrap/            # legacy CMK recovery only; preserve with its original state
   modules/
     network/            # VPC, 2 public + 2 private subnets, SGs, endpoints, flow logs
     keycloak/           # single Fargate task, Aurora Serverless v2, ALB path allowlist, WAF
@@ -44,7 +45,7 @@ infra/terraform/
 | Registry / journal / event / connection / assertion tables | `modules/data` |
 | Per-function roles, explicit deny, OIDC provider + deploy role | `modules/identity` |
 | Observations: 7-day retention, alarms | `modules/observability`, plus log groups in each module |
-| S3 state: versioning, SSE-KMS, BPA, `use_lockfile`, explicit bootstrap | `bootstrap/`, `envs/stack/backend.tf` |
+| S3 state: versioning, SSE-S3, BPA, `use_lockfile`, explicit bootstrap | `bootstrap-sse-s3/`, `envs/stack/backend.tf` |
 
 The legacy Processor → Network → Issuer function chain remains in
 `infra/template.yaml` and is **not** recreated here; recording that parity gap
@@ -52,21 +53,29 @@ is deliberate rather than duplicating application packaging.
 
 ## Backend bootstrap (human, once, separate from the stack)
 
-The S3 backend cannot create its own bucket. Run `bootstrap/` first with an
-administrative principal:
+The [owner decision](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/state-encryption-sse-s3.md)
+selects SSE-S3. Rollout requires separate authorization. The following procedure
+is for a **fresh** `us-east-2` bucket only, with an approved administrative
+principal and a reviewed plan containing only creates. Before planning, confirm
+that the bucket names are unused and the bootstrap working directory and state
+are new. Stop if a target exists or its status cannot be established. The root
+is fixed to `us-east-2` so bucket creation fails on a name collision, including
+when the target is already owned by the account.
 
 ```bash
-cd infra/terraform/bootstrap
+cd infra/terraform/bootstrap-sse-s3
 terraform init
-terraform apply \
+terraform plan \
   -var "aws_account_id=<12-digit account>" \
   -var "state_bucket_name=<globally unique bucket>" \
   -var "trusted_principal_arns=[\"arn:aws:iam::<account>:role/<bootstrap-admin>\",\"arn:aws:iam::<account>:role/acq-sim-<env>-github-deploy\"]"
 ```
 
-Bootstrap state is local (`bootstrap/terraform.tfstate`) and is never
-committed; `*.tfstate` is ignored. The bucket and CMK are `prevent_destroy`.
-Then initialize the stack root with non-secret backend values:
+Keep the fresh root's local `bootstrap-sse-s3.tfstate` private and separate
+from any legacy bootstrap state. Never import existing buckets into this
+root or initialize it from a legacy working directory or state. The bucket has
+`prevent_destroy`. After separately authorized provisioning, initialize a
+fresh stack working directory with the approved, nonsecret backend values:
 
 ```bash
 cd infra/terraform/envs/stack
@@ -75,12 +84,40 @@ terraform init \
   -backend-config="key=acq-sim/<env>/stack/terraform.tfstate" \
   -backend-config="region=us-east-2" \
   -backend-config="encrypt=true" \
-  -backend-config="use_lockfile=true" \
-  -backend-config="kms_key_id=<state CMK arn>"
+  -backend-config="use_lockfile=true"
 ```
 
-State is environment-separated by key, encrypted with the dedicated CMK, and
-locked with S3-native `use_lockfile`. No `dynamodb_table` (deprecated).
+State is environment-separated by key and locked with S3-native `use_lockfile`.
+State, `.tflock` and `.test-release` writes must explicitly request `AES256`.
+S3 authorization controls reads without a separate customer-managed key permission.
+The existing deploy policy only permits ordinary deletes for locks and markers in
+the state bucket; it grants object access only to the reviewed `state_key` and
+those two companions. Use the default workspace with the default `env:/`
+discovery prefix. Separate statements in the same managed policy scope application
+S3 permissions to the reviewed console bucket, environment release prefixes and
+exact truststores. The state statements grant no state CMK permissions.
+Noncurrent-version retention remains configured separately.
+
+`bootstrap/` is recovery-only. Preserve its state, bucket configuration, CMK,
+alias, policies and authorized recovery principals. Both workflows reuse the
+exact existing `test` Environment role ARN and the established managed policy
+and attachment; manual PLAN also retains its restricted session policy. The
+automatic apply guard does not allow IAM enrollment or changes to that role,
+policy or attachment.
+
+**Rollout is blocked** until independent verification identifies the prior
+backend, current state and historical versions/keys, writers and locks, all
+role policies and boundaries, bucket and key policies, applicable organization
+controls and grants. Prove the effective workflow permissions do not overlap
+historical state or CMK recovery access and do not widen the exact fresh
+state/lock/marker grants. Check that the effective boundary is enforced beyond
+the preflights and the PLAN session restriction, and that rendered policy sizes
+fit the approved key. Verify historical recovery with an authorized principal
+before any separately authorized in-place policy change; a previous policy
+version may contain the only working recovery permissions. Stop and escalate
+if workflow isolation and historical recovery cannot both be preserved on
+existing identities. Migration and live policy/key/access changes require a
+separate reviewed plan and owner approval.
 
 ## Required inputs (fail closed)
 
@@ -92,7 +129,7 @@ has a fabricated default. `terraform plan` fails rather than improvising.
 | Account/region/environment | `aws_account_id`, `environment`, `availability_zones` (region defaults to `us-east-2` and is validated) |
 | Domains/DNS | `console_fqdn`, `api_fqdn`, `auth_fqdn`, `ws_fqdn`, `acl_fqdn`, `processor_fqdn`, `dns_zone_id`, `console_bucket_name` |
 | Certificates | `console_certificate_arn` (us-east-1), `api_certificate_arn`, `auth_certificate_arn`, `ws_certificate_arn`, `acl_certificate_arn`, `processor_certificate_arn` (us-east-2) |
-| State | `state_bucket_arn`, `state_kms_key_arn` |
+| State and publication isolation | `state_bucket_arn`, `state_key`, `legacy_state_bucket_names` (explicit reviewed set; empty only if no historical state buckets exist), `release_artifact_bucket_name` |
 | OIDC | `github_oidc_subject` (exact, no wildcard), `create_oidc_provider`, `existing_oidc_provider_arn` |
 | Audiences/identity | `console_audience`, `acl_audience`, `simulator_audience`, `ws_audience`, `demo_subject` |
 | Artifacts (built by CI, recorded by digest) | `console_api_artifact`, `mtls_authorizer_artifact`, `ws_authorizer_artifact`, `ws_notifier_artifact` (bucket, key, S3 version, base64 SHA-256) |
@@ -120,7 +157,7 @@ Provider pins: `hashicorp/aws` `= 6.74.0` and — since the N-02 closure —
 ```bash
 cd infra/terraform
 terraform fmt -recursive -check -diff
-(cd bootstrap && terraform init -backend=false && terraform validate)
+(cd bootstrap-sse-s3 && terraform init -backend=false -lockfile=readonly && terraform validate)
 (cd envs/stack && terraform init -backend=false && terraform validate)
 tflint --init && tflint --recursive
 python3 tools/policy_checks.py   # needs python-hcl2
@@ -132,8 +169,8 @@ inputs and credentials, and this slice is forbidden from contacting AWS.
 
 ## Security invariants encoded here
 
-- State: private, SSE-KMS, versioned, Block Public Access, TLS-only policy,
-  principal allowlist, `prevent_destroy`; bootstrap separate.
+- State: private, SSE-S3 with explicit AES256 writes, versioned, Block Public
+  Access, TLS-only policy, principal allowlist, `prevent_destroy`; bootstrap separate.
 - No secret value, private key or account literal in Terraform, plans or logs.
   Keycloak's DB password is generated by Secrets Manager and referenced by ARN.
 - Every request-based authorizer has `authorizer_result_ttl_in_seconds = 0`.

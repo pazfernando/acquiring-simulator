@@ -24,9 +24,8 @@ class TestReleasePreflight(unittest.TestCase):
             "environment": "test",
             "region": "us-east-2",
             "account_id": account,
-            "apply_role_arn": f"arn:aws:iam::{account}:role/synthetic-test-fixture",
+            "apply_role_arn": f"arn:aws:iam::{account}:role/acq-sim-test-github-deploy",
             "backend": {"bucket": "synthetic-fixture", "key": "test/stack.tfstate",
-                        "kms_key_arn": f"arn:aws:kms:us-east-2:{account}:key/" + "a" * 36,
                         "lineage": "b" * 36},
             "stack_inputs_sha256": "c" * 64,
             "dependencies": {},
@@ -43,8 +42,36 @@ class TestReleasePreflight(unittest.TestCase):
             path.write_text(json.dumps(inventory))
             digest = sha256(path)
             verify_target(path, digest, account)
+            for size, character, allowed in ((1011, "a", True), (1012, "a", False), (510, "é", False)):
+                with self.subTest(size=size, character=character):
+                    inventory["backend"]["key"] = "test/" + character * (size - 13) + ".tfstate"
+                    path.write_text(json.dumps(inventory))
+                    if allowed:
+                        verify_target(path, sha256(path), account)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "invalid test backend binding"):
+                            verify_target(path, sha256(path), account)
+            inventory["backend"]["key"] = "test/stack.tfstate"
+            approved_role = inventory["apply_role_arn"]
+            for role in (
+                approved_role + "-sse-s3", approved_role.replace("-test-", "-prod-"),
+                approved_role.replace("github-deploy", "planner"), approved_role.replace(account, "999999999999"),
+            ):
+                with self.subTest(role=role):
+                    inventory["apply_role_arn"] = role
+                    path.write_text(json.dumps(inventory))
+                    with self.assertRaisesRegex(ValueError, "missing test role"):
+                        verify_target(path, sha256(path), account)
+            inventory["apply_role_arn"] = approved_role
+            path.write_text(json.dumps(inventory))
+            digest = sha256(path)
             with self.assertRaisesRegex(ValueError, "unknown test account"):
                 verify_target(path, digest, "111111111111")
+            inventory["backend"]["kms_key_arn"] = "obsolete"
+            path.write_text(json.dumps(inventory))
+            with self.assertRaisesRegex(ValueError, "invalid test backend binding"):
+                verify_target(path, sha256(path), account)
+            del inventory["backend"]["kms_key_arn"]
             inventory["dependencies"]["acl"]["function_arn"] = (
                 f"arn:aws:lambda:us-east-2:{account}:function:acl-fixture:live")
             path.write_text(json.dumps(inventory))
@@ -103,6 +130,18 @@ class TestReleasePreflight(unittest.TestCase):
                 "resource_changes": [*changes, console]}
         inputs = dict.fromkeys(addresses.values(), deploy)
         check_lambda_release_plan(plan, inputs, digest)
+        for address, actions in (
+            ("aws_iam_role.deploy", ["delete", "create"]),
+            ("aws_iam_policy.deploy", ["update"]),
+            ("aws_iam_role_policy_attachment.deploy", ["delete", "create"]),
+            ("aws_iam_policy.state", ["create"]),
+        ):
+            with self.subTest(address=address, actions=actions):
+                iam_change = {"address": "module.identity." + address, "mode": "managed",
+                              "change": {"actions": actions}}
+                with self.assertRaisesRegex(ValueError, "unapproved resource"):
+                    check_lambda_release_plan({**plan, "resource_changes": [*changes, console, iam_change]},
+                                              inputs, digest)
         addition = {"address": sorted(RUNTIME_CREATES)[0], "mode": "managed",
                     "change": {"actions": ["create"], "before": None, "after": {"fixture": True}}}
         changes[0]["change"]["after"]["layers"] = ["approved-fixture-layer"]

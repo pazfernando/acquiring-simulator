@@ -72,14 +72,19 @@ module "data" {
 module "identity" {
   source = "../../modules/identity"
 
-  name_prefix          = local.name_prefix
-  aws_account_id       = var.aws_account_id
-  state_bucket_arn     = var.state_bucket_arn
-  state_kms_key_arn    = var.state_kms_key_arn
-  github_oidc_subject  = var.github_oidc_subject
-  create_oidc_provider = var.create_oidc_provider
-  oidc_provider_arn    = var.existing_oidc_provider_arn
-  tags                 = local.common_tags
+  name_prefix                  = local.name_prefix
+  environment                  = var.environment
+  aws_account_id               = var.aws_account_id
+  state_bucket_arn             = var.state_bucket_arn
+  state_key                    = var.state_key
+  legacy_state_bucket_names    = var.legacy_state_bucket_names
+  console_bucket_name          = var.console_bucket_name
+  release_artifact_bucket_name = var.release_artifact_bucket_name
+  truststore_uris              = toset([var.acl_truststore_uri, var.processor_truststore_uri])
+  github_oidc_subject          = var.github_oidc_subject
+  create_oidc_provider         = var.create_oidc_provider
+  oidc_provider_arn            = var.existing_oidc_provider_arn
+  tags                         = local.common_tags
 }
 
 module "api" {

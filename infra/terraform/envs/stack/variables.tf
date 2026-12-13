@@ -131,12 +131,22 @@ variable "console_bucket_name" {
 }
 
 variable "state_bucket_arn" {
-  description = "ARN of the Terraform state bucket from the bootstrap root."
+  description = "ARN of the fresh SSE-S3 Terraform state bucket."
   type        = string
 }
 
-variable "state_kms_key_arn" {
-  description = "ARN of the state CMK from the bootstrap root."
+variable "state_key" {
+  description = "Exact default workspace key configured in the backend."
+  type        = string
+}
+
+variable "legacy_state_bucket_names" {
+  description = "Reviewed historical state bucket inventory. Supply an empty set only after confirming none exist."
+  type        = set(string)
+}
+
+variable "release_artifact_bucket_name" {
+  description = "Reviewed application artifact bucket from the release staging policy."
   type        = string
 }
 

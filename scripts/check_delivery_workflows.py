@@ -573,16 +573,34 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     )
     test_preflight = job_map.get("test-release-preflight") or {}
     preflight_script = run_text(test_preflight)
+    input_paths = ["infra/terraform/test-release-inventory.json", "infra/terraform/test-stage-policy.json"]
+    public_vars = {"AWS_ACCOUNT_ID", "APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256"}
+    writer_vars = public_vars | {"AWS_ROLE_ARN", "AWS_REGION", "ENVIRONMENT", "OIDC_SUBJECT",
+                                 "TF_STATE_BUCKET", "TF_STATE_KEY"}
+    scope_binding = "${{ needs.gate-summary.outputs.outside_test_names }}"
+    public_steps = steps_of(test_preflight)
+    public_env = public_steps[-1].get("env", {}) if public_steps else {}
     report.check(
         "test preflight runs only after initial main producer and ties download to its output",
         test_preflight.get("if") == release_if
         and set(needs_of(test_preflight)) == {"candidate", RELEASE_JOB, "gate-summary"}
         and test_preflight.get("permissions") == {"contents": "read", "actions": "read"}
-        and test_preflight.get("environment") is None
+        and test_preflight.get("environment") == "test"
+        and not any(step.get("if") or step.get("continue-on-error") is not None for step in public_steps)
+        and test_preflight.get("continue-on-error") is None
+        and "secrets." not in str(test_preflight)
+        and not steps_using(test_preflight, "aws-actions/configure-aws-credentials@")
+        and all(public_env.get(name) == "${{ vars." + name + " }}" for name in public_vars)
+        and public_env.get("OUTSIDE_TEST_NAMES") == scope_binding
+        and public_env.get("EXPECTED_ARTIFACT_ID") == "${{ needs.release-artifact.outputs.artifact_id }}"
+        and public_env.get("EXPECTED_MANIFEST_SHA256") == "${{ needs.release-artifact.outputs.manifest_sha256 }}"
         and "gh run download" in preflight_script
         and 'test "$actual_id" = "$EXPECTED_ARTIFACT_ID"' in preflight_script
-        and "scripts/verify_test_release.py" in preflight_script,
-        "main-only, no OIDC, exact producer artifact",
+        and preflight_script.replace("\\\n", "").split()[-6:] == [
+            "python3", "scripts/deploy_test_release.py", '"$RUNNER_TEMP/test-release"',
+            *input_paths, "--public-preflight",
+        ],
+        "main-only, no OIDC or secrets, exact producer artifact and both independent approvals",
     )
 
     offenders = []
@@ -607,21 +625,37 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     report.check(
         "only the serialized initial main release job writes to test using the declared role",
         stage.get("environment") == "test" and stage.get("if") == release_if
-        and set(needs_of(stage)) == {"candidate", RELEASE_JOB, "test-release-preflight"}
-        and all(not job.get("environment") for name, job in job_map.items() if name != "test-stage")
+        and set(needs_of(stage)) == {"candidate", RELEASE_JOB, "gate-summary", "test-release-preflight"}
+        and {name: job.get("environment") for name, job in job_map.items() if job.get("environment")}
+        == {"test-release-preflight": "test", "test-stage": "test"}
         and stage.get("concurrency") == {"group": "acquiring-simulator-test-writer",
                                          "cancel-in-progress": False}
         and doc.get("concurrency", {}).get("cancel-in-progress") == "${{ github.event_name == 'pull_request' }}"
         and len(preflights) == len(assumptions) == len(consumers) == 1
-        and "scripts/deploy_test_release.py" in preflights[0]["run"]
+        and preflights[0]["run"].replace("\\\n", "").split()[-6:] == [
+            "python3", "scripts/deploy_test_release.py", '"$bundle"', '"$inventory"',
+            input_paths[1], "--preflight",
+        ]
+        and f"inventory={input_paths[0]}" in preflights[0]["run"]
+        and preflights[0].get("id") == "verified-target"
+        and preflights[0].get("env") == consumers[0].get("env") == {
+            **{name: "${{ vars." + name + " }}" for name in writer_vars},
+            "TEST_STACK_INPUTS": "${{ secrets.TEST_STACK_INPUTS }}",
+        }
+        and stage.get("env", {}).get("OUTSIDE_TEST_NAMES") == scope_binding
+        and stage.get("env", {}).get("EXPECTED_ARTIFACT_ID") == "${{ needs.release-artifact.outputs.artifact_id }}"
+        and stage.get("env", {}).get("EXPECTED_MANIFEST_SHA256") == "${{ needs.release-artifact.outputs.manifest_sha256 }}"
         and steps.index(preflights[0]) < steps.index(assumptions[0]) < steps.index(consumers[0])
         and consumers[0]["run"].replace("\\\n", "").split() == [
             "set", "-euo", "pipefail", "umask", "077", "python3", "scripts/deploy_test_release.py",
             '"$RUNNER_TEMP/test-release"', "infra/terraform/test-release-inventory.json",
             "infra/terraform/test-stage-policy.json",
         ]
-        and assumptions[0]["with"]["role-to-assume"] == "${{ vars.AWS_ROLE_ARN }}"
-        and not any(step.get("if") for step in steps)
+        and assumptions[0]["with"]["role-to-assume"] == "${{ steps.verified-target.outputs.role_arn }}"
+        and assumptions[0]["with"]["allowed-account-ids"] == "${{ steps.verified-target.outputs.account_id }}"
+        and not any(step.get("if") or step.get("continue-on-error") is not None for step in steps)
+        and stage.get("continue-on-error") is None
+        and "TEST_AWS_ACCOUNT_ID" not in text
         and not steps_using(stage, "actions/upload-artifact")
         and re.search(BUILD_PATTERN, stage_run) is None
         and 'test "$actual_id" = "$EXPECTED_ARTIFACT_ID"' in preflights[0]["run"],
@@ -631,6 +665,21 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     summary = job_map.get(SUMMARY_JOB)
     summary_needs = set(needs_of(summary)) if isinstance(summary, dict) else set()
     summary_run = run_text(summary) if isinstance(summary, dict) else ""
+    scope_steps = [step for step in steps_of(summary or {}) if step.get("id") == "release-variable-scope"]
+    scope_expr = scope_steps[0].get("env", {}).get("OUTSIDE_TEST_NAMES", "") if scope_steps else ""
+    scope_parts = re.findall(r"\$\{\{[^}]+\}\}", scope_expr)
+    report.check(
+        "the environment-free summary checks every critical release variable for broader scope",
+        len(scope_steps) == 1 and scope_steps[0].get("if") == release_if
+        and scope_steps[0].get("continue-on-error") is None
+        and summary.get("outputs", {}).get("outside_test_names") == "${{ steps.release-variable-scope.outputs.names }}"
+        and sorted(scope_parts) == sorted(
+            f"${{{{ vars.{name} != '' && '{name}' || '' }}}}" for name in sorted(writer_vars)
+        )
+        and " ".join(scope_parts) == scope_expr
+        and 'printf \'names=%s\\n\' "${names[*]:-none}" >> "$GITHUB_OUTPUT"' in scope_steps[0].get("run", ""),
+        "only names flow to the preflight and writer; absent scope evidence blocks release",
+    )
     report.check(
         "a required-check summary fails the workflow when any gate did not succeed",
         (set(GATE_JOBS) | {RELEASE_JOB, TERRAFORM_GATE}).issubset(summary_needs)
@@ -1034,13 +1083,16 @@ def main(argv: list[str]) -> int:
     static = static_jobs.get("static", {})
     static_run = run_text(static)
     terraform_report.check(
-        "reusable Terraform job is static, exact-revision and read-only",
+        "reusable Terraform job is static, exact-revision and validates the fresh SSE-S3 root",
         on_block(static_doc) == {"workflow_call": None}
         and static_doc.get("permissions") == {"contents": "read"}
         and set(static_jobs) == {"static"}
         and not ({"environment", "if", "secrets", "permissions"} & static.keys())
         and 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"' in static_run
         and static_run.count("terraform init -backend=false") == 2
+        and {step.get("working-directory") for step in steps_of(static)
+             if "terraform validate" in step.get("run", "")}
+        == {"infra/terraform/bootstrap-sse-s3", "infra/terraform/envs/stack"}
         and not any(re.search(pattern, static_run) for pattern in MUTATION_PATTERNS)
         and all(use.startswith(("actions/", "hashicorp/setup-terraform@",
                                 "terraform-linters/setup-tflint@"))
