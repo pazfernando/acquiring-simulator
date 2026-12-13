@@ -19,7 +19,7 @@ from terraform_test_plan import (
 )
 from verify_test_release import (
     CONSOLE_SWITCH, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, check_lambda_release_plan, parse,
-    require, sha256, verify_run_bundle, verify_target,
+    require, require_live_trace_inputs, sha256, verify_run_bundle, verify_target,
 )
 
 APPROVAL_VARIABLES = ("APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256")
@@ -136,21 +136,7 @@ def load_request(bundle, inventory_path, policy_path):
     require("state_kms_key_arn" not in inputs, "obsolete test stack state CMK input")
     require(not inputs.keys() & (set(RELEASE_FUNCTIONS.values()) | {"test_console_release_sha256"}),
             "release coordinates must be supplied by the verified producer")
-    require(inputs.get("enable_test_live_trace") is True
-            and all(isinstance(inputs.get(key), dict) and inputs[key] for key in (
-                "test_live_demo_context", "test_service_subjects", "test_acl_identity")),
-            "configured live trace, synthetic service subjects and ACL identity are required")
-    acl = inputs["test_acl_identity"]
-    require(acl.keys() == {"parameter_name", "parameter_version", "kms_key_arn", "extension_arn",
-                           "assertion_key_id"}
-            and re.fullmatch(r"/test(?:/[A-Za-z0-9_.-]+)+", acl["parameter_name"])
-            and type(acl["parameter_version"]) is int and acl["parameter_version"] >= 1
-            and re.fullmatch(rf"arn:aws:kms:us-east-2:{account}:key/[a-f0-9-]{{36}}", acl["kms_key_arn"])
-            and re.fullmatch(
-                r"arn:aws:lambda:us-east-2:590474943231:layer:"
-                r"AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:[1-9][0-9]*", acl["extension_arn"])
-            and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", acl["assertion_key_id"]),
-            "invalid test runtime identity reference")
+    require_live_trace_inputs(inputs, account)
     for name, dependency in inventory["dependencies"].items():
         arn = dependency["function_arn"]
         require(inputs.get(f"{name}_backend_lambda_name") == arn.split(":")[-2]

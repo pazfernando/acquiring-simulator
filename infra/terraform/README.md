@@ -140,11 +140,16 @@ has a fabricated default. `terraform plan` fails rather than improvising.
 | State and publication isolation | `state_bucket_arn`, `state_key`, `legacy_state_bucket_names` (explicit reviewed set; empty only if no historical state buckets exist), `release_artifact_bucket_name` |
 | OIDC | `github_oidc_subject` (exact, no wildcard), `create_oidc_provider`, `existing_oidc_provider_arn` |
 | Audiences/identity | `console_audience`, `acl_audience`, `simulator_audience`, `ws_audience`, `demo_subject` |
+| Test live trace (first stack intended for enrollment and normal updates) | `enable_test_live_trace`: JSON `true`; `test_live_demo_context`: `acquirerRef`, `merchantRef`, `terminalRef`, `currency` from the approved synthetic demo context; `test_service_subjects`: `console`, `acl` with exact approved service subjects; `test_acl_identity`: `parameter_name` (under `/test/`), `parameter_version` (positive integer), `kms_key_arn` (test-account key in `us-east-2`), `extension_arn` (versioned ARM64 Parameters and Secrets Lambda extension), `assertion_key_id` (approved key identifier) |
 | Artifacts (built by CI, recorded by digest) | `console_api_artifact`, `mtls_authorizer_artifact`, `ws_authorizer_artifact`, `ws_notifier_artifact` (bucket, key, S3 version, base64 SHA-256) |
 | Backends | `acl_backend_lambda_invoke_arn`, `acl_backend_lambda_name`, `processor_backend_lambda_invoke_arn`, `processor_backend_lambda_name` |
 | mTLS custody | `acl_truststore_uri`, `acl_truststore_version`, `processor_truststore_uri`, `processor_truststore_version` (exact S3 version, never `latest`) |
 | Keycloak | `keycloak_image_digest` (`@sha256:` required), optional `bootstrap_admin_secret_arn` |
 | Operations | optional `alarm_topic_arn`; sizing/proposal defaults are variables and are confirmed in the cost statement |
+
+Use references only for the ACL identity. Keep the exact reviewed test stack
+JSON private and carry the same bytes forward to enrollment; the initial
+operator and the update writer supply their own verified artifact inputs.
 
 Not authored here because the design is open: the Keycloak realm import
 artifact and client/key registration (blocked on D-5 / G0). No realm JSON is

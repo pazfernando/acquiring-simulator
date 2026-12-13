@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from deploy_test_release import APPROVAL_VARIABLES, TEST_OIDC_SUBJECT
 from stage_test_release import read_stage_policy
 from terraform_test_plan import strict_json, valid_bucket_separation
-from verify_test_release import RELEASE_FUNCTIONS, ReleaseRefused, require, validate_target
+from verify_test_release import RELEASE_FUNCTIONS, ReleaseRefused, require, require_live_trace_inputs, validate_target
 
 INVENTORY = "test-release-inventory.json"
 POLICY = "test-stage-policy.json"
@@ -61,21 +61,7 @@ def check_stack(inputs, inventory, policy):
             "Fresh state, historical state and application bucket bindings must be separate")
     require(not inputs.keys() & (set(RELEASE_FUNCTIONS.values()) | {"test_console_release_sha256"}),
             "Omit release coordinates supplied by the producer")
-    require(inputs.get("enable_test_live_trace") is True
-            and all(isinstance(inputs.get(key), dict) and inputs[key] for key in (
-                "test_live_demo_context", "test_service_subjects", "test_acl_identity")),
-            "Live trace, synthetic service subjects and ACL identity are required")
-    acl = inputs["test_acl_identity"]
-    require(acl.keys() == {"parameter_name", "parameter_version", "kms_key_arn", "extension_arn",
-                           "assertion_key_id"}
-            and re.fullmatch(r"/test(?:/[A-Za-z0-9_.-]+)+", acl["parameter_name"])
-            and type(acl["parameter_version"]) is int and acl["parameter_version"] >= 1
-            and re.fullmatch(rf"arn:aws:kms:us-east-2:{account}:key/[a-f0-9-]{{36}}", acl["kms_key_arn"])
-            and re.fullmatch(r"arn:aws:lambda:us-east-2:590474943231:layer:"
-                             r"AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:[1-9][0-9]*",
-                             acl["extension_arn"])
-            and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", acl["assertion_key_id"]),
-            "Invalid test ACL identity reference")
+    require_live_trace_inputs(inputs, account)
     for name, dependency in inventory["dependencies"].items():
         arn = dependency["function_arn"]
         require(inputs.get(f"{name}_backend_lambda_name") == arn.split(":")[-2]

@@ -24,7 +24,8 @@ from terraform_test_plan import (
 )
 from test_lifecycle import PENDING, read_mode
 from verify_test_release import (
-    CONSOLE_SWITCH, DEPENDENCIES, RELEASE_FUNCTIONS, ReleaseRefused, require, sha256, verify_bundle,
+    CONSOLE_SWITCH, DEPENDENCIES, RELEASE_FUNCTIONS, ReleaseRefused, require, require_live_trace_inputs,
+    sha256, verify_bundle,
 )
 
 STATE_KEY = "acq-sim/test/stack/terraform.tfstate"
@@ -269,6 +270,7 @@ def verify_stack_inputs(inputs, target, variables):
     require(inputs.get("create_oidc_provider") is False and inputs.get("existing_oidc_provider_arn") ==
             f"arn:aws:iam::{account}:oidc-provider/{OIDC}",
             "first provisioning requires the separately managed account-local OIDC provider")
+    require_live_trace_inputs(inputs, account)
     names = [inputs[f"{domain}_fqdn"] for domain in DOMAINS]
     require(all(matches(FQDN, name) for name in names) and "execute-api" not in inputs["api_fqdn"],
             "test DNS names must be canonical lowercase FQDNs")

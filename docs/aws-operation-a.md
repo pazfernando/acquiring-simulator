@@ -177,7 +177,15 @@ receive either AWS session.
     provider and intended audience in a separately approved identity setup,
     outside either Terraform state. Keep the same provider and setting
     through enrollment. The initial plan creates the test update role.
-    Omit the four Lambda artifact inputs and
+
+   Set `enable_test_live_trace` to JSON `true` and supply all three
+   [test live-trace objects](../infra/terraform/README.md#required-inputs-fail-closed)
+   with approved synthetic context, exact service subjects and the pinned
+   ACL identity reference. First provisioning checks these inputs before
+   Terraform, using the same validation as release preparation and the
+   updater. Retain the exact reviewed private JSON bytes for enrollment as
+   `TEST_STACK_INPUTS`; enabling trace later changes the infrastructure and
+   is not a repinning step. Omit the four Lambda artifact inputs and
    `test_console_release_sha256`. Keep secrets in the approved stores,
    reference them by version/ARN, and protect sensitive Terraform inputs.
    Use the stack-specific inventory and reviewed SHA-256 values:

@@ -10,7 +10,7 @@ import sys
 from zipfile import ZipFile
 
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS, PROVENANCE, ROOT, files, handlers
-from terraform_test_plan import test_deploy_role_arn, valid_state_key
+from terraform_test_plan import live_trace_validators, test_deploy_role_arn, valid_state_key
 
 DEPENDENCIES = {
     "acl": "console.dispatch",
@@ -53,6 +53,12 @@ class ReleaseRefused(ValueError):
 def require(condition, label):
     if not condition:
         raise ReleaseRefused(label)
+
+
+def require_live_trace_inputs(inputs, account):
+    require(inputs.get("enable_test_live_trace") is True, "enable_test_live_trace must be true")
+    for key, validate in live_trace_validators(account).items():
+        require(validate(inputs.get(key)), f"missing or invalid {key}")
 
 
 def unique_fields(pairs):

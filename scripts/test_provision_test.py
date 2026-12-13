@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import provision_test as provision
 from test_lifecycle import PENDING, READY, read_mode
+from test_terraform_test_plan import OPTIONAL_FIXTURE
 from verify_test_release import ReleaseRefused, sha256
 
 
@@ -143,6 +144,10 @@ class ProvisioningChecks(unittest.TestCase):
             "create_oidc_provider": False, "existing_oidc_provider_arn": provider, "legacy_state_bucket_names": [],
             "acl_truststore_uri": "s3://fixture-test-truststores/acl.pem",
             "processor_truststore_uri": "s3://fixture-test-truststores/processor.pem",
+            "enable_test_live_trace": True,
+            "test_live_demo_context": OPTIONAL_FIXTURE["test_live_demo_context"],
+            "test_service_subjects": OPTIONAL_FIXTURE["test_service_subjects"],
+            "test_acl_identity": OPTIONAL_FIXTURE["test_acl_identity"],
             **{f"{domain}_fqdn": f"{domain}.test.example" for domain in provision.DOMAINS},
         }
         self.assertEqual(provision.verify_stack_inputs(inputs, TARGET, inputs.keys()),

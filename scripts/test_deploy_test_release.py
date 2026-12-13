@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -17,10 +18,11 @@ from zipfile import ZipFile
 import deploy_test_release as release
 import package_candidate as candidate
 import prepare_test_release_inputs as prepare
+import provision_test as provision
 from terraform_test_plan import SUBJECT as MANUAL_TEST_SUBJECT
 from cutover_test_release import RunnerSmokeEvidence, SMOKE_CHECKS, SMOKE_WINDOW_SECONDS
 from verify_test_release import (
-    CONSOLE_SWITCH, CONSOLE_FILES, DEPENDENCIES, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, sha256,
+    CONSOLE_SWITCH, CONSOLE_FILES, DEPENDENCIES, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, sha256,
 )
 
 
@@ -30,8 +32,8 @@ COMMIT = "b" * 40
 REPOSITORY = "pazfernando/acquiring-simulator"
 IMMUTABLE_SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
 ROLE = f"arn:aws:iam::{ACCOUNT}:role/acq-sim-test-github-deploy"
-BACKEND = {"bucket": "fixture-state", "key": "test/stack.tfstate", "lineage": "c" * 36}
-ACL_KEY = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/" + "d" * 36
+BACKEND = {"bucket": "fixture-state", "key": "acq-sim/test/stack/terraform.tfstate", "lineage": "c" * 36}
+ACL_KEY = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/dddddddd-dddd-dddd-dddd-dddddddddddd"
 POLICY = {"artifact_bucket": "fixture-artifacts", "console_bucket": "fixture-console"}
 OLD_CODE = "request.uri = '/auth/callback.html';\nreturn request;"
 PREFIX = f"/releases/test/{DIGEST}"
@@ -259,8 +261,11 @@ class TestReleaseInputs(unittest.TestCase):
             "acl_truststore_uri": "s3://fixture-truststores/acl.pem",
             "processor_truststore_uri": "s3://fixture-truststores/processor.pem",
             "github_oidc_subject": IMMUTABLE_SUBJECT,
-            "enable_test_live_trace": True, "test_live_demo_context": {"fixture": True},
-            "test_service_subjects": {"fixture": True},
+            "enable_test_live_trace": True,
+            "test_live_demo_context": {"acquirerRef": "fixture-acquirer", "merchantRef": "fixture-merchant",
+                                       "terminalRef": "fixture-terminal", "currency": "USD"},
+            "test_service_subjects": {"console": "fixture-console", "acl": "fixture-acl"},
+            **{f"{domain}_fqdn": f"{domain}.test.example" for domain in provision.DOMAINS},
             "test_acl_identity": {
                 "parameter_name": "/test/fixture", "parameter_version": 1,
                 "kms_key_arn": ACL_KEY, "assertion_key_id": "fixture",
@@ -423,7 +428,8 @@ class TestReleaseInputs(unittest.TestCase):
             ({"state_kms_key_arn": sentinel}, "obsolete test state CMK"),
             ({"acl_backend_lambda_invoke_arn": sentinel}, "different synthetic dependency"),
             ({"test_console_release_sha256": sentinel}, "release coordinates"),
-            ({"test_acl_identity": good["test_acl_identity"] | {"parameter_name": [sentinel]}}, "invalid input"),
+            ({"test_acl_identity": good["test_acl_identity"] | {"parameter_name": [sentinel]}},
+             "missing or invalid test_acl_identity"),
         ):
             with self.subTest(reason=reason):
                 private.write_text(json.dumps(good | delta), encoding="utf-8")
@@ -437,6 +443,52 @@ class TestReleaseInputs(unittest.TestCase):
         self.assertIn("invalid TEST_STACK_INPUTS JSON", result.stderr)
         self.assertNotIn(sentinel, result.stdout + result.stderr)
         self.assertFalse(output.exists())
+
+    def test_first_stack_and_update_require_the_same_live_trace_inputs(self):
+        good = json.loads(self.env["TEST_STACK_INPUTS"])
+        inventory = json.loads(self.inventory.read_bytes())
+        target = {"account_id": ACCOUNT, "state_bucket": BACKEND["bucket"],
+                  "console_bucket": POLICY["console_bucket"], "artifact_bucket": POLICY["artifact_bucket"]}
+        root = candidate.ROOT / "infra/terraform/envs/stack"
+        variables = set().union(*(re.findall(r'^variable "([^"]+)"', file.read_text(), re.M)
+                                  for file in root.glob("*.tf")))
+        invalid = (
+            ("enable_test_live_trace", False),
+            ("enable_test_live_trace", "true"),
+            ("test_live_demo_context", {"acquirerRef": "fixture-acquirer"}),
+            ("test_service_subjects", good["test_service_subjects"] | {"acl": ""}),
+            ("test_acl_identity", good["test_acl_identity"] | {"parameter_version": True}),
+            ("test_acl_identity", good["test_acl_identity"] | {"parameter_name": ["/test/fixture"]}),
+            ("test_acl_identity", good["test_acl_identity"] | {"kms_key_arn": ACL_KEY.replace(ACCOUNT, "000000000000")}),
+        )
+        cases = [(None, good)]
+        cases.extend((key, {k: v for k, v in good.items() if k != key}) for key in (
+            "enable_test_live_trace", "test_live_demo_context", "test_service_subjects", "test_acl_identity",
+        ))
+        cases.extend((key, good | {key: value}) for key, value in invalid)
+        private = self.bundle.parent / "first-stack-inputs.json"
+        private.touch(mode=0o600)
+        for key, inputs in cases:
+            with self.subTest(key=key, missing=key not in inputs):
+                raw = json.dumps(inputs) + "\r\n"
+                private.write_bytes(raw.encode())
+                reviewed_digest = sha256(private)
+                self.inventory.write_text(json.dumps(inventory | {"stack_inputs_sha256": reviewed_digest}))
+                initial_inputs = provision.read_pinned(private, reviewed_digest)
+                env = self.env | {"TEST_STACK_INPUTS": raw,
+                                  "APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory)}
+                with patch.dict(os.environ, env, clear=True):
+                    if key is None:
+                        provision.verify_stack_inputs(initial_inputs, target, variables)
+                        prepare.check_stack(initial_inputs, inventory, POLICY)
+                        self.assertEqual(release.load_request(*self.args)[3], initial_inputs)
+                    else:
+                        with self.assertRaisesRegex(ReleaseRefused, key):
+                            provision.verify_stack_inputs(initial_inputs, target, variables)
+                        with self.assertRaisesRegex(ReleaseRefused, key):
+                            prepare.check_stack(initial_inputs, inventory, POLICY)
+                        with self.assertRaisesRegex(ReleaseRefused, key):
+                            release.load_request(*self.args)
 
     def test_preparation_rejects_examples_and_wrong_independent_account(self):
         draft, private, output = self.preparation_files()

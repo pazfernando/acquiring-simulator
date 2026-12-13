@@ -223,6 +223,26 @@ def verify_workload(inputs, backend, expected_digest):
         raise PlanError("backend, nonsecret workload inputs or HCL defaults do not match the reviewed test binding")
 
 
+def live_trace_validators(account):
+    account = re.escape(account)
+    return {
+        "test_service_subjects": lambda v: fields(v, {"console": text, "acl": text}),
+        "test_acl_identity": lambda v: fields(v, {
+            "parameter_name": lambda name: matches(r"/test(?:/[A-Za-z0-9_.-]+)+", name),
+            "parameter_version": lambda version: type(version) is int and version > 0,
+            "kms_key_arn": lambda arn: matches(rf"arn:aws:kms:{REGION}:{account}:key/{UUID}", arn),
+            # This is the AWS-owned extension already pinned by the API module.
+            "extension_arn": lambda arn: matches(
+                rf"arn:aws:lambda:{REGION}:590474943231:"
+                r"layer:AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:[1-9][0-9]*", arn),
+            "assertion_key_id": lambda key: matches(r"[A-Za-z0-9_.-]{1,128}", key),
+        }),
+        "test_live_demo_context": lambda v: fields(v, {
+            "acquirerRef": text, "merchantRef": text, "terminalRef": text, "currency": text,
+        }),
+    }
+
+
 def stack_inputs(environ, binding):
     failures = []
     account = re.escape(binding["account"])
@@ -247,20 +267,7 @@ def stack_inputs(environ, binding):
             "key_id": text,
             "key_b64": lambda key: text(key) and len(base64.b64decode(key, validate=True)) >= 32,
         }),
-        "test_service_subjects": lambda v: fields(v, {"console": text, "acl": text}),
-        "test_acl_identity": lambda v: fields(v, {
-            "parameter_name": lambda name: matches(r"/test(?:/[A-Za-z0-9_.-]+)+", name),
-            "parameter_version": lambda version: type(version) is int and version > 0,
-            "kms_key_arn": lambda arn: matches(rf"arn:aws:kms:{REGION}:{account}:key/{UUID}", arn),
-            # This is the AWS-owned extension already pinned by the API module.
-            "extension_arn": lambda arn: matches(
-                rf"arn:aws:lambda:{REGION}:590474943231:"
-                r"layer:AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:[1-9][0-9]*", arn),
-            "assertion_key_id": lambda key: matches(r"[A-Za-z0-9_.-]{1,128}", key),
-        }),
-        "test_live_demo_context": lambda v: fields(v, {
-            "acquirerRef": text, "merchantRef": text, "terminalRef": text, "currency": text,
-        }),
+        **live_trace_validators(binding["account"]),
     }
     for domain in DOMAINS:
         region = "us-east-1" if domain == "console" else REGION
