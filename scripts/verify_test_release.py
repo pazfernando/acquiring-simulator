@@ -10,7 +10,8 @@ import sys
 from zipfile import ZipFile
 
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS, PROVENANCE, ROOT, files, handlers
-from terraform_test_plan import test_deploy_role_arn, valid_state_key
+from terraform_test_plan import live_trace_validators, valid_state_key
+from test_aws_binding import test_identity, valid_role
 
 DEPENDENCIES = {
     "acl": "console.dispatch",
@@ -53,6 +54,12 @@ class ReleaseRefused(ValueError):
 def require(condition, label):
     if not condition:
         raise ReleaseRefused(label)
+
+
+def require_live_trace_inputs(inputs, account):
+    require(inputs.get("enable_test_live_trace") is True, "enable_test_live_trace must be true")
+    for key, validate in live_trace_validators(account).items():
+        require(validate(inputs.get(key)), f"missing or invalid {key}")
 
 
 def unique_fields(pairs):
@@ -123,12 +130,13 @@ def verify_bundle(directory, provenance):
     return sha256(release_path)
 
 
-def verify_target(inventory, digest, account):
+def verify_target(inventory, digest, account, role):
     require(re.fullmatch(r"[0-9a-f]{64}", digest or ""), "invalid APPROVED_TEST_INVENTORY_SHA256")
     raw = inventory.read_bytes()
     require(hashlib.sha256(raw).hexdigest() == digest, "unapproved test inventory bytes")
     config = parse(raw)
     validate_target(config, account)
+    require(config["apply_role_arn"] == role, "release evidence differs from the bound test role")
     return config
 
 
@@ -147,7 +155,7 @@ def validate_target(config, account):
             and re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate",
                              backend["key"])
             and re.fullmatch(r"[a-f0-9-]{36}", backend["lineage"]), "invalid test backend binding")
-    require(config["apply_role_arn"] == test_deploy_role_arn(account)
+    require(valid_role(account, config["apply_role_arn"])
             and re.fullmatch(r"[0-9a-f]{64}", config["stack_inputs_sha256"]),
             "missing test role or exact configuration binding")
     require(config["dependencies"].keys() == DEPENDENCIES.keys(), "incomplete synthetic dependency inventory")
@@ -313,8 +321,8 @@ def main():
         return
     require(len(sys.argv) == 3, "expected bundle directory and approved test inventory path")
     digest = verify_run_bundle(Path(sys.argv[1]))
-    verify_target(Path(sys.argv[2]), os.environ.get("APPROVED_TEST_INVENTORY_SHA256"),
-                  os.environ.get("AWS_ACCOUNT_ID"))
+    account, role = test_identity(os.environ)
+    verify_target(Path(sys.argv[2]), os.environ.get("APPROVED_TEST_INVENTORY_SHA256"), account, role)
     print(f"Verified local release manifest SHA-256: {digest}; provider readback still required")
 
 

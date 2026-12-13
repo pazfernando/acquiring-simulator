@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -17,10 +18,11 @@ from zipfile import ZipFile
 import deploy_test_release as release
 import package_candidate as candidate
 import prepare_test_release_inputs as prepare
-from terraform_test_plan import SUBJECT as MANUAL_TEST_SUBJECT
+from terraform_test_plan import DOMAINS
+from test_aws_binding import scope_digest
 from cutover_test_release import RunnerSmokeEvidence, SMOKE_CHECKS, SMOKE_WINDOW_SECONDS
 from verify_test_release import (
-    CONSOLE_SWITCH, CONSOLE_FILES, DEPENDENCIES, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, sha256,
+    CONSOLE_SWITCH, CONSOLE_FILES, DEPENDENCIES, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, sha256,
 )
 
 
@@ -28,10 +30,12 @@ ACCOUNT = "123456789012"
 DIGEST = "a" * 64
 COMMIT = "b" * 40
 REPOSITORY = "pazfernando/acquiring-simulator"
-IMMUTABLE_SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
-ROLE = f"arn:aws:iam::{ACCOUNT}:role/acq-sim-test-github-deploy"
-BACKEND = {"bucket": "fixture-state", "key": "test/stack.tfstate", "lineage": "c" * 36}
-ACL_KEY = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/" + "d" * 36
+ROLE = f"arn:aws:iam::{ACCOUNT}:role/ci/acquiring/FixtureWriter"
+IDENTITY = {"AWS_ACCOUNT_ID": ACCOUNT, "AWS_ROLE_ARN": ROLE,
+            "OUTSIDE_AWS_ACCOUNT_ID": scope_digest("999999999999"),
+            "OUTSIDE_AWS_ROLE_ARN": scope_digest("arn:aws:iam::999999999999:role/RepositoryWriter")}
+BACKEND = {"bucket": "fixture-state", "key": "acq-sim/test/stack/terraform.tfstate", "lineage": "c" * 36}
+ACL_KEY = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/dddddddd-dddd-dddd-dddd-dddddddddddd"
 POLICY = {"artifact_bucket": "fixture-artifacts", "console_bucket": "fixture-console"}
 OLD_CODE = "request.uri = '/auth/callback.html';\nreturn request;"
 PREFIX = f"/releases/test/{DIGEST}"
@@ -63,7 +67,7 @@ class FakeAdapters:
 
         if (service, action) == ("sts", "get-caller-identity"):
             return json.dumps({"Account": ACCOUNT, "Arn":
-                               f"arn:aws:sts::{ACCOUNT}:assumed-role/acq-sim-test-github-deploy/test-release"})
+                               f"arn:aws:sts::{ACCOUNT}:assumed-role/FixtureWriter/test-release"})
         if service == "cloudfront":
             Path(args[-1]).write_text(self.code)
             return "{}"
@@ -254,13 +258,13 @@ class TestReleaseInputs(unittest.TestCase):
             "console_bucket_name": POLICY["console_bucket"], "state_bucket_arn": "arn:aws:s3:::fixture-state",
             "state_key": BACKEND["key"], "release_artifact_bucket_name": POLICY["artifact_bucket"],
             "legacy_state_bucket_names": ["fixture-historical-state"],
-            "create_oidc_provider": False,
-            "existing_oidc_provider_arn": f"arn:aws:iam::{ACCOUNT}:oidc-provider/token.actions.githubusercontent.com",
             "acl_truststore_uri": "s3://fixture-truststores/acl.pem",
             "processor_truststore_uri": "s3://fixture-truststores/processor.pem",
-            "github_oidc_subject": IMMUTABLE_SUBJECT,
-            "enable_test_live_trace": True, "test_live_demo_context": {"fixture": True},
-            "test_service_subjects": {"fixture": True},
+            "enable_test_live_trace": True,
+            "test_live_demo_context": {"acquirerRef": "fixture-acquirer", "merchantRef": "fixture-merchant",
+                                       "terminalRef": "fixture-terminal", "currency": "USD"},
+            "test_service_subjects": {"console": "fixture-console", "acl": "fixture-acl"},
+            **{f"{domain}_fqdn": f"{domain}.test.example" for domain in DOMAINS},
             "test_acl_identity": {
                 "parameter_name": "/test/fixture", "parameter_version": 1,
                 "kms_key_arn": ACL_KEY, "assertion_key_id": "fixture",
@@ -288,7 +292,7 @@ class TestReleaseInputs(unittest.TestCase):
             "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_RUN_ID": "1",
             "GITHUB_SHA": COMMIT, "EXPECTED_MANIFEST_SHA256": sha256(self.bundle / "release-manifest.json"),
             "APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory), "APPROVED_TEST_STAGE_SHA256": sha256(self.policy),
-            "OUTSIDE_TEST_NAMES": "none", "AWS_ACCOUNT_ID": ACCOUNT,
+            "OUTSIDE_TEST_NAMES": "none", **IDENTITY,
             "EXPECTED_ARTIFACT_ID": "10",
             "TEST_STACK_INPUTS": raw,
         }
@@ -423,7 +427,8 @@ class TestReleaseInputs(unittest.TestCase):
             ({"state_kms_key_arn": sentinel}, "obsolete test state CMK"),
             ({"acl_backend_lambda_invoke_arn": sentinel}, "different synthetic dependency"),
             ({"test_console_release_sha256": sentinel}, "release coordinates"),
-            ({"test_acl_identity": good["test_acl_identity"] | {"parameter_name": [sentinel]}}, "invalid input"),
+            ({"test_acl_identity": good["test_acl_identity"] | {"parameter_name": [sentinel]}},
+             "missing or invalid test_acl_identity"),
         ):
             with self.subTest(reason=reason):
                 private.write_text(json.dumps(good | delta), encoding="utf-8")
@@ -437,6 +442,40 @@ class TestReleaseInputs(unittest.TestCase):
         self.assertIn("invalid TEST_STACK_INPUTS JSON", result.stderr)
         self.assertNotIn(sentinel, result.stdout + result.stderr)
         self.assertFalse(output.exists())
+
+    def test_ready_release_requires_live_trace_inputs(self):
+        good = json.loads(self.env["TEST_STACK_INPUTS"])
+        inventory = json.loads(self.inventory.read_bytes())
+        invalid = (
+            ("enable_test_live_trace", False),
+            ("enable_test_live_trace", "true"),
+            ("test_live_demo_context", {"acquirerRef": "fixture-acquirer"}),
+            ("test_service_subjects", good["test_service_subjects"] | {"acl": ""}),
+            ("test_acl_identity", good["test_acl_identity"] | {"parameter_version": True}),
+            ("test_acl_identity", good["test_acl_identity"] | {"parameter_name": ["/test/fixture"]}),
+            ("test_acl_identity", good["test_acl_identity"] | {"kms_key_arn": ACL_KEY.replace(ACCOUNT, "000000000000")}),
+        )
+        cases = [(None, good)]
+        cases.extend((key, {k: v for k, v in good.items() if k != key}) for key in (
+            "enable_test_live_trace", "test_live_demo_context", "test_service_subjects", "test_acl_identity",
+        ))
+        cases.extend((key, good | {key: value}) for key, value in invalid)
+        for key, inputs in cases:
+            with self.subTest(key=key, missing=key not in inputs):
+                raw = json.dumps(inputs) + "\r\n"
+                reviewed_digest = hashlib.sha256(raw.encode()).hexdigest()
+                self.inventory.write_text(json.dumps(inventory | {"stack_inputs_sha256": reviewed_digest}))
+                env = self.env | {"TEST_STACK_INPUTS": raw,
+                                  "APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory)}
+                with patch.dict(os.environ, env, clear=True):
+                    if key is None:
+                        prepare.check_stack(inputs, inventory, POLICY)
+                        self.assertEqual(release.load_request(*self.args)[3], inputs)
+                    else:
+                        with self.assertRaisesRegex(ReleaseRefused, key):
+                            prepare.check_stack(inputs, inventory, POLICY)
+                        with self.assertRaisesRegex(ReleaseRefused, key):
+                            release.load_request(*self.args)
 
     def test_preparation_rejects_examples_and_wrong_independent_account(self):
         draft, private, output = self.preparation_files()
@@ -463,7 +502,7 @@ class TestReleaseInputs(unittest.TestCase):
                          (self.env["EXPECTED_MANIFEST_SHA256"], ACCOUNT, POLICY))
         with patch.dict(os.environ, self.env, clear=True):
             _, _, _, inputs = release.load_request(*self.args)
-        self.assertEqual(inputs["github_oidc_subject"], MANUAL_TEST_SUBJECT)
+        self.assertNotIn("github_oidc_subject", inputs)
 
         output = self.bundle.parent / "step-output"
         argv = ["deploy_test_release.py", *map(str, self.args), "--preflight"]
@@ -522,7 +561,6 @@ class TestReleaseInputs(unittest.TestCase):
         for change, message in (
             ({"state_key": "test/different.tfstate"}, "approved test target"),
             ({"release_artifact_bucket_name": "different-artifacts"}, "approved test target"),
-            ({"create_oidc_provider": True}, "reuse the approved test OIDC provider"),
             ({"legacy_state_bucket_names": None}, "must be separate"),
             ({"legacy_state_bucket_names": [BACKEND["bucket"]]}, "must be separate"),
             ({"legacy_state_bucket_names": [POLICY["console_bucket"]]}, "must be separate"),
@@ -542,30 +580,9 @@ class TestReleaseInputs(unittest.TestCase):
                     release.load_request(*self.args)
                 aws_call.assert_not_called()
 
-    def test_rejects_noncanonical_repinned_stack_subject(self):
-        inventory = json.loads(self.inventory.read_text())
-        inputs = json.loads(self.env["TEST_STACK_INPUTS"])
-        for subject in (
-            "repo:pazfernando/acquiring-simulator:environment:test",
-            IMMUTABLE_SUBJECT.replace("acquiring-simulator", "other-repository"),
-            IMMUTABLE_SUBJECT.replace("pazfernando", "other-owner"),
-            IMMUTABLE_SUBJECT.replace("@819418/", "@1/"),
-            IMMUTABLE_SUBJECT.replace("@1464183820:", "@1:"),
-            IMMUTABLE_SUBJECT.replace(":environment:test", ":environment:production"),
-            IMMUTABLE_SUBJECT.replace(":environment:test", ":ref:refs/heads/main"),
-        ):
-            raw = json.dumps(inputs | {"github_oidc_subject": subject})
-            self.inventory.write_text(json.dumps(inventory | {
-                "stack_inputs_sha256": hashlib.sha256(raw.encode()).hexdigest(),
-            }))
-            with self.subTest(subject=subject), patch.dict(os.environ, self.env | {
-                "TEST_STACK_INPUTS": raw, "APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory),
-            }, clear=True), self.assertRaisesRegex(ValueError, "canonical immutable test environment"):
-                release.load_request(*self.args)
-
     def test_legacy_values_cannot_change_verified_writer_outputs(self):
         output = self.bundle.parent / "step-output"
-        obsolete = dict.fromkeys(("AWS_ROLE_ARN", "AWS_REGION", "ENVIRONMENT", "OIDC_SUBJECT",
+        obsolete = dict.fromkeys(("AWS_REGION", "ENVIRONMENT", "OIDC_SUBJECT",
                                   "TF_STATE_BUCKET", "TF_STATE_KEY"), "conflicting legacy value")
         argv = ["deploy_test_release.py", *map(str, self.args), "--preflight"]
         with patch.dict(os.environ, self.env | obsolete | {"GITHUB_OUTPUT": str(output)}, clear=True), \
@@ -613,7 +630,10 @@ class TestReleaseInputs(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "obsolete test stack state CMK input"):
                 release.load_request(*self.args)
 
-    def test_rejects_non_main_release_even_with_canonical_environment_subject(self):
+    def test_rejects_wrong_repository_or_non_main_release(self):
+        with patch.dict(os.environ, self.env | {"GITHUB_REPOSITORY": "fork/other"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "unexpected test release repository"):
+                release.load_request(*self.args)
         with patch.dict(os.environ, self.env | {"GITHUB_REF": "refs/heads/other"}, clear=True):
             with self.assertRaisesRegex(ValueError, "initial protected main"):
                 release.load_request(*self.args)
@@ -622,10 +642,10 @@ class TestReleaseInputs(unittest.TestCase):
         self.inventory.unlink()
         self.policy.unlink()
         env = self.env | {"APPROVED_TEST_INVENTORY_SHA256": "", "APPROVED_TEST_STAGE_SHA256": "bad-digest",
-                          "AWS_ACCOUNT_ID": "", "TEST_STACK_INPUTS": ""}
+                          "TEST_STACK_INPUTS": ""}
         with patch.dict(os.environ, env, clear=True), self.assertRaises(ValueError) as error:
             release.load_approved_release(*self.args, writer=True)
-        for name in ("APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256", "AWS_ACCOUNT_ID",
+        for name in ("APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256",
                      "TEST_STACK_INPUTS", str(self.inventory), str(self.policy)):
             self.assertIn(name, str(error.exception))
         self.assertNotIn("bad-digest", str(error.exception))
@@ -648,7 +668,9 @@ class TestReleaseInputs(unittest.TestCase):
 
     def test_rejects_wrong_account_and_missing_scope_evidence(self):
         for overrides, message in (
-            ({"AWS_ACCOUNT_ID": "222222222222"}, "unknown test account"),
+            ({"AWS_ACCOUNT_ID": "222222222222"}, "invalid test variable: AWS_ROLE_ARN"),
+            ({"OUTSIDE_AWS_ACCOUNT_ID": scope_digest(ACCOUNT)}, "cannot prove test Environment scope"),
+            ({"OUTSIDE_AWS_ROLE_ARN": scope_digest(ROLE)}, "cannot prove test Environment scope"),
             ({"OUTSIDE_TEST_NAMES": ""}, "invalid repository/organization variable scope check"),
         ):
             with self.subTest(message=message), patch.dict(os.environ, self.env | overrides, clear=True):
@@ -656,7 +678,7 @@ class TestReleaseInputs(unittest.TestCase):
                     release.load_request(*self.args)
 
     def test_rejects_collisions_for_all_retained_names_regardless_of_value(self):
-        for name in ("AWS_ACCOUNT_ID", "APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256"):
+        for name in ("APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256"):
             for value in (self.env[name], "different"):
                 with self.subTest(name=name, value=value), patch.dict(
                     os.environ, self.env | {"OUTSIDE_TEST_NAMES": name, name: value}, clear=True
@@ -674,7 +696,7 @@ class TestReleaseInputs(unittest.TestCase):
         inventory = json.loads(self.inventory.read_text())
         self.inventory.write_text(json.dumps(inventory | {"apply_role_arn": ROLE + "-other"}))
         with patch.dict(os.environ, self.env | {"APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory)}, clear=True):
-            with self.assertRaisesRegex(ValueError, "missing test role"):
+            with self.assertRaisesRegex(ValueError, "differs from the bound test role"):
                 release.load_request(*self.args)
 
     def test_rejects_other_artifact_run_and_attempt(self):
@@ -712,7 +734,7 @@ class TestDeployRelease(unittest.TestCase):
             inputs = {"test_acl_identity": {"parameter_name": "/test/fixture", "parameter_version": 1}}
             cutover_time = 1000 + SMOKE_WINDOW_SECONDS if adapter.fault == "expired smoke" else 1001
             with patch.dict(os.environ, {"GITHUB_SHA": COMMIT, "GITHUB_RUN_ID": "1",
-                                         "GITHUB_REPOSITORY": "synthetic/repository"}, clear=True), \
+                                         "GITHUB_REPOSITORY": "synthetic/repository", **IDENTITY}, clear=True), \
                     patch.object(release, "aws", adapter.aws), \
                     patch("stage_test_release.aws", adapter.aws), \
                     patch.object(release, "command", adapter.command), \
@@ -799,7 +821,8 @@ class TestDeployRelease(unittest.TestCase):
     def test_pr_and_rerun_refuse_before_cloud(self):
         for event, attempt in (("pull_request", "1"), ("push", "2")):
             with self.subTest(event=event, attempt=attempt), \
-                    patch.dict(os.environ, {"GITHUB_EVENT_NAME": event, "GITHUB_RUN_ATTEMPT": attempt},
+                    patch.dict(os.environ, {"GITHUB_REPOSITORY": REPOSITORY,
+                                            "GITHUB_EVENT_NAME": event, "GITHUB_RUN_ATTEMPT": attempt},
                                clear=True), \
                     patch.object(release, "aws") as aws:
                 with self.assertRaisesRegex(ValueError, "initial protected main"):

@@ -19,12 +19,13 @@ class TestReleasePreflight(unittest.TestCase):
 
     def test_inventory_is_bound_to_distinct_published_versions_and_digest(self):
         account = "123456789012"
+        approved_role = f"arn:aws:iam::{account}:role/ci/FixtureWriter"
         inventory = {
             "schema_version": 1,
             "environment": "test",
             "region": "us-east-2",
             "account_id": account,
-            "apply_role_arn": f"arn:aws:iam::{account}:role/acq-sim-test-github-deploy",
+            "apply_role_arn": approved_role,
             "backend": {"bucket": "synthetic-fixture", "key": "test/stack.tfstate",
                         "lineage": "b" * 36},
             "stack_inputs_sha256": "c" * 64,
@@ -41,44 +42,43 @@ class TestReleasePreflight(unittest.TestCase):
             path = Path(directory) / "input.json"
             path.write_text(json.dumps(inventory))
             digest = sha256(path)
-            verify_target(path, digest, account)
+            verify_target(path, digest, account, approved_role)
             for size, character, allowed in ((1011, "a", True), (1012, "a", False), (510, "é", False)):
                 with self.subTest(size=size, character=character):
                     inventory["backend"]["key"] = "test/" + character * (size - 13) + ".tfstate"
                     path.write_text(json.dumps(inventory))
                     if allowed:
-                        verify_target(path, sha256(path), account)
+                        verify_target(path, sha256(path), account, approved_role)
                     else:
                         with self.assertRaisesRegex(ValueError, "invalid test backend binding"):
-                            verify_target(path, sha256(path), account)
+                            verify_target(path, sha256(path), account, approved_role)
             inventory["backend"]["key"] = "test/stack.tfstate"
-            approved_role = inventory["apply_role_arn"]
             for role in (
-                approved_role + "-sse-s3", approved_role.replace("-test-", "-prod-"),
-                approved_role.replace("github-deploy", "planner"), approved_role.replace(account, "999999999999"),
+                approved_role + "-other", approved_role.replace("/ci/", "/other/"),
+                approved_role.replace(account, "999999999999"),
             ):
                 with self.subTest(role=role):
                     inventory["apply_role_arn"] = role
                     path.write_text(json.dumps(inventory))
-                    with self.assertRaisesRegex(ValueError, "missing test role"):
-                        verify_target(path, sha256(path), account)
+                    with self.assertRaisesRegex(ValueError, "test role"):
+                        verify_target(path, sha256(path), account, approved_role)
             inventory["apply_role_arn"] = approved_role
             path.write_text(json.dumps(inventory))
             digest = sha256(path)
             with self.assertRaisesRegex(ValueError, "unknown test account"):
-                verify_target(path, digest, "111111111111")
+                verify_target(path, digest, "111111111111", approved_role)
             inventory["backend"]["kms_key_arn"] = "obsolete"
             path.write_text(json.dumps(inventory))
             with self.assertRaisesRegex(ValueError, "invalid test backend binding"):
-                verify_target(path, sha256(path), account)
+                verify_target(path, sha256(path), account, approved_role)
             del inventory["backend"]["kms_key_arn"]
             inventory["dependencies"]["acl"]["function_arn"] = (
                 f"arn:aws:lambda:us-east-2:{account}:function:acl-fixture:live")
             path.write_text(json.dumps(inventory))
             with self.assertRaisesRegex(ValueError, "unapproved test inventory"):
-                verify_target(path, digest, account)
+                verify_target(path, digest, account, approved_role)
             with self.assertRaisesRegex(ValueError, "numeric version"):
-                verify_target(path, sha256(path), account)
+                verify_target(path, sha256(path), account, approved_role)
 
     def test_saved_plan_only_allows_exact_reviewed_update(self):
         address = "module.api.aws_lambda_function.console"

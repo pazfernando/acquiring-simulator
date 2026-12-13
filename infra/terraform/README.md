@@ -1,11 +1,10 @@
 # Infrastructure as code — acquiring simulator
 
-Status: **authored, locally validated, never applied.** No AWS account was
-contacted, no Terraform state was created or changed, no plan was run against a
-backend, and no pipeline was executed. Deployment authority persists from the
-owner continuation of 2026-11-23, but a concrete destination (account,
-environment, domains, certificates, artifact identities, OIDC subject) and the
-approval gates are still required before anything is provisioned.
+Status: **authored; test is pending first provisioning.** See
+[PROJECT.md](../../docs/ai-sdlc/PROJECT.md) and
+[PRODUCT_CONTEXT.md](../../docs/ai-sdlc/PRODUCT_CONTEXT.md) for execution facts
+and the approved source routing. Remote execution and deployment require
+separate authorization.
 
 Owner-selected direction: native Terraform HCL, remote state in S3, region
 `us-east-2`, GitHub Actions OIDC (no long-lived keys). The legacy
@@ -16,7 +15,7 @@ provenance; it is not the target topology and is not deployable as such.
 
 ```text
 infra/terraform/
-  bootstrap-sse-s3/     # fresh state bucket only, separate local bootstrap state
+  bootstrap-sse-s3/     # fresh state bucket only, separate private bootstrap state
   bootstrap/            # legacy CMK recovery only; preserve with its original state
   modules/
     network/            # VPC, 2 public + 2 private subnets, SGs, endpoints, flow logs
@@ -27,7 +26,7 @@ infra/terraform/
     ws/                 # WebSocket API, $connect authorizer (TTL 0), notifier
     data/               # journal, events, issuer truth, registry, connections, assertion replay
     observability/      # 7-day logs, alarms
-    identity/           # GitHub OIDC provider, exact-sub deploy role, runtime guardrail
+    identity/           # runtime guardrail; production deploy identity; test-only override
   envs/stack/           # per-environment wiring; every unresolved value is required
   tools/policy_checks.py
 ```
@@ -43,7 +42,7 @@ infra/terraform/
 | WebSocket API + `$connect` authorizer + custom domain + notifier | `modules/ws` |
 | Keycloak single task + Aurora + ALB path allowlist + operator path | `modules/keycloak` |
 | Registry / journal / event / connection / assertion tables | `modules/data` |
-| Per-function roles, explicit deny, OIDC provider + deploy role | `modules/identity` |
+| Per-function roles, runtime guardrail; production deployment identity | `modules/identity` and runtime modules |
 | Observations: 7-day retention, alarms | `modules/observability`, plus log groups in each module |
 | S3 state: versioning, SSE-S3, BPA, `use_lockfile`, explicit bootstrap | `bootstrap-sse-s3/`, `envs/stack/backend.tf` |
 
@@ -53,44 +52,23 @@ is deliberate rather than duplicating application packaging.
 
 ## Backend bootstrap (human, once, separate from the stack)
 
+Use the [manual test workflow](../../docs/aws-operation-a.md#first-test-provisioning)
+on protected `main`. Both phases use the existing GitHub `test` Environment
+role. Bootstrap creates only the state bucket and its settings; its saved
+plan and independent bootstrap state use `TF_TEST_PRIVATE_BUCKET` for
+private custody. Without it only a diagnostic plan is possible. APPLY
+requires the owner’s separate, digest-bound approval dispatch.
+
 The [owner decision](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/state-encryption-sse-s3.md)
-selects SSE-S3. Rollout requires separate authorization. The following procedure
-is for a **fresh** `us-east-2` bucket only, with an approved administrative
-principal and a reviewed plan containing only creates. Before planning, confirm
-that the bucket names are unused and the bootstrap working directory and state
-are new. Stop if a target exists or its status cannot be established. The root
-is fixed to `us-east-2` so bucket creation fails on a name collision, including
-when the target is already owned by the account.
-
-```bash
-cd infra/terraform/bootstrap-sse-s3
-terraform init
-terraform plan \
-  -var "aws_account_id=<12-digit account>" \
-  -var "state_bucket_name=<globally unique bucket>" \
-  -var "trusted_principal_arns=[\"arn:aws:iam::<account>:role/<bootstrap-admin>\",\"arn:aws:iam::<account>:role/acq-sim-<env>-github-deploy\"]"
-```
-
-Keep the fresh root's local `bootstrap-sse-s3.tfstate` private and separate
-from any legacy bootstrap state. Never import existing buckets into this
-root or initialize it from a legacy working directory or state. The bucket has
-`prevent_destroy`. After separately authorized provisioning, initialize a
-fresh stack working directory with the approved, nonsecret backend values:
-
-```bash
-cd infra/terraform/envs/stack
-terraform init \
-  -backend-config="bucket=<state bucket>" \
-  -backend-config="key=acq-sim/<env>/stack/terraform.tfstate" \
-  -backend-config="region=us-east-2" \
-  -backend-config="encrypt=true" \
-  -backend-config="use_lockfile=true"
-```
+selects SSE-S3. The bootstrap phase accepts only a positively absent fresh
+bucket in `us-east-2`. The stack phase checks owner, region, versioning,
+privacy, encryption and history; it stops on existing or ambiguous state.
+Neither phase imports resources or migrates state.
 
 State is environment-separated by key and locked with S3-native `use_lockfile`.
 State, `.tflock` and `.test-release` writes must explicitly request `AES256`.
 S3 authorization controls reads without a separate customer-managed key permission.
-The existing deploy policy only permits ordinary deletes for locks and markers in
+The production base deploy policy only permits ordinary deletes for locks and markers in
 the state bucket; it grants object access only to the reviewed `state_key` and
 those two companions. Use the default workspace with the default `env:/`
 discovery prefix. Separate statements in the same managed policy scope application
@@ -98,26 +76,15 @@ S3 permissions to the reviewed console bucket, environment release prefixes and
 exact truststores. The state statements grant no state CMK permissions.
 Noncurrent-version retention remains configured separately.
 
-`bootstrap/` is recovery-only. Preserve its state, bucket configuration, CMK,
-alias, policies and authorized recovery principals. Both workflows reuse the
-exact existing `test` Environment role ARN and the established managed policy
-and attachment; manual PLAN also retains its restricted session policy. The
-automatic apply guard does not allow IAM enrollment or changes to that role,
-policy or attachment.
-
-**Rollout is blocked** until independent verification identifies the prior
-backend, current state and historical versions/keys, writers and locks, all
-role policies and boundaries, bucket and key policies, applicable organization
-controls and grants. Prove the effective workflow permissions do not overlap
-historical state or CMK recovery access and do not widen the exact fresh
-state/lock/marker grants. Check that the effective boundary is enforced beyond
-the preflights and the PLAN session restriction, and that rendered policy sizes
-fit the approved key. Verify historical recovery with an authorized principal
-before any separately authorized in-place policy change; a previous policy
-version may contain the only working recovery permissions. Stop and escalate
-if workflow isolation and historical recovery cannot both be preserved on
-existing identities. Migration and live policy/key/access changes require a
-separate reviewed plan and owner approval.
+`bootstrap/` is recovery-only. The test entry points materialize a private
+stack root containing only the runtime guardrail from the identity module:
+deployment trust, role, policy, attachment and provider are absent, and workload IAM keeps its
+existing addresses. The shared base rejects direct test use of its deployment
+role. Test consumers reject state already managing a deployment identity;
+stop for separate reconciliation if found. Production retains its existing
+resource addresses. The test role's effective permissions and trust need
+independent readback before live use. Keep recovery principals and state
+outside test workflow access.
 
 ## Required inputs (fail closed)
 
@@ -130,13 +97,18 @@ has a fabricated default. `terraform plan` fails rather than improvising.
 | Domains/DNS | `console_fqdn`, `api_fqdn`, `auth_fqdn`, `ws_fqdn`, `acl_fqdn`, `processor_fqdn`, `dns_zone_id`, `console_bucket_name` |
 | Certificates | `console_certificate_arn` (us-east-1), `api_certificate_arn`, `auth_certificate_arn`, `ws_certificate_arn`, `acl_certificate_arn`, `processor_certificate_arn` (us-east-2) |
 | State and publication isolation | `state_bucket_arn`, `state_key`, `legacy_state_bucket_names` (explicit reviewed set; empty only if no historical state buckets exist), `release_artifact_bucket_name` |
-| OIDC | `github_oidc_subject` (exact, no wildcard), `create_oidc_provider`, `existing_oidc_provider_arn` |
+| Deployment identity | Test: the GitHub `test` Environment's existing `AWS_ROLE_ARN` and same-account `AWS_ACCOUNT_ID`. Base production root: `github_oidc_subject`, `create_oidc_provider`, `existing_oidc_provider_arn`. |
 | Audiences/identity | `console_audience`, `acl_audience`, `simulator_audience`, `ws_audience`, `demo_subject` |
+| Test live trace (reviewed normal updates) | `enable_test_live_trace`: JSON `true`; `test_live_demo_context`: `acquirerRef`, `merchantRef`, `terminalRef`, `currency` from the approved synthetic demo context; `test_service_subjects`: `console`, `acl` with exact approved service subjects; `test_acl_identity`: `parameter_name` (under `/test/`), `parameter_version` (positive integer), `kms_key_arn` (test-account key in `us-east-2`), `extension_arn` (versioned ARM64 Parameters and Secrets Lambda extension), `assertion_key_id` (approved key identifier). First provisioning leaves LIVE disabled. |
 | Artifacts (built by CI, recorded by digest) | `console_api_artifact`, `mtls_authorizer_artifact`, `ws_authorizer_artifact`, `ws_notifier_artifact` (bucket, key, S3 version, base64 SHA-256) |
 | Backends | `acl_backend_lambda_invoke_arn`, `acl_backend_lambda_name`, `processor_backend_lambda_invoke_arn`, `processor_backend_lambda_name` |
 | mTLS custody | `acl_truststore_uri`, `acl_truststore_version`, `processor_truststore_uri`, `processor_truststore_version` (exact S3 version, never `latest`) |
 | Keycloak | `keycloak_image_digest` (`@sha256:` required), optional `bootstrap_admin_secret_arn` |
 | Operations | optional `alarm_topic_arn`; sizing/proposal defaults are variables and are confirmed in the cost statement |
+
+Use references only for the ACL identity. The first stack workflow consumes
+direct test settings, not an inventory. Prepare the private stack JSON only
+for release enrollment after independent readback of actual state.
 
 Not authored here because the design is open: the Keycloak realm import
 artifact and client/key registration (blocked on D-5 / G0). No realm JSON is
@@ -320,10 +292,12 @@ protection).
    deployment input for reproducibility.
 # Automatic test release
 
-`.github/workflows/ci.yml` consumes the verified ZIP bundle from the initial
-protected-main push. The `test` job checks the existing `AWS_ROLE_ARN` against
-`apply_role_arn` in the digest-pinned `test-release-inventory.json`, along with
-the protected account, region, OIDC subject, backend and `TEST_STACK_INPUTS`.
+With the checked-in test lifecycle set to `ready`, `.github/workflows/ci.yml`
+consumes the verified ZIP bundle from the initial protected-main push. The
+`test-stage` job uses the GitHub `test` Environment's `AWS_ROLE_ARN`.
+It compares the `apply_role_arn` in the digest-pinned
+`test-release-inventory.json` with that role, and verifies the account,
+region, backend and `TEST_STACK_INPUTS`.
 `test-stage-policy.json` binds `artifact_bucket` and `console_bucket`; neither
 may be the state bucket. The existing protected `APPROVED_TEST_INVENTORY_SHA256`
 and `APPROVED_TEST_STAGE_SHA256` bind the exact JSON bytes. These are test

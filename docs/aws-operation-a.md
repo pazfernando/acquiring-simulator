@@ -1,6 +1,6 @@
 # Operation A: AWS implementation and local verification
 
-This is a synthetic CP authorization slice, not an AWS deployment or a certified network integration. See `ai-sdlc/work-items/WI-ACQ-AUTH-001/aws-architecture-update.md` for owner evidence, scope, upstream sources, scenario mapping and remaining review gates.
+This is a synthetic CP authorization slice, not an AWS deployment or a certified network integration. See [PROJECT.md](ai-sdlc/PROJECT.md), [PRODUCT_CONTEXT.md](ai-sdlc/PRODUCT_CONTEXT.md) and the [architecture update](ai-sdlc/work-items/WI-ACQ-AUTH-001/aws-architecture-update.md) for execution facts, source routing and the approved scope.
 
 ## Build and test
 
@@ -13,20 +13,60 @@ export JAVA_HOME="$HOME/.local/opt/jdk-25"
 
 ## Infrastructure (not applied)
 
-`infra/template.yaml` defines HTTP API JWT validation, three Java 25 ARM64 Lambdas, two on-demand DynamoDB tables, scoped IAM, API throttling and seven-day log retention. JWT issuer/audience have no permissive defaults. Processor can invoke only Mastercard and cannot read issuer truth; Mastercard can invoke only Issuer. The account's operators must restrict direct function invocation because event requestContext is trusted only at the API Gateway/IAM boundary. Independent Security review remains required.
+`infra/template.yaml` defines HTTP API JWT validation, three Java 25 ARM64 Lambdas, two on-demand DynamoDB tables, scoped IAM, API throttling and seven-day log retention. JWT issuer/audience have no permissive defaults. Processor can invoke only Mastercard and cannot read issuer truth; Mastercard can invoke only Issuer. The account's operators must restrict direct function invocation because event requestContext is trusted only at the API Gateway/IAM boundary. Independent Security review remains required. The first-provisioning workflow below uses the separate [Terraform design](../infra/terraform/README.md).
 
-A deployment requires separate human authorization and isolated account/region, JWT provider, verified Java 25 runtime availability, reviewed transformed CloudFormation and cost controls. No deploy/push/PR commands were executed. SAM/CloudFormation service deployment and real JWT delivery are not established by local tests.
+## First test provisioning
+
+The checked-in lifecycle is `pending-first-provisioning`. Initial CI on protected `main` packages the candidate once and records commit, run ID, artifact ID and manifest SHA-256. It reports **Test not deployed by CI**. Normal PLAN and automatic releases require `ready`.
+
+### Before dispatch
+
+Use the canonical repository's **terraform** `workflow_dispatch` on protected, current `main`, `target: test`, first run attempt. With separate authorization, confirm actual required checks/review for `main` and the `test` Environment's main-only deployment policy. Confirm the existing role's scoped permissions and trust for the repository-issued immutable subject (`repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test`, audience `sts.amazonaws.com`). Confirm cross-environment and out-of-band writer isolation. These are provider controls and readbacks; the YAML alone does not verify them.
+
+Both phases and normal updates use the exact `test` Environment's `AWS_ROLE_ARN` and `AWS_ACCOUNT_ID`. A role may have a custom path. The job compares each value with a fingerprint taken outside any Environment; an equal value, missing proof, invalid role or cross-account ARN stops the route. A repository-level production value can coexist when the bound test value is provably different. No `OIDC_SUBJECT` variable is consumed. Terraform leaves the existing deployment identity and GitHub OIDC provider outside test state.
+
+### Phase 1 — initialize the state bucket separately
+
+Dispatch `BOOTSTRAP_PLAN` with the selected test role, `AWS_REGION=us-east-2`, dedicated `TF_STATE_BUCKET` and test `TF_STATE_KEY`. The bucket must return an explicit absence response; a collision, denial or unclear response blocks. The `bootstrap-sse-s3` root checks only creates for the dedicated bucket and its settings. A diagnostic plan uses disposable local state; an applyable plan uses a separate locked S3 backend in private custody. The existing role must have the specific read permission to establish absence and, only for an eventually authorized apply, the approved bootstrap permissions. No separate bootstrap role is selected.
+
+Preserve bootstrap state at `first-test/<TF_STATE_BUCKET>/bootstrap/bootstrap.tfstate` in the private bucket. The stack backend uses a different state file. Never publish bootstrap state or use the legacy recovery root for this phase.
+
+### Phase 2 — first stack plan
+
+After approved bootstrap and bucket readback, dispatch `FIRST_PLAN`. The existing role checks owner, region, versioning, SSE-S3, public-access controls and a complete version listing. A prior state version, delete marker for state, active lock, unrelated object, denied read or truncated listing blocks the fresh path. Only completed native lock history on the exact test key is allowed. Never replay an attempted apply as fresh; preserve and reconcile its state and lock first.
+
+Use the existing `TF_TEST_*` settings and history-cursor secret configured for the [stack inputs](../infra/terraform/README.md#required-inputs-fail-closed). First provisioning takes release coordinates from verified CI, leaves the Console release inactive and rejects enabling LIVE. No release enrollment files or prior stack state are inputs. Existing external prerequisites still need approved test bindings: DNS zone and names, issued certificates, versioned truststores, pinned Keycloak image, and the two versioned synthetic Lambda backends. Check permission for the exact dependencies and name/collision semantics in the reviewed plan; a create-only plan alone cannot prove every provider operation will reject an existing resource.
+
+Supply the successful first-attempt main CI `candidate_run`, `candidate_artifact` and `candidate_manifest` from its summary. The already approved test artifact bucket must contain that exact ZIP at `releases/test/<manifest-sha256>/lambda.zip` with SSE-S3 and a SHA-256 checksum. Supply its `lambda_object_version` and the reviewed `acl_code_sha256` and `processor_code_sha256` (hex). Staging the initial ZIP, if needed, needs separate authorization. The workflow compares the version, size and checksum against the verified bundle and checks both dependency versions and code digests. It uses pinned providers, the default workspace and native S3 locking. The plan guard accepts only creates and rejects identity management, DNS overwrite, import, move and drift.
+
+### Private review and APPLY
+
+For an applyable plan, set `TF_TEST_PRIVATE_BUCKET` **only** in `test` before planning. Use an existing approved private custody location in the test account (`us-east-2`, SSE-S3, versioning, public access blocked), separate from application, recovery and stack buckets. Limit access to the existing writer and authorized private reviewers. Check effective access, deny unapproved writes/deletion, set short plan retention and retain state, lock history and attempt records for recovery. The workflow checks ownership, public status, versioning and encryption, not every effective grant. Without this setting the workflow can still check a diagnostic plan; it discards those bytes and cannot apply them. No plan, state or private inputs go into GitHub artifacts or logs.
+
+Both phases with custody require `TF_TEST_LEGACY_STATE_BUCKET_NAMES` as an explicit JSON list of all historical and recovery buckets (`[]` only if none). Before credentials and again before execution, custody and fresh state must be distinct from each other, that list, declared console and release buckets, and both declared truststore locations. This does not require prior release enrollment.
+
+1. A maintainer other than Fernando dispatches the pending phase. The private key prefix is `first-test/<TF_STATE_BUCKET>/<phase>/`, where phase is `bootstrap` or `stack`. The workflow conditionally writes `plans/<plan-run-id>.tfplan` and prints the plan SHA-256 and review reference. Use the Terraform dispatch ID here, not the CI `candidate_run` or the later owner APPLY run ID. Confirm successful completion on the current protected commit.
+2. Review those exact bytes privately with the pinned Terraform version. Compare the SHA-256 to the producer log and inspect every create, dependency, role, account and backend. Do not paste plan output into a ticket. The review digest binds phase, plan run, commit, account, role, backend, custody, candidate inputs and plan hash. A plan-start review alone does not approve APPLY.
+3. Only after approval, Fernando dispatches `APPLY` on the same protected `main` with `approval` equal to `APPROVE:` followed by the exact review reference (`test:<phase>:<plan-run-id>:<review-sha256>`). Repeat the same stack candidate and dependency inputs for `stack`. The owner dispatch is the approval record. The workflow checks the GitHub sender, immutable owner ID, different planner, original run and current revision before OIDC. Denied or ambiguous readback stops the run. Protect the owner account and dispatch credentials; the workflow cannot distinguish an owner's API token from interactive use.
+4. The writer repeats freshness and input checks, verifies the digest before rendering the plan, and reserves `attempt` with a conditional write before applying the exact saved bytes under native locking. It never replans. Prior attempts (including deleted versions), changed inputs, re-runs and stale plans fail closed. After interruption preserve the marker, lock and state, including any emergency state. Stop for separately authorized reconciliation; do not delete evidence or retry as fresh. Neither apply switches lifecycle or activates a release.
+
+#### Failed APPLY and emergency state
+
+Stop all writers. Keep the `attempt` marker, locks, private plan and every state version. If Terraform leaves `errored.tfstate`, the run fails even if Terraform exits zero. Look up `incidents/<apply-run-id>/errored.tfstate` under the same phase prefix in private custody, then in the dedicated test state bucket. Both destinations require fresh private-bucket checks and an encrypted conditional write with version and checksum confirmation. The fallback uses only existing access. Before authorizing APPLY, confirm both destinations restrict recovery data to approved principals and retain incident versions. The incident object is never the active state.
+
+If neither write is confirmed, the job reports runner-only recovery. The restricted copy is under `$RUNNER_TEMP/first-recovery-*/errored.tfstate` (original private Terraform root if relocation failed). Hosted runner cleanup can destroy it; cancellation, forced termination or an outage of both destinations can prevent durable recovery. Check both private locations for ambiguous writes. Never print, attach, commit or publish state. Under separate recovery authority, secure any remaining copy privately, compare checksums, lineage, serial, lock ownership and actual resource identities against backend versions, then review a reconciliation plan. If state is missing or ambiguous, escalate for reconstruction. Do not force-unlock, push state, remove the reservation or redispatch as fresh.
+
+### Enroll normal updates after real state exists
+
+Keep pending until bootstrap and stack applies have independent readback of the actual backend, account, version, lineage and permissions plus the required QA, Security and human decisions. Prepare the release evidence below from that real state. For manual `PLAN`, independently review and pin the current S3 version, lineage, digest of workload and backend inputs, and the restricted session policy in `scripts/terraform_test_plan.py`. A subsequent state version invalidates the manual plan pin and requires fresh review. The automatic writer reads current versioned state on the reviewed lineage.
 
 ## Automatic test release prerequisites
 
-### Prepare the two release files offline
+Copy the [inventory example](../infra/terraform/examples/test-release-inventory.example.json) and [stage policy example](../infra/terraform/examples/test-stage-policy.example.json) into a private directory outside the checkout. Use independently verified post-apply state for the test account and backend bucket/key/lineage, the exact bound role ARN, distinct versioned publication buckets and both synthetic dependency ARNs and code digests. Dependency `owner_ref` is a shareable immutable ID of 1–32 ASCII characters, with a letter-only first segment and optional hyphen-separated alphanumeric segments (for example `ACL-123`). Pin `runtime_plan_sha256` only for a separately reviewed runtime delta.
 
-Copy the [inventory example](../infra/terraform/examples/test-release-inventory.example.json) and [stage policy example](../infra/terraform/examples/test-stage-policy.example.json) into a private working directory outside the checkout. Replace every placeholder with custodian-verified values: isolated test account, existing deploy role, current SSE-S3 state bucket/key/lineage, distinct versioned publication buckets, and both synthetic dependency version ARNs, code digests (lowercase hex) and reviewed owner references. Each dependency's `owner_ref` must be an immutable, publicly shareable ID of 1–32 ASCII characters: a letter-only segment followed by optional hyphen-separated alphanumeric segments (for example, `ACL-123`). Keep URLs, free text, tokens and credentials out of the inventory; keep any private supporting references in the custodian's separate record. Prep and release validation both enforce the ID format. Include `runtime_plan_sha256` in the policy only when there is an independently reviewed runtime delta to pin.
-
-Create the drafts and the separate, exact UTF-8 `TEST_STACK_INPUTS` JSON file with owner-only permissions (`0600`). The stack file must contain the custodian's full stack configuration, including the matching target/backend/buckets/OIDC settings below, pinned dependency names and versioned invoke ARNs, and the live-trace demo context, service subjects and ACL identity references. JSON numbers must remain finite at every depth; overflow such as `1e400` is refused by both prep and the writer. Leave producer-supplied artifact coordinates and `test_console_release_sha256` out. Do not add `stack_inputs_sha256` to the inventory draft; the helper computes it from the exact private bytes, including whitespace and final newline.
+Prepare the exact UTF-8 `TEST_STACK_INPUTS` privately (`0600`). It includes the test target, backend and publication bindings, versioned dependency references, plus reviewed live-trace demo context, service subjects and ACL identity references. Leave out producer-supplied Lambda artifact coordinates and `test_console_release_sha256`. Use finite JSON numbers, omit state CMK fields, and explicitly list `legacy_state_bucket_names` (`[]` if none). Omit `github_oidc_subject`, `create_oidc_provider` and `existing_oidc_provider_arn`.
 
 ```sh
-# After creating /private/test-release and filling the two copied drafts:
 python3 -B scripts/prepare_test_release_inputs.py \
   --inventory /private/test-release/inventory.json \
   --stage-policy /private/test-release/stage-policy.json \
@@ -35,68 +75,9 @@ python3 -B scripts/prepare_test_release_inputs.py \
   --output-dir /private/test-release/candidate
 ```
 
-The output directory must be new. After a refusal, fix the drafts and retry; if the directory already exists, use a new name. The helper validates local bindings, creates two candidate files exclusively with owner-only permissions (`0600`) and prints their exact SHA-256 values for review. After independent review and separate authorization, place those unchanged files at `infra/terraform/test-release-inventory.json` and `infra/terraform/test-stage-policy.json` and set `APPROVED_TEST_INVENTORY_SHA256` and `APPROVED_TEST_STAGE_SHA256` to their independently reviewed hashes. Never commit the private stack file. Changes to its bytes require a new inventory and review; changes to either public file require a new pin for that file.
+The helper computes `stack_inputs_sha256` over the exact private bytes; omit that field from the inventory draft. After independent review and separate authorization, place the unchanged public files at `infra/terraform/test-release-inventory.json` and `infra/terraform/test-stage-policy.json`. Bind their SHA-256 values using `APPROVED_TEST_INVENTORY_SHA256` and `APPROVED_TEST_STAGE_SHA256` exclusively in `test`, and preserve the exact private bytes in the `test` secret `TEST_STACK_INPUTS`. The role in the inventory is evidence compared against `AWS_ROLE_ARN`; it cannot choose the assumed role. Confirm secret scope through authorized metadata readback. Do not commit or log the private JSON.
 
-For the automatic release, provision only three configuration variables in the GitHub `test` environment: `AWS_ACCOUNT_ID` as the independent account binding and the two approval SHA-256 values above. Also store the exact stack JSON bytes approved by `stack_inputs_sha256` in the `test` secret `TEST_STACK_INPUTS`. Before enabling, have an authorized operator attest by metadata readback that these four names are exclusive to `test`, including the absence of broader definitions accessible to the repository. CI rejects visible repository/organization variable collisions by name and rejects missing scope evidence; that check does not establish the secret's scope. Do not publish or log the stack JSON.
-
-The automatic release no longer reads `AWS_ROLE_ARN`, `AWS_REGION`, `ENVIRONMENT`, `OIDC_SUBJECT`, `TF_STATE_BUCKET` or `TF_STATE_KEY` from GitHub variables. It reads the existing role ARN, region and backend from the independently verified inventory and fixes the environment to `test`. Leave names used by manual Terraform or other workflows in their required scopes; this change does not require changing those settings.
-
-### SSE-S3 state input and approval pins
-
-The [state encryption decision](ai-sdlc/work-items/WI-ACQ-DELIVERY/state-encryption-sse-s3.md)
-changes the backend binding only. The exact release inventory `backend` fields
-are `bucket`, `key` and `lineage`. Omit `kms_key_arn` there, `state_kms_key_arn`
-from `TEST_STACK_INPUTS`, and `TF_STATE_KMS_KEY_ARN` from hosted variables when
-separately authorized. The ACL identity's KMS input is unchanged. Review and
-repin `stack_inputs_sha256` and `APPROVED_TEST_INVENTORY_SHA256` over the new
-exact bytes; the staging policy remains separately pinned.
-
-Example backend and `apply_role_arn` fields (synthetic coordinates):
-
-```json
-{
-  "backend": {
-    "bucket": "example-fresh-test-state",
-    "key": "acq-sim/test/stack/terraform.tfstate",
-    "lineage": "12345678-0000-0000-0000-000000000001"
-  },
-  "apply_role_arn": "arn:aws:iam::123456789012:role/acq-sim-test-github-deploy"
-}
-```
-
-Bind the exact backend key again as `state_key` in `TEST_STACK_INPUTS`. Supply
-`release_artifact_bucket_name` from the staging policy and an explicit
-`legacy_state_bucket_names` array from the reviewed historical inventory.
-Use `[]` only if the custodian confirmed there are no historical buckets.
-For manual PLAN, use `TF_TEST_RELEASE_ARTIFACT_BUCKET_NAME` and
-`TF_TEST_LEGACY_STATE_BUCKET_NAMES` (JSON array); these are included in the
-reviewed workload digest. Both routes reject overlaps between the historical
-inventory and fresh state, publication or truststore buckets. State keys must
-be literal ASCII paths and leave space for both suffixes (at most 1,011 bytes).
-
-Both routes reuse the exact existing test role, with the automatic release
-deriving its ARN from the approved inventory and manual PLAN still using the
-`test` environment's `AWS_ROLE_ARN` matched to the reviewed workload digest.
-For manual planning, re-review the backend/workload digest (five AWS coordinates
-plus the workload and HCL defaults), state version and lineage, and the inline
-session policy in `scripts/terraform_test_plan.py`. The policy needs bucket
-location/versioning/encryption readback, version-specific state read and the
-native lock operations. Keep approved session and scope restrictions. The
-1,011-byte S3 key check does not guarantee that exact-ARN policies fit their
-size limits; qualify the enrolled key and policies without wildcarding it. Both
-workflows require the approved owner, region, versioned bucket and current state
-with `AES256` before backend initialization. The release writer verifies `AES256`
-and ETag on its conditional `.test-release` reservation and retains it after a
-failure for reconciliation. Follow the [fresh bootstrap and recovery
-boundaries](../infra/terraform/README.md#backend-bootstrap-human-once-separate-from-the-stack).
-
-The writer checks the reviewed stack JSON's `github_oidc_subject` against the canonical immutable subject `repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test`. GitHub's repository settings determine the issued subject. The stack inputs must set `create_oidc_provider` to `false` and bind the account's existing `token.actions.githubusercontent.com` provider ARN. Before enabling, have the custodian verify exact subject and `sts.amazonaws.com` audience in the existing role trust and verify the `test` deployment branch policy separately. Review any environment protection requiring per-run approval with the Coordinator.
-
-Resolve the repository-level `AWS_ACCOUNT_ID` collision with the settings owner after checking other consumers; a matching value still fails the scope check. Hosted writer preflight also requires a reviewed smoke runner, approved isolated preview, synthetic identity and authoritative admission/dispatch reader. An Actions rerun does not enter the automatic writer: it requires an initial push run on current protected `main` after those prerequisites are resolved. If a writer fails after acquiring its reservation, reconcile the recorded state and marker before any separately authorized attempt; the candidate runtime might already be installed while the old console prefix still serves. Do not clear the marker blindly or retry a purchase.
-
-Rollout remains blocked until independent readback verifies the prior backend,
-historical recovery, all effective role policies and grants, and absence of
-overlap between workflow access and historical recovery access.
+The release writer still requires a reviewed smoke runner, isolated staged preview, approved synthetic identity and authoritative admission/dispatch evidence. No hosted smoke is implemented by the first-provisioning path. The writer takes a conditional `.test-release` reservation and keeps it after an interrupted attempt. Reconcile state and serving readback before any separately authorized recovery; the candidate runtime may be installed while the previous console prefix is still active.
 
 ## Registry provisioning
 

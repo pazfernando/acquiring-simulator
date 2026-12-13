@@ -26,7 +26,7 @@ owner-confirmed two-environment deployment model:
     the removed per-action names must never reappear;
   * promotion deploys the tested artifact to `test` first, verifies it there,
     and only then promotes the same artifact to `production`;
-  * every mutation-capable job targets the reviewer-bearing environment;
+  * only the two guarded test writers may mutate outside production;
   * no gate can be silently skipped.
 
 These are static assertions over the YAML, not a substitute for a real
@@ -62,8 +62,7 @@ DEFAULT_TERRAFORM = REPO_ROOT / ".github" / "workflows" / "terraform.yml"
 ALLOWED_ENVIRONMENTS = {"test", "production"}
 # Environment names that belonged to a superseded model and must never return.
 REMOVED_ENVIRONMENTS = ("terraform-plan", "terraform-apply")
-# `production` is the only environment documented as carrying required
-# reviewers, so it is the only acceptable target for a mutating job.
+# Outside the guarded test helpers, mutations require the reviewer-bearing environment.
 REVIEWER_ENVIRONMENT = "production"
 
 # Commands that mutate infrastructure or a runtime target.
@@ -572,9 +571,28 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         "complete bundle producer precedes the only upload",
     )
     test_preflight = job_map.get("test-release-preflight") or {}
+    ready_if = release_if + " && needs.workflow-policy.outputs.test_lifecycle == 'ready'"
+    workflow_policy = job_map.get("workflow-policy") or {}
+    lifecycle_steps = [step for step in steps_of(workflow_policy)
+                       if step.get("id") == "lifecycle"]
+    report.check(
+        "a mandatory unprivileged gate resolves the explicit checked-in lifecycle",
+        len(lifecycle_steps) == 1
+        and lifecycle_steps[0].get("if") is None
+        and lifecycle_steps[0].get("continue-on-error") is None
+        and workflow_policy.get("continue-on-error") is None
+        and workflow_policy.get("outputs") == {
+            "test_lifecycle": "${{ steps.lifecycle.outputs.mode }}",
+        }
+        and lifecycle_steps[0].get("run", "").splitlines() == [
+            "set -euo pipefail", 'mode="$(python3 scripts/test_lifecycle.py)"',
+            """printf 'mode=%s\\n' "$mode" >> "$GITHUB_OUTPUT" """.strip(),
+        ],
+    )
     input_paths = ["infra/terraform/test-release-inventory.json", "infra/terraform/test-stage-policy.json"]
-    public_vars = {"AWS_ACCOUNT_ID", "APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256"}
-    variable_inputs = {name: "${{ vars." + name + " }}" for name in public_vars}
+    public_vars = {"APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256"}
+    variable_inputs = {name: "${{ vars." + name + " }}" for name in
+                       public_vars | {"AWS_ACCOUNT_ID", "AWS_ROLE_ARN"}}
     run_inputs = {
         "GH_TOKEN": "${{ github.token }}",
         "GITHUB_REF_PROTECTED": "${{ github.ref_protected }}",
@@ -587,6 +605,8 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         "EXPECTED_ARTIFACT_ID": "${{ needs.release-artifact.outputs.artifact_id }}",
         "EXPECTED_MANIFEST_SHA256": "${{ needs.release-artifact.outputs.manifest_sha256 }}",
         "OUTSIDE_TEST_NAMES": "${{ needs.gate-summary.outputs.outside_test_names }}",
+        "OUTSIDE_AWS_ACCOUNT_ID": "${{ needs.gate-summary.outputs.outside_account_id }}",
+        "OUTSIDE_AWS_ROLE_ARN": "${{ needs.gate-summary.outputs.outside_role_arn }}",
     }
     release_command = ["python3", "scripts/deploy_test_release.py", '"$RUNNER_TEMP/test-release"', *input_paths]
     release_checkout = {"ref": "${{ needs.candidate.outputs.sha }}", "persist-credentials": False}
@@ -594,8 +614,8 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     public_env = public_steps[-1].get("env", {}) if public_steps else {}
     report.check(
         "test preflight runs only after initial main producer and ties download to its output",
-        test_preflight.get("if") == release_if
-        and set(needs_of(test_preflight)) == {"candidate", RELEASE_JOB, "gate-summary"}
+        test_preflight.get("if") == ready_if
+        and set(needs_of(test_preflight)) == {"candidate", RELEASE_JOB, "gate-summary", "workflow-policy"}
         and test_preflight.get("permissions") == {"contents": "read", "actions": "read"}
         and test_preflight.get("environment") == "test"
         and len(public_steps) == 2
@@ -634,8 +654,10 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
                  and "--preflight" not in step["run"]]
     report.check(
         "only the serialized initial main release job writes to test using the declared role",
-        stage.get("environment") == "test" and stage.get("if") == release_if
-        and set(needs_of(stage)) == {"candidate", RELEASE_JOB, "gate-summary", "test-release-preflight"}
+        stage.get("environment") == "test" and stage.get("if") == ready_if
+        and set(needs_of(stage)) == {
+            "candidate", RELEASE_JOB, "gate-summary", "workflow-policy", "test-release-preflight",
+        }
         and {name: job.get("environment") for name, job in job_map.items() if job.get("environment")}
         == {"test-release-preflight": "test", "test-stage": "test"}
         and stage.get("concurrency") == {"group": "acquiring-simulator-test-writer",
@@ -671,9 +693,26 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     summary = job_map.get(SUMMARY_JOB)
     summary_needs = set(needs_of(summary)) if isinstance(summary, dict) else set()
     summary_run = run_text(summary) if isinstance(summary, dict) else ""
+    status_steps = [step for step in steps_of(summary or {})
+                    if step.get("name") == "Record the immutable candidate and pending test status"]
+    report.check(
+        "pending first provisioning reports test not deployed and points to the manual path",
+        len(status_steps) == 1 and status_steps[0].get("if") == release_if
+        and status_steps[0].get("continue-on-error") is None
+        and status_steps[0].get("env") == {
+            "MODE": "${{ needs.workflow-policy.outputs.test_lifecycle }}",
+            "ARTIFACT_ID": "${{ needs.release-artifact.outputs.artifact_id }}",
+            "MANIFEST_SHA256": "${{ needs.release-artifact.outputs.manifest_sha256 }}",
+        }
+        and "pending-first-provisioning)" in summary_run and "Test not deployed by CI" in summary_run
+        and "docs/aws-operation-a.md#first-test-provisioning" in summary_run
+        and "Missing or invalid test lifecycle output" in summary_run
+        and not any("provision_test.py" in run_text(job) for job in job_map.values()),
+    )
     scope_steps = [step for step in steps_of(summary or {}) if step.get("id") == "release-variable-scope"]
     scope_expr = scope_steps[0].get("env", {}).get("OUTSIDE_TEST_NAMES", "") if scope_steps else ""
     scope_parts = re.findall(r"\$\{\{[^}]+\}\}", scope_expr)
+    identity_steps = [step for step in steps_of(summary or {}) if step.get("id") == "identity-scope"]
     report.check(
         "the environment-free summary checks every critical release variable for broader scope",
         len(scope_steps) == 1 and scope_steps[0].get("if") == release_if
@@ -683,8 +722,18 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
             f"${{{{ vars.{name} != '' && '{name}' || '' }}}}" for name in sorted(public_vars)
         )
         and " ".join(scope_parts) == scope_expr
-        and 'printf \'names=%s\\n\' "${names[*]:-none}" >> "$GITHUB_OUTPUT"' in scope_steps[0].get("run", ""),
-        "only names flow to the preflight and writer; absent scope evidence blocks release",
+        and 'printf \'names=%s\\n\' "${names[*]:-none}" >> "$GITHUB_OUTPUT"' in scope_steps[0].get("run", "")
+        and not summary.get("environment")
+        and len(identity_steps) == 1 and identity_steps[0].get("if") == release_if
+        and identity_steps[0].get("continue-on-error") is None
+        and identity_steps[0].get("run") == "python3 -B scripts/test_aws_binding.py"
+        and identity_steps[0].get("env") == {
+            key: variable_inputs[key] for key in ("AWS_ACCOUNT_ID", "AWS_ROLE_ARN")
+        }
+        and all(summary.get("outputs", {}).get("outside_" + field) ==
+                "${{ steps.identity-scope.outputs.outside_" + field + " }}"
+                for field in ("account_id", "role_arn")),
+        "only names and scope digests flow to preflight and writer; absent scope evidence blocks release",
     )
     report.check(
         "a required-check summary fails the workflow when any gate did not succeed",
@@ -893,22 +942,33 @@ def check_terraform(doc: dict, report: Report) -> None:
     job_map = jobs(doc)
     dispatch = on_block(doc)
     inputs = ((dispatch or {}).get("workflow_dispatch") or {}).get("inputs") or {}
+    candidate_inputs = {
+        "APPROVAL": "approval",
+        "CANDIDATE_RUN": "candidate_run", "CANDIDATE_ARTIFACT": "candidate_artifact",
+        "CANDIDATE_MANIFEST": "candidate_manifest", "LAMBDA_OBJECT_VERSION": "lambda_object_version",
+        "ACL_CODE_SHA256": "acl_code_sha256", "PROCESSOR_CODE_SHA256": "processor_code_sha256",
+    }
     report.check(
-        "Terraform dispatch accepts only test PLAN",
+        "Terraform is test-only manual dispatch with explicit planning phases and digest-bound APPLY",
         set(dispatch or {}) == {"workflow_dispatch"}
-        and set(inputs) == {"target", "operation"}
+        and set(inputs) == {"target", "operation", *candidate_inputs.values()}
         and all(
             {key: value for key, value in (inputs.get(name) or {}).items() if key != "description"}
             == {"type": "choice", "required": True, "options": options, "default": options[0]}
-            for name, options in (("target", ["test"]), ("operation", ["PLAN"]))
-        ),
+            for name, options in (("target", ["test"]),
+                                  ("operation", ["PLAN", "BOOTSTRAP_PLAN", "FIRST_PLAN", "APPLY"]))
+        )
+        and all(inputs[name].get("type") == "string" for name in candidate_inputs.values()),
     )
 
     route = job_map.get("route") or {}
+    route_steps = steps_of(route)
+    scope_env = {name: "${{ vars." + name + " }}" for name in (
+        "AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "TF_TEST_PRIVATE_BUCKET")}
     report.check(
-        "the unbound resolver rejects dispatch outside canonical protected main test PLAN",
-        set(route) == {"name", "runs-on", "timeout-minutes", "permissions", "steps"}
-        and len(steps_of(route)) == 1
+        "the unbound resolver rejects dispatch outside canonical protected main test",
+        set(route) == {"name", "runs-on", "timeout-minutes", "permissions", "steps", "outputs"}
+        and len(route_steps) == 5
         and all(
             set(step) == {"shell", "env", "run"}
             and step["shell"] == "bash"
@@ -918,15 +978,15 @@ def check_terraform(doc: dict, report: Report) -> None:
                 "REPOSITORY_OWNER_ID": "${{ github.repository_owner_id }}",
                 "REF_PROTECTED": "${{ github.ref_protected }}",
             }
-            for step in steps_of(route)
+            for step in route_steps[:1]
         )
-        and " ".join(run_text(route).split()) == (
+        and " ".join(route_steps[0]["run"].split()) == (
             'if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || '
             '"$GITHUB_REPOSITORY" != pazfernando/acquiring-simulator || '
             '"$GITHUB_REPOSITORY_ID" != 1464183820 || "$REPOSITORY_OWNER_ID" != 819418 || '
             '"$GITHUB_REF" != refs/heads/main || "$REF_PROTECTED" != true || '
-            '"$TARGET" != test || "$OPERATION" != PLAN ]]; then '
-            'echo "::error::Terraform requires manual test PLAN on protected main in the canonical repository." '
+            '"$TARGET" != test || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then '
+            'echo "::error::Terraform requires manual test dispatch on protected main in the canonical repository." '
             'exit 1 fi'
         ),
     )
@@ -952,45 +1012,83 @@ def check_terraform(doc: dict, report: Report) -> None:
         "with": {"ref": "${{ github.sha }}", "persist-credentials": False},
     }
     verify = {"run": 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'}
+    report.check(
+        "manual operations require the matching lifecycle before entering test; APPLY fails closed",
+        list(map(action, route_steps[1:])) == [
+            checkout, verify, {
+                "env": {"OPERATION": "${{ inputs.operation }}"},
+                "run": 'mode="$(python3 -I scripts/test_lifecycle.py)"\n'
+                       'case "$OPERATION:$mode" in\n'
+                       '  PLAN:ready|BOOTSTRAP_PLAN:pending-first-provisioning|FIRST_PLAN:pending-first-provisioning|APPLY:pending-first-provisioning) ;;\n'
+                       '  *) echo "::error::Invalid lifecycle or operation. APPLY requires verified private plan custody '
+                       'and prior approval."; exit 1 ;;\n'
+                       'esac\n',
+            }, {
+                "id": "scope", "env": scope_env, "run": "python3 -B scripts/test_aws_binding.py",
+            },
+        ] and route.get("outputs") == {
+            field: "${{ steps.scope.outputs." + field + " }}" for field in (
+                "outside_account_id", "outside_role_arn", "outside_private")
+        },
+    )
     enrolled = {name: "${{ vars." + name + " }}" for name in BACKEND_VARIABLES}
+    enrolled.update({name: "${{ inputs." + field + " }}" for name, field in candidate_inputs.items()})
+    enrolled.update({
+        "TF_TEST_PRIVATE_BUCKET": "${{ vars.TF_TEST_PRIVATE_BUCKET }}",
+        "OUTSIDE_PRIVATE": "${{ needs.route.outputs.outside_private }}",
+        "OPERATION": "${{ inputs.operation }}", "GH_TOKEN": "${{ github.token }}",
+        "GITHUB_REF_PROTECTED": "${{ github.ref_protected }}",
+        "OUTSIDE_AWS_ACCOUNT_ID": "${{ needs.route.outputs.outside_account_id }}",
+        "OUTSIDE_AWS_ROLE_ARN": "${{ needs.route.outputs.outside_role_arn }}",
+    })
     for field in SUPPLIED | OPTIONAL:
         name = input_name(field)
         context = "secrets" if field in SENSITIVE_INPUTS else "vars"
         enrolled[name] = "${{ " + context + "." + name + " }}"
-    helper = "python3 -I scripts/terraform_test_plan.py "
+    helper = "python3 -B scripts/terraform_test_plan.py "
+    first = "python3 -B scripts/provision_test.py "
+    update_if = "inputs.operation == 'PLAN'"
+    first_if = "inputs.operation == 'BOOTSTRAP_PLAN' || inputs.operation == 'FIRST_PLAN' || inputs.operation == 'APPLY'"
     report.check(
         "readiness checks direct test variables and workload inputs against independent evidence",
         list(map(action, steps_of(readiness))) == [
-            checkout, verify, {"run": helper + "check", "env": enrolled},
+            checkout, verify, {"run": helper + "check", "env": enrolled, "if": update_if},
         ],
     )
+    def assume(binding, condition, **policy):
+        return {
+            "if": condition,
+            "uses": "aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd",
+            "with": {
+                "role-to-assume": "${{ steps." + binding + ".outputs.role }}",
+                "allowed-account-ids": "${{ steps." + binding + ".outputs.account }}",
+                "aws-region": "${{ steps." + binding + ".outputs.region }}",
+                "audience": "sts.amazonaws.com",
+                "role-session-name": "terraform-test-plan",
+                "role-duration-seconds": SESSION_SECONDS,
+                "mask-aws-account-id": True,
+                "unset-current-credentials": True,
+                "translate-env-variables": False,
+                "action-timeout-s": 60,
+                **policy,
+            },
+        }
+
     report.check(
-        "plan rechecks source bindings before restricted OIDC and before AWS or Terraform consumption",
+        "each plan binds the same Environment role before OIDC; only the guarded helper handles first provisioning",
         list(map(action, steps_of(plan))) == [
             checkout,
             verify,
-            {"run": helper + "bind", "env": enrolled, "id": "binding"},
+            {"run": helper + "bind", "env": enrolled, "id": "binding", "if": update_if},
+            {"run": first + "bind", "env": enrolled, "id": "first", "if": first_if},
             {
                 "uses": "hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e",
                 "with": {"terraform_version": "1.17.2", "terraform_wrapper": False},
             },
-            {
-                "uses": "aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd",
-                "with": {
-                    "role-to-assume": "${{ steps.binding.outputs.role }}",
-                    "allowed-account-ids": "${{ steps.binding.outputs.account }}",
-                    "inline-session-policy": "${{ steps.binding.outputs.policy }}",
-                    "aws-region": "${{ steps.binding.outputs.region }}",
-                    "audience": "sts.amazonaws.com",
-                    "role-session-name": "terraform-test-plan",
-                    "role-duration-seconds": SESSION_SECONDS,
-                    "mask-aws-account-id": True,
-                    "unset-current-credentials": True,
-                    "translate-env-variables": False,
-                    "action-timeout-s": 60,
-                },
-            },
-            {"run": helper + "plan", "env": enrolled},
+            assume("binding", update_if, **{"inline-session-policy": "${{ steps.binding.outputs.policy }}"}),
+            {"run": helper + "plan", "env": enrolled, "if": update_if},
+            assume("first", first_if),
+            {"run": first + "execute", "env": enrolled, "if": first_if},
         ],
     )
     report.check(
@@ -998,8 +1096,8 @@ def check_terraform(doc: dict, report: Report) -> None:
         set(job_map) == {"static", "route", "readiness", "plan"}
         and set(doc) in ({"name", "on", "permissions", "jobs"}, {"name", True, "permissions", "jobs"})
         and doc.get("permissions") == {"contents": "read"}
-        and route.get("permissions") == {}
-        and plan.get("permissions") == {"contents": "read", "id-token": "write"},
+        and route.get("permissions") == {"contents": "read"}
+        and plan.get("permissions") == {"contents": "read", "actions": "read", "id-token": "write"},
     )
 
     report.check("manual Terraform uses the same static checks",
@@ -1043,12 +1141,19 @@ def check_environments(files: dict, report: Report) -> None:
         for name, job in jobs(doc).items():
             if not isinstance(job, dict):
                 continue
-            if not any(re.search(pattern, run_text(job)) for pattern in MUTATION_PATTERNS):
+            text = run_text(job)
+            helper = "provision_test.py execute" in text or "deploy_test_release.py" in text
+            direct = any(re.search(pattern, text) for pattern in MUTATION_PATTERNS)
+            if not helper and not direct:
                 continue
             environment = job_environment(job)
+            guarded = (label, name) in {
+                ("terraform.yml", "plan"), ("ci.yml", "test-stage"), ("ci.yml", "test-release-preflight"),
+            }
             if environment is None:
                 ungated.append(f"{label}:{name}")
-            elif environment != REVIEWER_ENVIRONMENT:
+            elif (helper and (direct or not guarded or environment != "test")) or (
+                    not helper and environment != REVIEWER_ENVIRONMENT):
                 misdirected.append(f"{label}:{name}->{environment}")
     report.check(
         "every mutation-capable job declares an environment",
@@ -1056,11 +1161,11 @@ def check_environments(files: dict, report: Report) -> None:
         f"without environment={ungated}" if ungated else "all mutating jobs are gated",
     )
     report.check(
-        "mutation-capable jobs target the reviewer-bearing environment",
+        "test helpers are restricted to the guarded test jobs; direct mutations require production",
         not misdirected,
         f"wrong environment={misdirected}"
         if misdirected
-        else f"all use {REVIEWER_ENVIRONMENT}",
+        else "test and production targets are separated",
     )
 
 
@@ -1096,6 +1201,11 @@ def main(argv: list[str]) -> int:
         and not ({"environment", "if", "secrets", "permissions"} & static.keys())
         and 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"' in static_run
         and static_run.count("terraform init -backend=false") == 2
+        and 'python3 -B scripts/test_terraform_root.py "$work"' in static_run
+        and 'terraform -chdir="$work/envs/stack" init -backend=false -lockfile=readonly' in static_run
+        and 'terraform -chdir="$work/envs/stack" validate -no-color' in static_run
+        and 'terraform -chdir="$work/bootstrap-sse-s3" init -backend=false -lockfile=readonly' in static_run
+        and 'terraform -chdir="$work/bootstrap-sse-s3" validate -no-color' in static_run
         and {step.get("working-directory") for step in steps_of(static)
              if "terraform validate" in step.get("run", "")}
         == {"infra/terraform/bootstrap-sse-s3", "infra/terraform/envs/stack"}
