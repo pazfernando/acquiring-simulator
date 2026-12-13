@@ -175,6 +175,75 @@ def check_state_bootstrap(files):
     ok("fresh state bootstrap: AES256 on every write, no SSE-C, private versioned state")
 
 
+def check_state_role(files):
+    identity = files.get(ROOT / "modules/identity/main.tf", {})
+    deploy_resources = {kind: body for kind, name, body in resources(identity) if name == "deploy"}
+    role = deploy_resources.get("aws_iam_role", {})
+    policy = deploy_resources.get("aws_iam_policy", {})
+    attachment = deploy_resources.get("aws_iam_role_policy_attachment", {})
+    locals_ = identity.get("locals", [{}])[0]
+    if (locals_.get("deploy_role_name") != "${var.name_prefix}-github-deploy"
+            or any(body.get("name") != "${local.deploy_role_name}" for body in (role, policy))
+            or policy.get("policy") != "${data.aws_iam_policy_document.deploy.json}"
+            or attachment.get("role") != "${aws_iam_role.deploy.name}"
+            or attachment.get("policy_arn") != "${aws_iam_policy.deploy.arn}"
+            or any(name != "deploy" and kind in {"aws_iam_role_policy", "aws_iam_role_policy_attachment"}
+                   and body.get("role") in ("${aws_iam_role.deploy.name}", "${local.deploy_role_name}")
+                   for kind, name, body in resources(identity))
+            or any(body.get("lifecycle", [{}])[0].get("prevent_destroy") is not True
+                   for body in (role, policy, attachment))):
+        fail("state-role-binding", "keep the existing deploy role, managed policy and attachment")
+
+    document = next((body for kind, name, body in datas(identity)
+                     if kind == "aws_iam_policy_document" and name == "deploy"), {})
+    statements = document.get("statement", [])
+    bucket = "${var.state_bucket_arn}"
+    if locals_.get("state_object_arn") != "${var.state_bucket_arn}/${var.state_key}":
+        fail("state-role-key", "derive the state object ARN from the approved bucket and exact key")
+    if (locals_.get("console_arn") != "arn:aws:s3:::${var.console_bucket_name}"
+            or locals_.get("artifact_arn") != "arn:aws:s3:::${var.release_artifact_bucket_name}"):
+        fail("state-role-scope", "application S3 grants must target the separate reviewed buckets")
+    expected = {
+        "ReadStateBucketMetadata": (["s3:GetBucketLocation", "s3:GetBucketVersioning",
+                                     "s3:GetEncryptionConfiguration"], [bucket]),
+        "ListDefaultBackend": (["s3:ListBucket"], [bucket]),
+        "ReadAndWriteState": (["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"],
+                              ["${local.state_object_arn}"]),
+        "ManageStateLockAndReservation": (["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+                                         ["${local.state_object_arn}.tflock", "${local.state_object_arn}.test-release"]),
+        "ManageConsoleBucket": (["s3:*"], ["${local.console_arn}"]),
+        "ReadArtifactBucketVersioning": (["s3:GetBucketVersioning"], ["${local.artifact_arn}"]),
+        "PublishApplicationReleases": (["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"],
+                                       ["${local.artifact_arn}/releases/${var.environment}/*",
+                                        "${local.console_arn}/releases/${var.environment}/*"]),
+        "ReadPinnedTruststores": (["s3:GetObject", "s3:GetObjectVersion"],
+                                  '${[for uri in var.truststore_uris : replace(uri, "s3://", "arn:aws:s3:::")]}'),
+    }
+    for sid, (actions, scope) in expected.items():
+        statement = {"sid": sid, "effect": "Allow", "actions": actions, "resources": scope}
+        if sid == "ListDefaultBackend":
+            statement["condition"] = [{"test": "StringEquals", "variable": "s3:prefix", "values": ["env:/"]}]
+        if [item for item in statements if item.get("sid") == sid] != [statement]:
+            fail("state-role-scope", f"keep the exact {sid} grant")
+    for statement in statements:
+        actions = [action.lower() for action in statement.get("actions", [])]
+        if statement.get("effect") == "Deny" and (
+                "kms:*" in actions or "legacy_state_bucket_names" in str(statement.get("resources", []))):
+            fail("state-role-recovery", "do not deny unrelated KMS or historical state access")
+        if statement.get("effect") != "Allow":
+            continue
+        if ("not_actions" in statement or "*" in actions or
+                (any(action.startswith("s3:") for action in actions) and statement.get("sid") not in expected)):
+            fail("state-role-scope", "do not grant broad S3 access alongside the exact state grants")
+        if any(action == "kms:*" or action.startswith(("kms:decrypt", "kms:encrypt", "kms:generatedatakey"))
+               for action in actions):
+            fail("state-role-kms", "the normal backend must not grant state CMK use")
+    dynamic = str(document.get("dynamic", [])).lower()
+    if any(value in dynamic for value in ("s3:", "kms:", "legacy_state_bucket_names")):
+        fail("state-role-scope", "keep backend and recovery permissions out of dynamic statements")
+    ok("existing deploy attachment: exact SSE-S3 state and companion grants")
+
+
 def main() -> int:
     files = load_all()
     if not files:
@@ -202,6 +271,7 @@ def main() -> int:
                         fail("backend-encryption-mode", f"{path.relative_to(ROOT)}: only SSE-S3 is supported")
     ok("backend: S3 + use_lockfile + SSE-S3, no dynamodb_table")
     check_state_bootstrap(files)
+    check_state_role(files)
 
     raw_text = {p: p.read_text() for p in files}
 

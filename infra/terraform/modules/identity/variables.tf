@@ -79,13 +79,8 @@ variable "legacy_state_bucket_names" {
   nullable    = false
 
   validation {
-    condition = alltrue([for bucket in var.legacy_state_bucket_names : can(regex("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", bucket))]) && (
-      length(setintersection(var.legacy_state_bucket_names, toset(concat([
-        trimprefix(var.state_bucket_arn, "arn:aws:s3:::"),
-        var.console_bucket_name, var.release_artifact_bucket_name,
-      ], [for uri in var.truststore_uris : split("/", uri)[2]])))) == 0
-    )
-    error_message = "Historical state buckets must be literal names and must not overlap any fresh or application bucket."
+    condition     = alltrue([for bucket in var.legacy_state_bucket_names : can(regex("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", bucket))])
+    error_message = "Use literal historical state bucket names."
   }
 }
 

@@ -1,6 +1,6 @@
 locals {
   oidc_provider_arn = var.create_oidc_provider ? aws_iam_openid_connect_provider.github[0].arn : var.oidc_provider_arn
-  deploy_role_name  = "${var.name_prefix}-github-deploy-sse-s3"
+  deploy_role_name  = "${var.name_prefix}-github-deploy"
   deploy_role_arn   = "arn:aws:iam::${var.aws_account_id}:role/${local.deploy_role_name}"
   state_object_arn  = "${var.state_bucket_arn}/${var.state_key}"
   console_arn       = "arn:aws:s3:::${var.console_bucket_name}"
@@ -47,7 +47,7 @@ resource "aws_iam_role" "deploy" {
   assume_role_policy   = data.aws_iam_policy_document.deploy_assume.json
   max_session_duration = 3600
 
-  # A legacy stack must stop on replacement, never repurpose its deploy identity.
+  # Keep the enrolled role in place.
   lifecycle {
     prevent_destroy = true
     precondition {
@@ -56,12 +56,19 @@ resource "aws_iam_role" "deploy" {
       ])
       error_message = "The fresh state bucket must be separate from publication and truststore buckets, and publication buckets must be distinct."
     }
+    precondition {
+      condition = length(setintersection(var.legacy_state_bucket_names, toset(concat([
+        trimprefix(var.state_bucket_arn, "arn:aws:s3:::"),
+        var.console_bucket_name, var.release_artifact_bucket_name,
+      ], [for uri in var.truststore_uris : split("/", uri)[2]])))) == 0
+      error_message = "Historical state buckets must not overlap fresh state or application buckets."
+    }
   }
 
   tags = var.tags
 }
 
-data "aws_iam_policy_document" "state" {
+data "aws_iam_policy_document" "deploy" {
   statement {
     sid       = "ReadStateBucketMetadata"
     effect    = "Allow"
@@ -95,9 +102,6 @@ data "aws_iam_policy_document" "state" {
     actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
     resources = ["${local.state_object_arn}.tflock", "${local.state_object_arn}.test-release"]
   }
-}
-
-data "aws_iam_policy_document" "deploy" {
   statement {
     sid    = "ReadCallerIdentity"
     effect = "Allow"
@@ -135,23 +139,6 @@ data "aws_iam_policy_document" "deploy" {
     resources = [for uri in var.truststore_uris : replace(uri, "s3://", "arn:aws:s3:::")]
   }
 
-  dynamic "statement" {
-    for_each = length(var.legacy_state_bucket_names) > 0 ? [var.legacy_state_bucket_names] : []
-    content {
-      sid       = "DenyHistoricalStateAccess"
-      effect    = "Deny"
-      actions   = ["s3:*"]
-      resources = flatten([for bucket in statement.value : ["arn:aws:s3:::${bucket}", "arn:aws:s3:::${bucket}/*"]])
-    }
-  }
-
-  statement {
-    sid       = "DenyDirectKmsAccess"
-    effect    = "Deny"
-    actions   = ["kms:*"]
-    resources = ["*"]
-  }
-
   statement {
     sid         = "ProtectDeployIdentities"
     effect      = "Deny"
@@ -159,9 +146,6 @@ data "aws_iam_policy_document" "deploy" {
     resources = [
       "arn:aws:iam::${var.aws_account_id}:role/acq-sim-*-github-deploy",
       "arn:aws:iam::${var.aws_account_id}:policy/acq-sim-*-github-deploy",
-      local.deploy_role_arn,
-      "arn:aws:iam::${var.aws_account_id}:policy/${local.deploy_role_name}",
-      "arn:aws:iam::${var.aws_account_id}:policy/${local.deploy_role_name}-state",
     ]
   }
 
@@ -186,6 +170,15 @@ data "aws_iam_policy_document" "deploy" {
       "es:*",
       "iam:Get*",
       "iam:List*",
+      "kms:Create*",
+      "kms:Describe*",
+      "kms:Enable*",
+      "kms:Get*",
+      "kms:List*",
+      "kms:Put*",
+      "kms:TagResource",
+      "kms:UntagResource",
+      "kms:Update*",
       "lambda:*",
       "logs:*",
       "rds:*",
@@ -357,18 +350,6 @@ resource "aws_iam_role_policy_attachment" "deploy" {
   lifecycle {
     prevent_destroy = true
   }
-}
-
-# Separate document keeps exact long object ARNs out of the application policy.
-resource "aws_iam_policy" "state" {
-  name   = "${local.deploy_role_name}-state"
-  policy = data.aws_iam_policy_document.state.json
-  tags   = var.tags
-}
-
-resource "aws_iam_role_policy_attachment" "state" {
-  role       = aws_iam_role.deploy.name
-  policy_arn = aws_iam_policy.state.arn
 }
 
 # Guardrail attached to runtime roles. It makes the SR2-02 shape explicit:

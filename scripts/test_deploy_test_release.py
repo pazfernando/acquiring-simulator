@@ -27,7 +27,7 @@ DIGEST = "a" * 64
 COMMIT = "b" * 40
 REPOSITORY = "pazfernando/acquiring-simulator"
 IMMUTABLE_SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
-ROLE = f"arn:aws:iam::{ACCOUNT}:role/acq-sim-test-github-deploy-sse-s3"
+ROLE = f"arn:aws:iam::{ACCOUNT}:role/acq-sim-test-github-deploy"
 BACKEND = {"bucket": "fixture-state", "key": "test/stack.tfstate", "lineage": "c" * 36}
 ACL_KEY = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/" + "d" * 36
 POLICY = {"artifact_bucket": "fixture-artifacts", "console_bucket": "fixture-console"}
@@ -61,7 +61,7 @@ class FakeAdapters:
 
         if (service, action) == ("sts", "get-caller-identity"):
             return json.dumps({"Account": ACCOUNT, "Arn":
-                               f"arn:aws:sts::{ACCOUNT}:assumed-role/acq-sim-test-github-deploy-sse-s3/test-release"})
+                               f"arn:aws:sts::{ACCOUNT}:assumed-role/acq-sim-test-github-deploy/test-release"})
         if service == "cloudfront":
             Path(args[-1]).write_text(self.code)
             return "{}"

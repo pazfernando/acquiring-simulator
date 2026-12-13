@@ -42,7 +42,7 @@ Example backend and `apply_role_arn` fields (synthetic coordinates):
     "key": "acq-sim/test/stack/terraform.tfstate",
     "lineage": "12345678-0000-0000-0000-000000000001"
   },
-  "apply_role_arn": "arn:aws:iam::123456789012:role/acq-sim-test-github-deploy-sse-s3"
+  "apply_role_arn": "arn:aws:iam::123456789012:role/acq-sim-test-github-deploy"
 }
 ```
 
@@ -56,18 +56,26 @@ reviewed workload digest. Both routes reject overlaps between the historical
 inventory and fresh state, publication or truststore buckets. State keys must
 be literal ASCII paths and leave space for both suffixes (at most 1,011 bytes).
 
-For manual planning, re-review the backend/workload digest (five AWS coordinates
+Both routes reuse the exact existing `test` Environment `AWS_ROLE_ARN`, with
+release matching the reviewed inventory and PLAN matching the reviewed workload
+digest. For manual planning, re-review the backend/workload digest (five AWS coordinates
 plus the workload and HCL defaults), state version and lineage, and the inline
 session policy in `scripts/terraform_test_plan.py`. The policy needs bucket
 location/versioning/encryption readback, version-specific state read and the
-native lock operations. Keep approved session and scope restrictions. Both
+native lock operations. Keep approved session and scope restrictions. The
+1,011-byte S3 key check does not guarantee that exact-ARN policies fit their
+size limits; qualify the enrolled key and policies without wildcarding it. Both
 workflows require the approved owner, region, versioned bucket and current state
 with `AES256` before backend initialization. The release writer verifies `AES256`
 and ETag on its conditional `.test-release` reservation and retains it after a
 failure for reconciliation. Follow the [fresh bootstrap and recovery
 boundaries](../infra/terraform/README.md#backend-bootstrap-human-once-separate-from-the-stack).
 
-The writer requires the exact immutable subject `repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test` in both `OIDC_SUBJECT` and the reviewed stack JSON's `github_oidc_subject`. The variable is a configuration check; GitHub's repository settings determine the issued subject. The stack inputs must set `create_oidc_provider` to `false` and bind the account's existing `token.actions.githubusercontent.com` provider ARN. Before enabling, have the custodian verify exact subject and `sts.amazonaws.com` audience in the fresh role trust and verify the `test` deployment branch policy separately. Review any environment protection requiring per-run approval with the Coordinator. Hosted smoke still needs an approved isolated preview, synthetic identity and authoritative admission/dispatch reader.
+The writer requires the exact immutable subject `repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test` in both `OIDC_SUBJECT` and the reviewed stack JSON's `github_oidc_subject`. The variable is a configuration check; GitHub's repository settings determine the issued subject. The stack inputs must set `create_oidc_provider` to `false` and bind the account's existing `token.actions.githubusercontent.com` provider ARN. Before enabling, have the custodian verify exact subject and `sts.amazonaws.com` audience in the existing role trust and verify the `test` deployment branch policy separately. Review any environment protection requiring per-run approval with the Coordinator. Hosted smoke still needs an approved isolated preview, synthetic identity and authoritative admission/dispatch reader.
+
+Rollout remains blocked until independent readback verifies the prior backend,
+historical recovery, all effective role policies and grants, and absence of
+overlap between workflow access and historical recovery access.
 
 ## Registry provisioning
 

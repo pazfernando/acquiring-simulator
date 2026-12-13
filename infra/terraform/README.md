@@ -68,7 +68,7 @@ terraform init
 terraform plan \
   -var "aws_account_id=<12-digit account>" \
   -var "state_bucket_name=<globally unique bucket>" \
-  -var "trusted_principal_arns=[\"arn:aws:iam::<account>:role/<bootstrap-admin>\",\"arn:aws:iam::<account>:role/acq-sim-<env>-github-deploy-sse-s3\"]"
+  -var "trusted_principal_arns=[\"arn:aws:iam::<account>:role/<bootstrap-admin>\",\"arn:aws:iam::<account>:role/acq-sim-<env>-github-deploy\"]"
 ```
 
 Keep the fresh root's local `bootstrap-sse-s3.tfstate` private and separate
@@ -90,29 +90,34 @@ terraform init \
 State is environment-separated by key and locked with S3-native `use_lockfile`.
 State, `.tflock` and `.test-release` writes must explicitly request `AES256`.
 S3 authorization controls reads without a separate customer-managed key permission.
-The fresh deploy policy only permits ordinary deletes for locks and markers in
+The existing deploy policy only permits ordinary deletes for locks and markers in
 the state bucket; it grants object access only to the reviewed `state_key` and
 those two companions. Use the default workspace with the default `env:/`
-discovery prefix. The separate application policy scopes S3 permissions to the
-reviewed console bucket, environment release prefixes and exact truststores.
-It explicitly denies access to the inventoried historical buckets and direct
-KMS access from this role. Noncurrent-version retention remains configured separately.
+discovery prefix. Separate statements in the same managed policy scope application
+S3 permissions to the reviewed console bucket, environment release prefixes and
+exact truststores. The state statements grant no state CMK permissions.
+Noncurrent-version retention remains configured separately.
 
 `bootstrap/` is recovery-only. Preserve its state, bucket configuration, CMK,
-alias, policies and authorized recovery principals. Never run this fresh root
-or update the fresh deploy role configuration against the legacy deployment.
-Use a separately authorized, administrator-reviewed creation plan for the fresh
-identity (`acq-sim-<env>-github-deploy-sse-s3`) and preserve the original role,
-policy and attachment. If those legacy addresses already exist in stack state,
-the replacement guards stop the plan. Do not remove the guards or use state
-operations to proceed under this decision. Automatic delivery cannot provision
-the new boundary. Review all attached policies and applicable resource grants
-before enrolling the fresh role; its name alone does not establish isolation.
-Before any rollout, inventory the actual bucket configuration, current state,
-historical versions and keys, policies, writers and locks; demonstrate historical
-recovery with an authorized principal. Stop on mismatches or unresolved access.
-Default encryption does not recipher historical versions. Migration and changes
-to existing key or role access require a separate reviewed plan and owner approval.
+alias, policies and authorized recovery principals. Both workflows reuse the
+exact existing `test` Environment role ARN and the established managed policy
+and attachment; manual PLAN also retains its restricted session policy. The
+automatic apply guard does not allow IAM enrollment or changes to that role,
+policy or attachment.
+
+**Rollout is blocked** until independent verification identifies the prior
+backend, current state and historical versions/keys, writers and locks, all
+role policies and boundaries, bucket and key policies, applicable organization
+controls and grants. Prove the effective workflow permissions do not overlap
+historical state or CMK recovery access and do not widen the exact fresh
+state/lock/marker grants. Check that the effective boundary is enforced beyond
+the preflights and the PLAN session restriction, and that rendered policy sizes
+fit the approved key. Verify historical recovery with an authorized principal
+before any separately authorized in-place policy change; a previous policy
+version may contain the only working recovery permissions. Stop and escalate
+if workflow isolation and historical recovery cannot both be preserved on
+existing identities. Migration and live policy/key/access changes require a
+separate reviewed plan and owner approval.
 
 ## Required inputs (fail closed)
 

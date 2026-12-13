@@ -64,7 +64,7 @@ class BucketPolicyTests(unittest.TestCase):
 
 
 class RolePolicyTests(unittest.TestCase):
-    def test_fresh_identity_attachments_and_legacy_replacement_guards(self):
+    def test_existing_identity_attachment_and_replacement_guards(self):
         identity = load("modules/identity/main.tf")
         root = load("envs/stack/main.tf")
         wiring = next(block["identity"] for block in root["module"] if "identity" in block)
@@ -72,17 +72,38 @@ class RolePolicyTests(unittest.TestCase):
                          "console_bucket_name", "release_artifact_bucket_name"):
             self.assertEqual(wiring[variable], "${var." + variable + "}")
         resources = {(kind, name): body for kind, name, body in checks.resources(identity)}
-        self.assertEqual(identity["locals"][0]["deploy_role_name"], "${var.name_prefix}-github-deploy-sse-s3")
-        self.assertEqual(resources["aws_iam_role", "deploy"]["name"], "${local.deploy_role_name}")
-        self.assertEqual(resources["aws_iam_policy", "deploy"]["name"], "${local.deploy_role_name}")
         for kind in ("aws_iam_role", "aws_iam_policy", "aws_iam_role_policy_attachment"):
-            self.assertIs(resources[kind, "deploy"]["lifecycle"][0]["prevent_destroy"], True)
-        for name in ("deploy", "state"):
-            self.assertEqual(resources["aws_iam_policy", name]["policy"],
-                             "${data.aws_iam_policy_document." + name + ".json}")
-            attachment = resources["aws_iam_role_policy_attachment", name]
-            self.assertEqual(attachment["role"], "${aws_iam_role.deploy.name}")
-            self.assertEqual(attachment["policy_arn"], "${aws_iam_policy." + name + ".arn}")
+            self.assertNotIn((kind, "state"), resources)
+
+    def test_policy_checker_refuses_identity_policy_regressions(self):
+        path = checks.ROOT / "modules/identity/main.tf"
+        identity = load("modules/identity/main.tf")
+        with patch.object(checks, "FAILURES", []), patch.object(checks, "CHECKS", []):
+            checks.check_state_role({path: identity})
+            self.assertEqual(checks.FAILURES, [])
+            renamed = deepcopy(identity)
+            renamed["locals"][0]["deploy_role_name"] += "-sse-s3"
+            checks.check_state_role({path: renamed})
+            self.assertTrue(any("state-role-binding" in failure for failure in checks.FAILURES))
+            widened = deepcopy(identity)
+            widened["locals"][0]["state_object_arn"] = "${var.state_bucket_arn}/*"
+            checks.FAILURES.clear()
+            checks.check_state_role({path: widened})
+            self.assertTrue(any("state-role-key" in failure for failure in checks.FAILURES))
+            for bad, expected in (
+                ({"effect": "Allow", "actions": ["s3:PutObject"], "resources": ["*"]}, "scope"),
+                ({"effect": "Allow", "actions": ["kms:Decrypt"], "resources": ["*"]}, "kms"),
+                ({"effect": "Deny", "actions": ["kms:*"], "resources": ["*"]}, "recovery"),
+                ({"effect": "Deny", "actions": ["s3:*"],
+                  "resources": ["${var.legacy_state_bucket_names}"]}, "recovery"),
+            ):
+                with self.subTest(statement=bad):
+                    mutated = deepcopy(identity)
+                    document = next(body for _, name, body in checks.datas(mutated) if name == "deploy")
+                    document["statement"].append(bad)
+                    checks.FAILURES.clear()
+                    checks.check_state_role({path: mutated})
+                    self.assertTrue(any("state-role-" + expected in failure for failure in checks.FAILURES))
 
     def test_policy_scope_against_coexisting_state_and_application_resources(self):
         identity = load("modules/identity/main.tf")
@@ -94,22 +115,20 @@ class RolePolicyTests(unittest.TestCase):
         artifacts = "arn:aws:s3:::fixture-artifacts"
         truststore = "arn:aws:s3:::fixture-truststores/acl.pem"
         iam = "arn:aws:iam::123456789012:"
-        role = iam + "role/acq-sim-test-github-deploy-sse-s3"
+        role = iam + "role/acq-sim-test-github-deploy"
         rendered = {
             "${var.state_bucket_arn}": bucket, "${local.state_object_arn}": state,
             "${local.console_arn}": console, "${local.artifact_arn}": artifacts, "${var.environment}": "test",
             "${var.aws_account_id}": "123456789012", "${var.name_prefix}": "acq-sim-test",
             "${local.deploy_role_arn}": role, "${local.deploy_role_name}": role.split("/")[-1],
         }
-        statements = deepcopy(docs["state"]["statement"] + docs["deploy"]["statement"])
-        legacy_deny = next(block["statement"]["content"][0] for block in docs["deploy"]["dynamic"]
-                           if block["statement"]["content"][0].get("sid") == "DenyHistoricalStateAccess")
-        self.assertEqual((legacy_deny["effect"], legacy_deny["actions"]), ("Deny", ["s3:*"]))
-        self.assertEqual(legacy_deny["resources"],
-                         "${flatten([for bucket in statement.value : [arn:aws:s3:::${bucket}, arn:aws:s3:::${bucket}/*]])}")
-        self.assertIn({"sid": "DenyDirectKmsAccess", "effect": "Deny", "actions": ["kms:*"], "resources": ["*"]},
-                      statements)
-        statements.append(legacy_deny | {"resources": [legacy, legacy + "/*"]})
+        statements = deepcopy(docs["deploy"]["statement"])
+        key = "arn:aws:kms:us-east-2:123456789012:key/fixture"
+        service_management = next(item for item in statements if item["sid"] == "SimulatorServiceManagement")
+        self.assertEqual([action for action in service_management["actions"] if action.startswith("kms:")], [
+            "kms:Create*", "kms:Describe*", "kms:Enable*", "kms:Get*", "kms:List*", "kms:Put*",
+            "kms:TagResource", "kms:UntagResource", "kms:Update*",
+        ])
         for statement in statements:
             if statement["sid"] == "ReadPinnedTruststores":
                 self.assertEqual(statement["resources"],
@@ -148,6 +167,7 @@ class RolePolicyTests(unittest.TestCase):
             ("s3:PutObject", artifacts + "/releases/test/example/lambda.zip", None),
             ("s3:PutObject", console + "/releases/test/example/index.html", None),
             ("s3:GetObjectVersion", truststore, None),
+            ("kms:DescribeKey", key, None),
         ):
             with self.subTest(action=action, resource=arn):
                 self.assertTrue(permits(action, arn, prefix))
@@ -160,11 +180,18 @@ class RolePolicyTests(unittest.TestCase):
             ("s3:PutObject", legacy + "/old.tfstate"), ("s3:DeleteObjectVersion", legacy + "/old.tfstate"),
             ("s3:PutBucketPolicy", legacy), ("s3:DeleteBucketPolicy", legacy),
             ("s3:PutObject", artifacts + "/releases/prod/lambda.zip"), ("s3:PutObject", truststore),
-            ("kms:PutKeyPolicy", "arn:aws:kms:us-east-2:123456789012:key/fixture"),
-            ("kms:ScheduleKeyDeletion", "arn:aws:kms:us-east-2:123456789012:key/fixture"),
+            ("kms:Decrypt", key), ("kms:GenerateDataKey", key), ("kms:ScheduleKeyDeletion", key),
             ("iam:UpdateAssumeRolePolicy", iam + "role/acq-sim-test-github-deploy"),
             ("iam:DeletePolicyVersion", iam + "policy/acq-sim-test-github-deploy"),
             ("iam:PutRolePolicy", role),
         ):
             with self.subTest(action=action, resource=arn):
                 self.assertFalse(permits(action, arn))
+
+        # An independent recovery grant is neither authored nor overridden here.
+        statements.extend([
+            {"effect": "Allow", "actions": ["s3:GetObjectVersion"], "resources": [legacy + "/old.tfstate"]},
+            {"effect": "Allow", "actions": ["kms:Decrypt"], "resources": [key]},
+        ])
+        self.assertTrue(permits("s3:GetObjectVersion", legacy + "/old.tfstate"))
+        self.assertTrue(permits("kms:Decrypt", key))

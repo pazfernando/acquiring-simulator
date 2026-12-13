@@ -92,8 +92,8 @@ def matches(pattern, value):
     return isinstance(value, str) and re.fullmatch(pattern, value) is not None
 
 
-def fresh_role_arn(account):
-    return f"arn:aws:iam::{account}:role/acq-sim-test-github-deploy-sse-s3"
+def test_deploy_role_arn(account):
+    return f"arn:aws:iam::{account}:role/acq-sim-test-github-deploy"
 
 
 def valid_state_key(value):
@@ -158,7 +158,7 @@ def backend_binding(environ):
     binding = {field: environ.get(name, "") for name, field in BACKEND_VARIABLES.items()}
     validators = {
         "account": lambda value: matches(r"[0-9]{12}", value),
-        "role": lambda value: value == fresh_role_arn(binding["account"]),
+        "role": lambda value: value == test_deploy_role_arn(binding["account"]),
         "region": lambda value: value == REGION,
         "state_bucket": lambda value: (
             matches(BUCKET, value) and ".." not in value and not matches(r"(?:[0-9]+\.){3}[0-9]+", value)

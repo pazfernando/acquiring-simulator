@@ -21,7 +21,7 @@ ACCOUNT = "123456789012"
 KEY_ID = "12345678-0000-0000-0000-000000000001"
 BACKEND = {
     "account": ACCOUNT,
-    "role": f"arn:aws:iam::{ACCOUNT}:role/acq-sim-test-github-deploy-sse-s3",
+    "role": f"arn:aws:iam::{ACCOUNT}:role/acq-sim-test-github-deploy",
     "region": "us-east-2",
     "state_bucket": "fixture-test-state",
     "state_key": "separately-attested/test-state",
@@ -119,9 +119,19 @@ def reviewed_fixture(**optional):
 
 
 class InputTests(unittest.TestCase):
-    def test_backend_rejects_legacy_role_and_keys_that_cannot_be_reserved(self):
+    def test_backend_accepts_existing_role_and_refuses_substitutions(self):
+        self.assertEqual(plan.backend_binding(enrolled())["role"], BACKEND["role"])
+        for role in (
+            BACKEND["role"] + "-sse-s3",
+            BACKEND["role"].replace("-test-", "-prod-"),
+            BACKEND["role"].replace("github-deploy", "planner"),
+            BACKEND["role"].replace(ACCOUNT, "999999999999"),
+        ):
+            with self.subTest(role=role), self.assertRaisesRegex(plan.PlanError, "AWS_ROLE_ARN"):
+                plan.backend_binding(enrolled() | {"AWS_ROLE_ARN": role})
+
+    def test_backend_rejects_keys_that_cannot_be_reserved(self):
         for overrides in (
-            {"AWS_ROLE_ARN": BACKEND["role"].removesuffix("-sse-s3")},
             {"TF_STATE_KEY": "a" * 1012},
             {"TF_STATE_KEY": "é" * 511},
         ):
@@ -432,7 +442,7 @@ class BackendTests(unittest.TestCase):
         self.head = {"VersionId": BINDING["state_version"], "ServerSideEncryption": "AES256",
                      "ContentLength": len(self.body)}
         self.replies = [
-            {"Account": ACCOUNT, "Arn": f"arn:aws:sts::{ACCOUNT}:assumed-role/acq-sim-test-github-deploy-sse-s3/{plan.SESSION}"},
+            {"Account": ACCOUNT, "Arn": f"arn:aws:sts::{ACCOUNT}:assumed-role/acq-sim-test-github-deploy/{plan.SESSION}"},
             {"LocationConstraint": "us-east-2"}, {"Status": "Enabled"},
             {"ServerSideEncryptionConfiguration": {"Rules": [{"ApplyServerSideEncryptionByDefault": {
                 "SSEAlgorithm": "AES256",
