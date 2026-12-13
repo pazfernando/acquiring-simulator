@@ -92,6 +92,8 @@ resource "aws_s3_bucket_versioning" "state" {
   }
 }
 
+# The owner approved SSE-S3 for Terraform state in WI-ACQ-DELIVERY/state-encryption-sse-s3.md.
+#trivy:ignore:AVD-AWS-0132
 resource "aws_s3_bucket_server_side_encryption_configuration" "state" {
   bucket = aws_s3_bucket.state.id
 
