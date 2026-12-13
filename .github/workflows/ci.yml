@@ -63,6 +63,8 @@ jobs:
     needs: candidate
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      test_lifecycle: ${{ steps.lifecycle.outputs.mode }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,6 +82,13 @@ jobs:
             echo "::error::Checked-out revision ${actual} is not the candidate ${EXPECTED_SHA}"
             exit 1
           fi
+
+      - name: Resolve the checked-in test lifecycle
+        id: lifecycle
+        run: |
+          set -euo pipefail
+          mode="$(python3 scripts/test_lifecycle.py)"
+          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
 
       - name: Check workflow properties
         run: |
@@ -601,6 +610,26 @@ jobs:
               )
           print("All required gates succeeded")
           PY
+      - name: Record the immutable candidate and pending test status
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        env:
+          MODE: ${{ needs.workflow-policy.outputs.test_lifecycle }}
+          ARTIFACT_ID: ${{ needs.release-artifact.outputs.artifact_id }}
+          MANIFEST_SHA256: ${{ needs.release-artifact.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          case "$MODE" in
+            pending-first-provisioning)
+              echo "::notice::Test not deployed by CI: first provisioning pending. See docs/aws-operation-a.md#first-test-provisioning."
+              echo '**Test not deployed by CI.** Follow `docs/aws-operation-a.md#first-test-provisioning`.' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            ready) ;;
+            *) echo "::error::Missing or invalid test lifecycle output"; exit 1 ;;
+          esac
+          printf 'Candidate `%s` | run `%s` | artifact ID `%s` | manifest SHA-256 `%s`\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$ARTIFACT_ID" "$MANIFEST_SHA256" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Identify release variables configured outside test
         id: release-variable-scope
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
@@ -616,8 +645,8 @@ jobs:
 
   test-release-preflight:
     name: Verify automatic test release inputs
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
-    needs: [candidate, release-artifact, gate-summary]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && needs.workflow-policy.outputs.test_lifecycle == 'ready'
+    needs: [candidate, release-artifact, gate-summary, workflow-policy]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: test
@@ -652,8 +681,8 @@ jobs:
 
   test-stage:
     name: Install verified test release and require smoke before console activation
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
-    needs: [candidate, release-artifact, gate-summary, test-release-preflight]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && needs.workflow-policy.outputs.test_lifecycle == 'ready'
+    needs: [candidate, release-artifact, gate-summary, workflow-policy, test-release-preflight]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: test

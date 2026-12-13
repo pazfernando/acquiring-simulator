@@ -17,6 +17,156 @@ export JAVA_HOME="$HOME/.local/opt/jdk-25"
 
 A deployment requires separate human authorization and isolated account/region, JWT provider, verified Java 25 runtime availability, reviewed transformed CloudFormation and cost controls. No deploy/push/PR commands were executed. SAM/CloudFormation service deployment and real JWT delivery are not established by local tests.
 
+## First test provisioning
+
+`infra/terraform/test-lifecycle.txt` starts at `pending-first-provisioning`.
+CI still checks and packages the first push attempt on `main`. Its summary
+records the source commit, run ID, artifact ID and manifest SHA-256, and
+reports **Test not deployed by CI**. Both hosted release jobs and manual
+existing-state PLAN wait for `ready`.
+
+Run the following only as a separately authorized operator in a clean
+checkout of the successful, current protected `main` candidate. Use a trusted
+terminal with Python 3.12+, the repository-pinned Terraform, AWS CLI and
+read-only `gh` access to the canonical repository and run. Store the workspace,
+private inputs and approvals outside the checkout, in an operator-owned,
+encrypted location (`0700` directory, `0600` files). Use existing short-lived
+session credentials in the operator environment for each AWS phase; the
+script checks the exact role and account and does not acquire credentials.
+Keep CI and other principals from writing to this target throughout first
+provisioning and review, including outside GitHub. An isolated test account
+and independently reviewed effective role scopes are required.
+
+1. **Verify the main bundle and provision the artifact prerequisite.** Prepare
+   private `target.json` with these exact keys:
+   - `environment` = `test`, `region` = `us-east-2`, independently verified
+     `account_id` (string), `state_bucket`, `artifact_bucket`, `console_bucket`
+     (distinct names), and exact `bootstrap_role` and `provision_role` IAM
+     ARNs in the account. Neither may be the CI update role.
+   - `source_commit`, `run_id`, `artifact_id`, `manifest_sha256` from the CI
+     summary (strings), `artifact_version` (`null` until the upload), and
+     `dependency_code_sha256` (object with exact reviewed lowercase SHA-256
+     values for `acl` and `processor`).
+
+   Have the reviewer supply the exact file's SHA-256 through the approved
+   channel. Set the shell variables below to those reviewed values and paths:
+
+   ```bash
+   umask 077
+   binding=(--work "$PRIVATE_WORK" --target "$TARGET_JSON" --target-sha256 "$APPROVED_TARGET_SHA")
+   python3 -B scripts/provision_test.py verify-bundle "${binding[@]}"
+   ```
+
+   Under separate approval, the storage custodian provisions the dedicated
+   artifact bucket with private policy, public-access block, versioning,
+   default SSE-S3, and protection against replacement or deletion of the
+   pinned object version. Upload only the verified Lambda ZIP from the
+   operator workspace. For the authorized upload:
+
+   ```bash
+   zip="$PRIVATE_WORK/bundle/lambda/lambda.zip"
+   hex=$(sha256sum "$zip")
+   checksum=$(python3 -c 'import base64,sys; print(base64.b64encode(bytes.fromhex(sys.argv[1])).decode())' "${hex%% *}")
+   aws --region us-east-2 s3api put-object \
+     --bucket "$REVIEWED_ARTIFACT_BUCKET" --expected-bucket-owner "$VERIFIED_TEST_ACCOUNT_ID" \
+     --key "releases/test/$CI_MANIFEST_SHA256/lambda.zip" --body "$zip" \
+     --if-none-match '*' --checksum-sha256 "$checksum" --server-side-encryption AES256 \
+     --content-type application/zip
+   ```
+
+   Record the returned `VersionId` in `target.json`, obtain the new reviewed
+   SHA-256 and rebuild the `binding` array. Terraform uses that version only.
+   Keep the console ZIP inside the verified bundle; first provisioning does
+   not publish its assets or set a serving release prefix.
+
+2. **Bootstrap the state bucket separately.** Custodians must positively
+   establish freshness from authorized listings and deployment/history
+   records. For each phase, create a private inventory JSON with `phase`
+   (`bootstrap` or `stack`), `target_sha256`, `inputs_sha256` (`null` for
+   bootstrap), UTC ISO 8601 `checked_at`, and `checks`. In `checks`, list
+   the exact keys below with values of the form
+   `{"result":"clear","evidence_sha256":"<SHA-256 of retained evidence>"}`.
+   Independent review verifies the actual private evidence and supplies the
+   JSON hash; the script checks the binding and a two-hour validity window.
+
+   | Phase | Required `checks` keys |
+   | --- | --- |
+   | `bootstrap` | `account-and-writer-isolation`, `state-bucket-and-history` |
+   | `stack` | `account-and-writer-isolation`, `state-and-history`, `regional-and-global-resources`, `dns-and-certificates`, `artifact-and-synthetic-dependencies`, `iam-and-shared-resources` |
+
+   Inventory all planned names and provider-side upsert surfaces, including
+   global/edge resources, API domains, IAM/OIDC, log policies, DNS, and
+   permissions on externally owned synthetic functions. Verify DNS zone
+   ownership, test-only names and certificate bindings, exact truststore
+   versions, Keycloak image/realm and credential custody, and each synthetic
+   dependency's version, code and contract. Review state/backend history,
+   intended writers, locks and effective permissions. A missing resource
+   response alone, partial resources, denied visibility or an ambiguous
+   inventory cannot establish freshness. The script supplements this review
+   with owner-bound S3 version enumeration and live identity, bucket, DNS,
+   IAM and artifact checks. It does not discover every service-side collision.
+
+   ```bash
+   bootstrap=( "${binding[@]}" --inventory "$BOOTSTRAP_INVENTORY" --inventory-sha256 "$REVIEWED_BOOTSTRAP_INVENTORY_SHA" )
+   python3 -B scripts/provision_test.py bootstrap-plan "${bootstrap[@]}"
+   # After explicit human approval of the exact bootstrap review:
+   python3 -B scripts/provision_test.py bootstrap-apply "${bootstrap[@]}" \
+     --approved-review-sha256 "$HUMAN_APPROVED_BOOTSTRAP_REVIEW_SHA"
+   ```
+
+   Retain `bootstrap-sse-s3.tfstate` in private operator custody. This local
+   bootstrap state is separate from the stack's remote state. The apply
+   readback confirms the bucket and an empty version inventory.
+
+3. **Plan and apply the initial stack with the provisioning identity.** The
+   stack uses `acq-sim/test/stack/terraform.tfstate` in the fresh bucket,
+   with native locking. Prepare full private stack inputs from the
+   [Terraform input table](../infra/terraform/README.md#required-inputs-fail-closed),
+   including the exact test OIDC subject below. Set `create_oidc_provider`
+   explicitly; if reusing the provider, pin its account-local ARN. The
+   initial plan creates the stack's test role, so its prior existence is
+   not required. Omit the four Lambda artifact inputs and
+   `test_console_release_sha256`. Keep secrets in the approved stores,
+   reference them by version/ARN, and protect sensitive Terraform inputs.
+   Use the stack-specific inventory and reviewed SHA-256 values:
+
+   ```bash
+   stack=( "${binding[@]}" --inventory "$STACK_INVENTORY" --inventory-sha256 "$REVIEWED_STACK_INVENTORY_SHA"
+     --inputs "$PRIVATE_STACK_JSON" --inputs-sha256 "$REVIEWED_STACK_INPUTS_SHA" )
+   python3 -B scripts/provision_test.py stack-plan "${stack[@]}"
+   # After explicit human approval of the exact stack review:
+   python3 -B scripts/provision_test.py stack-apply "${stack[@]}" \
+     --approved-review-sha256 "$HUMAN_APPROVED_STACK_REVIEW_SHA"
+   ```
+
+   In both phases, reviewers privately inspect the saved plan using
+   `terraform show` in a private working root with matching pinned provider
+   schemas, and compare its changes with the inventory and target. Verify
+   the plan and target SHA-256 values in `<phase>.review.json`; have the
+   designated human record owner, time, decision and exact review SHA-256
+   and supply that hash via the approved channel. The apply command requires
+   that independently supplied digest, rechecks the saved plan and target,
+   and applies the saved plan without replanning. This operator gate relies
+   on custody of the privileged session and the human approval channel.
+   Never copy the printed digest into an apply without the recorded decision.
+   Keep binary plans, emergency state and plan output out of CI, logs and
+   version control. Inspect plans locally without redirecting to shared logs.
+
+   If an apply was attempted and interrupted or verification failed, retain
+   the attempt marker, working directory, local and remote state, and
+   investigate under a separate reconciliation approval. Do not recreate
+   the workspace, clear locks, import resources or retry as fresh.
+
+4. **Enroll normal updates only after successful apply and readback.**
+   Use `stack.state-metadata.json` as a starting point for independent
+   verification of the real state version, lineage, account, backend and
+   role. Confirm that the state and dependencies still match; enroll the
+   existing manually dispatched PLAN path and the two release files below.
+   Resolve the hosted smoke runner and its prerequisites before the
+   separately approved change of `test-lifecycle.txt` to `ready`. The next
+   initial protected-main push follows the guarded update path. Initial
+   provisioning is not browser activation, smoke success or QA acceptance.
+
 ## Automatic test release prerequisites
 
 ### Prepare the two release files offline

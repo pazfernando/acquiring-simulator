@@ -27,7 +27,8 @@ jobs:
     name: Validate Terraform dispatch
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     steps:
       - shell: bash
         env:
@@ -45,14 +46,6 @@ jobs:
             echo "::error::Terraform requires manual test PLAN on protected main in the canonical repository."
             exit 1
           fi
-
-  readiness:
-    name: Check enrolled test inputs without AWS access
-    needs: [route, static]
-    environment: test
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,6 +54,18 @@ jobs:
       - &verify_revision
         name: Verify checked-out revision
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Require enrolled test lifecycle
+        run: python3 -I scripts/test_lifecycle.py --require-ready
+
+  readiness:
+    name: Check enrolled test inputs without AWS access
+    needs: [route, static]
+    environment: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - *verify_revision
       # Use the existing test variables directly. The reviewed digest checks
       # resolved values, including backend coordinates, across all phases.
       # The merged vars context does not prove Environment provenance.

@@ -572,6 +572,24 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         "complete bundle producer precedes the only upload",
     )
     test_preflight = job_map.get("test-release-preflight") or {}
+    ready_if = release_if + " && needs.workflow-policy.outputs.test_lifecycle == 'ready'"
+    workflow_policy = job_map.get("workflow-policy") or {}
+    lifecycle_steps = [step for step in steps_of(workflow_policy)
+                       if step.get("id") == "lifecycle"]
+    report.check(
+        "a mandatory unprivileged gate resolves the explicit checked-in lifecycle",
+        len(lifecycle_steps) == 1
+        and lifecycle_steps[0].get("if") is None
+        and lifecycle_steps[0].get("continue-on-error") is None
+        and workflow_policy.get("continue-on-error") is None
+        and workflow_policy.get("outputs") == {
+            "test_lifecycle": "${{ steps.lifecycle.outputs.mode }}",
+        }
+        and lifecycle_steps[0].get("run", "").splitlines() == [
+            "set -euo pipefail", 'mode="$(python3 scripts/test_lifecycle.py)"',
+            """printf 'mode=%s\\n' "$mode" >> "$GITHUB_OUTPUT" """.strip(),
+        ],
+    )
     input_paths = ["infra/terraform/test-release-inventory.json", "infra/terraform/test-stage-policy.json"]
     public_vars = {"AWS_ACCOUNT_ID", "APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256"}
     variable_inputs = {name: "${{ vars." + name + " }}" for name in public_vars}
@@ -594,8 +612,8 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     public_env = public_steps[-1].get("env", {}) if public_steps else {}
     report.check(
         "test preflight runs only after initial main producer and ties download to its output",
-        test_preflight.get("if") == release_if
-        and set(needs_of(test_preflight)) == {"candidate", RELEASE_JOB, "gate-summary"}
+        test_preflight.get("if") == ready_if
+        and set(needs_of(test_preflight)) == {"candidate", RELEASE_JOB, "gate-summary", "workflow-policy"}
         and test_preflight.get("permissions") == {"contents": "read", "actions": "read"}
         and test_preflight.get("environment") == "test"
         and len(public_steps) == 2
@@ -634,8 +652,10 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
                  and "--preflight" not in step["run"]]
     report.check(
         "only the serialized initial main release job writes to test using the declared role",
-        stage.get("environment") == "test" and stage.get("if") == release_if
-        and set(needs_of(stage)) == {"candidate", RELEASE_JOB, "gate-summary", "test-release-preflight"}
+        stage.get("environment") == "test" and stage.get("if") == ready_if
+        and set(needs_of(stage)) == {
+            "candidate", RELEASE_JOB, "gate-summary", "workflow-policy", "test-release-preflight",
+        }
         and {name: job.get("environment") for name, job in job_map.items() if job.get("environment")}
         == {"test-release-preflight": "test", "test-stage": "test"}
         and stage.get("concurrency") == {"group": "acquiring-simulator-test-writer",
@@ -671,6 +691,22 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     summary = job_map.get(SUMMARY_JOB)
     summary_needs = set(needs_of(summary)) if isinstance(summary, dict) else set()
     summary_run = run_text(summary) if isinstance(summary, dict) else ""
+    status_steps = [step for step in steps_of(summary or {})
+                    if step.get("name") == "Record the immutable candidate and pending test status"]
+    report.check(
+        "pending first provisioning reports test not deployed and points to the operator path",
+        len(status_steps) == 1 and status_steps[0].get("if") == release_if
+        and status_steps[0].get("continue-on-error") is None
+        and status_steps[0].get("env") == {
+            "MODE": "${{ needs.workflow-policy.outputs.test_lifecycle }}",
+            "ARTIFACT_ID": "${{ needs.release-artifact.outputs.artifact_id }}",
+            "MANIFEST_SHA256": "${{ needs.release-artifact.outputs.manifest_sha256 }}",
+        }
+        and "pending-first-provisioning)" in summary_run and "Test not deployed by CI" in summary_run
+        and "docs/aws-operation-a.md#first-test-provisioning" in summary_run
+        and "Missing or invalid test lifecycle output" in summary_run
+        and not any("provision_test.py" in run_text(job) for job in job_map.values()),
+    )
     scope_steps = [step for step in steps_of(summary or {}) if step.get("id") == "release-variable-scope"]
     scope_expr = scope_steps[0].get("env", {}).get("OUTSIDE_TEST_NAMES", "") if scope_steps else ""
     scope_parts = re.findall(r"\$\{\{[^}]+\}\}", scope_expr)
@@ -905,10 +941,11 @@ def check_terraform(doc: dict, report: Report) -> None:
     )
 
     route = job_map.get("route") or {}
+    route_steps = steps_of(route)
     report.check(
         "the unbound resolver rejects dispatch outside canonical protected main test PLAN",
         set(route) == {"name", "runs-on", "timeout-minutes", "permissions", "steps"}
-        and len(steps_of(route)) == 1
+        and len(route_steps) == 4
         and all(
             set(step) == {"shell", "env", "run"}
             and step["shell"] == "bash"
@@ -918,9 +955,9 @@ def check_terraform(doc: dict, report: Report) -> None:
                 "REPOSITORY_OWNER_ID": "${{ github.repository_owner_id }}",
                 "REF_PROTECTED": "${{ github.ref_protected }}",
             }
-            for step in steps_of(route)
+            for step in route_steps[:1]
         )
-        and " ".join(run_text(route).split()) == (
+        and " ".join(route_steps[0]["run"].split()) == (
             'if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || '
             '"$GITHUB_REPOSITORY" != pazfernando/acquiring-simulator || '
             '"$GITHUB_REPOSITORY_ID" != 1464183820 || "$REPOSITORY_OWNER_ID" != 819418 || '
@@ -952,6 +989,12 @@ def check_terraform(doc: dict, report: Report) -> None:
         "with": {"ref": "${{ github.sha }}", "persist-credentials": False},
     }
     verify = {"run": 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'}
+    report.check(
+        "manual PLAN requires a ready lifecycle before entering the test environment",
+        list(map(action, route_steps[1:])) == [
+            checkout, verify, {"run": "python3 -I scripts/test_lifecycle.py --require-ready"},
+        ],
+    )
     enrolled = {name: "${{ vars." + name + " }}" for name in BACKEND_VARIABLES}
     for field in SUPPLIED | OPTIONAL:
         name = input_name(field)
@@ -998,7 +1041,7 @@ def check_terraform(doc: dict, report: Report) -> None:
         set(job_map) == {"static", "route", "readiness", "plan"}
         and set(doc) in ({"name", "on", "permissions", "jobs"}, {"name", True, "permissions", "jobs"})
         and doc.get("permissions") == {"contents": "read"}
-        and route.get("permissions") == {}
+        and route.get("permissions") == {"contents": "read"}
         and plan.get("permissions") == {"contents": "read", "id-token": "write"},
     )
 

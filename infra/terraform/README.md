@@ -53,6 +53,11 @@ is deliberate rather than duplicating application packaging.
 
 ## Backend bootstrap (human, once, separate from the stack)
 
+For the first test stack, use the [private operator pipeline](../../docs/aws-operation-a.md#first-test-provisioning).
+It uses this bootstrap root and the existing stack root with distinct state
+and separate saved-plan approvals. Hosted GitHub jobs remain in the pending
+lifecycle until real-state enrollment and a reviewed switch to `ready`.
+
 The [owner decision](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/state-encryption-sse-s3.md)
 selects SSE-S3. Rollout requires separate authorization. The following procedure
 is for a **fresh** `us-east-2` bucket only, with an approved administrative
@@ -320,10 +325,11 @@ protection).
    deployment input for reproducibility.
 # Automatic test release
 
-`.github/workflows/ci.yml` consumes the verified ZIP bundle from the initial
-protected-main push. The `test` job checks the existing `AWS_ROLE_ARN` against
-`apply_role_arn` in the digest-pinned `test-release-inventory.json`, along with
-the protected account, region, OIDC subject, backend and `TEST_STACK_INPUTS`.
+With the checked-in test lifecycle set to `ready`, `.github/workflows/ci.yml`
+consumes the verified ZIP bundle from the initial protected-main push. The
+`test-stage` job uses `apply_role_arn` from the digest-pinned
+`test-release-inventory.json` and verifies the protected account, region,
+OIDC subject, backend and `TEST_STACK_INPUTS`.
 `test-stage-policy.json` binds `artifact_bucket` and `console_bucket`; neither
 may be the state bucket. The existing protected `APPROVED_TEST_INVENTORY_SHA256`
 and `APPROVED_TEST_STAGE_SHA256` bind the exact JSON bytes. These are test
