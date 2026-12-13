@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from dataclasses import replace
@@ -13,13 +14,19 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import deploy_test_release as release
+import package_candidate as candidate
+from terraform_test_plan import SUBJECT as MANUAL_TEST_SUBJECT
 from cutover_test_release import RunnerSmokeEvidence, SMOKE_CHECKS, SMOKE_WINDOW_SECONDS
-from verify_test_release import CONSOLE_SWITCH, CONSOLE_FILES, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES
+from verify_test_release import (
+    CONSOLE_SWITCH, CONSOLE_FILES, DEPENDENCIES, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, sha256,
+)
 
 
 ACCOUNT = "123456789012"
 DIGEST = "a" * 64
 COMMIT = "b" * 40
+REPOSITORY = "pazfernando/acquiring-simulator"
+IMMUTABLE_SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
 ROLE = f"arn:aws:iam::{ACCOUNT}:role/synthetic-role"
 BACKEND = {"bucket": "fixture-state", "key": "test/stack.tfstate", "lineage": "c" * 36,
            "kms_key_arn": f"arn:aws:kms:us-east-2:{ACCOUNT}:key/" + "d" * 36}
@@ -190,6 +197,197 @@ class FakeAdapters:
         if self.fault == "predates runtime apply":
             return replace(evidence, started_at=999)
         return evidence
+
+
+class TestReleaseInputs(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        work = Path(directory.name)
+        provenance = {
+            "source_commit": COMMIT, "source_ref": "refs/heads/main", "workflow_run_id": "1",
+            "workflow_run_attempt": "1", "repository": REPOSITORY,
+            "workflow_ref": f"{REPOSITORY}/.github/workflows/ci.yml@refs/heads/main",
+        }
+        self.bundle = work / "bundle"
+        shutil.copytree(candidate.ROOT / "console-ui", work / "console-ui")
+        mapping = candidate.handlers(candidate.ROOT)
+        for handler in mapping.values():
+            member = work / "target/lambda" / (handler.split("::")[0].replace(".", "/") + ".class")
+            member.parent.mkdir(parents=True, exist_ok=True)
+            member.write_bytes(b"synthetic class contents")
+        with patch.object(candidate, "handlers", return_value=mapping), patch.object(candidate, "validate_lambda"):
+            candidate.package_release(self.bundle, provenance, work)
+
+        self.inventory = work / "test-release-inventory.json"
+        self.policy = work / "test-stage-policy.json"
+        self.policy.write_text(json.dumps(POLICY))
+        inputs = {
+            "environment": "test", "aws_account_id": ACCOUNT, "aws_region": "us-east-2",
+            "console_bucket_name": POLICY["console_bucket"], "state_bucket_arn": "arn:aws:s3:::fixture-state",
+            "state_kms_key_arn": BACKEND["kms_key_arn"], "github_oidc_subject": IMMUTABLE_SUBJECT,
+            "enable_test_live_trace": True, "test_live_demo_context": {"fixture": True},
+            "test_service_subjects": {"fixture": True},
+            "test_acl_identity": {
+                "parameter_name": "/test/fixture", "parameter_version": 1,
+                "kms_key_arn": BACKEND["kms_key_arn"], "assertion_key_id": "fixture",
+                "extension_arn": "arn:aws:lambda:us-east-2:590474943231:layer:"
+                                 "AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:1",
+            },
+        }
+        dependencies = {}
+        for name, scope in DEPENDENCIES.items():
+            arn = f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:{name}-fixture:1"
+            dependencies[name] = {"function_arn": arn, "scope": scope, "code_sha256": DIGEST,
+                                  "owner_ref": "fixture"}
+            inputs[f"{name}_backend_lambda_name"] = f"{name}-fixture"
+            inputs[f"{name}_backend_lambda_invoke_arn"] = (
+                f"arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/{arn}/invocations")
+        raw = json.dumps(inputs)
+        self.inventory.write_text(json.dumps({
+            "schema_version": 1, "environment": "test", "region": "us-east-2", "account_id": ACCOUNT,
+            "apply_role_arn": ROLE, "backend": BACKEND, "dependencies": dependencies,
+            "stack_inputs_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+        }))
+        self.env = {
+            **{key.upper(): value for key, value in provenance.items()},
+            "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_RUN_ID": "1",
+            "GITHUB_SHA": COMMIT, "EXPECTED_MANIFEST_SHA256": sha256(self.bundle / "release-manifest.json"),
+            "APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory), "APPROVED_TEST_STAGE_SHA256": sha256(self.policy),
+            "OUTSIDE_TEST_NAMES": "none", "AWS_ACCOUNT_ID": ACCOUNT, "AWS_ROLE_ARN": ROLE,
+            "AWS_REGION": "us-east-2", "ENVIRONMENT": "test", "OIDC_SUBJECT": IMMUTABLE_SUBJECT,
+            "TF_STATE_BUCKET": BACKEND["bucket"], "TF_STATE_KEY": BACKEND["key"],
+            "TF_STATE_KMS_KEY_ARN": BACKEND["kms_key_arn"], "TEST_STACK_INPUTS": raw,
+        }
+        self.branch = {"protected": True, "commit": {"sha": COMMIT}}
+        command = patch.object(release, "command", side_effect=self.local_readback)
+        command.start()
+        self.addCleanup(command.stop)
+        self.args = (self.bundle, self.inventory, self.policy)
+
+    def local_readback(self, *args):
+        if args == ("git", "rev-parse", "HEAD"):
+            return COMMIT.encode()
+        if args == ("git", "status", "--porcelain"):
+            return b""
+        self.assertEqual(args, ("gh", "api", f"repos/{REPOSITORY}/branches/main"))
+        return json.dumps(self.branch).encode()
+
+    def test_valid_public_inputs_then_writer_stops_before_identity_without_smoke(self):
+        public_env = {key: value for key, value in self.env.items()
+                      if key == "AWS_ACCOUNT_ID" or key not in (*release.TARGET_VARIABLES, "TEST_STACK_INPUTS")}
+        with patch.dict(os.environ, public_env, clear=True):
+            digest, inventory, policy = release.load_approved_release(*self.args)
+        self.assertEqual((digest, inventory["account_id"], policy),
+                         (self.env["EXPECTED_MANIFEST_SHA256"], ACCOUNT, POLICY))
+        with patch.dict(os.environ, self.env, clear=True):
+            _, _, _, inputs = release.load_request(*self.args)
+        self.assertEqual(inputs["github_oidc_subject"], MANUAL_TEST_SUBJECT)
+
+        output = self.bundle.parent / "step-output"
+        argv = ["deploy_test_release.py", *map(str, self.args), "--preflight"]
+        with patch.dict(os.environ, self.env | {"GITHUB_OUTPUT": str(output)}, clear=True), \
+                patch.object(sys, "argv", argv), patch.object(release, "deploy") as deploy, \
+                patch("sys.stderr") as stderr, self.assertRaises(SystemExit) as error:
+            release.main()
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("approved staged test smoke runner and identity are unavailable",
+                      stderr.write.call_args.args[0])
+        self.assertFalse(output.exists())
+        deploy.assert_not_called()
+
+    def test_rejects_noncanonical_repinned_stack_subject(self):
+        inventory = json.loads(self.inventory.read_text())
+        inputs = json.loads(self.env["TEST_STACK_INPUTS"])
+        for subject in (
+            "repo:pazfernando/acquiring-simulator:environment:test",
+            IMMUTABLE_SUBJECT.replace("acquiring-simulator", "other-repository"),
+            IMMUTABLE_SUBJECT.replace("pazfernando", "other-owner"),
+            IMMUTABLE_SUBJECT.replace("@819418/", "@1/"),
+            IMMUTABLE_SUBJECT.replace("@1464183820:", "@1:"),
+            IMMUTABLE_SUBJECT.replace(":environment:test", ":environment:production"),
+            IMMUTABLE_SUBJECT.replace(":environment:test", ":ref:refs/heads/main"),
+        ):
+            raw = json.dumps(inputs | {"github_oidc_subject": subject})
+            self.inventory.write_text(json.dumps(inventory | {
+                "stack_inputs_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+            }))
+            for variable_subject in (subject, IMMUTABLE_SUBJECT):
+                with self.subTest(subject=subject, variable_subject=variable_subject), patch.dict(os.environ, self.env | {
+                    "OIDC_SUBJECT": variable_subject, "TEST_STACK_INPUTS": raw,
+                    "APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory),
+                }, clear=True), self.assertRaisesRegex(ValueError, "canonical immutable test environment"):
+                    release.load_request(*self.args)
+
+    def test_rejects_noncanonical_environment_variable_with_approved_stack(self):
+        with patch.dict(os.environ, self.env | {
+            "OIDC_SUBJECT": "repo:pazfernando/acquiring-simulator:environment:test",
+        }, clear=True), self.assertRaisesRegex(ValueError, "canonical immutable test environment"):
+            release.load_request(*self.args)
+
+    def test_rejects_non_main_release_even_with_canonical_environment_subject(self):
+        with patch.dict(os.environ, self.env | {"GITHUB_REF": "refs/heads/other"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "initial protected main"):
+                release.load_request(*self.args)
+
+    def test_missing_inputs_report_together_without_values(self):
+        self.inventory.unlink()
+        self.policy.unlink()
+        env = self.env | {"APPROVED_TEST_INVENTORY_SHA256": "", "APPROVED_TEST_STAGE_SHA256": "bad-digest",
+                          "AWS_ACCOUNT_ID": "", "TEST_STACK_INPUTS": ""}
+        with patch.dict(os.environ, env, clear=True), self.assertRaises(ValueError) as error:
+            release.load_approved_release(*self.args, writer=True)
+        for name in ("APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256", "AWS_ACCOUNT_ID",
+                     "TEST_STACK_INPUTS", str(self.inventory), str(self.policy)):
+            self.assertIn(name, str(error.exception))
+        self.assertNotIn("bad-digest", str(error.exception))
+
+    def test_rejects_missing_files_or_unapproved_bytes_independently(self):
+        for path in (self.inventory, self.policy):
+            original = path.read_bytes()
+            with self.subTest(path=path), patch.dict(os.environ, self.env, clear=True):
+                path.unlink()
+                with self.assertRaisesRegex(ValueError, f"missing reviewed file .*{path.name}"):
+                    release.load_approved_release(*self.args)
+                path.write_bytes(original + b"\n")
+                with self.assertRaisesRegex(ValueError, f"{path.name}: unapproved"):
+                    release.load_approved_release(*self.args)
+                path.write_bytes(original)
+        self.policy.write_text(json.dumps(POLICY | {"console_bucket": POLICY["artifact_bucket"]}))
+        with patch.dict(os.environ, self.env | {"APPROVED_TEST_STAGE_SHA256": sha256(self.policy)}, clear=True):
+            with self.assertRaisesRegex(ValueError, "invalid or overlapping publication buckets"):
+                release.load_approved_release(*self.args)
+
+    def test_rejects_wrong_account_role_and_broader_scope_even_if_account_matches(self):
+        for overrides, message in (
+            ({"AWS_ACCOUNT_ID": "222222222222"}, "unknown test account"),
+            ({"AWS_ROLE_ARN": "arn:aws:iam::222222222222:role/wrong"}, "AWS_ROLE_ARN"),
+            ({"OUTSIDE_TEST_NAMES": "AWS_ACCOUNT_ID"}, "variable collisions: AWS_ACCOUNT_ID"),
+            ({"OUTSIDE_TEST_NAMES": ""}, "invalid repository/organization variable scope check"),
+        ):
+            with self.subTest(message=message), patch.dict(os.environ, self.env | overrides, clear=True):
+                with self.assertRaisesRegex(ValueError, message):
+                    release.load_request(*self.args)
+
+    def test_rejects_other_artifact_run_and_attempt(self):
+        manifest = self.bundle / "release-manifest.json"
+        original = manifest.read_bytes()
+        for key in ("workflow_run_id", "workflow_run_attempt"):
+            with self.subTest(key=key):
+                manifest.write_text(json.dumps(json.loads(original) | {key: "2"}))
+                with patch.dict(os.environ, self.env | {"EXPECTED_MANIFEST_SHA256": sha256(manifest)}, clear=True):
+                    with self.assertRaisesRegex(ValueError, "release producer mismatch"):
+                        release.load_approved_release(*self.args)
+
+    def test_rejects_unprotected_or_moved_main(self):
+        with patch.dict(os.environ, self.env, clear=True):
+            for branch in ({"protected": False, "commit": {"sha": COMMIT}},
+                           {"protected": True, "commit": {"sha": "f" * 40}}):
+                with self.subTest(branch=branch):
+                    self.branch = branch
+                    with self.assertRaisesRegex(ValueError, "no longer current protected main"):
+                        release.load_approved_release(*self.args)
 
 
 class TestDeployRelease(unittest.TestCase):

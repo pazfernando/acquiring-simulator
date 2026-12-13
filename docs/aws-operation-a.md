@@ -17,6 +17,14 @@ export JAVA_HOME="$HOME/.local/opt/jdk-25"
 
 A deployment requires separate human authorization and isolated account/region, JWT provider, verified Java 25 runtime availability, reviewed transformed CloudFormation and cost controls. No deploy/push/PR commands were executed. SAM/CloudFormation service deployment and real JWT delivery are not established by local tests.
 
+## Automatic test release prerequisites
+
+The test custodian supplies the exact non-secret bytes for `infra/terraform/test-release-inventory.json` and `infra/terraform/test-stage-policy.json`. Use the [existing input shapes](ai-sdlc/work-items/WI-ACQ-DELIVERY/local-candidate-handoff-successor.md#existing-protected-test-input-contract) for the test account and role, backend and lineage, exact synthetic dependency versions and distinct publication buckets. After independent review, record each file's exact lowercase SHA-256 in the `test` environment: `APPROVED_TEST_INVENTORY_SHA256` and `APPROVED_TEST_STAGE_SHA256`, respectively. CI compares against these independent pins.
+
+The account binding is `test` variable `AWS_ACCOUNT_ID`. Keep `AWS_ROLE_ARN`, `AWS_REGION`, `ENVIRONMENT`, `OIDC_SUBJECT`, `TF_STATE_BUCKET`, `TF_STATE_KEY` and `TF_STATE_KMS_KEY_ARN` at that same scope. Before enabling, have an authorized operator verify names and scopes of all release variables and `TEST_STACK_INPUTS`; keep those names exclusive to `test` and coordinate any removal of broader definitions with their owners. Store only the exact stack JSON bytes approved by `stack_inputs_sha256` under the `test` secret `TEST_STACK_INPUTS`. Do not publish or log those bytes. CI rejects visible broader variable collisions; the secret's scope requires independent metadata readback.
+
+The writer requires the exact immutable subject `repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test` in both `OIDC_SUBJECT` and the reviewed stack JSON's `github_oidc_subject`. The variable is a configuration check; GitHub's repository settings determine the issued subject. Before enabling, have the custodian verify exact subject and `sts.amazonaws.com` audience in the existing role trust and verify the `test` deployment branch policy separately. Review any environment protection requiring per-run approval with the Coordinator. Hosted smoke still needs an approved isolated preview, synthetic identity and authoritative admission/dispatch reader.
+
 ## Registry provisioning
 
 Generate a reviewable fixture document offline:

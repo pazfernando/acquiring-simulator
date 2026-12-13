@@ -123,16 +123,17 @@ def verify_bundle(directory, provenance):
 
 
 def verify_target(inventory, digest, account):
-    require(re.fullmatch(r"[0-9a-f]{64}", digest or ""), "missing approved inventory digest")
-    require(sha256(inventory) == digest, "unapproved test inventory bytes")
-    config = parse(inventory.read_bytes())
+    require(re.fullmatch(r"[0-9a-f]{64}", digest or ""), "invalid APPROVED_TEST_INVENTORY_SHA256")
+    raw = inventory.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == digest, "unapproved test inventory bytes")
+    config = parse(raw)
     require(config.keys() == {"schema_version", "environment", "region", "account_id",
                               "backend", "apply_role_arn", "dependencies", "stack_inputs_sha256"},
             "unknown inventory fields")
     require(type(config["schema_version"]) is int and config["schema_version"] == 1
-            and config["environment"] == "test" and config["region"] == "us-east-2"
-            and re.fullmatch(r"[0-9]{12}", account or "") and config["account_id"] == account,
-            "unknown test account, region or environment")
+             and config["environment"] == "test" and config["region"] == "us-east-2"
+             and re.fullmatch(r"[0-9]{12}", account or "") and config["account_id"] == account,
+             "unknown test account, region or environment; check AWS_ACCOUNT_ID against the inventory")
     backend = config["backend"]
     require(backend.keys() == {"bucket", "key", "kms_key_arn", "lineage"}
             and re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", backend["bucket"])
@@ -158,6 +159,7 @@ def verify_target(inventory, digest, account):
                 "dependency must pin exact same-account numeric version, bytes and contract")
     require(len({r["function_arn"] for r in config["dependencies"].values()}) == len(DEPENDENCIES),
             "synthetic integrations must have distinct versions")
+    return config
 
 
 def check_saved_plan(plan, approved_addresses, reviewed_additions=frozenset()):
@@ -306,7 +308,7 @@ def main():
     require(len(sys.argv) == 3, "expected bundle directory and approved test inventory path")
     digest = verify_run_bundle(Path(sys.argv[1]))
     verify_target(Path(sys.argv[2]), os.environ.get("APPROVED_TEST_INVENTORY_SHA256"),
-                  os.environ.get("TEST_AWS_ACCOUNT_ID"))
+                  os.environ.get("AWS_ACCOUNT_ID"))
     print(f"Verified local release manifest SHA-256: {digest}; provider readback still required")
 
 
