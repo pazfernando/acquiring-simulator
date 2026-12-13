@@ -19,8 +19,8 @@ from zipfile import BadZipFile
 from deploy_test_release import TEST_OIDC_SUBJECT, TEST_REPOSITORY
 from package_candidate import LAMBDA_INPUTS, ROOT
 from terraform_test_plan import (
-    BUCKET, DOMAINS, MAX_STATE_BYTES, REGION, UUID, PlanError, aws_json, is_sse_s3, object_version,
-    strict_json, test_deploy_role_arn, valid_bucket_separation, verify_bucket,
+    BUCKET, DOMAINS, FQDN, MAX_STATE_BYTES, REGION, UUID, PlanError, aws_json, is_sse_s3, matches,
+    object_version, strict_json, test_deploy_role_arn, valid_bucket_separation, verify_bucket,
 )
 from test_lifecycle import PENDING, read_mode
 from verify_test_release import (
@@ -39,6 +39,13 @@ COVERAGE = {
 
 
 def command(*args, env=None, timeout=90):
+    if env is None:
+        # Git and gh need a separate provenance channel, never AWS or TF inputs.
+        keys = ["PATH", "HOME", "LANG", "LC_ALL", "XDG_CONFIG_HOME"]
+        if args[0] == "gh":
+            keys += ["GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN"]
+        env = {key: os.environ[key] for key in keys if key in os.environ}
+        env["GH_PROMPT_DISABLED"] = "1"
     result = subprocess.run(args, cwd=ROOT, env=env, check=False, stdin=subprocess.DEVNULL,
                             capture_output=True, timeout=timeout)
     require(result.returncode == 0, f"{args[0]} command failed; reconcile privately before retrying")
@@ -72,7 +79,7 @@ def validate_target(target):
     require(target.keys() == {
         "environment", "account_id", "region", "source_commit", "state_bucket", "artifact_bucket",
         "console_bucket", "bootstrap_role", "provision_role", "run_id", "artifact_id",
-        "manifest_sha256", "artifact_version", "dependency_code_sha256",
+        "manifest_sha256", "artifact_version", "dependency_code_sha256", "writer_freeze",
     }, "unknown first-provisioning target fields")
     account = target["account_id"]
     require(target["environment"] == "test" and target["region"] == REGION
@@ -84,6 +91,13 @@ def validate_target(target):
         role = target[name]
         require(re.fullmatch(rf"arn:aws:iam::{account}:role/[A-Za-z0-9+=,.@_-]+", role)
                 and role != test_deploy_role_arn(account), "require an operator role other than the CI writer")
+    freeze = target["writer_freeze"]
+    require(freeze.keys() == {"reader_role", "policy_id", "content_sha256"}
+            and re.fullmatch(r"arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_-]+", freeze["reader_role"])
+            and freeze["reader_role"].split(":")[4] != account
+            and re.fullmatch(r"p-[A-Za-z0-9_]{8,128}", freeze["policy_id"])
+            and re.fullmatch(HASH, freeze["content_sha256"]),
+            "require an independently reviewed Organizations writer freeze")
     require(re.fullmatch(r"[a-f0-9]{40}", target["source_commit"])
             and re.fullmatch(HASH, target["manifest_sha256"])
             and all(re.fullmatch(r"[1-9][0-9]*", target[key]) for key in ("run_id", "artifact_id"))
@@ -149,12 +163,12 @@ def check_inventory(evidence, phase, target_sha, inputs_sha, now):
             "existing, partial, inaccessible or ambiguous inventory must be reconciled first")
 
 
-def aws_environment(home):
+def aws_environment(home, *, prefix=""):
     # Only an externally established short-lived operator session. Strip AWS
     # profiles/endpoints and Terraform overrides, including TF_CLI_ARGS and TF_VAR.
     keys = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
-    require(all(os.environ.get(key) for key in keys), "an approved short-lived operator session is required")
-    return {**{key: os.environ[key] for key in keys}, "PATH": os.environ["PATH"], "HOME": str(home),
+    require(all(os.environ.get(prefix + key) for key in keys), "an approved short-lived AWS session is required")
+    return {**{key: os.environ[prefix + key] for key in keys}, "PATH": os.environ["PATH"], "HOME": str(home),
             "AWS_REGION": REGION, "AWS_DEFAULT_REGION": REGION, "AWS_PAGER": "",
             "AWS_CONFIG_FILE": os.devnull, "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
             "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true", "AWS_EC2_METADATA_DISABLED": "true",
@@ -162,13 +176,48 @@ def aws_environment(home):
             "TF_WORKSPACE": "default", "CHECKPOINT_DISABLE": "1"}
 
 
-def verify_identity(read, target, phase):
-    account = target["account_id"]
-    role = target["bootstrap_role" if phase == "bootstrap" else "provision_role"].split("/")[-1]
+def verify_identity(read, role_arn):
+    account = role_arn.split(":")[4]
+    role = role_arn.split("/")[-1]
     identity = read("sts", "get-caller-identity")
     require(identity["Account"] == account
             and re.fullmatch(rf"arn:aws:sts::{account}:assumed-role/{re.escape(role)}/[^/]+", identity["Arn"]),
-            "AWS identity is not the approved operator role in the pinned test account")
+            "AWS identity is not the pinned role and account")
+
+
+def verify_writer_freeze(read, target):
+    """Verify the separately custodied deny on the member account, even before the role exists."""
+    freeze = target["writer_freeze"]
+    reader = freeze["reader_role"]
+    account = target["account_id"]
+    verify_identity(read, reader)
+    organization = read("organizations", "describe-organization")["Organization"]
+    manager = organization["MasterAccountId"]
+    require(organization["FeatureSet"] == "ALL" and manager == reader.split(":")[4] and manager != account,
+            "writer freeze must be verified by the management account for an isolated member account")
+    roots = read("organizations", "list-roots")
+    require(not roots.get("NextToken") and len(roots["Roots"]) == 1
+            and {"Type": "SERVICE_CONTROL_POLICY", "Status": "ENABLED"} in roots["Roots"][0]["PolicyTypes"],
+            "Organizations service control policies must be enabled")
+    policy_id = freeze["policy_id"]
+    attached = read("organizations", "list-policies-for-target", "--target-id", account,
+                    "--filter", "SERVICE_CONTROL_POLICY")
+    require(not attached.get("NextToken") and any(policy["Id"] == policy_id for policy in attached["Policies"]),
+            "the reviewed writer freeze is not directly attached to the test account")
+    policy = read("organizations", "describe-policy", "--policy-id", policy_id)["Policy"]
+    summary = policy["PolicySummary"]
+    content = policy["Content"]
+    expected = {
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Deny", "Action": "*", "Resource": "*",
+            "Condition": {"ArnEquals": {"aws:PrincipalArn": test_deploy_role_arn(account)}},
+        }],
+    }
+    require(summary["Id"] == policy_id and summary["Type"] == "SERVICE_CONTROL_POLICY"
+            and summary["AwsManaged"] is False and digest_bytes(content.encode("utf-8")).hexdigest()
+            == freeze["content_sha256"] and strict_json(content) == expected,
+            "the attached writer freeze differs from the independently reviewed scoped deny")
 
 
 def bucket_args(target, field):
@@ -217,13 +266,14 @@ def verify_stack_inputs(inputs, target, variables):
     require(inputs.keys() <= variables - (LAMBDA_INPUTS.keys() | {"test_console_release_sha256"})
             and all(inputs.get(key) == value for key, value in expected.items())
             and valid_bucket_separation(inputs, target["state_bucket"]), "stack inputs escape the reviewed test target")
-    provider = inputs["create_oidc_provider"]
-    require(type(provider) is bool and inputs.get("existing_oidc_provider_arn") ==
-            (None if provider else f"arn:aws:iam::{account}:oidc-provider/{OIDC}"),
-            "OIDC provider choice must match reviewed test custody")
+    require(inputs.get("create_oidc_provider") is False and inputs.get("existing_oidc_provider_arn") ==
+            f"arn:aws:iam::{account}:oidc-provider/{OIDC}",
+            "first provisioning requires the separately managed account-local OIDC provider")
     names = [inputs[f"{domain}_fqdn"] for domain in DOMAINS]
+    require(all(matches(FQDN, name) for name in names) and "execute-api" not in inputs["api_fqdn"],
+            "test DNS names must be canonical lowercase FQDNs")
     require(len(set(names)) == len(names), "test DNS names must be distinct")
-    return {name.rstrip(".").lower() for name in names}
+    return set(names)
 
 
 def verify_prerequisites(read, inputs, target, names):
@@ -237,8 +287,11 @@ def verify_prerequisites(read, inputs, target, names):
                 for role in roles["Roles"]), "test release role already exists or IAM inventory is incomplete")
     providers = read("iam", "list-open-id-connect-providers")["OpenIDConnectProviderList"]
     found = [provider["Arn"] for provider in providers if provider["Arn"].endswith("/" + OIDC)]
-    expected = [] if inputs["create_oidc_provider"] else [inputs["existing_oidc_provider_arn"]]
-    require(found == expected, "OIDC provider differs from the reviewed creation or reuse decision")
+    provider_arn = inputs["existing_oidc_provider_arn"]
+    require(found == [provider_arn], "the reviewed external OIDC provider must exist")
+    provider = read("iam", "get-open-id-connect-provider", "--open-id-connect-provider-arn", provider_arn)
+    require(provider["Url"] == OIDC and "sts.amazonaws.com" in provider["ClientIDList"],
+            "the reviewed external OIDC provider must support the test role's issuer and audience")
     for name in DEPENDENCIES:
         prefix = f"arn:aws:apigateway:{REGION}:lambda:path/2015-03-31/functions/"
         matched = re.fullmatch(
@@ -291,6 +344,8 @@ def check_create_plan(plan, phase, artifact=None):
             continue
         require(item["mode"] == "managed" and change["actions"] == ["create"] and change["before"] is None,
                 "first provisioning requires only creates on the fresh root")
+        require(item["type"] != "aws_iam_openid_connect_provider",
+                "first provisioning cannot manage the separately custodied OIDC provider")
         if item["type"] == "aws_route53_record":
             require(change["after"].get("allow_overwrite") is not True
                     and not change.get("after_unknown", {}).get("allow_overwrite"),
@@ -335,14 +390,19 @@ def execute_phase(args, target, work, scratch, bundle):
         source.extractall(scratch, filter="data")
     root = scratch / "infra/terraform" / ("envs/stack" if stack else "bootstrap-sse-s3")
     env = aws_environment(scratch)
+    freeze_env = aws_environment(scratch, prefix="ACQ_FREEZE_READER_")
 
     def read(*values):
         return aws_json(env, "Provisioning readback", *values)
 
+    def verify_freeze():
+        verify_writer_freeze(
+            lambda *values: aws_json(freeze_env, "Organizations writer-freeze readback", *values), target)
+
     def tf(*values):
         return command("terraform", f"-chdir={root}", *values, env=env, timeout=3600)
 
-    verify_identity(read, target, phase)
+    verify_identity(read, target["provision_role" if stack else "bootstrap_role"])
     account = target["account_id"]
     if stack:
         inputs = read_pinned(args.inputs, args.inputs_sha256)
@@ -367,6 +427,7 @@ def execute_phase(args, target, work, scratch, bundle):
             verify_prerequisites(read, inputs, target, names)
         else:
             owned_bucket_absent(read, target, "state_bucket")
+        verify_freeze()
 
     freshness()
     tf("init", "-input=false", "-lockfile=readonly", *backend)
@@ -390,6 +451,7 @@ def execute_phase(args, target, work, scratch, bundle):
     check_inventory(evidence, phase, args.target_sha256, args.inputs_sha256, datetime.now(timezone.utc))
     attempted.touch(exist_ok=False)
     tf("apply", "-input=false", "-lock-timeout=30s", str(plan_file))
+    verify_freeze()
     if stack:
         meta = read("s3api", "head-object", *bucket_args(target, "state_bucket"), "--key", STATE_KEY)
         require(is_sse_s3(meta) and object_version(meta["VersionId"])
@@ -403,6 +465,8 @@ def execute_phase(args, target, work, scratch, bundle):
             "account_id": account, "region": REGION, "bucket": target["state_bucket"], "key": STATE_KEY,
             "version": meta["VersionId"], "lineage": state["lineage"], "serial": state["serial"],
             "apply_role_arn": test_deploy_role_arn(account), "approved_review_sha256": args.approved_review_sha256,
+            "writer_freeze_policy_id": target["writer_freeze"]["policy_id"],
+            "writer_freeze_content_sha256": target["writer_freeze"]["content_sha256"],
         })
         print("Initial stack applied and real state metadata captured. Console release activation remains pending.")
     else:

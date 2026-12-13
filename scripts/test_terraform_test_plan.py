@@ -650,6 +650,16 @@ class BackendTests(unittest.TestCase):
                 plan.verify_current_state({}, BINDING)
         self.assertEqual(aws.call_args.kwargs["stderr"], subprocess.DEVNULL)
 
+    def test_hosted_update_requires_reviewed_manual_plan_version_renewal(self):
+        next_version = "fixture-version-after-hosted-update"
+        next_head = self.head | {"VersionId": next_version}
+        with patch.object(plan, "aws_json", side_effect=[self.head, next_head, next_head]):
+            self.assertEqual(plan.verify_current_state({}, BINDING), self.head["ContentLength"])
+            with self.assertRaisesRegex(plan.PlanError, "reviewed version"):
+                plan.verify_current_state({}, BINDING)
+            reviewed = BINDING | {"state_version": next_version}
+            self.assertEqual(plan.verify_current_state({}, reviewed), next_head["ContentLength"])
+
 
 if __name__ == "__main__":
     unittest.main()

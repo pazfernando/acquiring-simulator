@@ -34,8 +34,50 @@ encrypted location (`0700` directory, `0600` files). Use existing short-lived
 session credentials in the operator environment for each AWS phase; the
 script checks the exact role and account and does not acquire credentials.
 Keep CI and other principals from writing to this target throughout first
-provisioning and review, including outside GitHub. An isolated test account
-and independently reviewed effective role scopes are required.
+provisioning and review, including outside GitHub. The target must be an
+isolated Organizations **member** account with all features and SCPs
+enabled. A standalone or management account cannot use this procedure.
+
+Under separate authorization, the Organizations custodian must attach a
+dedicated customer-managed service control policy (SCP) directly to the test
+account **before bootstrap**. Its complete JSON must have this shape, with
+the actual reviewed test account ID in place of `<account-id>`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Deny",
+    "Action": "*",
+    "Resource": "*",
+    "Condition": {
+      "ArnEquals": {
+        "aws:PrincipalArn": "arn:aws:iam::<account-id>:role/acq-sim-test-github-deploy"
+      }
+    }
+  }]
+}
+```
+
+The deny covers update-role sessions even if GitHub can obtain a token;
+the two operator roles are outside its scope. Independently verify
+propagation, effective operator permissions, the absence of alternate
+hosted writers, and freeze custody (operators and hosted roles cannot
+modify it or move the account). Retain management-account readback
+and scope/propagation evidence in the private inventory. The script
+independently reads the current organization, SCP enablement, direct
+attachment and exact policy during both phases, including immediately before
+each saved-plan apply and again before success readback. It cannot install
+or lift the freeze. Keep it continuously enforced until approved enrollment.
+
+Supply a separate pre-established, short-lived management-account
+**read-only** session in `ACQ_FREEZE_READER_AWS_ACCESS_KEY_ID`,
+`ACQ_FREEZE_READER_AWS_SECRET_ACCESS_KEY` and
+`ACQ_FREEZE_READER_AWS_SESSION_TOKEN` for AWS phases. The reader needs only
+the Organizations `DescribeOrganization`, `ListRoots`,
+`ListPoliciesForTarget` and `DescribePolicy` calls plus identity readback.
+Provisioning and Terraform use the operator session; Git/GitHub does not
+receive either AWS session.
 
 1. **Verify the main bundle and provision the artifact prerequisite.** Prepare
    private `target.json` with these exact keys:
@@ -45,8 +87,14 @@ and independently reviewed effective role scopes are required.
      ARNs in the account. Neither may be the CI update role.
    - `source_commit`, `run_id`, `artifact_id`, `manifest_sha256` from the CI
      summary (strings), `artifact_version` (`null` until the upload), and
-     `dependency_code_sha256` (object with exact reviewed lowercase SHA-256
-     values for `acl` and `processor`).
+      `dependency_code_sha256` (object with exact reviewed lowercase SHA-256
+      values for `acl` and `processor`).
+   - `writer_freeze` (object with the exact `reader_role` IAM ARN in the
+     management account, `policy_id`, and lowercase `content_sha256` of
+     the UTF-8 bytes of the actual `DescribePolicy` `Policy.Content` string,
+     with no extra newline). The reviewer pins the actual readback, not a
+     local source copy or a statement of intent. The approved plan receipt
+     binds the target hash and the fresh inventory hash.
 
    Have the reviewer supply the exact file's SHA-256 through the approved
    channel. Set the shell variables below to those reviewed values and paths:
@@ -122,10 +170,14 @@ and independently reviewed effective role scopes are required.
    stack uses `acq-sim/test/stack/terraform.tfstate` in the fresh bucket,
    with native locking. Prepare full private stack inputs from the
    [Terraform input table](../infra/terraform/README.md#required-inputs-fail-closed),
-   including the exact test OIDC subject below. Set `create_oidc_provider`
-   explicitly; if reusing the provider, pin its account-local ARN. The
-   initial plan creates the stack's test role, so its prior existence is
-   not required. Omit the four Lambda artifact inputs and
+    including the exact test OIDC subject below and six distinct canonical
+    lowercase FQDNs without trailing dots. Set `create_oidc_provider` to
+    `false` and pin the existing account-local GitHub OIDC provider ARN.
+    In an empty account, the identity custodian first establishes the
+    provider and intended audience in a separately approved identity setup,
+    outside either Terraform state. Keep the same provider and setting
+    through enrollment. The initial plan creates the test update role.
+    Omit the four Lambda artifact inputs and
    `test_console_release_sha256`. Keep secrets in the approved stores,
    reference them by version/ARN, and protect sensitive Terraform inputs.
    Use the stack-specific inventory and reviewed SHA-256 values:
@@ -160,12 +212,37 @@ and independently reviewed effective role scopes are required.
 4. **Enroll normal updates only after successful apply and readback.**
    Use `stack.state-metadata.json` as a starting point for independent
    verification of the real state version, lineage, account, backend and
-   role. Confirm that the state and dependencies still match; enroll the
-   existing manually dispatched PLAN path and the two release files below.
-   Resolve the hosted smoke runner and its prerequisites before the
-   separately approved change of `test-lifecycle.txt` to `ready`. The next
-   initial protected-main push follows the guarded update path. Initial
-   provisioning is not browser activation, smoke success or QA acceptance.
+   role. Keep the SCP in place and the lifecycle pending while reviewing
+   the actual state, effective scopes, exact OIDC trust, eligible token
+   consumers and protected `test` environment/deployment branch rules.
+   Prepare the existing manually dispatched PLAN path and both release
+   files below using the independently verified pins. Resolve the hosted
+   smoke runner and its prerequisites before approving enrollment.
+
+   The enrollment approval must bind the exact target, current state
+   version/lineage, role/trust, hosted protections, release inputs and
+   proposed Organizations change. The Organizations custodian must ensure
+   that any role sessions issued before enrollment remain denied or have
+   expired before lifting the unconditional deny. For example, under the
+   approved change, retain the deny on the same role for tokens issued at
+   or before the independently reviewed cutover time using
+   `aws:TokenIssueTime`. Verify the frozen writer denial and operator access
+   under a separately authorized test, then independently verify the
+   enrolled identity and effective scopes after the cutover. Enrollment is
+   an external policy change; it does not reapply the first plan, edit
+   Terraform state, or change provider ownership. Leave the lifecycle
+   pending on any ambiguous result. After successful enrollment, the
+   separately approved switch of `test-lifecycle.txt` to `ready` enables
+   the guarded update path on the next initial protected-main push.
+   Initial provisioning does not activate the browser demo.
+
+   A successful hosted update can immediately make the manual PLAN's
+   exact S3 state-version pin stale. Before the next manual PLAN, have the
+   custodian independently read and review the current version, lineage,
+   workload digest and inline policy, and update any stale environment
+   pins and their approval. Never relax the equality check. The automatic
+   writer checks its own current state on the reviewed lineage; it does
+   not consume the manual PLAN's version pin.
 
 ## Automatic test release prerequisites
 

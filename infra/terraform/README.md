@@ -55,8 +55,11 @@ is deliberate rather than duplicating application packaging.
 
 For the first test stack, use the [private operator pipeline](../../docs/aws-operation-a.md#first-test-provisioning).
 It uses this bootstrap root and the existing stack root with distinct state
-and separate saved-plan approvals. Hosted GitHub jobs remain in the pending
-lifecycle until real-state enrollment and a reviewed switch to `ready`.
+and separate saved-plan approvals. A separately managed account SCP denies
+the hosted writer until explicit enrollment. The operator requires an
+existing, separately managed GitHub OIDC provider from the first stack plan
+onward; neither Terraform root creates it on this path. Hosted GitHub jobs
+remain pending until real-state enrollment and a reviewed switch to `ready`.
 
 The [owner decision](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/state-encryption-sse-s3.md)
 selects SSE-S3. Rollout requires separate authorization. The following procedure
