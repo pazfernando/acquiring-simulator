@@ -1,4 +1,4 @@
-"""Materialize the test-only HCL and reject deployment identity ownership."""
+"""Materialize only the test stack. Keep deployment trust and state storage external."""
 from pathlib import Path
 import shutil
 import sys
@@ -8,30 +8,27 @@ DEPLOY_TYPES = {"aws_iam_role", "aws_iam_policy", "aws_iam_role_policy_attachmen
 OIDC_TYPE = "aws_iam_openid_connect_provider"
 
 
-def materialize(destination, phase="stack", remote_bootstrap=False):
-    root = destination / ("envs/stack" if phase == "stack" else "bootstrap-sse-s3")
+def materialize(destination):
+    root = destination / "envs/stack"
     root.mkdir(parents=True)
     source = SOURCE / root.relative_to(destination)
     for path in (*source.glob("*.tf"), source / ".terraform.lock.hcl"):
         shutil.copyfile(path, root / path.name)
-    if phase == "stack":
-        modules = destination / "modules"
-        for path in (SOURCE / "modules").glob("*/*.tf"):
-            if path.parent.name == "identity" and path.name not in {"runtime.tf", "variables.tf"}:
-                continue
-            target = modules / path.relative_to(SOURCE / "modules")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, target)
-        shutil.copyfile(SOURCE / "modules/identity/test/outputs.tftpl",
-                        modules / "identity/outputs.tf")
-        (root / "test_override.tf").write_text(
-            '# The private test module never constructs deployment trust.\n'
-            'variable "github_oidc_subject" {\n'
-            '  default = "unused-by-test"\n'
-            '}\n'
-        )
-    elif remote_bootstrap:
-        shutil.copyfile(SOURCE / "envs/stack/backend.tf", root / "backend_override.tf")
+    modules = destination / "modules"
+    for path in (SOURCE / "modules").glob("*/*.tf"):
+        if path.parent.name == "identity" and path.name not in {"runtime.tf", "variables.tf"}:
+            continue
+        target = modules / path.relative_to(SOURCE / "modules")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+    shutil.copyfile(SOURCE / "modules/identity/test/outputs.tftpl",
+                    modules / "identity/outputs.tf")
+    (root / "test_override.tf").write_text(
+        '# The private test module never constructs deployment trust.\n'
+        'variable "github_oidc_subject" {\n'
+        '  default = "unused-by-test"\n'
+        '}\n'
+    )
     return root
 
 
@@ -45,32 +42,54 @@ def deployment_identity(resource, role, values):
     ):
         return True
     role_name = role.rsplit("/", 1)[-1].lower()
+    targets = [values.get(key) for key in ("arn", "name", "role", "role_name", "id")]
     return kind.startswith("aws_iam_") and any(
         isinstance(value, str) and value.lower() in {role.lower(), role_name}
-        for value in (values.get(key) for key in ("arn", "name", "role", "role_name"))
+        for value in targets + (values.get("roles") or [])
     )
 
 
-def guard_state(state, role, error):
+def guard_resource(resource, values, role, bucket, error):
+    if deployment_identity(resource, role, values):
+        raise error("test cannot manage a deployment identity")
+    if bucket and resource["type"].startswith("aws_s3"):
+        arn = f"arn:aws:s3:::{bucket}"
+        for field in ("bucket", "bucket_name", "bucket_arn", "id", "arn"):
+            value = values.get(field)
+            if isinstance(value, str) and value.split("/", 1)[0].split(",", 1)[0] in (bucket, arn):
+                raise error("test cannot manage its state backend")
+
+
+def guard_state(state, role, error, bucket=None):
     for resource in state["resources"]:
-        if resource["mode"] == "managed" and (
-            deployment_identity(resource, role, {})
-            or any(deployment_identity(resource, role, instance["attributes"])
-                   for instance in resource["instances"])
-        ):
-            raise error("test state manages a deployment identity; reconcile it outside this workflow")
+        if bucket and (resource["mode"] not in ("managed", "data")
+                       or not isinstance(resource.get("instances"), list)):
+            raise error("invalid test state resource")
+        if resource["mode"] == "managed":
+            guard_resource(resource, {}, role, bucket, error)
+            for instance in resource["instances"]:
+                guard_resource(resource, instance["attributes"], role, bucket, error)
 
 
-def guard_plan(plan, role, error):
+def guard_plan(plan, role, error, bucket=None):
+    def prior(module):
+        for resource in module.get("resources", []):
+            if resource["mode"] == "managed":
+                guard_resource(resource, resource["values"], role, bucket, error)
+        for child in module.get("child_modules", []):
+            prior(child)
+
+    prior((plan.get("prior_state") or {}).get("values", {}).get("root_module", {}))
     for resource in plan.get("resource_changes", []):
         if resource["mode"] != "managed":
             continue
         change = resource["change"]
-        if any(deployment_identity(resource, role, change.get(side) or {}) for side in ("before", "after")):
-            raise error("test plan would manage a deployment identity")
+        if bucket and resource["type"] == "aws_iam_role" and not (change.get("after") or {}).get("name"):
+            raise error("cannot establish test role identity")
+        for side in ("before", "after"):
+            guard_resource(resource, change.get(side) or {}, role, bucket, error)
 
 
 if __name__ == "__main__":
     destination = Path(sys.argv[1])
     materialize(destination)
-    materialize(destination, "bootstrap", remote_bootstrap=True)

@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
-"""Prepare and run the manual test plan. Diagnostics never contain input values."""
+"""Shared test input and versioned backend validators. Never log input values."""
 
 import base64
-import hashlib
 import json
 from math import isfinite
 import os
-from pathlib import Path
 import re
-import signal
 import subprocess
-import sys
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryFile
 
 from test_aws_binding import BindingError, test_identity
-from test_terraform_root import guard_plan, guard_state, materialize
+from test_terraform_root import guard_state
 
 REGION = "us-east-2"
 SESSION = "terraform-test-plan"
@@ -28,14 +24,6 @@ INIT_TIMEOUT = 120
 PLAN_TIMEOUT = 600
 LOCK_CLEANUP_TIMEOUT = 20
 
-# Independent security inputs. The five AWS coordinates come from the job;
-# the reviewed digest must cover them without storing a second copy here.
-REVIEWED_EVIDENCE = {
-    "state_version": None,
-    "state_lineage": None,
-    "workload_sha256": None,
-}
-APPROVED_INLINE_POLICY = None
 BACKEND_VARIABLES = {
     "AWS_ACCOUNT_ID": "account",
     "AWS_ROLE_ARN": "role",
@@ -74,7 +62,6 @@ HCL_DEFAULTS = {
     "waf_api_rate_limit", "waf_login_rate_limit", "journal_ttl_attribute",
     "event_ttl_attribute", "log_retention_days",
 }
-STACK_VARIABLE_FILES = ("variables.tf", "variables_inputs.tf")
 
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 BUCKET = r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]"
@@ -182,46 +169,9 @@ def backend_binding(environ):
     return binding
 
 
-def verify_evidence(evidence, *, policy):
-    validators = {
-        "state_version": object_version,
-        "state_lineage": lambda value: matches(UUID, value),
-        "workload_sha256": lambda value: matches(r"[0-9a-f]{64}", value),
-    }
-    failures = [
-        f"{'invalid' if evidence[field] else 'missing'} reviewed test binding: {field}"
-        for field, valid in validators.items() if not valid(evidence[field])
-    ]
-    try:
-        wire_policy = inline_session_policy(policy)
-    except PlanError as exc:
-        failures.append(str(exc))
-    if failures:
-        raise PlanError("\n".join(failures))
-    return wire_policy
-
-
 def fields(value, validators):
     return (isinstance(value, dict) and value.keys() == validators.keys()
             and all(check(value[key]) for key, check in validators.items()))
-
-
-def verify_workload(inputs, backend, expected_digest):
-    # Only hash parsed, nonsecret workload values. Null records omission
-    # (and use of the reviewed HCL default), distinct from an explicit value.
-    stack = Path(__file__).resolve().parents[1] / "infra/terraform/envs/stack"
-    payload = {
-        "environment": inputs["environment"],
-        "backend": backend,
-        "inputs": {field: inputs.get(field) for field in (SUPPLIED | OPTIONAL) - SENSITIVE_INPUTS},
-        "variable_files": {
-            name: hashlib.sha256((stack / name).read_bytes()).hexdigest()
-            for name in STACK_VARIABLE_FILES
-        },
-    }
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-    if hashlib.sha256(canonical.encode("ascii")).hexdigest() != expected_digest:
-        raise PlanError("backend, nonsecret workload inputs or HCL defaults do not match the reviewed test binding")
 
 
 def live_trace_validators(account):
@@ -244,7 +194,7 @@ def live_trace_validators(account):
     }
 
 
-def stack_inputs(environ, binding, *, first_artifact=None):
+def stack_inputs(environ, binding):
     failures = []
     account = re.escape(binding["account"])
     validators = {
@@ -294,9 +244,6 @@ def stack_inputs(environ, binding, *, first_artifact=None):
 
     inputs = {}
     for field in sorted(SUPPLIED | OPTIONAL):
-        if first_artifact is not None and (field == "test_console_release_sha256" or
-                                           field in {f"{name}_artifact" for name in ARTIFACTS}):
-            continue
         raw = environ.get(input_name(field), "")
         if raw:
             validator = structured.get(field) or validators.get(field, text)
@@ -323,30 +270,11 @@ def stack_inputs(environ, binding, *, first_artifact=None):
         failures.append("fresh state, historical state and application bucket bindings must be separate")
     if failures:
         raise PlanError("\n".join(failures))
-    if first_artifact is not None:
-        if inputs.get("enable_test_live_trace"):
-            raise PlanError("first provisioning does not enable LIVE")
-        inputs.update({f"{name}_artifact": first_artifact for name in ARTIFACTS})
-
     return inputs | {
         "environment": "test", "aws_region": binding["region"], "aws_account_id": binding["account"],
         "state_bucket_arn": f"arn:aws:s3:::{binding['state_bucket']}",
         "state_key": binding["state_key"],
     }
-
-
-def inline_session_policy(policy):
-    # This is a wire-format check. Security must review the complete policy
-    # and its effectiveness before it can be pinned in source.
-    if policy is None:
-        raise PlanError("missing reviewed inline test session policy")
-    if (not isinstance(policy, dict) or policy.get("Version") != "2012-10-17"
-            or not isinstance(policy.get("Statement"), list) or not policy["Statement"]):
-        raise PlanError("invalid reviewed inline test session policy")
-    encoded = json.dumps(policy, separators=(",", ":"), allow_nan=False)
-    if len(encoded) > 2048:
-        raise PlanError("reviewed inline test session policy exceeds the STS plaintext limit")
-    return encoded
 
 
 def aws_json(env, stage, *args, pass_fds=()):
@@ -400,14 +328,14 @@ def verify_current_state(env, binding):
             or not is_sse_s3(state)
             or type(state.get("ContentLength")) is not int
             or not 0 < state["ContentLength"] <= MAX_STATE_BYTES):
-        raise PlanError("current test state does not match the reviewed version, encryption or size bounds")
+        raise PlanError("current test state does not match the listed version, encryption or size bounds")
     return state["ContentLength"]
 
 
-def verify_state_lineage(env, binding, work):
+def read_state(env, binding, work):
     size = verify_current_state(env, binding)
     # Linux runner: an anonymous file means there is no state pathname to
-    # recover even if the verifier is killed. Request only the attested version.
+    # recover even if the verifier is killed. Request only the observed version.
     with TemporaryFile(dir=work) as state:
         fd = state.fileno()
         metadata = aws_json(
@@ -425,132 +353,14 @@ def verify_state_lineage(env, binding, work):
             snapshot = strict_json(state.read(size))
         except (ValueError, RecursionError):
             raise PlanError("versioned test state is not valid JSON") from None
-        if not isinstance(snapshot, dict) or snapshot.get("lineage") != binding["state_lineage"]:
-            raise PlanError("test state lineage does not match the reviewed lineage")
-        guard_state(snapshot, binding["role"], PlanError)
-
-
-def verify_backend(env, binding, work):
-    account, role = binding["account"], binding["role"].rsplit("/", 1)[1]
-    expected_session = f"arn:aws:sts::{account}:assumed-role/{role}/{SESSION}"
-    identity = aws_json(env, "Test identity", "sts", "get-caller-identity")
-    if identity.get("Account") != account or identity.get("Arn") != expected_session:
-        raise PlanError("unexpected AWS test role session")
-
-    bucket = ("--bucket", binding["state_bucket"], "--expected-bucket-owner", account)
-    verify_bucket(lambda *args: aws_json(env, "State bucket metadata", *args),
-                  bucket, binding["region"], PlanError)
-    verify_state_lineage(env, binding, work)
+        if (not isinstance(snapshot, dict) or snapshot.get("version") != 4
+                or not matches(UUID, snapshot.get("lineage"))
+                or type(snapshot.get("serial")) is not int or snapshot["serial"] < 0
+                or not isinstance(snapshot.get("resources"), list)):
+            raise PlanError("invalid test state structure or lineage")
+        guard_state(snapshot, binding["role"], PlanError, binding["state_bucket"])
+        return {"version": binding["state_version"], "lineage": snapshot["lineage"], "serial": snapshot["serial"]}
 
 
 def interrupted(signum, frame):
     raise KeyboardInterrupt
-
-
-def run_plan(environ, binding, inputs):
-    aws_keys = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
-    if not all(environ.get(key) for key in aws_keys):
-        raise PlanError("missing temporary AWS session credentials")
-    with TemporaryDirectory(prefix="terraform-test-plan-", dir=environ["RUNNER_TEMP"]) as directory:
-        work = Path(directory)
-        env = {key: environ[key] for key in ("PATH", *aws_keys)}
-        env.update(
-            HOME=directory, AWS_EC2_METADATA_DISABLED="true", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true",
-            AWS_REGION=binding["region"], AWS_PAGER="", TF_IN_AUTOMATION="true", TF_INPUT="false",
-            TF_WORKSPACE="default",
-            TF_DATA_DIR=str(work / "data"), TMPDIR=directory,
-        )
-        verify_backend(env, binding, work)
-
-        # Copy only the checked-out HCL and dependency lock. Keep provider
-        # caches, local backend data and any crash file in the private directory.
-        stack = materialize(work)
-
-        def terraform(*args, timeout, command_env=env, stdout=subprocess.DEVNULL):
-            with subprocess.Popen(
-                ["terraform", *args], cwd=stack, env=command_env,
-                stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            ) as process:
-                try:
-                    return process.wait(timeout=timeout)
-                except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
-                    # Let Terraform release the native lock before stopping its process group.
-                    process.send_signal(signal.SIGINT)
-                    try:
-                        process.wait(timeout=LOCK_CLEANUP_TIMEOUT)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    if isinstance(exc, KeyboardInterrupt):
-                        raise
-                    raise PlanError(f"test Terraform {args[0]} timed out") from None
-
-        verify_current_state(env, binding)
-        if terraform(
-            "init", "-input=false", "-lockfile=readonly", "-no-color",
-            f"-backend-config=bucket={binding['state_bucket']}",
-            f"-backend-config=key={binding['state_key']}", f"-backend-config=region={binding['region']}",
-            f'-backend-config=allowed_account_ids=["{binding["account"]}"]',
-            "-backend-config=encrypt=true", "-backend-config=use_lockfile=true",
-            timeout=INIT_TIMEOUT,
-        ):
-            raise PlanError("test Terraform init failed")
-
-        plan_env = env.copy()
-        for name, value in inputs.items():
-            # Primitive strings are literal. HCL parses structured TF_VARs as
-            # expressions, so escape template openers inside their JSON strings.
-            plan_env[f"TF_VAR_{name}"] = value if isinstance(value, str) else (
-                json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-                .replace("${", "$${").replace("%{", "%%{")
-            )
-        verify_current_state(env, binding)
-        code = terraform(
-            "plan", "-input=false", "-no-color", "-lock=true", "-lock-timeout=60s",
-            "-detailed-exitcode", f"-out={work / 'tfplan'}", timeout=PLAN_TIMEOUT, command_env=plan_env,
-        )
-        if code not in (0, 2):
-            raise PlanError("test Terraform plan failed")
-        with TemporaryFile(dir=work) as rendered:
-            if terraform("show", "-json", str(work / "tfplan"), timeout=INIT_TIMEOUT, stdout=rendered):
-                raise PlanError("could not inspect test plan")
-            rendered.seek(0)
-            guard_plan(strict_json(rendered.read()), binding["role"], PlanError)
-        # A changed version invalidates the result. These observations cannot
-        # rule out write-and-restore; the external writer gate is mandatory.
-        verify_current_state(env, binding)
-    print("Test plan succeeded: changes proposed." if code == 2 else "Test plan succeeded: no changes.")
-
-
-def main():
-    try:
-        (mode,) = sys.argv[1:]
-        backend = backend_binding(os.environ)
-        policy = verify_evidence(REVIEWED_EVIDENCE, policy=APPROVED_INLINE_POLICY)
-        inputs = stack_inputs(os.environ, backend)
-        verify_workload(inputs, backend, REVIEWED_EVIDENCE["workload_sha256"])
-        if mode == "bind":
-            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                for name in ("role", "account", "region"):
-                    print(f"{name}={backend[name]}", file=output)
-                print(f"policy={policy}", file=output)
-        elif mode == "plan":
-            run_plan(os.environ, backend | {
-                "state_version": REVIEWED_EVIDENCE["state_version"],
-                "state_lineage": REVIEWED_EVIDENCE["state_lineage"],
-            }, inputs)
-        elif mode != "check":
-            raise PlanError("unsupported Terraform test plan step")
-    except PlanError as exc:
-        for line in str(exc).splitlines():
-            print(f"::error::{line}", file=sys.stderr)
-        return 1
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError, KeyboardInterrupt):
-        print("::error::Test Terraform step could not complete.", file=sys.stderr)
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, interrupted)
-    sys.exit(main())

@@ -83,9 +83,9 @@ class RolePolicyTests(unittest.TestCase):
             for path in work.rglob("*.tf"):
                 self.assertNotIn('resource "aws_iam_openid_connect_provider"', path.read_text())
                 self.assertNotIn('import {', path.read_text())
-            bootstrap = materialize(work, "bootstrap", remote_bootstrap=True)
-            self.assertEqual((bootstrap / "backend_override.tf").read_bytes(),
-                             (checks.ROOT / "envs/stack/backend.tf").read_bytes())
+            self.assertEqual(set(work.iterdir()), {work / "envs", work / "modules"})
+            self.assertEqual(list((work / "envs").iterdir()), [work / "envs/stack"])
+            self.assertFalse(list(work.rglob("backend_override.tf")))
 
     def test_existing_identity_attachment_and_replacement_guards(self):
         identity = load("modules/identity/main.tf")

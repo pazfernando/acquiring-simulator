@@ -35,7 +35,7 @@ jobs:
         run: terraform fmt -check -recursive -diff
         working-directory: infra/terraform
 
-      - name: Validate fresh SSE-S3 bootstrap root
+      - name: Validate historical SSE-S3 root (static only)
         run: |
           terraform init -backend=false -input=false -no-color
           terraform validate -no-color
@@ -54,8 +54,6 @@ jobs:
           python3 -B scripts/test_terraform_root.py "$work"
           terraform -chdir="$work/envs/stack" init -backend=false -lockfile=readonly -input=false -no-color
           terraform -chdir="$work/envs/stack" validate -no-color
-          terraform -chdir="$work/bootstrap-sse-s3" init -backend=false -lockfile=readonly -input=false -no-color
-          terraform -chdir="$work/bootstrap-sse-s3" validate -no-color
 
       - name: Set up tflint
         uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
