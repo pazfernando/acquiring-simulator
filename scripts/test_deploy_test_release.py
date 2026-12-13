@@ -466,7 +466,9 @@ class TestReleaseInputs(unittest.TestCase):
             "enable_test_live_trace", "test_live_demo_context", "test_service_subjects", "test_acl_identity",
         ))
         cases.extend((key, good | {key: value}) for key, value in invalid)
-        private = self.bundle.parent / "first-stack-inputs.json"
+        directory = TemporaryDirectory(dir="/tmp")
+        self.addCleanup(directory.cleanup)
+        private = Path(directory.name).resolve() / "first-stack-inputs.json"
         private.touch(mode=0o600)
         for key, inputs in cases:
             with self.subTest(key=key, missing=key not in inputs):
