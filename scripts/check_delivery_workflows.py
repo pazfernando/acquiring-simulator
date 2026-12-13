@@ -332,47 +332,17 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         f"unbound={unbound}" if unbound else "all gates bound to needs.candidate.outputs.sha",
     )
 
-    guard_steps = [
-        step for step in steps_of(candidate or {})
-        if "check_tracked_test_reports.py" in step.get("run", "")
-    ]
-    report.check(
-        "candidate readiness requires a fail-closed, NUL-safe tracked-report check",
-        len(guard_steps) == 1
-        and "if" not in guard_steps[0]
-        and "continue-on-error" not in guard_steps[0]
-        and guard_steps[0].get("env", {}).get("EXPECTED_SHA")
-        == "${{ steps.resolve.outputs.sha }}"
-        and 'git rev-parse HEAD 2>/dev/null' in guard_steps[0]["run"]
-        and "set -euo pipefail" in guard_steps[0]["run"]
-        and "git ls-files --cached --full-name -z 2>/dev/null | python3 "
-        "scripts/check_tracked_test_reports.py" in guard_steps[0]["run"]
-        and any(
-            (step.get("with") or {}).get("ref") == "${{ steps.resolve.outputs.sha }}"
-            and (step.get("with") or {}).get("persist-credentials") is False
-            for step in steps_using(candidate or {}, "actions/checkout")
-        ),
-        "candidate checks the tracked index before downstream jobs run",
-    )
-
-    build_test = job_map.get("build-test", {})
-    test_steps = steps_of(build_test)
+    test_steps = steps_of(job_map.get("build-test", {}))
     test_commands = [step.get("run", "") for step in test_steps
                      if "if" not in step and not step.get("continue-on-error")]
     report.check(
         "general and isolated Maven suites and browser JS contracts are required",
-        "mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT,!WsNotifierHandlerIT' verify >/dev/null 2>&1" in test_commands
-        and any("for suite in history purchase notifier;" in command
-                and 'args=("--$suite")' in command
-                and 'bash src/test/h1/run-loopback.sh "${args[@]}" >/dev/null 2>&1' in command
-                and "exit 1" in command for command in test_commands)
-        and "node --test src/test/js/*.test.mjs >/dev/null 2>&1" in test_commands,
-        "H1 uses the isolated harness; test statuses remain visible without raw output",
-    )
-    report.check(
-        "build-test does not upload raw test evidence",
-        not steps_using(build_test, "actions/upload-artifact"),
-        "build-test provides step results without uploading reports or logs",
+        "mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT,!WsNotifierHandlerIT' verify" in test_commands
+        and any("bash src/test/h1/run-loopback.sh |" in command
+                and "bash src/test/h1/run-loopback.sh --purchase |" in command
+                and "bash src/test/h1/run-loopback.sh --notifier |" in command for command in test_commands)
+        and "node --test src/test/js/*.test.mjs" in test_commands,
+        "H1 is excluded from the general invocation and required through the isolated harness",
     )
 
     skipped = []

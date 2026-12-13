@@ -19,7 +19,23 @@ A deployment requires separate human authorization and isolated account/region, 
 
 ## Automatic test release prerequisites
 
-The test custodian supplies the exact non-secret bytes for `infra/terraform/test-release-inventory.json` and `infra/terraform/test-stage-policy.json`. The [predecessor handoff](ai-sdlc/work-items/WI-ACQ-DELIVERY/local-candidate-handoff-successor.md#existing-protected-test-input-contract) shows the historical input shapes. Use the SSE-S3 backend and identity fields below in place of its backend and role example. After independent review, record each file's exact lowercase SHA-256 in the `test` environment: `APPROVED_TEST_INVENTORY_SHA256` and `APPROVED_TEST_STAGE_SHA256`, respectively. CI compares against these independent pins.
+### Prepare the two release files offline
+
+Copy the [inventory example](../infra/terraform/examples/test-release-inventory.example.json) and [stage policy example](../infra/terraform/examples/test-stage-policy.example.json) into a private working directory outside the checkout. Replace every placeholder with custodian-verified values: isolated test account, existing deploy role, current SSE-S3 state bucket/key/lineage, distinct versioned publication buckets, and both synthetic dependency version ARNs, code digests (lowercase hex) and reviewed owner references. Each dependency's `owner_ref` must be an immutable, publicly shareable ID of 1–32 ASCII characters: a letter-only segment followed by optional hyphen-separated alphanumeric segments (for example, `ACL-123`). Keep URLs, free text, tokens and credentials out of the inventory; keep any private supporting references in the custodian's separate record. Prep and release validation both enforce the ID format. Include `runtime_plan_sha256` in the policy only when there is an independently reviewed runtime delta to pin.
+
+Create the drafts and the separate, exact UTF-8 `TEST_STACK_INPUTS` JSON file with owner-only permissions (`0600`). The stack file must contain the custodian's full stack configuration, including the matching target/backend/buckets/OIDC settings below, pinned dependency names and versioned invoke ARNs, and the live-trace demo context, service subjects and ACL identity references. JSON numbers must remain finite at every depth; overflow such as `1e400` is refused by both prep and the writer. Leave producer-supplied artifact coordinates and `test_console_release_sha256` out. Do not add `stack_inputs_sha256` to the inventory draft; the helper computes it from the exact private bytes, including whitespace and final newline.
+
+```sh
+# After creating /private/test-release and filling the two copied drafts:
+python3 -B scripts/prepare_test_release_inputs.py \
+  --inventory /private/test-release/inventory.json \
+  --stage-policy /private/test-release/stage-policy.json \
+  --stack-inputs /private/test-release/stack-inputs.json \
+  --test-account "$VERIFIED_TEST_ACCOUNT_ID" \
+  --output-dir /private/test-release/candidate
+```
+
+The output directory must be new. After a refusal, fix the drafts and retry; if the directory already exists, use a new name. The helper validates local bindings, creates two candidate files exclusively with owner-only permissions (`0600`) and prints their exact SHA-256 values for review. After independent review and separate authorization, place those unchanged files at `infra/terraform/test-release-inventory.json` and `infra/terraform/test-stage-policy.json` and set `APPROVED_TEST_INVENTORY_SHA256` and `APPROVED_TEST_STAGE_SHA256` to their independently reviewed hashes. Never commit the private stack file. Changes to its bytes require a new inventory and review; changes to either public file require a new pin for that file.
 
 For the automatic release, provision only three configuration variables in the GitHub `test` environment: `AWS_ACCOUNT_ID` as the independent account binding and the two approval SHA-256 values above. Also store the exact stack JSON bytes approved by `stack_inputs_sha256` in the `test` secret `TEST_STACK_INPUTS`. Before enabling, have an authorized operator attest by metadata readback that these four names are exclusive to `test`, including the absence of broader definitions accessible to the repository. CI rejects visible repository/organization variable collisions by name and rejects missing scope evidence; that check does not establish the secret's scope. Do not publish or log the stack JSON.
 
@@ -74,7 +90,9 @@ and ETag on its conditional `.test-release` reservation and retains it after a
 failure for reconciliation. Follow the [fresh bootstrap and recovery
 boundaries](../infra/terraform/README.md#backend-bootstrap-human-once-separate-from-the-stack).
 
-The writer checks the reviewed stack JSON's `github_oidc_subject` against the canonical immutable subject `repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test`. GitHub's repository settings determine the issued subject. The stack inputs must set `create_oidc_provider` to `false` and bind the account's existing `token.actions.githubusercontent.com` provider ARN. Before enabling, have the custodian verify exact subject and `sts.amazonaws.com` audience in the existing role trust and verify the `test` deployment branch policy separately. Review any environment protection requiring per-run approval with the Coordinator. Hosted smoke still needs an approved isolated preview, synthetic identity and authoritative admission/dispatch reader.
+The writer checks the reviewed stack JSON's `github_oidc_subject` against the canonical immutable subject `repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test`. GitHub's repository settings determine the issued subject. The stack inputs must set `create_oidc_provider` to `false` and bind the account's existing `token.actions.githubusercontent.com` provider ARN. Before enabling, have the custodian verify exact subject and `sts.amazonaws.com` audience in the existing role trust and verify the `test` deployment branch policy separately. Review any environment protection requiring per-run approval with the Coordinator.
+
+Resolve the repository-level `AWS_ACCOUNT_ID` collision with the settings owner after checking other consumers; a matching value still fails the scope check. Hosted writer preflight also requires a reviewed smoke runner, approved isolated preview, synthetic identity and authoritative admission/dispatch reader. An Actions rerun does not enter the automatic writer: it requires an initial push run on current protected `main` after those prerequisites are resolved. If a writer fails after acquiring its reservation, reconcile the recorded state and marker before any separately authorized attempt; the candidate runtime might already be installed while the old console prefix still serves. Do not clear the marker blindly or retry a purchase.
 
 Rollout remains blocked until independent readback verifies the prior backend,
 historical recovery, all effective role policies and grants, and absence of

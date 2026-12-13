@@ -35,7 +35,7 @@ class TestReleasePreflight(unittest.TestCase):
                 "function_arn": f"arn:aws:lambda:us-east-2:{account}:function:{name}-fixture:2",
                 "code_sha256": "d" * 64,
                 "scope": scope,
-                "owner_ref": "synthetic test input",
+                "owner_ref": "synthetic-test-input",
             }
         with TemporaryDirectory() as directory:
             path = Path(directory) / "input.json"

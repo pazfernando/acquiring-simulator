@@ -14,7 +14,8 @@ from zipfile import BadZipFile
 from cutover_test_release import RunnerSmokeRequest, check_runner_cutover, check_staged_payloads
 from stage_test_release import aws, MIME, read_stage_policy, stage, verify_dependencies
 from terraform_test_plan import (
-    MAX_STATE_BYTES, RELEASE_MARKER_SUFFIX, is_sse_s3, object_version, valid_bucket_separation, verify_bucket,
+    MAX_STATE_BYTES, RELEASE_MARKER_SUFFIX, is_sse_s3, object_version, strict_json, valid_bucket_separation,
+    verify_bucket,
 )
 from verify_test_release import (
     CONSOLE_SWITCH, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, check_lambda_release_plan, parse,
@@ -113,7 +114,11 @@ def load_request(bundle, inventory_path, policy_path):
     raw = os.environ["TEST_STACK_INPUTS"].encode()
     require(hash_bytes(raw).hexdigest() == inventory["stack_inputs_sha256"],
               "TEST_STACK_INPUTS differs from the approved inventory")
-    inputs = parse(raw)
+    try:
+        inputs = strict_json(raw)
+    except (ValueError, RecursionError):
+        raise ReleaseRefused("invalid TEST_STACK_INPUTS JSON") from None
+    require(isinstance(inputs, dict), "TEST_STACK_INPUTS must be a JSON object")
     require(os.environ["GITHUB_REPOSITORY"] == TEST_REPOSITORY
             and inputs.get("github_oidc_subject") == TEST_OIDC_SUBJECT,
             "OIDC subject must match the canonical immutable test environment")
@@ -305,7 +310,7 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
             activation_only = phase == "static"
             require(not activation_only or callable(authorize_cutover), "missing static cutover guard")
             require(read_state(tf, backend)[0] == expected_state, "test state changed before planning")
-            varfile.write_text(json.dumps(config | {"test_console_release_sha256": prefix}))
+            varfile.write_text(json.dumps(config | {"test_console_release_sha256": prefix}, allow_nan=False))
             saved = work / f"{phase}.plan"
             tf("plan", "-input=false", "-no-color", "-lock-timeout=1m",
                f"-var-file={varfile}", f"-out={saved}")
