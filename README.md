@@ -53,8 +53,9 @@ Defaults are local-development placeholders only; no credentials are committed.
 The delivery model has `test` and `production`. The checked-in lifecycle is
 `pending-first-provisioning`: CI builds the immutable candidate but automatic
 deployment stays disabled. On protected `main`, use `PLAN` for both a new
-test stack and updates. Existing state permits a change/no-change diagnostic
-only. The state bucket already exists outside the pipeline.
+test stack and updates. Both support private saved plans under the
+[test demo ADR](docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md).
+The state bucket already exists outside the pipeline.
 `APPLY` requires private custody of the exact saved plan and a separate
 digest-bound owner dispatch after review. It does not change the lifecycle.
 

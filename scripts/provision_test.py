@@ -2,6 +2,7 @@
 """Plan the test stack or apply independently approved bytes on protected main, in GitHub Actions."""
 import base64
 from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import os
@@ -12,7 +13,6 @@ import signal
 import subprocess
 import sys
 import time
-import uuid
 from tempfile import mkdtemp
 from zipfile import BadZipFile
 
@@ -114,7 +114,7 @@ def history(read, bucket, prefix):
     return versions, deletes
 
 
-def observe_backend(read, env, work, binding, bucket, *, held=None):
+def observe_backend(read, env, work, binding, bucket):
     verify_private_bucket(read, bucket)
     key = binding["state_key"]
     versions, deletes = history(read, bucket, key)
@@ -122,15 +122,10 @@ def observe_backend(read, env, work, binding, bucket, *, held=None):
             and not any(item["Key"] == key for item in deletes), "incompatible state history")
     for suffix in (".tflock", ".test-release"):
         entries = [item for item in versions + deletes if item["Key"] == key + suffix]
-        if held and suffix == ".tflock":
-            latest = [item for item in entries if item["IsLatest"]]
-            require(len(latest) == 1 and latest[0] in versions and latest[0]["VersionId"] == held["VersionId"]
-                    and latest[0]["ETag"] == held["ETag"], "lost test plan lock")
-        elif entries:
+        if entries:
             latest = [item for item in entries if item["IsLatest"]]
             require(len(latest) == 1 and latest[0] not in versions, "active or ambiguous test writer lock")
     states = [item for item in versions if item["Key"] == key]
-    require(not held or not states, "backend changed before fresh planning")
     if not states:
         return None
     current = [item["VersionId"] for item in states if item["IsLatest"]]
@@ -178,7 +173,7 @@ def verify_artifact(read, path, artifact, account):
 
 
 def check_plan(plan, binding, inputs, fresh, read, env):
-    require(fresh and binding.get("state") is None, "only fresh stacks may use saved plans")
+    require(fresh == (binding.get("state") is None), "inconsistent stack observation")
     require(matches(r"1\.[0-9]+", plan["format_version"]) and plan["terraform_version"] == "1.17.2"
             and plan.get("complete") is True and plan.get("errored") is False
             and not any(plan.get(key) for key in ("resource_drift", "deferred_changes", "action_invocations")),
@@ -195,30 +190,40 @@ def check_plan(plan, binding, inputs, fresh, read, env):
             continue
         create = actions == ["create"]
         before, after = change["before"], change["after"]
-        require(item["mode"] == "managed" and isinstance(after, dict) and create and before is None,
-                "only creates are allowed in fresh plans")
+        require(item["mode"] == "managed" and isinstance(after, dict) and (
+            (create and before is None) or
+            (not fresh and isinstance(before, dict) and actions in (["no-op"], ["update"]))
+        ), "unsupported managed change or existing resource in fresh plan")
         changes[address] = actions
         if item["type"].startswith("aws_s3"):
             # Console settings reference the bucket ID, unknown on creation.
-            require(address.startswith("module.console.") and
-                    (after.get("bucket") == inputs["console_bucket_name"] or
-                     (item["type"] != "aws_s3_bucket" and change.get("after_unknown", {}).get("bucket"))),
-                    "unexpected S3 management")
-            if item["type"] == "aws_s3_bucket":
+            console = inputs["console_bucket_name"]
+            pending = create and item["type"] != "aws_s3_bucket" and change.get("after_unknown", {}).get("bucket")
+            require(address.startswith("module.console.") and (create or before.get("bucket") == console)
+                    and (after.get("bucket") == console or pending), "unexpected S3 management")
+            if create and item["type"] == "aws_s3_bucket":
                 verify_absent_bucket(env, ("--bucket", after["bucket"], "--expected-bucket-owner", binding["account"]))
         if item["type"] == "aws_route53_record":
             require(after.get("allow_overwrite") is False and not change.get("after_unknown", {}).get("allow_overwrite")
                     and after["zone_id"] == inputs["dns_zone_id"], "DNS overwrite or unexpected zone")
-            dns.add((after["name"].lower().rstrip("."), after["type"]))
+            if create:
+                dns.add((after["name"].lower().rstrip("."), after["type"]))
+            else:
+                require(all(before[field] == after[field] for field in ("name", "type", "zone_id")),
+                        "DNS identity change")
         if address in RELEASE_FUNCTIONS:
             artifact = inputs[RELEASE_FUNCTIONS[address]]
             require(all(after.get(field) == artifact[key] for field, key in CODE_FIELDS.items()),
                     "planned Lambda differs from stack artifact")
-            installs.append(artifact)
-        if address == CONSOLE_SWITCH:
-            require("/releases/test/" not in after["code"],
+            if create or any(before.get(field) != after[field] for field in CODE_FIELDS):
+                installs.append(artifact)
+        if address == CONSOLE_SWITCH and actions != ["no-op"]:
+            require("/releases/test/" not in after["code"] and
+                    (create or "/releases/test/" not in before["code"]),
                     "manual provisioning cannot switch the active console release")
     require(set(RELEASE_FUNCTIONS) | {CONSOLE_SWITCH} <= changes.keys(), "missing stack release resources")
+    if plan.get("applyable") is False and all(action == ["no-op"] for action in changes.values()):
+        return None
     require(plan.get("applyable") is True, "plan cannot be applied")
     if dns:
         records = read("route53", "list-resource-record-sets", "--hosted-zone-id", inputs["dns_zone_id"])
@@ -282,23 +287,55 @@ def put_once(read, bucket, key, path):
     return result
 
 
-@contextmanager
-def fresh_lock(read, env, work, binding, bucket):
-    # Terraform cannot take a second lock. Hold its exact default-workspace
-    # lock key across the absence proof AND serialization (N-02 §8.3).
-    key = binding["state_key"] + ".tflock"
-    lock = work / "lock.json"
-    lock.write_text(json.dumps({"ID": str(uuid.uuid4()), "Operation": "OperationTypePlan",
-                                "Who": "test-plan", "Path": binding["state_key"]}))
-    held = put_once(read, bucket, key, lock)
-    require(matches(r'"[a-f0-9]{32}"', held.get("ETag")), "unconfirmed test plan lock; reconcile privately")
+def plan_retention(read, private, prefix):
+    """Require unconditional expiry, including abandoned and noncurrent versions."""
     try:
-        require(observe_backend(read, env, work, binding, bucket, held=held) is None, "backend changed")
-        yield
-    finally:
-        result = read("s3api", "delete-object", *bucket, "--key", key, "--if-match", held["ETag"])
-        require(result.get("DeleteMarker") is True and object_version(result.get("VersionId")),
-                "unconfirmed test plan unlock; reconcile privately")
+        rules = read("s3api", "get-bucket-lifecycle-configuration", *private)["Rules"]
+        current = noncurrent = False
+        for rule in rules:
+            scope = rule.get("Filter", {"Prefix": rule.get("Prefix")})
+            if rule["Status"] != "Enabled" or scope != {"Prefix": prefix + "/plans/"}:
+                continue
+            days = rule.get("Expiration", {}).get("Days")
+            old = rule.get("NoncurrentVersionExpiration", {})
+            if type(days) is int and days > 0:
+                current = True
+            if (type(old.get("NoncurrentDays")) is int and old["NoncurrentDays"] > 0
+                    and "NewerNoncurrentVersions" not in old):
+                noncurrent = True
+        return current and noncurrent
+    except (PlanError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        return False
+
+
+def remove_plan(read, private, key, version):
+    require(re.fullmatch(r"first-test/[^/]+/stack/plans/[1-9][0-9]*\.tfplan", key)
+            and object_version(version), "invalid plan cleanup target")
+    result = read("s3api", "delete-object", *private, "--key", key, "--version-id", version)
+    require(result.get("VersionId") == version and not result.get("DeleteMarker")
+            and history(read, private, key) == ([], []), "plan cleanup unconfirmed; reconcile privately")
+    print("Private plan version removed; empty history verified.")
+
+
+def plan_identity(read, private, key, *, uploaded=None):
+    versions, markers = history(read, private, key)
+    require(not markers and len(versions) == 1 and versions[0]["Key"] == key and versions[0]["IsLatest"],
+            "missing or ambiguous saved plan")
+    version = versions[0]["VersionId"]
+    require(uploaded is None or version == uploaded, "private plan version changed")
+    try:
+        head = read("s3api", "head-object", *private, "--key", key)
+        match = re.fullmatch(r'expiry-date="([^"]+ GMT)", rule-id="[^"]+"', head.get("Expiration", ""))
+        require(head["VersionId"] == version and is_sse_s3(head) and match, "unverified plan storage or expiry")
+        expiry = int(parsedate_to_datetime(match[1]).timestamp())
+    except (ReleaseRefused, PlanError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        if uploaded is not None:
+            remove_plan(read, private, key, uploaded)
+        raise
+    if time.time() >= expiry:
+        remove_plan(read, private, key, version)
+        raise ReleaseRefused("saved plan expired")
+    return {"version": version, "expiry": expiry}
 
 
 def custody_bucket(environ, binding, inputs):
@@ -331,6 +368,7 @@ def private_root(environ, inputs):
         root = materialize(work, omit_recovery_input="legacy_state_bucket_names" not in inputs)
         yield work, root
     finally:
+        (work / "review.tfplan").unlink(missing_ok=True)
         # Never let temporary-directory cleanup destroy the last known copy.
         if root is not None and (root / "errored.tfstate").exists():
             # Same filesystem, private sibling. If the move fails, leave
@@ -340,11 +378,9 @@ def private_root(environ, inputs):
         shutil.rmtree(work)
 
 
-def locked_process(operation, root, env, *options, held=False):
+def locked_process(operation, root, env, *options):
     applying = operation == "apply"
-    require(not held or not applying, "APPLY requires native Terraform locking")
-    locking = ["-lock=false"] if held else ["-lock=true", "-lock-timeout=60s"]
-    args = ["terraform", operation, "-input=false", *locking, *options]
+    args = ["terraform", operation, "-input=false", "-lock=true", "-lock-timeout=60s", *options]
     with subprocess.Popen(args, env=env, cwd=root, start_new_session=True, stdin=subprocess.DEVNULL,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
         try:
@@ -411,8 +447,8 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         def tf(*args):
             return command("terraform", f"-chdir={root}", *args, env=env, timeout=INIT_TIMEOUT, cwd=root)
 
-        identity = read("sts", "get-caller-identity")
-        require(identity["Account"] == account and identity["Arn"] ==
+        caller = read("sts", "get-caller-identity")
+        require(caller["Account"] == account and caller["Arn"] ==
                 f"arn:aws:sts::{account}:assumed-role/{role.rsplit('/', 1)[-1]}/{SESSION}",
                 "unexpected test OIDC session")
         bucket, key = binding["state_bucket"], binding["state_key"]
@@ -421,11 +457,11 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         prefix = f"first-test/{bucket}/stack"
         saved_key = f"{prefix}/plans/{plan_run}.tfplan"
         observed = observe_backend(read, env, work, binding, bucket_args)
-        require(not approval or (custody and observed is None), "existing state or missing custody; APPLY unavailable")
-        diagnostic = observed is not None or not custody
-        if not diagnostic:
+        if custody:
             verify_private_bucket(read, private)
             check_attempts(read, private, prefix, plan_run)
+        diagnostic = not custody or not plan_retention(read, private, prefix)
+        require(not approval or not diagnostic, "unverified plan custody or retention; APPLY unavailable")
         require(observed is not None or not (inputs.get("enable_test_live_trace")
                                              or inputs.get("test_console_release_sha256")),
                 "initial stack must leave LIVE and console release inactive")
@@ -436,8 +472,15 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         tf("init", "-input=false", "-lockfile=readonly", *backend)
         path, plan = work / "inputs.tfvars.json", work / "review.tfplan"
         if approval:
-            receipt = read("s3api", "get-object", *private, "--key", saved_key, str(plan))
-            require(is_sse_s3(receipt) and object_version(receipt["VersionId"]), "invalid private plan storage")
+            identity = plan_identity(read, private, saved_key)
+            binding["plan"] = identity
+            receipt = read("s3api", "get-object", *private, "--key", saved_key,
+                           "--version-id", identity["version"], "--checksum-mode", "ENABLED", str(plan))
+            require(is_sse_s3(receipt) and receipt["VersionId"] == identity["version"]
+                    and receipt["ChecksumSHA256"] == base64.b64encode(bytes.fromhex(sha256(plan))).decode(),
+                    "invalid private plan storage")
+            digest = review_digest(plan_run, environ["GITHUB_SHA"], binding, inputs, plan)
+            require(digest == approval, "saved plan or reviewed inputs changed")
         else:
             path.write_text(json.dumps(inputs, allow_nan=False).replace("${", "$${").replace("%{", "%%{"))
             require_budget(environ, PLAN_TIMEOUT + LOCK_CLEANUP_TIMEOUT + 8 * AWS_TIMEOUT)
@@ -448,19 +491,24 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                 print("Diagnostic only: no saved plan; APPLY unavailable.",
                       "Changes detected." if status == 2 else "No changes.")
                 return
-            with fresh_lock(read, env, work, binding, bucket_args):
-                locked_process("plan", root, env, f"-var-file={path}", f"-out={plan}", held=True)
-        digest = review_digest(plan_run, environ["GITHUB_SHA"], binding, inputs, plan)
-        require(not approval or digest == approval, "saved plan or reviewed inputs changed")
+            require(history(read, private, saved_key) == ([], []), "previous saved plan history")
+            locked_process("plan", root, env, f"-var-file={path}", f"-out={plan}")
         rendered = strict_json(tf("show", "-json", str(plan)))
         installs = check_plan(rendered, binding, inputs, observed is None, read, env)
         if approval:
+            require(installs is not None, "no changes to apply")
             verify_installs(environ, work, read, installs, plan_run, account)
         require_current_main()
         require(observe_backend(read, env, work, binding, bucket_args) == observed, "backend changed")
         if not approval:
+            if installs is None:
+                print("No changes. No saved plan or APPLY required.")
+                return
+            receipt = put_once(read, private, saved_key, plan)
+            identity = plan_identity(read, private, saved_key, uploaded=receipt["VersionId"])
+            binding["plan"] = identity
+            digest = review_digest(plan_run, environ["GITHUB_SHA"], binding, inputs, plan)
             print(f"Checked test stack plan; SHA-256: {sha256(plan)}")
-            put_once(read, private, saved_key, plan)
             print(f"Private review reference: test:stack:{plan_run}:{digest}")
             return
         require(operation(environ) == (plan_run, digest), "approval changed")
@@ -468,11 +516,18 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         marker = work / "attempt"
         marker.write_text(f"{environ['GITHUB_RUN_ID']}:{digest}")
         budget = APPLY_TIMEOUT + APPLY_GRACE + RECOVERY_TIMEOUT
-        require_budget(environ, budget + AWS_TIMEOUT)
+        require(plan_identity(read, private, saved_key) == identity, "saved plan changed")
+        require(time.time() + APPLY_TIMEOUT + APPLY_GRACE + 3 * AWS_TIMEOUT < identity["expiry"],
+                "insufficient time before plan expiry")
+        require_budget(environ, budget + 3 * AWS_TIMEOUT)
         put_once(read, private, f"{attempt}/start", marker)
+        # Consume the remote version before mutation. Even an interrupted
+        # apply then leaves only the private runner copy and the audit trail.
+        remove_plan(read, private, saved_key, identity["version"])
         require(review_digest(plan_run, environ["GITHUB_SHA"], binding, inputs, plan) == approval,
                 "approved bytes changed")
         require_budget(environ, budget)
+        require(time.time() + APPLY_TIMEOUT + APPLY_GRACE < identity["expiry"], "insufficient time before plan expiry")
         apply_saved(env, plan, root, recover, private, bucket_args, prefix, environ["GITHUB_RUN_ID"])
         put_once(read, private, f"{attempt}/success", marker)
 
