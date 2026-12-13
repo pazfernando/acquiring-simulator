@@ -22,14 +22,33 @@ from verify_test_release import (
 )
 
 APPROVAL_VARIABLES = ("APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256")
-TARGET_VARIABLES = ("AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "AWS_REGION", "ENVIRONMENT", "OIDC_SUBJECT",
-                    "TF_STATE_BUCKET", "TF_STATE_KEY")
+TEST_VARIABLES = ("AWS_ACCOUNT_ID", *APPROVAL_VARIABLES)
+TEST_REPOSITORY = "pazfernando/acquiring-simulator"
 # Match the immutable GitHub environment subject used by the manual test plan.
 TEST_OIDC_SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
 
 
 def command(*args, env=None, timeout=90):
+    if env is None:
+        env = {key: value for key, value in os.environ.items() if key != "TEST_STACK_INPUTS"}
     return subprocess.run(args, check=True, capture_output=True, env=env, timeout=timeout).stdout
+
+
+def download_run_bundle(bundle):
+    repository = os.environ.get("GITHUB_REPOSITORY")
+    commit = os.environ.get("GITHUB_SHA", "")
+    run = os.environ.get("GITHUB_RUN_ID", "")
+    artifact = os.environ.get("EXPECTED_ARTIFACT_ID", "")
+    require(repository == TEST_REPOSITORY and re.fullmatch(r"[0-9a-f]{40}", commit)
+            and re.fullmatch(r"[1-9][0-9]*", run), "invalid test artifact run identity")
+    require(re.fullmatch(r"[1-9][0-9]*", artifact), "missing or invalid producer artifact ID")
+    name = f"bundle-{commit}-{run}"
+    actual = command("gh", "api", f"repos/{repository}/actions/runs/{run}/artifacts",
+                     "--paginate", "--jq", f'.artifacts[] | select(.name == "{name}" and .expired == false) | .id')
+    require(actual.splitlines() == [artifact.encode()], "run artifact differs from the trusted producer output")
+    require(not bundle.exists() and not bundle.is_symlink(), "test release download directory already exists")
+    # The name locates the artifact within this run; verify_run_bundle binds its bytes to the producer.
+    command("gh", "run", "download", run, "--repo", repository, "--name", name, "--dir", str(bundle))
 
 
 def require_current_main():
@@ -39,9 +58,9 @@ def require_current_main():
 
 
 def require_release_inputs(inventory_path, policy_path, *, writer):
-    required = (*APPROVAL_VARIABLES, "AWS_ACCOUNT_ID")
+    required = TEST_VARIABLES
     if writer:
-        required = (*APPROVAL_VARIABLES, *TARGET_VARIABLES, "TEST_STACK_INPUTS")
+        required = (*required, "TEST_STACK_INPUTS")
     issues = [f"missing {name} in test" for name in required if not os.environ.get(name, "").strip()]
     if writer and os.environ.get("TF_STATE_KMS_KEY_ARN"):
         issues.append("obsolete test variable: TF_STATE_KMS_KEY_ARN")
@@ -56,7 +75,7 @@ def require_release_inputs(inventory_path, policy_path, *, writer):
                   if not path.is_file())
     scope = os.environ.get("OUTSIDE_TEST_NAMES", "").split()
     if scope != ["none"]:
-        if scope and set(scope) <= set((*APPROVAL_VARIABLES, *TARGET_VARIABLES)):
+        if scope and set(scope) <= set(TEST_VARIABLES):
             issues.append("remove repository/organization variable collisions: " + ", ".join(sorted(set(scope))))
         else:
             issues.append("missing or invalid repository/organization variable scope check")
@@ -91,17 +110,12 @@ def load_request(bundle, inventory_path, policy_path):
     digest, inventory, policy = load_approved_release(bundle, inventory_path, policy_path, writer=True)
     account = inventory["account_id"]
     backend = inventory["backend"]
-    mismatches = [name for name, expected in {
-        "AWS_ROLE_ARN": inventory["apply_role_arn"], "AWS_REGION": inventory["region"],
-        "ENVIRONMENT": "test", "TF_STATE_BUCKET": backend["bucket"], "TF_STATE_KEY": backend["key"],
-    }.items() if os.environ[name] != expected]
-    require(not mismatches, "variables differ from the approved test target: " + ", ".join(mismatches))
     raw = os.environ["TEST_STACK_INPUTS"].encode()
     require(hash_bytes(raw).hexdigest() == inventory["stack_inputs_sha256"],
               "TEST_STACK_INPUTS differs from the approved inventory")
     inputs = parse(raw)
-    require(os.environ["GITHUB_REPOSITORY"] == "pazfernando/acquiring-simulator"
-            and os.environ["OIDC_SUBJECT"] == inputs.get("github_oidc_subject") == TEST_OIDC_SUBJECT,
+    require(os.environ["GITHUB_REPOSITORY"] == TEST_REPOSITORY
+            and inputs.get("github_oidc_subject") == TEST_OIDC_SUBJECT,
             "OIDC subject must match the canonical immutable test environment")
     require(all(inputs.get(key) == value for key, value in {
         "environment": "test", "aws_account_id": account, "aws_region": inventory["region"],
@@ -255,7 +269,7 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
             return command("terraform", "-chdir=infra/terraform/envs/stack", *args, env=env, timeout=900)
 
         tf("init", "-input=false", "-lockfile=readonly", f"-backend-config=bucket={backend['bucket']}",
-           f"-backend-config=key={backend['key']}", "-backend-config=region=us-east-2",
+           f"-backend-config=key={backend['key']}", f"-backend-config=region={inventory['region']}",
            f'-backend-config=allowed_account_ids=["{account}"]',
            "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
         original, state = read_state(tf, backend)
@@ -368,6 +382,8 @@ def main():
     mode.add_argument("--preflight", action="store_true")
     args = parser.parse_args()
     try:
+        if args.public_preflight or args.preflight:
+            download_run_bundle(args.bundle)
         if args.public_preflight:
             digest, _, _ = load_approved_release(args.bundle, args.inventory, args.policy)
             print(f"Verified local release manifest SHA-256: {digest}; provider readback still required")
@@ -378,6 +394,7 @@ def main():
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 output.write(f"account_id={inventory['account_id']}\n")
                 output.write(f"role_arn={inventory['apply_role_arn']}\n")
+                output.write(f"region={inventory['region']}\n")
         else:
             deploy(args.bundle, digest, inventory, policy, inputs, smoke_runner=smoke_runner)
     except ReleaseRefused as exc:

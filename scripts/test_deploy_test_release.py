@@ -286,9 +286,8 @@ class TestReleaseInputs(unittest.TestCase):
             "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_RUN_ID": "1",
             "GITHUB_SHA": COMMIT, "EXPECTED_MANIFEST_SHA256": sha256(self.bundle / "release-manifest.json"),
             "APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory), "APPROVED_TEST_STAGE_SHA256": sha256(self.policy),
-            "OUTSIDE_TEST_NAMES": "none", "AWS_ACCOUNT_ID": ACCOUNT, "AWS_ROLE_ARN": ROLE,
-            "AWS_REGION": "us-east-2", "ENVIRONMENT": "test", "OIDC_SUBJECT": IMMUTABLE_SUBJECT,
-            "TF_STATE_BUCKET": BACKEND["bucket"], "TF_STATE_KEY": BACKEND["key"],
+            "OUTSIDE_TEST_NAMES": "none", "AWS_ACCOUNT_ID": ACCOUNT,
+            "EXPECTED_ARTIFACT_ID": "10",
             "TEST_STACK_INPUTS": raw,
         }
         self.branch = {"protected": True, "commit": {"sha": COMMIT}}
@@ -306,8 +305,8 @@ class TestReleaseInputs(unittest.TestCase):
         return json.dumps(self.branch).encode()
 
     def test_valid_public_inputs_then_writer_stops_before_identity_without_smoke(self):
-        public_env = {key: value for key, value in self.env.items()
-                      if key == "AWS_ACCOUNT_ID" or key not in (*release.TARGET_VARIABLES, "TEST_STACK_INPUTS")}
+        public_env = self.env.copy()
+        del public_env["TEST_STACK_INPUTS"]
         with patch.dict(os.environ, public_env, clear=True):
             digest, inventory, policy = release.load_approved_release(*self.args)
         self.assertEqual((digest, inventory["account_id"], policy),
@@ -319,6 +318,7 @@ class TestReleaseInputs(unittest.TestCase):
         output = self.bundle.parent / "step-output"
         argv = ["deploy_test_release.py", *map(str, self.args), "--preflight"]
         with patch.dict(os.environ, self.env | {"GITHUB_OUTPUT": str(output)}, clear=True), \
+                patch.object(release, "download_run_bundle"), \
                 patch.object(sys, "argv", argv), patch.object(release, "deploy") as deploy, \
                 patch("sys.stderr") as stderr, self.assertRaises(SystemExit) as error:
             release.main()
@@ -327,6 +327,46 @@ class TestReleaseInputs(unittest.TestCase):
                       stderr.write.call_args.args[0])
         self.assertFalse(output.exists())
         deploy.assert_not_called()
+
+    def test_public_entrypoint_verifies_downloaded_bytes_without_stack_or_aws(self):
+        env = self.env.copy()
+        del env["TEST_STACK_INPUTS"]
+        for altered in (False, True):
+            bundle = self.bundle.parent / f"download-{altered}"
+
+            def download(*args):
+                if args[:2] == ("gh", "api") and args[-1].endswith("| .id"):
+                    return b"10\n"
+                if args[:3] == ("gh", "run", "download"):
+                    self.assertEqual(args[-1], str(bundle))
+                    shutil.copytree(self.bundle, bundle)
+                    if altered:
+                        manifest = bundle / "release-manifest.json"
+                        manifest.write_bytes(manifest.read_bytes() + b"\n")
+                    return b""
+                return self.local_readback(*args)
+
+            argv = ["deploy_test_release.py", str(bundle), str(self.inventory), str(self.policy),
+                    "--public-preflight"]
+            with self.subTest(altered=altered), patch.dict(os.environ, env, clear=True), \
+                    patch.object(release, "command", side_effect=download), patch.object(sys, "argv", argv), \
+                    patch.object(release, "aws") as aws, patch("sys.stdout") as stdout, patch("sys.stderr") as stderr:
+                if altered:
+                    with self.assertRaises(SystemExit) as refused:
+                        release.main()
+                    self.assertEqual(refused.exception.code, 1)
+                    self.assertIn("manifest differs from the trusted producer", stderr.write.call_args.args[0])
+                else:
+                    release.main()
+                    self.assertIn("Verified local release manifest", stdout.write.call_args_list[0].args[0])
+                aws.assert_not_called()
+
+    def test_writer_rejects_changed_stack_bytes_without_printing_them(self):
+        private_input = "unapproved private fixture"
+        with patch.dict(os.environ, self.env | {"TEST_STACK_INPUTS": private_input}, clear=True), \
+                self.assertRaisesRegex(ValueError, "TEST_STACK_INPUTS differs") as refused:
+            release.load_request(*self.args)
+        self.assertNotIn(private_input, str(refused.exception))
 
     def test_writer_refuses_repinned_state_and_identity_mismatches(self):
         for change, message in (
@@ -368,18 +408,46 @@ class TestReleaseInputs(unittest.TestCase):
             self.inventory.write_text(json.dumps(inventory | {
                 "stack_inputs_sha256": hashlib.sha256(raw.encode()).hexdigest(),
             }))
-            for variable_subject in (subject, IMMUTABLE_SUBJECT):
-                with self.subTest(subject=subject, variable_subject=variable_subject), patch.dict(os.environ, self.env | {
-                    "OIDC_SUBJECT": variable_subject, "TEST_STACK_INPUTS": raw,
-                    "APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory),
-                }, clear=True), self.assertRaisesRegex(ValueError, "canonical immutable test environment"):
-                    release.load_request(*self.args)
+            with self.subTest(subject=subject), patch.dict(os.environ, self.env | {
+                "TEST_STACK_INPUTS": raw, "APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory),
+            }, clear=True), self.assertRaisesRegex(ValueError, "canonical immutable test environment"):
+                release.load_request(*self.args)
 
-    def test_rejects_noncanonical_environment_variable_with_approved_stack(self):
-        with patch.dict(os.environ, self.env | {
-            "OIDC_SUBJECT": "repo:pazfernando/acquiring-simulator:environment:test",
-        }, clear=True), self.assertRaisesRegex(ValueError, "canonical immutable test environment"):
-            release.load_request(*self.args)
+    def test_legacy_values_cannot_change_verified_writer_outputs(self):
+        output = self.bundle.parent / "step-output"
+        obsolete = dict.fromkeys(("AWS_ROLE_ARN", "AWS_REGION", "ENVIRONMENT", "OIDC_SUBJECT",
+                                  "TF_STATE_BUCKET", "TF_STATE_KEY"), "conflicting legacy value")
+        argv = ["deploy_test_release.py", *map(str, self.args), "--preflight"]
+        with patch.dict(os.environ, self.env | obsolete | {"GITHUB_OUTPUT": str(output)}, clear=True), \
+                patch.object(release, "download_run_bundle") as download, \
+                patch.object(release, "resolve_smoke_runner", return_value=lambda: None), \
+                patch.object(release, "aws") as aws, patch.object(sys, "argv", argv):
+            release.main()
+        download.assert_called_once_with(self.bundle)
+        aws.assert_not_called()
+        self.assertEqual(output.read_text(), f"account_id={ACCOUNT}\nrole_arn={ROLE}\nregion=us-east-2\n")
+
+    def test_download_requires_exact_unexpired_producer_id_in_current_run(self):
+        destination = self.bundle.parent / "download"
+        with patch.dict(os.environ, self.env, clear=True):
+            with patch.object(release, "command", side_effect=[b"10\n", b""]) as command:
+                release.download_run_bundle(destination)
+                lookup, download = [call.args for call in command.call_args_list]
+                self.assertEqual(lookup[:4], ("gh", "api", f"repos/{REPOSITORY}/actions/runs/1/artifacts",
+                                              "--paginate"))
+                self.assertIn(f'.name == "bundle-{COMMIT}-1" and .expired == false', lookup[-1])
+                self.assertEqual(download, ("gh", "run", "download", "1", "--repo", REPOSITORY, "--name",
+                                            f"bundle-{COMMIT}-1", "--dir", str(destination)))
+            for ids in (b"", b"11\n", b"10\n10\n"):
+                with self.subTest(ids=ids), patch.object(release, "command", return_value=ids) as command:
+                    with self.assertRaisesRegex(ValueError, "differs from the trusted producer"):
+                        release.download_run_bundle(destination)
+                    command.assert_called_once()
+            with patch.dict(os.environ, {"EXPECTED_ARTIFACT_ID": "10\nextra"}), \
+                    patch.object(release, "command") as command:
+                with self.assertRaisesRegex(ValueError, "invalid producer artifact ID"):
+                    release.download_run_bundle(destination)
+                command.assert_not_called()
 
     def test_rejects_obsolete_state_key_inputs(self):
         with patch.dict(os.environ, self.env | {"TF_STATE_KMS_KEY_ARN": ACL_KEY}, clear=True):
@@ -428,16 +496,36 @@ class TestReleaseInputs(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid or overlapping publication buckets"):
                 release.load_approved_release(*self.args)
 
-    def test_rejects_wrong_account_role_and_broader_scope_even_if_account_matches(self):
+    def test_rejects_wrong_account_and_missing_scope_evidence(self):
         for overrides, message in (
             ({"AWS_ACCOUNT_ID": "222222222222"}, "unknown test account"),
-            ({"AWS_ROLE_ARN": "arn:aws:iam::222222222222:role/wrong"}, "AWS_ROLE_ARN"),
-            ({"OUTSIDE_TEST_NAMES": "AWS_ACCOUNT_ID"}, "variable collisions: AWS_ACCOUNT_ID"),
             ({"OUTSIDE_TEST_NAMES": ""}, "invalid repository/organization variable scope check"),
         ):
             with self.subTest(message=message), patch.dict(os.environ, self.env | overrides, clear=True):
                 with self.assertRaisesRegex(ValueError, message):
                     release.load_request(*self.args)
+
+    def test_rejects_collisions_for_all_retained_names_regardless_of_value(self):
+        for name in ("AWS_ACCOUNT_ID", "APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256"):
+            for value in (self.env[name], "different"):
+                with self.subTest(name=name, value=value), patch.dict(
+                    os.environ, self.env | {"OUTSIDE_TEST_NAMES": name, name: value}, clear=True
+                ), self.assertRaisesRegex(ValueError, f"variable collisions: {name}") as refused:
+                    release.load_request(*self.args)
+                self.assertNotIn(value, str(refused.exception).split("variable collisions:")[-1])
+
+    def test_rejects_wrong_role_and_crossed_pins(self):
+        pins = {"APPROVED_TEST_INVENTORY_SHA256": sha256(self.policy),
+                "APPROVED_TEST_STAGE_SHA256": sha256(self.inventory)}
+        for name, value in pins.items():
+            with self.subTest(name=name), patch.dict(os.environ, self.env | {name: value}, clear=True):
+                with self.assertRaisesRegex(ValueError, "unapproved"):
+                    release.load_request(*self.args)
+        inventory = json.loads(self.inventory.read_text())
+        self.inventory.write_text(json.dumps(inventory | {"apply_role_arn": ROLE + "-other"}))
+        with patch.dict(os.environ, self.env | {"APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory)}, clear=True):
+            with self.assertRaisesRegex(ValueError, "missing test role"):
+                release.load_request(*self.args)
 
     def test_rejects_other_artifact_run_and_attempt(self):
         manifest = self.bundle / "release-manifest.json"
@@ -516,6 +604,7 @@ class TestDeployRelease(unittest.TestCase):
 
     def test_real_unconfigured_runner_refuses_preflight_without_cloud(self):
         with patch.object(sys, "argv", ["deploy_test_release.py", "bundle", "inventory", "policy", "--preflight"]), \
+                patch.object(release, "download_run_bundle"), \
                 patch.object(release, "load_request", return_value=(DIGEST, {}, {}, {})), \
                 patch.object(release, "aws") as aws, patch("sys.stderr") as stderr, \
                 self.assertRaises(SystemExit) as refused:

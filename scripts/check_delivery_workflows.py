@@ -572,12 +572,24 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         "complete bundle producer precedes the only upload",
     )
     test_preflight = job_map.get("test-release-preflight") or {}
-    preflight_script = run_text(test_preflight)
     input_paths = ["infra/terraform/test-release-inventory.json", "infra/terraform/test-stage-policy.json"]
     public_vars = {"AWS_ACCOUNT_ID", "APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256"}
-    writer_vars = public_vars | {"AWS_ROLE_ARN", "AWS_REGION", "ENVIRONMENT", "OIDC_SUBJECT",
-                                 "TF_STATE_BUCKET", "TF_STATE_KEY"}
-    scope_binding = "${{ needs.gate-summary.outputs.outside_test_names }}"
+    variable_inputs = {name: "${{ vars." + name + " }}" for name in public_vars}
+    run_inputs = {
+        "GH_TOKEN": "${{ github.token }}",
+        "GITHUB_REF_PROTECTED": "${{ github.ref_protected }}",
+        "SOURCE_COMMIT": "${{ needs.candidate.outputs.sha }}",
+        "SOURCE_REF": "${{ github.ref }}",
+        "WORKFLOW_RUN_ID": "${{ github.run_id }}",
+        "WORKFLOW_RUN_ATTEMPT": "${{ github.run_attempt }}",
+        "WORKFLOW_REF": "${{ github.workflow_ref }}",
+        "REPOSITORY": "${{ github.repository }}",
+        "EXPECTED_ARTIFACT_ID": "${{ needs.release-artifact.outputs.artifact_id }}",
+        "EXPECTED_MANIFEST_SHA256": "${{ needs.release-artifact.outputs.manifest_sha256 }}",
+        "OUTSIDE_TEST_NAMES": "${{ needs.gate-summary.outputs.outside_test_names }}",
+    }
+    release_command = ["python3", "scripts/deploy_test_release.py", '"$RUNNER_TEMP/test-release"', *input_paths]
+    release_checkout = {"ref": "${{ needs.candidate.outputs.sha }}", "persist-credentials": False}
     public_steps = steps_of(test_preflight)
     public_env = public_steps[-1].get("env", {}) if public_steps else {}
     report.check(
@@ -586,19 +598,17 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         and set(needs_of(test_preflight)) == {"candidate", RELEASE_JOB, "gate-summary"}
         and test_preflight.get("permissions") == {"contents": "read", "actions": "read"}
         and test_preflight.get("environment") == "test"
+        and len(public_steps) == 2
+        and public_steps[0].get("uses", "").startswith("actions/checkout@")
+        and public_steps[0].get("with") == release_checkout
+        and "env" not in test_preflight
         and not any(step.get("if") or step.get("continue-on-error") is not None for step in public_steps)
         and test_preflight.get("continue-on-error") is None
         and "secrets." not in str(test_preflight)
         and not steps_using(test_preflight, "aws-actions/configure-aws-credentials@")
-        and all(public_env.get(name) == "${{ vars." + name + " }}" for name in public_vars)
-        and public_env.get("OUTSIDE_TEST_NAMES") == scope_binding
-        and public_env.get("EXPECTED_ARTIFACT_ID") == "${{ needs.release-artifact.outputs.artifact_id }}"
-        and public_env.get("EXPECTED_MANIFEST_SHA256") == "${{ needs.release-artifact.outputs.manifest_sha256 }}"
-        and "gh run download" in preflight_script
-        and 'test "$actual_id" = "$EXPECTED_ARTIFACT_ID"' in preflight_script
-        and preflight_script.replace("\\\n", "").split()[-6:] == [
-            "python3", "scripts/deploy_test_release.py", '"$RUNNER_TEMP/test-release"',
-            *input_paths, "--public-preflight",
+        and public_env == run_inputs | variable_inputs
+        and public_steps[-1].get("run", "").replace("\\\n", "").split() == [
+            "set", "-euo", "pipefail", *release_command, "--public-preflight",
         ],
         "main-only, no OIDC or secrets, exact producer artifact and both independent approvals",
     )
@@ -632,33 +642,29 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
                                          "cancel-in-progress": False}
         and doc.get("concurrency", {}).get("cancel-in-progress") == "${{ github.event_name == 'pull_request' }}"
         and len(preflights) == len(assumptions) == len(consumers) == 1
-        and preflights[0]["run"].replace("\\\n", "").split()[-6:] == [
-            "python3", "scripts/deploy_test_release.py", '"$bundle"', '"$inventory"',
-            input_paths[1], "--preflight",
+        and steps[0].get("uses", "").startswith("actions/checkout@")
+        and steps[0].get("with") == release_checkout
+        and preflights[0]["run"].replace("\\\n", "").split() == [
+            "set", "-euo", "pipefail", *release_command, "--preflight",
         ]
-        and f"inventory={input_paths[0]}" in preflights[0]["run"]
         and preflights[0].get("id") == "verified-target"
         and preflights[0].get("env") == consumers[0].get("env") == {
-            **{name: "${{ vars." + name + " }}" for name in writer_vars},
+            **variable_inputs,
             "TEST_STACK_INPUTS": "${{ secrets.TEST_STACK_INPUTS }}",
         }
-        and stage.get("env", {}).get("OUTSIDE_TEST_NAMES") == scope_binding
-        and stage.get("env", {}).get("EXPECTED_ARTIFACT_ID") == "${{ needs.release-artifact.outputs.artifact_id }}"
-        and stage.get("env", {}).get("EXPECTED_MANIFEST_SHA256") == "${{ needs.release-artifact.outputs.manifest_sha256 }}"
+        and stage.get("env") == run_inputs
         and steps.index(preflights[0]) < steps.index(assumptions[0]) < steps.index(consumers[0])
         and consumers[0]["run"].replace("\\\n", "").split() == [
-            "set", "-euo", "pipefail", "umask", "077", "python3", "scripts/deploy_test_release.py",
-            '"$RUNNER_TEMP/test-release"', "infra/terraform/test-release-inventory.json",
-            "infra/terraform/test-stage-policy.json",
+            "set", "-euo", "pipefail", "umask", "077", *release_command,
         ]
         and assumptions[0]["with"]["role-to-assume"] == "${{ steps.verified-target.outputs.role_arn }}"
         and assumptions[0]["with"]["allowed-account-ids"] == "${{ steps.verified-target.outputs.account_id }}"
+        and assumptions[0]["with"]["aws-region"] == "${{ steps.verified-target.outputs.region }}"
         and not any(step.get("if") or step.get("continue-on-error") is not None for step in steps)
         and stage.get("continue-on-error") is None
         and "TEST_AWS_ACCOUNT_ID" not in text
         and not steps_using(stage, "actions/upload-artifact")
-        and re.search(BUILD_PATTERN, stage_run) is None
-        and 'test "$actual_id" = "$EXPECTED_ARTIFACT_ID"' in preflights[0]["run"],
+        and re.search(BUILD_PATTERN, stage_run) is None,
         "exact bundle and protected test inputs validated before identity; no build or plan upload",
     )
 
@@ -674,7 +680,7 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         and scope_steps[0].get("continue-on-error") is None
         and summary.get("outputs", {}).get("outside_test_names") == "${{ steps.release-variable-scope.outputs.names }}"
         and sorted(scope_parts) == sorted(
-            f"${{{{ vars.{name} != '' && '{name}' || '' }}}}" for name in sorted(writer_vars)
+            f"${{{{ vars.{name} != '' && '{name}' || '' }}}}" for name in sorted(public_vars)
         )
         and " ".join(scope_parts) == scope_expr
         and 'printf \'names=%s\\n\' "${names[*]:-none}" >> "$GITHUB_OUTPUT"' in scope_steps[0].get("run", ""),
