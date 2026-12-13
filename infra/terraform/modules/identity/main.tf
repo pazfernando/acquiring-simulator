@@ -1,7 +1,10 @@
 locals {
   oidc_provider_arn = var.create_oidc_provider ? aws_iam_openid_connect_provider.github[0].arn : var.oidc_provider_arn
-  deploy_role_name  = "${var.name_prefix}-github-deploy"
+  deploy_role_name  = "${var.name_prefix}-github-deploy-sse-s3"
   deploy_role_arn   = "arn:aws:iam::${var.aws_account_id}:role/${local.deploy_role_name}"
+  state_object_arn  = "${var.state_bucket_arn}/${var.state_key}"
+  console_arn       = "arn:aws:s3:::${var.console_bucket_name}"
+  artifact_arn      = "arn:aws:s3:::${var.release_artifact_bucket_name}"
 }
 
 resource "aws_iam_openid_connect_provider" "github" {
@@ -44,7 +47,54 @@ resource "aws_iam_role" "deploy" {
   assume_role_policy   = data.aws_iam_policy_document.deploy_assume.json
   max_session_duration = 3600
 
+  # A legacy stack must stop on replacement, never repurpose its deploy identity.
+  lifecycle {
+    prevent_destroy = true
+    precondition {
+      condition = length(toset([var.state_bucket_arn, local.console_arn, local.artifact_arn])) == 3 && alltrue([
+        for uri in var.truststore_uris : "arn:aws:s3:::${split("/", uri)[2]}" != var.state_bucket_arn
+      ])
+      error_message = "The fresh state bucket must be separate from publication and truststore buckets, and publication buckets must be distinct."
+    }
+  }
+
   tags = var.tags
+}
+
+data "aws_iam_policy_document" "state" {
+  statement {
+    sid       = "ReadStateBucketMetadata"
+    effect    = "Allow"
+    actions   = ["s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:GetEncryptionConfiguration"]
+    resources = [var.state_bucket_arn]
+  }
+
+  statement {
+    sid       = "ListDefaultBackend"
+    effect    = "Allow"
+    actions   = ["s3:ListBucket"]
+    resources = [var.state_bucket_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "s3:prefix"
+      values   = ["env:/"]
+    }
+  }
+
+  statement {
+    sid       = "ReadAndWriteState"
+    effect    = "Allow"
+    actions   = ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"]
+    resources = [local.state_object_arn]
+  }
+
+  statement {
+    sid       = "ManageStateLockAndReservation"
+    effect    = "Allow"
+    actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+    resources = ["${local.state_object_arn}.tflock", "${local.state_object_arn}.test-release"]
+  }
 }
 
 data "aws_iam_policy_document" "deploy" {
@@ -58,40 +108,61 @@ data "aws_iam_policy_document" "deploy" {
   }
 
   statement {
-    sid    = "TerraformStateObjects"
-    effect = "Allow"
-    actions = [
-      "s3:ListBucket",
-      "s3:GetBucketLocation",
-      "s3:GetBucketVersioning",
-      "s3:GetEncryptionConfiguration",
-    ]
-    resources = [var.state_bucket_arn]
-  }
-
-  statement {
-    sid    = "TerraformStateObjectAccess"
-    effect = "Allow"
-    actions = [
-      "s3:GetObject",
-      "s3:GetObjectVersion",
-      "s3:PutObject",
-    ]
-    resources = ["${var.state_bucket_arn}/*"]
-  }
-
-  statement {
-    sid       = "DeleteTransientTerraformLocks"
+    sid       = "ManageConsoleBucket"
     effect    = "Allow"
-    actions   = ["s3:DeleteObject"]
-    resources = ["${var.state_bucket_arn}/*.tflock", "${var.state_bucket_arn}/*.test-release"]
+    actions   = ["s3:*"]
+    resources = [local.console_arn]
   }
 
   statement {
-    sid           = "ManageApplicationBuckets"
-    effect        = "Allow"
-    actions       = ["s3:*"]
-    not_resources = [var.state_bucket_arn, "${var.state_bucket_arn}/*"]
+    sid       = "ReadArtifactBucketVersioning"
+    effect    = "Allow"
+    actions   = ["s3:GetBucketVersioning"]
+    resources = [local.artifact_arn]
+  }
+
+  statement {
+    sid       = "PublishApplicationReleases"
+    effect    = "Allow"
+    actions   = ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"]
+    resources = ["${local.artifact_arn}/releases/${var.environment}/*", "${local.console_arn}/releases/${var.environment}/*"]
+  }
+
+  statement {
+    sid       = "ReadPinnedTruststores"
+    effect    = "Allow"
+    actions   = ["s3:GetObject", "s3:GetObjectVersion"]
+    resources = [for uri in var.truststore_uris : replace(uri, "s3://", "arn:aws:s3:::")]
+  }
+
+  dynamic "statement" {
+    for_each = length(var.legacy_state_bucket_names) > 0 ? [var.legacy_state_bucket_names] : []
+    content {
+      sid       = "DenyHistoricalStateAccess"
+      effect    = "Deny"
+      actions   = ["s3:*"]
+      resources = flatten([for bucket in statement.value : ["arn:aws:s3:::${bucket}", "arn:aws:s3:::${bucket}/*"]])
+    }
+  }
+
+  statement {
+    sid       = "DenyDirectKmsAccess"
+    effect    = "Deny"
+    actions   = ["kms:*"]
+    resources = ["*"]
+  }
+
+  statement {
+    sid         = "ProtectDeployIdentities"
+    effect      = "Deny"
+    not_actions = ["iam:Get*", "iam:List*"]
+    resources = [
+      "arn:aws:iam::${var.aws_account_id}:role/acq-sim-*-github-deploy",
+      "arn:aws:iam::${var.aws_account_id}:policy/acq-sim-*-github-deploy",
+      local.deploy_role_arn,
+      "arn:aws:iam::${var.aws_account_id}:policy/${local.deploy_role_name}",
+      "arn:aws:iam::${var.aws_account_id}:policy/${local.deploy_role_name}-state",
+    ]
   }
 
   # Resource creation for the authored module set. Resource "*" is unavoidable
@@ -115,15 +186,6 @@ data "aws_iam_policy_document" "deploy" {
       "es:*",
       "iam:Get*",
       "iam:List*",
-      "kms:Create*",
-      "kms:Describe*",
-      "kms:Enable*",
-      "kms:Get*",
-      "kms:List*",
-      "kms:Put*",
-      "kms:TagResource",
-      "kms:UntagResource",
-      "kms:Update*",
       "lambda:*",
       "logs:*",
       "rds:*",
@@ -277,9 +339,13 @@ data "aws_iam_policy_document" "deploy" {
 }
 
 resource "aws_iam_policy" "deploy" {
-  name        = "${var.name_prefix}-github-deploy"
+  name        = local.deploy_role_name
   description = "Least-privilege Terraform deploy policy for ${var.name_prefix}"
   policy      = data.aws_iam_policy_document.deploy.json
+
+  lifecycle {
+    prevent_destroy = true
+  }
 
   tags = var.tags
 }
@@ -287,6 +353,22 @@ resource "aws_iam_policy" "deploy" {
 resource "aws_iam_role_policy_attachment" "deploy" {
   role       = aws_iam_role.deploy.name
   policy_arn = aws_iam_policy.deploy.arn
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+# Separate document keeps exact long object ARNs out of the application policy.
+resource "aws_iam_policy" "state" {
+  name   = "${local.deploy_role_name}-state"
+  policy = data.aws_iam_policy_document.state.json
+  tags   = var.tags
+}
+
+resource "aws_iam_role_policy_attachment" "state" {
+  role       = aws_iam_role.deploy.name
+  policy_arn = aws_iam_policy.state.arn
 }
 
 # Guardrail attached to runtime roles. It makes the SR2-02 shape explicit:

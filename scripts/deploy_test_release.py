@@ -13,7 +13,9 @@ from zipfile import BadZipFile
 
 from cutover_test_release import RunnerSmokeRequest, check_runner_cutover, check_staged_payloads
 from stage_test_release import aws, MIME, read_stage_policy, stage, verify_dependencies
-from terraform_test_plan import MAX_STATE_BYTES, is_sse_s3, object_version, verify_bucket
+from terraform_test_plan import (
+    MAX_STATE_BYTES, RELEASE_MARKER_SUFFIX, is_sse_s3, object_version, valid_bucket_separation, verify_bucket,
+)
 from verify_test_release import (
     CONSOLE_SWITCH, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, check_lambda_release_plan, parse,
     require, sha256, verify_run_bundle, verify_target,
@@ -104,8 +106,14 @@ def load_request(bundle, inventory_path, policy_path):
     require(all(inputs.get(key) == value for key, value in {
         "environment": "test", "aws_account_id": account, "aws_region": inventory["region"],
         "console_bucket_name": policy["console_bucket"],
+        "release_artifact_bucket_name": policy["artifact_bucket"],
         "state_bucket_arn": "arn:aws:s3:::" + backend["bucket"],
+        "state_key": backend["key"],
+        "existing_oidc_provider_arn": f"arn:aws:iam::{account}:oidc-provider/token.actions.githubusercontent.com",
     }.items()), "stack configuration differs from the approved test target")
+    require(inputs.get("create_oidc_provider") is False, "reuse the approved test OIDC provider")
+    require(valid_bucket_separation(inputs, backend["bucket"]),
+            "fresh state, historical state and application bucket bindings must be separate")
     require("state_kms_key_arn" not in inputs, "obsolete test stack state CMK input")
     require(not inputs.keys() & (set(RELEASE_FUNCTIONS.values()) | {"test_console_release_sha256"}),
             "release coordinates must be supplied by the verified producer")
@@ -263,7 +271,7 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
         marker = work / "release.json"
         marker.write_text(json.dumps({"commit": os.environ["GITHUB_SHA"], "manifest_sha256": digest,
                                       "run": os.environ["GITHUB_RUN_ID"], "serial": state["serial"]}))
-        lock = (*backend_bucket, "--key", backend["key"] + ".test-release")
+        lock = (*backend_bucket, "--key", backend["key"] + RELEASE_MARKER_SUFFIX)
         held = parse(aws("s3api", "put-object", *lock, "--if-none-match", "*", "--body", str(marker),
                          "--server-side-encryption", "AES256"))
         require(is_sse_s3(held) and isinstance(held.get("ETag"), str) and held["ETag"],

@@ -10,6 +10,7 @@ import sys
 from zipfile import ZipFile
 
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS, PROVENANCE, ROOT, files, handlers
+from terraform_test_plan import fresh_role_arn, valid_state_key
 
 DEPENDENCIES = {
     "acl": "console.dispatch",
@@ -137,11 +138,11 @@ def verify_target(inventory, digest, account):
     backend = config["backend"]
     require(backend.keys() == {"bucket", "key", "lineage"}
             and re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", backend["bucket"])
+            and valid_state_key(backend["key"])
             and re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate",
                              backend["key"])
             and re.fullmatch(r"[a-f0-9-]{36}", backend["lineage"]), "invalid test backend binding")
-    require(re.fullmatch(rf"arn:aws:iam::{account}:role/[A-Za-z0-9_+=,.@/-]+",
-                         config["apply_role_arn"])
+    require(config["apply_role_arn"] == fresh_role_arn(account)
             and re.fullmatch(r"[0-9a-f]{64}", config["stack_inputs_sha256"]),
             "missing test role or exact configuration binding")
     require(config["dependencies"].keys() == DEPENDENCIES.keys(), "incomplete synthetic dependency inventory")

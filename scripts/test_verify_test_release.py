@@ -24,7 +24,7 @@ class TestReleasePreflight(unittest.TestCase):
             "environment": "test",
             "region": "us-east-2",
             "account_id": account,
-            "apply_role_arn": f"arn:aws:iam::{account}:role/synthetic-test-fixture",
+            "apply_role_arn": f"arn:aws:iam::{account}:role/acq-sim-test-github-deploy-sse-s3",
             "backend": {"bucket": "synthetic-fixture", "key": "test/stack.tfstate",
                         "lineage": "b" * 36},
             "stack_inputs_sha256": "c" * 64,
@@ -42,6 +42,23 @@ class TestReleasePreflight(unittest.TestCase):
             path.write_text(json.dumps(inventory))
             digest = sha256(path)
             verify_target(path, digest, account)
+            for size, character, allowed in ((1011, "a", True), (1012, "a", False), (510, "é", False)):
+                with self.subTest(size=size, character=character):
+                    inventory["backend"]["key"] = "test/" + character * (size - 13) + ".tfstate"
+                    path.write_text(json.dumps(inventory))
+                    if allowed:
+                        verify_target(path, sha256(path), account)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "invalid test backend binding"):
+                            verify_target(path, sha256(path), account)
+            inventory["backend"]["key"] = "test/stack.tfstate"
+            inventory["apply_role_arn"] = inventory["apply_role_arn"].removesuffix("-sse-s3")
+            path.write_text(json.dumps(inventory))
+            with self.assertRaisesRegex(ValueError, "missing test role"):
+                verify_target(path, sha256(path), account)
+            inventory["apply_role_arn"] += "-sse-s3"
+            path.write_text(json.dumps(inventory))
+            digest = sha256(path)
             with self.assertRaisesRegex(ValueError, "unknown test account"):
                 verify_target(path, digest, "111111111111")
             inventory["backend"]["kms_key_arn"] = "obsolete"

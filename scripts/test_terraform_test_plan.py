@@ -21,7 +21,7 @@ ACCOUNT = "123456789012"
 KEY_ID = "12345678-0000-0000-0000-000000000001"
 BACKEND = {
     "account": ACCOUNT,
-    "role": f"arn:aws:iam::{ACCOUNT}:role/fixture-test-deploy",
+    "role": f"arn:aws:iam::{ACCOUNT}:role/acq-sim-test-github-deploy-sse-s3",
     "region": "us-east-2",
     "state_bucket": "fixture-test-state",
     "state_key": "separately-attested/test-state",
@@ -44,6 +44,8 @@ def workload_fixture():
         "connections_ttl_attribute": "expiresAt",
         "dns_zone_id": "ZFIXTURE",
         "console_bucket_name": "fixture-test-console",
+        "release_artifact_bucket_name": "fixture-artifacts",
+        "legacy_state_bucket_names": ["fixture-historical-state"],
         "demo_subject": "synthetic-test-subject",
         "keycloak_image_digest": f"fixture.invalid/keycloak@sha256:{'a' * 64}",
         "test_history_cursor": {"key_id": "fixture", "key_b64": "A" * 43 + "="},
@@ -117,6 +119,25 @@ def reviewed_fixture(**optional):
 
 
 class InputTests(unittest.TestCase):
+    def test_backend_rejects_legacy_role_and_keys_that_cannot_be_reserved(self):
+        for overrides in (
+            {"AWS_ROLE_ARN": BACKEND["role"].removesuffix("-sse-s3")},
+            {"TF_STATE_KEY": "a" * 1012},
+            {"TF_STATE_KEY": "é" * 511},
+        ):
+            with self.subTest(fields=list(overrides)), self.assertRaises(plan.PlanError):
+                plan.backend_binding(enrolled() | overrides)
+        self.assertEqual(plan.backend_binding(enrolled() | {"TF_STATE_KEY": "a" * 1011})["state_key"],
+                         "a" * 1011)
+
+    def test_historical_buckets_cannot_overlap_state_or_application_buckets(self):
+        for bucket in ("fixture-test-state", "fixture-test-console", "fixture-artifacts",
+                       "fixture-test-truststores"):
+            with self.subTest(bucket=bucket), self.assertRaisesRegex(plan.PlanError, "must be separate"):
+                plan.stack_inputs(enrolled({"legacy_state_bucket_names": [bucket]}), BACKEND)
+        self.assertEqual(plan.stack_inputs(enrolled({"legacy_state_bucket_names": []}), BACKEND)
+                         ["legacy_state_bucket_names"], [])
+
     def test_exact_hcl_coverage(self):
         declared = set()
         for path in STACK.glob("*.tf"):
@@ -127,6 +148,7 @@ class InputTests(unittest.TestCase):
         self.assertEqual(inputs["github_oidc_subject"], plan.SUBJECT)
         self.assertIs(inputs["create_oidc_provider"], False)
         self.assertEqual(inputs["state_bucket_arn"], "arn:aws:s3:::fixture-test-state")
+        self.assertEqual(inputs["state_key"], BACKEND["state_key"])
 
     def test_missing_bindings_report_fields_and_do_not_emit_action_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -254,10 +276,10 @@ class InputTests(unittest.TestCase):
             if name != "TF_TEST_TEST_HISTORY_CURSOR" else value
             for name, value in original.items()
         }
+        production["AWS_ROLE_ARN"] = BACKEND["role"].replace(ACCOUNT, "999999999999")
         # Check a backend-only substitution in the same account as well.
         # The workload values and defaults alone cannot detect this case.
         other_backend = original | {
-            "AWS_ROLE_ARN": f"arn:aws:iam::{ACCOUNT}:role/production-deploy",
             "TF_STATE_BUCKET": "fixture-production-state",
             "TF_STATE_KEY": "other/production-state",
         }
@@ -410,7 +432,7 @@ class BackendTests(unittest.TestCase):
         self.head = {"VersionId": BINDING["state_version"], "ServerSideEncryption": "AES256",
                      "ContentLength": len(self.body)}
         self.replies = [
-            {"Account": ACCOUNT, "Arn": f"arn:aws:sts::{ACCOUNT}:assumed-role/fixture-test-deploy/{plan.SESSION}"},
+            {"Account": ACCOUNT, "Arn": f"arn:aws:sts::{ACCOUNT}:assumed-role/acq-sim-test-github-deploy-sse-s3/{plan.SESSION}"},
             {"LocationConstraint": "us-east-2"}, {"Status": "Enabled"},
             {"ServerSideEncryptionConfiguration": {"Rules": [{"ApplyServerSideEncryptionByDefault": {
                 "SSEAlgorithm": "AES256",

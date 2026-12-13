@@ -27,7 +27,7 @@ DIGEST = "a" * 64
 COMMIT = "b" * 40
 REPOSITORY = "pazfernando/acquiring-simulator"
 IMMUTABLE_SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
-ROLE = f"arn:aws:iam::{ACCOUNT}:role/synthetic-role"
+ROLE = f"arn:aws:iam::{ACCOUNT}:role/acq-sim-test-github-deploy-sse-s3"
 BACKEND = {"bucket": "fixture-state", "key": "test/stack.tfstate", "lineage": "c" * 36}
 ACL_KEY = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/" + "d" * 36
 POLICY = {"artifact_bucket": "fixture-artifacts", "console_bucket": "fixture-console"}
@@ -61,7 +61,7 @@ class FakeAdapters:
 
         if (service, action) == ("sts", "get-caller-identity"):
             return json.dumps({"Account": ACCOUNT, "Arn":
-                               f"arn:aws:sts::{ACCOUNT}:assumed-role/synthetic-role/test-release"})
+                               f"arn:aws:sts::{ACCOUNT}:assumed-role/acq-sim-test-github-deploy-sse-s3/test-release"})
         if service == "cloudfront":
             Path(args[-1]).write_text(self.code)
             return "{}"
@@ -250,6 +250,12 @@ class TestReleaseInputs(unittest.TestCase):
         inputs = {
             "environment": "test", "aws_account_id": ACCOUNT, "aws_region": "us-east-2",
             "console_bucket_name": POLICY["console_bucket"], "state_bucket_arn": "arn:aws:s3:::fixture-state",
+            "state_key": BACKEND["key"], "release_artifact_bucket_name": POLICY["artifact_bucket"],
+            "legacy_state_bucket_names": ["fixture-historical-state"],
+            "create_oidc_provider": False,
+            "existing_oidc_provider_arn": f"arn:aws:iam::{ACCOUNT}:oidc-provider/token.actions.githubusercontent.com",
+            "acl_truststore_uri": "s3://fixture-truststores/acl.pem",
+            "processor_truststore_uri": "s3://fixture-truststores/processor.pem",
             "github_oidc_subject": IMMUTABLE_SUBJECT,
             "enable_test_live_trace": True, "test_live_demo_context": {"fixture": True},
             "test_service_subjects": {"fixture": True},
@@ -321,6 +327,30 @@ class TestReleaseInputs(unittest.TestCase):
                       stderr.write.call_args.args[0])
         self.assertFalse(output.exists())
         deploy.assert_not_called()
+
+    def test_writer_refuses_repinned_state_and_identity_mismatches(self):
+        for change, message in (
+            ({"state_key": "test/different.tfstate"}, "approved test target"),
+            ({"release_artifact_bucket_name": "different-artifacts"}, "approved test target"),
+            ({"create_oidc_provider": True}, "reuse the approved test OIDC provider"),
+            ({"legacy_state_bucket_names": None}, "must be separate"),
+            ({"legacy_state_bucket_names": [BACKEND["bucket"]]}, "must be separate"),
+            ({"legacy_state_bucket_names": [POLICY["console_bucket"]]}, "must be separate"),
+            ({"legacy_state_bucket_names": [POLICY["artifact_bucket"]]}, "must be separate"),
+            ({"legacy_state_bucket_names": ["fixture-truststores"]}, "must be separate"),
+        ):
+            with self.subTest(change=change):
+                raw = json.dumps(json.loads(self.env["TEST_STACK_INPUTS"]) | change)
+                inventory = json.loads(self.inventory.read_text())
+                self.inventory.write_text(json.dumps(inventory | {
+                    "stack_inputs_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                }))
+                with patch.dict(os.environ, self.env | {
+                    "TEST_STACK_INPUTS": raw, "APPROVED_TEST_INVENTORY_SHA256": sha256(self.inventory),
+                }, clear=True), patch.object(release, "aws") as aws_call, \
+                        self.assertRaisesRegex(ValueError, message):
+                    release.load_request(*self.args)
+                aws_call.assert_not_called()
 
     def test_rejects_noncanonical_repinned_stack_subject(self):
         inventory = json.loads(self.inventory.read_text())

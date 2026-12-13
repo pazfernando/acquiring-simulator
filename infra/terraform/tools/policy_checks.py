@@ -129,22 +129,40 @@ def check_state_bootstrap(files):
     if any(kind.startswith("aws_kms_") for kind, _, _ in resources(bootstrap)):
         fail("state-key", "fresh state bootstrap must not manage any KMS resources")
 
-    statements = {statement["sid"]: statement
-                  for kind, name, body in datas(bootstrap)
-                  if kind == "aws_iam_policy_document" and name == "state_bucket"
-                  for statement in body.get("statement", [])}
-    for sid, test, header, value in (
-        ("RequireExplicitSSES3", "StringNotEquals", "s3:x-amz-server-side-encryption", "AES256"),
-        ("DenySSEC", "Null", "s3:x-amz-server-side-encryption-customer-algorithm", "false"),
+    if state.get("aws_s3_bucket_policy") != {
+        "bucket": "${aws_s3_bucket.state.id}",
+        "policy": "${data.aws_iam_policy_document.state_bucket.json}",
+    }:
+        fail("state-policy-attachment", "attach the checked policy document to the fresh state bucket")
+    if bootstrap.get("locals") != [{
+        "account_root_arn": "arn:aws:iam::${var.aws_account_id}:root",
+        "state_bucket_arn": "arn:aws:s3:::${var.state_bucket_name}",
+    }] or state.get("aws_s3_bucket", {}).get("bucket") != "${var.state_bucket_name}":
+        fail("state-policy-target", "policy scope must resolve to the configured state bucket and account root")
+
+    documents = [body for kind, name, body in datas(bootstrap)
+                 if kind == "aws_iam_policy_document" and name == "state_bucket"]
+    statements = documents[0].get("statement", []) if len(documents) == 1 else []
+    if len(documents) != 1 or documents[0].keys() != {"statement"} or len(statements) != 4:
+        fail("state-policy-document", "fresh bucket policy must contain only the four checked denials")
+    bucket = "${local.state_bucket_arn}"
+    objects = bucket + "/*"
+    for sid, actions, scope, condition in (
+        ("RequireExplicitSSES3", ["s3:PutObject"], [objects],
+         {"test": "StringNotEquals", "variable": "s3:x-amz-server-side-encryption", "values": ["AES256"]}),
+        ("DenySSEC", ["s3:PutObject"], [objects],
+         {"test": "Null", "variable": "s3:x-amz-server-side-encryption-customer-algorithm", "values": ["false"]}),
+        ("DenyInsecureTransport", ["s3:*"], [bucket, objects],
+         {"test": "Bool", "variable": "aws:SecureTransport", "values": ["false"]}),
+        ("DenyPrincipalsOutsideTheApprovedSet", ["s3:*"], [bucket, objects],
+         {"test": "StringNotEquals", "variable": "aws:PrincipalArn",
+          "values": "${concat(var.trusted_principal_arns, [${local.account_root_arn}])}"}),
     ):
-        expected = {"sid": sid, "effect": "Deny", "actions": ["s3:PutObject"],
-                    "resources": ["${local.state_bucket_arn}/*"],
+        expected = {"sid": sid, "effect": "Deny", "actions": actions, "resources": scope,
                     "principals": [{"type": "*", "identifiers": ["*"]}],
-                    "condition": [{"test": test, "variable": header, "values": [value]}]}
-        if statements.get(sid) != expected:
-            fail("state-write-encryption", f"fresh state bucket must enforce {sid} on every object write")
-    if not {"DenyInsecureTransport", "DenyPrincipalsOutsideTheApprovedSet"} <= statements.keys():
-        fail("state-access", "fresh state bucket must restrict transport and principals")
+                    "condition": [condition]}
+        if [statement for statement in statements if statement.get("sid") == sid] != [expected]:
+            fail("state-policy-deny", f"fresh state bucket must enforce the exact {sid} statement")
     if (state.get("aws_s3_bucket", {}).get("lifecycle") != [{"prevent_destroy": True}]
             or state.get("aws_s3_bucket_versioning", {}).get("versioning_configuration")
             != [{"status": "Enabled"}]

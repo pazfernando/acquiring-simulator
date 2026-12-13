@@ -68,7 +68,7 @@ terraform init
 terraform plan \
   -var "aws_account_id=<12-digit account>" \
   -var "state_bucket_name=<globally unique bucket>" \
-  -var "trusted_principal_arns=[\"arn:aws:iam::<account>:role/<bootstrap-admin>\",\"arn:aws:iam::<account>:role/acq-sim-<env>-github-deploy\"]"
+  -var "trusted_principal_arns=[\"arn:aws:iam::<account>:role/<bootstrap-admin>\",\"arn:aws:iam::<account>:role/acq-sim-<env>-github-deploy-sse-s3\"]"
 ```
 
 Keep the fresh root's local `bootstrap-sse-s3.tfstate` private and separate
@@ -91,11 +91,23 @@ State is environment-separated by key and locked with S3-native `use_lockfile`.
 State, `.tflock` and `.test-release` writes must explicitly request `AES256`.
 S3 authorization controls reads without a separate customer-managed key permission.
 The fresh deploy policy only permits ordinary deletes for locks and markers in
-the state bucket; noncurrent-version retention remains configured separately.
+the state bucket; it grants object access only to the reviewed `state_key` and
+those two companions. Use the default workspace with the default `env:/`
+discovery prefix. The separate application policy scopes S3 permissions to the
+reviewed console bucket, environment release prefixes and exact truststores.
+It explicitly denies access to the inventoried historical buckets and direct
+KMS access from this role. Noncurrent-version retention remains configured separately.
 
 `bootstrap/` is recovery-only. Preserve its state, bucket configuration, CMK,
 alias, policies and authorized recovery principals. Never run this fresh root
 or update the fresh deploy role configuration against the legacy deployment.
+Use a separately authorized, administrator-reviewed creation plan for the fresh
+identity (`acq-sim-<env>-github-deploy-sse-s3`) and preserve the original role,
+policy and attachment. If those legacy addresses already exist in stack state,
+the replacement guards stop the plan. Do not remove the guards or use state
+operations to proceed under this decision. Automatic delivery cannot provision
+the new boundary. Review all attached policies and applicable resource grants
+before enrolling the fresh role; its name alone does not establish isolation.
 Before any rollout, inventory the actual bucket configuration, current state,
 historical versions and keys, policies, writers and locks; demonstrate historical
 recovery with an authorized principal. Stop on mismatches or unresolved access.
@@ -112,7 +124,7 @@ has a fabricated default. `terraform plan` fails rather than improvising.
 | Account/region/environment | `aws_account_id`, `environment`, `availability_zones` (region defaults to `us-east-2` and is validated) |
 | Domains/DNS | `console_fqdn`, `api_fqdn`, `auth_fqdn`, `ws_fqdn`, `acl_fqdn`, `processor_fqdn`, `dns_zone_id`, `console_bucket_name` |
 | Certificates | `console_certificate_arn` (us-east-1), `api_certificate_arn`, `auth_certificate_arn`, `ws_certificate_arn`, `acl_certificate_arn`, `processor_certificate_arn` (us-east-2) |
-| State | `state_bucket_arn` |
+| State and publication isolation | `state_bucket_arn`, `state_key`, `legacy_state_bucket_names` (explicit reviewed set; empty only if no historical state buckets exist), `release_artifact_bucket_name` |
 | OIDC | `github_oidc_subject` (exact, no wildcard), `create_oidc_provider`, `existing_oidc_provider_arn` |
 | Audiences/identity | `console_audience`, `acl_audience`, `simulator_audience`, `ws_audience`, `demo_subject` |
 | Artifacts (built by CI, recorded by digest) | `console_api_artifact`, `mtls_authorizer_artifact`, `ws_authorizer_artifact`, `ws_notifier_artifact` (bucket, key, S3 version, base64 SHA-256) |

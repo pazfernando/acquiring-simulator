@@ -17,6 +17,8 @@ REGION = "us-east-2"
 SUBJECT = "repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test"
 SESSION = "terraform-test-plan"
 MAX_STATE_BYTES = 16 * 1024 * 1024
+STATE_LOCK_SUFFIX = ".tflock"
+RELEASE_MARKER_SUFFIX = ".test-release"
 SESSION_SECONDS = 1200
 JOB_MINUTES = 24
 AWS_TIMEOUT = 30
@@ -47,6 +49,7 @@ ARTIFACTS = ("console_api", "mtls_authorizer", "ws_authorizer", "ws_notifier")
 BACKENDS = ("acl", "processor")
 SUPPLIED = {
     "availability_zones", "dns_zone_id", "console_bucket_name", "demo_subject",
+    "release_artifact_bucket_name", "legacy_state_bucket_names",
     "keycloak_image_digest", "test_history_cursor", "connections_ttl_attribute",
     *(f"{name}_fqdn" for name in DOMAINS),
     *(f"{name}_certificate_arn" for name in DOMAINS),
@@ -72,8 +75,8 @@ HCL_DEFAULTS = {
 STACK_VARIABLE_FILES = ("variables.tf", "variables_inputs.tf")
 
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-NAME = r"[A-Za-z0-9_+=,.@-]+"
 BUCKET = r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]"
+TRUSTSTORE_URI = rf"s3://{BUCKET}/[A-Za-z0-9_.+/-]+"
 FQDN = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+"
 
 
@@ -87,6 +90,35 @@ def input_name(field):
 
 def matches(pattern, value):
     return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def fresh_role_arn(account):
+    return f"arn:aws:iam::{account}:role/acq-sim-test-github-deploy-sse-s3"
+
+
+def valid_state_key(value):
+    return (
+        matches(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", value)
+        and not {".", ".."} & set(value.split("/"))
+        and not value.endswith((STATE_LOCK_SUFFIX, RELEASE_MARKER_SUFFIX))
+        and all(len((value + suffix).encode("utf-8")) <= 1024
+                for suffix in (STATE_LOCK_SUFFIX, RELEASE_MARKER_SUFFIX))
+    )
+
+
+def valid_bucket_separation(inputs, state_bucket):
+    legacy = inputs.get("legacy_state_bucket_names")
+    console = inputs.get("console_bucket_name")
+    artifacts = inputs.get("release_artifact_bucket_name")
+    truststores = [inputs.get(f"{name}_truststore_uri") for name in BACKENDS]
+    if (not isinstance(legacy, list) or not all(matches(BUCKET, bucket) for bucket in legacy)
+            or not matches(BUCKET, console) or not matches(BUCKET, artifacts)
+            or not all(matches(TRUSTSTORE_URI, uri) for uri in truststores)):
+        return False
+    publication = {console, artifacts}
+    truststore_buckets = {uri.split("/")[2] for uri in truststores}
+    return (len(publication) == 2 and state_bucket not in publication | truststore_buckets
+            and not set(legacy) & (publication | truststore_buckets | {state_bucket}))
 
 
 def text(value):
@@ -124,19 +156,14 @@ def backend_binding(environ):
     if environ.get("TF_STATE_KMS_KEY_ARN"):
         raise PlanError("obsolete test variable: TF_STATE_KMS_KEY_ARN")
     binding = {field: environ.get(name, "") for name, field in BACKEND_VARIABLES.items()}
-    account = re.escape(binding["account"])
     validators = {
         "account": lambda value: matches(r"[0-9]{12}", value),
-        "role": lambda value: matches(rf"arn:aws:iam::{account}:role/(?:{NAME}/)*{NAME}", value),
+        "role": lambda value: value == fresh_role_arn(binding["account"]),
         "region": lambda value: value == REGION,
         "state_bucket": lambda value: (
             matches(BUCKET, value) and ".." not in value and not matches(r"(?:[0-9]+\.){3}[0-9]+", value)
         ),
-        "state_key": lambda value: (
-            matches(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", value)
-            and len(value) <= 1017 and not value.endswith((".tflock", ".test-release"))
-            and not {".", ".."} & set(value.split("/"))
-        ),
+        "state_key": valid_state_key,
     }
     failures = [
         f"{'invalid' if binding[field] else 'missing'} test variable: {name}"
@@ -195,6 +222,7 @@ def stack_inputs(environ, binding):
     validators = {
         "dns_zone_id": lambda v: matches(r"Z[A-Z0-9]{1,32}", v),
         "console_bucket_name": lambda v: matches(BUCKET, v) and v != binding["state_bucket"],
+        "release_artifact_bucket_name": lambda v: matches(BUCKET, v),
         "keycloak_image_digest": lambda v: matches(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}", v),
         "bootstrap_admin_secret_arn": lambda v: matches(
             rf"arn:aws:secretsmanager:{REGION}:{account}:secret:[A-Za-z0-9/_+=.@-]+", v),
@@ -203,6 +231,7 @@ def stack_inputs(environ, binding):
         "connections_ttl_attribute": lambda v: matches(r"[A-Za-z][A-Za-z0-9_]{0,63}", v),
     }
     structured = {
+        "legacy_state_bucket_names": lambda v: isinstance(v, list) and all(matches(BUCKET, b) for b in v),
         "availability_zones": lambda v: (isinstance(v, list) and len(v) == 2
                                          and all(matches(rf"{REGION}[a-z]", az) for az in v)
                                          and v[0] != v[1]),
@@ -242,7 +271,7 @@ def stack_inputs(environ, binding):
         })
     for backend in BACKENDS:
         validators[f"{backend}_backend_lambda_name"] = lambda v: matches(r"[A-Za-z0-9_-]{1,64}", v)
-        validators[f"{backend}_truststore_uri"] = lambda v: matches(rf"s3://{BUCKET}/[^\s?#]+", v)
+        validators[f"{backend}_truststore_uri"] = lambda v: matches(TRUSTSTORE_URI, v)
         validators[f"{backend}_truststore_version"] = object_version
         validators[f"{backend}_backend_lambda_invoke_arn"] = lambda v: matches(
             rf"arn:aws:apigateway:{REGION}:lambda:path/2015-03-31/functions/"
@@ -272,6 +301,8 @@ def stack_inputs(environ, binding):
         failures.append("test observation and console audiences must be distinct")
     if inputs.get("enable_test_live_trace") and "test_live_demo_context" not in inputs:
         failures.append(f"live trace requires {input_name('test_live_demo_context')}")
+    if not valid_bucket_separation(inputs, binding["state_bucket"]):
+        failures.append("fresh state, historical state and application bucket bindings must be separate")
     if failures:
         raise PlanError("\n".join(failures))
 
@@ -282,6 +313,7 @@ def stack_inputs(environ, binding):
             f"arn:aws:iam::{binding['account']}:oidc-provider/token.actions.githubusercontent.com"
         ),
         "state_bucket_arn": f"arn:aws:s3:::{binding['state_bucket']}",
+        "state_key": binding["state_key"],
     }
 
 
