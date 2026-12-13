@@ -55,6 +55,27 @@ jobs:
           echo "Tested revision: ${TESTED_SHA}"
           echo "Event: ${GITHUB_EVENT_NAME} (${GITHUB_REF})"
 
+      - name: Checkout candidate for report privacy check
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Reject tracked raw test reports
+        env:
+          EXPECTED_SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if ! test "$(git rev-parse HEAD 2>/dev/null)" = "$EXPECTED_SHA"; then
+            echo "::error::The report privacy check could not verify the candidate revision."
+            exit 1
+          fi
+          if ! git ls-files --cached --full-name -z 2>/dev/null | python3 scripts/check_tracked_test_reports.py; then
+            echo "::error::The tracked test report policy did not pass."
+            exit 1
+          fi
+          echo "Tracked test report policy passed."
+
   # Local, dependency-free property checks over the delivery workflows
   # themselves. This is the only lint-like gate the repository has: no
   # application linter is configured in pom.xml or console-ui.
@@ -123,7 +144,7 @@ jobs:
           cache: maven
 
       - name: Verify non-isolated suites
-        run: mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT,!WsNotifierHandlerIT' verify
+        run: mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT,!WsNotifierHandlerIT' verify >/dev/null 2>&1
 
       - name: Set up Node for the pinned browser fixture
         uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
@@ -144,26 +165,20 @@ jobs:
           export H1_MAVEN="$(command -v mvn)"
           export PLAYWRIGHT_MODULE="$RUNNER_TEMP/h1-tools/node_modules/playwright"
           export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/h1-browsers"
-          set -o pipefail
-          bash src/test/h1/run-loopback.sh | tee "$RUNNER_TEMP/h1-loopback.log"
-          bash src/test/h1/run-loopback.sh --purchase | tee "$RUNNER_TEMP/purchase-loopback.log"
-          bash src/test/h1/run-loopback.sh --notifier | tee "$RUNNER_TEMP/notifier-loopback.log"
+          for suite in history purchase notifier; do
+            args=()
+            if [[ "$suite" != history ]]; then
+              args=("--$suite")
+            fi
+            if ! bash src/test/h1/run-loopback.sh "${args[@]}" >/dev/null 2>&1; then
+              echo "::error::Isolated $suite suite failed. Reproduce locally with synthetic data for diagnostics."
+              exit 1
+            fi
+            echo "Isolated $suite suite passed."
+          done
 
       - name: Verify browser JavaScript contracts
-        run: node --test src/test/js/*.test.mjs
-
-      - name: Upload test evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-evidence-${{ needs.candidate.outputs.sha }}
-          path: |
-            target/surefire-reports/
-            ${{ runner.temp }}/h1-loopback.log
-            ${{ runner.temp }}/purchase-loopback.log
-            ${{ runner.temp }}/notifier-loopback.log
-          retention-days: 7
-          if-no-files-found: warn
+        run: node --test src/test/js/*.test.mjs >/dev/null 2>&1
 
   secret-scan:
     name: Secret scan

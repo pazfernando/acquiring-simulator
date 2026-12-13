@@ -16,3 +16,16 @@ __pycache__/
 
 # Raw secret-scan evidence may contain sensitive values.
 docs/ai-sdlc/work-items/*/evidence/gitleaks-baseline-*/
+
+# Generated test reports can contain environment properties or captured output.
+TEST-*.xml
+surefire-report.xml
+*surefire-report.txt
+
+# Ignore generated report contents while allowing authored Markdown at any depth.
+**/reports/**
+**/surefire-reports/**
+!**/reports/**/
+!**/surefire-reports/**/
+!**/reports/**/*.md
+!**/surefire-reports/**/*.md
