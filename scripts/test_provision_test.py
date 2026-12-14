@@ -216,14 +216,14 @@ class ProvisioningChecks(unittest.TestCase):
             event.write_text(json.dumps({"sender": {"id": 819418, "type": "User"}}))
             env = dict(OPERATION="APPLY", GITHUB_ACTOR_ID="819418", GITHUB_ACTOR="pazfernando",
                        GITHUB_EVENT_PATH=str(event), GITHUB_SHA="a"*40, GITHUB_RUN_ID="13",
-                       TF_TEST_PRIVATE_BUCKET="private-test", APPROVAL="APPROVE:test:stack:12:"+"b"*64)
+                       PRIVATE_BUCKET="private-test", APPROVAL="APPROVE:test:stack:12:"+"b"*64)
             repo = {"id": 1464183820}
             record = dict(id=12, event="workflow_dispatch", head_branch="main", head_sha=env["GITHUB_SHA"],
                           path=".github/workflows/terraform.yml", run_attempt=1, status="completed",
                           conclusion="success", repository=repo, head_repository=repo, actor={"id": 7})
             command.return_value = json.dumps(record)
             self.assertEqual(provision.operation(env), ("12", "b"*64))
-            for delta in ({"APPROVAL": ""}, {"GITHUB_ACTOR_ID": "7"}, {"TF_TEST_PRIVATE_BUCKET": ""},
+            for delta in ({"APPROVAL": ""}, {"GITHUB_ACTOR_ID": "7"}, {"PRIVATE_BUCKET": ""},
                           {"GITHUB_RUN_ID": "12"}, {"APPROVAL": env["APPROVAL"].replace("test", "production")}):
                 with self.assertRaises(ReleaseRefused):
                     provision.operation(env | delta)
@@ -249,7 +249,7 @@ class StackDispatch(unittest.TestCase):
             GITHUB_REF_PROTECTED="true", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ATTEMPT="1",
             GITHUB_REPOSITORY=provision.TEST_REPOSITORY, GITHUB_REF="refs/heads/main", GITHUB_SHA="a"*40,
             GITHUB_RUN_ID="202", GITHUB_ACTOR="planner", GITHUB_ACTOR_ID="17", OPERATION="PLAN",
-            TF_TEST_PRIVATE_BUCKET="private-test", OUTSIDE_PRIVATE=provision.scope_digest(""),
+            PRIVATE_BUCKET="private-test",
             TEST_BUDGET_START=str(int(provision.time.clock_gettime(provision.time.CLOCK_BOOTTIME))),
             AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture", AWS_SESSION_TOKEN="fixture",
             ACTIONS_ID_TOKEN_REQUEST_TOKEN="private", ACTIONS_ID_TOKEN_REQUEST_URL="private",
@@ -432,8 +432,7 @@ class StackDispatch(unittest.TestCase):
         self.assertRegex(ref, r"^test:stack:202:[a-f0-9]{64}$")
         self.assertEqual(self.objects["private-test", self.prefix+"plans/202.tfplan"], self.plan_bytes)
         self.env.update(OPERATION="APPLY", GITHUB_RUN_ID="303", GITHUB_ACTOR_ID="819418",
-                        GITHUB_ACTOR="pazfernando", APPROVAL="APPROVE:"+ref,
-                        CANDIDATE_RUN="101", CANDIDATE_ARTIFACT="105", CANDIDATE_MANIFEST="b"*64)
+                        GITHUB_ACTOR="pazfernando", APPROVAL="APPROVE:"+ref)
 
     def test_stack_exact_plan_three_runs_and_provenance_environments(self):
         self.assertEqual(read_mode(), PENDING)
@@ -450,9 +449,13 @@ class StackDispatch(unittest.TestCase):
             "execute", OPERATION="PLAN", APPROVAL="", GITHUB_RUN_ID="404"))
 
     def test_diagnostic_cannot_apply(self):
-        self.assertIn("Diagnostic only", self.dispatch("execute", TF_TEST_PRIVATE_BUCKET=""))
+        self.assertIn("Diagnostic only", self.dispatch("execute", PRIVATE_BUCKET=""))
         self.assertFalse(self.objects)
-        self.dispatch("bind", 1, OPERATION="APPLY", TF_TEST_PRIVATE_BUCKET="")
+        self.dispatch("bind", 1, OPERATION="APPLY", PRIVATE_BUCKET="")
+
+    def test_fresh_install_without_provenance_cannot_save(self):
+        self.assertIn("independent CI", self.dispatch("execute", 1, LAMBDA_PACKAGE=json.dumps(ARTIFACT)))
+        self.assertFalse(self.objects or self.downloads)
 
     def test_plan_timeout_allows_lock_cleanup_without_custody_write(self):
         with patch.object(provision.subprocess, "Popen") as popen:
@@ -522,7 +525,7 @@ class StackDispatch(unittest.TestCase):
         self.state = "v2"
         self.code_update = True
         self.plan()
-        self.assertIn("independent CI", self.dispatch("execute", 1, CANDIDATE_RUN=""))
+        self.assertIn("reviewed inputs changed", self.dispatch("execute", 1, LAMBDA_PACKAGE=json.dumps(ARTIFACT)))
         self.assertEqual(len(self.objects), 1)
         self.dispatch("execute")
         self.assertEqual(self.downloads, ["101"])
@@ -575,7 +578,7 @@ class StackDispatch(unittest.TestCase):
     def test_absent_or_denied_state_bucket_never_reaches_init(self):
         for reason in ("NoSuchBucket", "AccessDenied"):
             provision.verify_private_bucket.side_effect = provision.PlanError(reason)
-            self.dispatch("execute", 1, TF_TEST_PRIVATE_BUCKET="")
+            self.dispatch("execute", 1, PRIVATE_BUCKET="")
         self.assertFalse(self.verbs or self.objects)
 
     def test_unexpected_role_stops_before_backend_access(self):
@@ -603,15 +606,16 @@ class StackDispatch(unittest.TestCase):
 
     @patch.object(provision, "read_state")
     def test_existing_update_and_noop(self, state):
+        self.env["LAMBDA_PACKAGE"] = json.dumps(ARTIFACT)
         self.state = "v2"
         state.return_value = {"version": "v2", "serial": 2, "lineage": "fixture"}
-        self.assertIn("Changes detected", self.dispatch("execute", TF_TEST_PRIVATE_BUCKET=""))
+        self.assertIn("Changes detected", self.dispatch("execute", PRIVATE_BUCKET=""))
         self.noop = True
         self.assertIn("No changes", self.dispatch("execute"))
         self.assertFalse(self.objects)
         self.noop = False
         self.plan()
-        self.assertIn("empty history verified", self.dispatch("execute", CANDIDATE_RUN=""))
+        self.assertIn("empty history verified", self.dispatch("execute"))
         self.assertEqual(self.verbs[-3:], ["init", "show", "apply"])
         self.assertFalse(self.downloads)
         provision.verify_absent_bucket.assert_not_called()
@@ -639,17 +643,17 @@ class StackDispatch(unittest.TestCase):
 
     @patch.object(provision, "read_state", return_value={"version": "v2"})
     def test_no_inventory_is_diagnostic_only(self, state):
-        del self.env["TF_TEST_LEGACY_STATE_BUCKET_NAMES"]
+        del self.env["LEGACY_STATE_BUCKET_NAMES"]
         del self.env["TEST_STACK_INPUTS"]
         for self.state in (None, "v2"):
             for bucket in ("", "private-test"):
-                self.dispatch("check", TF_TEST_PRIVATE_BUCKET=bucket)
-                self.dispatch("bind", TF_TEST_PRIVATE_BUCKET=bucket)
-                self.assertIn("Diagnostic only", self.dispatch("execute", TF_TEST_PRIVATE_BUCKET=bucket))
+                self.dispatch("check", PRIVATE_BUCKET=bucket)
+                self.dispatch("bind", PRIVATE_BUCKET=bucket)
+                self.assertIn("Diagnostic only", self.dispatch("execute", PRIVATE_BUCKET=bucket))
         self.assertEqual(self.verbs, ["init", "plan"]*4)
         self.assertFalse(self.objects)
         self.dispatch("check", 1, OPERATION="APPLY")
-        self.dispatch("check", 1, TF_TEST_PRIVATE_BUCKET=BACKEND["state_bucket"])
+        self.dispatch("check", 1, PRIVATE_BUCKET=BACKEND["state_bucket"])
 
     def test_slow_preflight_and_slow_reservation(self):
         self.plan()
@@ -667,7 +671,7 @@ class StackDispatch(unittest.TestCase):
         self.planner = 819418
         self.dispatch("bind", 1)
         self.planner = 17
-        for delta in (dict(CANDIDATE_RUN="202"), dict(TF_TEST_DEMO_SUBJECT="different"),
+        for delta in (dict(LAMBDA_PACKAGE=json.dumps(ARTIFACT)), dict(DEMO_SUBJECT="different"),
                       dict(TF_STATE_KEY="test/other.tfstate"), dict(GITHUB_SHA="c"*40),
                       dict(APPROVAL=approval.rsplit(":", 1)[0]+":"+"0"*64)):
             self.dispatch("execute", 1, **delta)
@@ -684,11 +688,11 @@ class StackDispatch(unittest.TestCase):
                                      ("ACL_TRUSTSTORE_URI", "s3://private-test/acl.pem"),
                                      ("PROCESSOR_TRUSTSTORE_URI", "s3://private-test/processor.pem"),
                                      ("CONSOLE_BUCKET_NAME", "private-test"),
-                                     ("RELEASE_ARTIFACT_BUCKET_NAME", "private-test")):
-                    self.dispatch(mode, 1, OPERATION=phase, **{"TF_TEST_"+field: value})
+                                     ("LAMBDA_PACKAGE", json.dumps(ARTIFACT | {"bucket": "private-test"}))):
+                    self.dispatch(mode, 1, OPERATION=phase, **{field: value})
         self.assertFalse((self.work / "output").exists())
         self.assertFalse(self.objects or self.verbs)
-        self.dispatch("bind", TF_TEST_LEGACY_STATE_BUCKET_NAMES="[]")
+        self.dispatch("bind", LEGACY_STATE_BUCKET_NAMES="[]")
 
     def test_emergency_state_private_and_attempt_retained(self):
         self.plan()

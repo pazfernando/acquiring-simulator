@@ -18,11 +18,10 @@ from zipfile import BadZipFile
 
 from deploy_test_release import TEST_REPOSITORY, provenance_env, require_current_main
 from terraform_test_plan import (
-    BACKENDS, BUCKET, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, PlanError, REGION, SESSION, TRUSTSTORE_URI,
+    BACKENDS, BUCKET, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, PlanError, REGION, SESSION, check_scope,
     aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, read_state, stack_inputs, strict_json,
     verify_bucket, SESSION_SECONDS, AWS_TIMEOUT,
 )
-from test_aws_binding import scope_digest
 from test_terraform_root import guard_plan, materialize
 from verify_test_release import CODE_FIELDS, CONSOLE_SWITCH, RELEASE_FUNCTIONS, ReleaseRefused, require, sha256, verify_bundle
 
@@ -97,7 +96,7 @@ def verify_private_bucket(read, bucket_args):
     require(public == dict.fromkeys(("BlockPublicAcls", "IgnorePublicAcls",
                                     "BlockPublicPolicy", "RestrictPublicBuckets"), True)
             and read("s3api", "get-bucket-policy-status", *bucket_args)["PolicyStatus"]["IsPublic"] is False,
-            "state bucket privacy could not be verified")
+            "test bucket privacy could not be verified; check public blocks and bucket policy")
 
 
 def history(read, bucket, prefix):
@@ -236,9 +235,11 @@ def check_plan(plan, binding, inputs, fresh, read, env):
 def verify_installs(environ, work, read, installs, plan_run, account):
     if not installs:
         return
-    run, artifact_id, manifest = (environ.get("CANDIDATE_" + key, "") for key in ("RUN", "ARTIFACT", "MANIFEST"))
+    package = strict_json(environ["LAMBDA_PACKAGE"])
+    run, artifact_id = package.get("run"), package.get("artifact_id")
+    manifest = package["key"].split("/")[2]
     require(all(matches(r"[1-9][0-9]*", value) for value in (run, artifact_id)) and matches(HASH, manifest)
-            and run not in {plan_run, environ["GITHUB_RUN_ID"]}, "missing independent CI candidate")
+            and run not in {plan_run, environ["GITHUB_RUN_ID"]}, "missing independent CI run/artifact_id in LAMBDA_PACKAGE")
     artifact = installs[0]
     require(all(item == artifact for item in installs)
             and artifact["key"] == f"releases/test/{manifest}/lambda.zip", "unexpected candidate object")
@@ -255,7 +256,7 @@ def operation(environ, *, local_only=False):
     match = re.fullmatch(rf"APPROVE:test:stack:([1-9][0-9]*):({HASH})", approval)
     require(action == "APPLY" and match and environ.get("GITHUB_ACTOR_ID") == "819418"
             and environ.get("GITHUB_ACTOR") == "pazfernando"
-            and environ.get("TF_TEST_PRIVATE_BUCKET"), "missing owner approval or private plan custody")
+            and environ.get("PRIVATE_BUCKET"), "missing owner approval or private plan custody")
     run, digest = match.groups()
     sender = strict_json(Path(environ["GITHUB_EVENT_PATH"]).read_bytes())["sender"]
     require(sender["id"] == 819418 and sender["type"] == "User"
@@ -354,19 +355,14 @@ def plan_identity(read, private, key, *, uploaded=None):
 
 
 def custody_bucket(environ, binding, inputs):
-    custody = environ.get("TF_TEST_PRIVATE_BUCKET", "")
+    custody = environ.get("PRIVATE_BUCKET", "")
     if not custody:
         return ""
     excluded = set(inputs.get("legacy_state_bucket_names", ()))
-    for field in ("TF_TEST_RELEASE_ARTIFACT_BUCKET_NAME", "TF_TEST_CONSOLE_BUCKET_NAME"):
-        if name := environ.get(field):
-            require(matches(BUCKET, name), "invalid application bucket")
-            excluded.add(name)
+    excluded.update((inputs["release_artifact_bucket_name"], inputs["console_bucket_name"]))
     for backend in BACKENDS:
-        if uri := environ.get(f"TF_TEST_{backend.upper()}_TRUSTSTORE_URI"):
-            require(matches(TRUSTSTORE_URI, uri), "invalid test truststore")
-            excluded.add(uri.split("/")[2])
-    require(environ.get("OUTSIDE_PRIVATE") == scope_digest("") and matches(BUCKET, custody)
+        excluded.add(inputs[f"{backend}_truststore_uri"].split("/")[2])
+    require(matches(BUCKET, custody)
             and custody != binding["state_bucket"] and not excluded & {custody, binding["state_bucket"]},
             "invalid or overlapping private test custody or state bucket")
     if "legacy_state_bucket_names" not in inputs:
@@ -510,6 +506,9 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             locked_process("plan", root, env, f"-var-file={path}", f"-out={plan}")
         rendered = strict_json(tf("show", "-json", str(plan)))
         installs = check_plan(rendered, binding, inputs, observed is None, read, env)
+        if installs:
+            require(all(binding["candidate"]) and binding["candidate"][0] != plan_run,
+                    "code installation requires independent CI run and artifact_id in LAMBDA_PACKAGE")
         if approval:
             require(installs is not None, "no changes to apply")
             verify_installs(environ, work, read, installs, plan_run, account)
@@ -553,7 +552,10 @@ def main():
         require(mode in {"check", "bind", "execute"}, "unknown provisioning step")
         os.umask(0o077)
         binding = backend_binding(os.environ)
+        check_scope(os.environ)
         inputs = stack_inputs(os.environ, binding)
+        package = strict_json(os.environ["LAMBDA_PACKAGE"])
+        binding["candidate"] = [package.get("run"), package.get("artifact_id")]
         binding["custody"] = custody_bucket(os.environ, binding, inputs)
         require(all(inputs[field]["bucket"] == inputs["release_artifact_bucket_name"]
                     for field in RELEASE_FUNCTIONS.values()), "unexpected Lambda artifact bucket")

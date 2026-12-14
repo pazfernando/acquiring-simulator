@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -73,10 +74,13 @@ def workload_fixture():
 
 def enrolled(overrides=None):
     values = workload_fixture() | (overrides or {})
+    values["lambda_package"] = values["console_api_artifact"] | {
+        "key": "releases/test/" + "b"*64 + "/lambda.zip", "run": "101", "artifact_id": "105"}
     return ({plan.input_name(key): value if isinstance(value, str) else json.dumps(value)
-             for key, value in values.items()}
+             for key, value in values.items() if key in plan.SUPPLIED | plan.OPTIONAL}
             | {name: BACKEND[field] for name, field in plan.BACKEND_VARIABLES.items()}
-            | {"OUTSIDE_AWS_ACCOUNT_ID": scope_digest("999999999999"),
+            | {"OUTSIDE_SCOPE": json.dumps(plan.outside_scope(dict.fromkeys(plan.scoped_names(), ""))),
+               "OUTSIDE_AWS_ACCOUNT_ID": scope_digest("999999999999"),
                "OUTSIDE_AWS_ROLE_ARN": scope_digest("arn:aws:iam::999999999999:role/OtherWriter")})
 
 
@@ -103,18 +107,69 @@ OPTIONAL_FIXTURE = {
 
 
 class InputTests(unittest.TestCase):
+    def test_route_blocks_outside_secret_without_exporting_cursor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "proof"
+            env = dict.fromkeys(plan.scoped_names(), "") | {
+                "GITHUB_OUTPUT": str(output), "HISTORY_CURSOR": "synthetic-marker"}
+            for flag in ("true", "", "false"):
+                result = subprocess.run([sys.executable, "-B", plan.__file__, "scope"],
+                                        env=env | {"CURSOR_OUTSIDE": flag}, capture_output=True)
+                self.assertEqual(result.returncode == 0, flag == "false")
+                self.assertEqual(output.exists(), flag == "false")
+                self.assertNotIn(b"synthetic-marker", result.stdout + result.stderr)
+            proof = output.read_text()
+            self.assertNotIn("synthetic-marker", proof)
+            self.assertNotIn(scope_digest("synthetic-marker"), proof)
+            plan.check_scope(enrolled() | {"OUTSIDE_SCOPE": proof.split("outside_scope=")[1]})
+
+    def test_all_scoped_inputs_refuse_repository_fallback(self):
+        env = enrolled(OPTIONAL_FIXTURE) | {"PRIVATE_BUCKET": "fixture-private"}
+        other = dict.fromkeys(plan.scoped_names(), "other")
+        other["PRIVATE_BUCKET"] = ""
+        other["AWS_REGION"] = env["AWS_REGION"]
+        proof = plan.outside_scope(other)
+        plan.check_scope(env | {"OUTSIDE_SCOPE": json.dumps(proof)})
+        self.assertNotIn("HISTORY_CURSOR", proof)
+        for field in proof:
+            with self.subTest(field=field), self.assertRaisesRegex(plan.PlanError, field):
+                plan.check_scope(env | {"OUTSIDE_SCOPE": json.dumps(proof | {field: scope_digest(env[field])})})
+        for malformed in ("", "{}", "null", json.dumps(proof | {"ACL_FQDN": "broken"})):
+            with self.assertRaises(plan.PlanError):
+                plan.check_scope(env | {"OUTSIDE_SCOPE": malformed})
+
+    def test_package_and_versioned_names(self):
+        env = enrolled()
+        package = json.loads(env["LAMBDA_PACKAGE"])
+        inputs = plan.stack_inputs(env, BACKEND)
+        for name in plan.ARTIFACTS:
+            self.assertEqual(inputs[name+"_artifact"], {k: package[k] for k in ("bucket","key","version","sha256_b64")})
+        for backend in plan.BACKENDS:
+            self.assertEqual(inputs[backend+"_backend_lambda_name"], "test-"+backend)
+        for delta in ({"key": "latest.zip"}, {"version": "null"}, {"version": "latest"}, {"run": 1},
+                      {"sha256_b64": "A"*42+"B="}, {"bucket": "fixture-test-truststores"}, {"extra": "value"}):
+            with self.subTest(delta=delta), self.assertRaises(plan.PlanError):
+                plan.stack_inputs(env | {"LAMBDA_PACKAGE": json.dumps(package | delta)}, BACKEND)
+        arn = env["ACL_BACKEND_LAMBDA_INVOKE_ARN"]
+        for bad in (arn.replace(":3/", ":alias/"), arn.replace(":3/", "/"), arn.replace(ACCOUNT,"9"*12),
+                    arn.replace("test-acl", "a"*65), env["PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN"]):
+            with self.assertRaises(plan.PlanError):
+                plan.stack_inputs(env | {"ACL_BACKEND_LAMBDA_INVOKE_ARN": bad}, BACKEND)
+
     def test_only_manual_diagnostic_can_omit_recovery_input(self):
         env = enrolled()
-        del env["TF_TEST_LEGACY_STATE_BUCKET_NAMES"]
+        del env["LEGACY_STATE_BUCKET_NAMES"]
         inputs = plan.stack_inputs(env, BACKEND)
         self.assertNotIn("legacy_state_bucket_names", inputs)
         self.assertFalse(plan.valid_bucket_separation(inputs, BACKEND["state_bucket"]))
-        for field in ("CONSOLE_BUCKET_NAME", "RELEASE_ARTIFACT_BUCKET_NAME", "ACL_TRUSTSTORE_URI"):
+        for field in ("CONSOLE_BUCKET_NAME", "LAMBDA_PACKAGE", "ACL_TRUSTSTORE_URI"):
             value = BACKEND["state_bucket"]
+            if field == "LAMBDA_PACKAGE":
+                value = json.dumps(json.loads(env[field]) | {"bucket": value})
             if field.endswith("_URI"):
                 value = f"s3://{value}/trust.pem"
             with self.assertRaises(plan.PlanError):
-                plan.stack_inputs(env | {"TF_TEST_"+field: value}, BACKEND)
+                plan.stack_inputs(env | {field: value}, BACKEND)
 
     def test_backend_accepts_custom_role_and_refuses_scope_fallback(self):
         self.assertEqual(plan.backend_binding(enrolled())["role"], BACKEND["role"])
@@ -162,20 +217,20 @@ class InputTests(unittest.TestCase):
         for field in plan.SUPPLIED:
             with self.subTest(field=field):
                 env = enrolled()
-                env[field.upper()] = env.pop(plan.input_name(field))
+                env["TF_TEST_"+field.upper()] = env.pop(plan.input_name(field))
                 with self.assertRaisesRegex(plan.PlanError, f"missing {plan.input_name(field)}"):
                     plan.stack_inputs(env, BACKEND)
 
     def test_rejects_bad_sensitive_and_account_bound_data(self):
         cases = {
             "test_history_cursor": '{"key_id":"LEAK-MARKER","key_b64":"not valid b64"}',
-            "console_api_artifact": '{"bucket":"first","bucket":"second"}',
+            "lambda_package": '{"bucket":"first","bucket":"second"}',
             "processor_truststore_version": "latest",
             "api_fqdn": "execute-api.test.example",
             "ws_audience": "test-console",
             "connections_ttl_attribute": "invalid ttl",
             "api_certificate_arn": f"arn:aws:acm:us-east-2:000000000001:certificate/{KEY_ID}",
-            "processor_backend_lambda_name": "unmatched",
+            "processor_backend_lambda_invoke_arn": "unmatched",
             "enable_test_live_trace": "true",
         }
         for field, value in cases.items():
@@ -188,6 +243,20 @@ class InputTests(unittest.TestCase):
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.doc, _ = delivery.load(delivery.DEFAULT_TERRAFORM)
+
+    def test_staging_is_separate_and_owner_bound(self):
+        doc, _ = delivery.load(delivery.DEFAULT_TERRAFORM.with_name("stage-initial-zip.yml"))
+        for mutate in (lambda d: delivery.on_block(d).update(push={}),
+                       lambda d: d["jobs"]["stage"].pop("concurrency"),
+                       lambda d: d["jobs"]["stage"]["steps"][2]["env"].pop("AUTHORIZATION"),
+                       lambda d: d["jobs"]["stage"]["steps"][-1].update(run="terraform apply"),
+                       lambda d: d["jobs"]["route"]["steps"][-1]["env"].pop("TF_STATE_BUCKET")):
+            altered = copy.deepcopy(doc)
+            mutate(altered)
+            with redirect_stdout(io.StringIO()):
+                report = delivery.Report("fixture")
+                delivery.check_terraform(altered, report, staging=True)
+                self.assertFalse(report.emit())
 
     def test_route_accepts_only_exact_context(self):
         script = self.doc["jobs"]["route"]["steps"][0]["run"]
@@ -226,7 +295,7 @@ class WorkflowTests(unittest.TestCase):
             lambda doc: job(doc, "plan").update({"if": "${{ always() }}"}),
             lambda doc: job(doc, "readiness").update(permissions={"id-token": "write"}),
             lambda doc: job(doc, "plan")["steps"].pop(0),
-            lambda doc: job(doc, "plan")["steps"][3]["env"].update(TF_TEST_DNS_ZONE_ID="${{ vars.DNS_ZONE_ID }}"),
+            lambda doc: job(doc, "plan")["steps"][3]["env"].update(DNS_ZONE_ID="${{ vars.TF_TEST_DNS_ZONE_ID }}"),
             lambda doc: job(doc, "plan")["steps"][3]["env"].update(
                 AWS_ROLE_ARN="${{ vars.AWS_ROLE_ARN || vars.PRODUCTION_ROLE }}"),
             lambda doc: job(doc, "plan")["steps"][5]["with"].update(

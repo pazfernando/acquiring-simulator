@@ -15,15 +15,6 @@ on:
         required: true
         default: PLAN
         options: [PLAN, APPLY]
-      candidate_run:
-        description: Successful initial main CI run ID (APPLY with Lambda code changes)
-        type: string
-      candidate_artifact:
-        description: Immutable CI artifact ID (APPLY with Lambda code changes)
-        type: string
-      candidate_manifest:
-        description: CI manifest SHA-256 (APPLY with Lambda code changes)
-        type: string
       approval:
         description: "Owner only: APPROVE:test:stack:plan-run:review-sha256 (APPLY)"
         type: string
@@ -44,7 +35,7 @@ jobs:
     outputs:
       outside_account_id: ${{ steps.scope.outputs.outside_account_id }}
       outside_role_arn: ${{ steps.scope.outputs.outside_role_arn }}
-      outside_private: ${{ steps.scope.outputs.outside_private }}
+      outside_scope: ${{ steps.scope.outputs.outside_scope }}
     steps:
       - shell: bash
         env:
@@ -75,8 +66,48 @@ jobs:
         env:
           AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
           AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
-          TF_TEST_PRIVATE_BUCKET: ${{ vars.TF_TEST_PRIVATE_BUCKET }}
-        run: python3 -B scripts/test_aws_binding.py
+          ACL_AUDIENCE: ${{ vars.ACL_AUDIENCE }}
+          ACL_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.ACL_BACKEND_LAMBDA_INVOKE_ARN }}
+          ACL_CERTIFICATE_ARN: ${{ vars.ACL_CERTIFICATE_ARN }}
+          ACL_FQDN: ${{ vars.ACL_FQDN }}
+          ACL_IDENTITY: ${{ vars.ACL_IDENTITY }}
+          ACL_TRUSTSTORE_URI: ${{ vars.ACL_TRUSTSTORE_URI }}
+          ACL_TRUSTSTORE_VERSION: ${{ vars.ACL_TRUSTSTORE_VERSION }}
+          ALARM_TOPIC_ARN: ${{ vars.ALARM_TOPIC_ARN }}
+          API_CERTIFICATE_ARN: ${{ vars.API_CERTIFICATE_ARN }}
+          API_FQDN: ${{ vars.API_FQDN }}
+          AUTH_CERTIFICATE_ARN: ${{ vars.AUTH_CERTIFICATE_ARN }}
+          AUTH_FQDN: ${{ vars.AUTH_FQDN }}
+          AVAILABILITY_ZONES: ${{ vars.AVAILABILITY_ZONES }}
+          BOOTSTRAP_ADMIN_SECRET_ARN: ${{ vars.BOOTSTRAP_ADMIN_SECRET_ARN }}
+          CONNECTIONS_TTL_ATTRIBUTE: ${{ vars.CONNECTIONS_TTL_ATTRIBUTE }}
+          CONSOLE_AUDIENCE: ${{ vars.CONSOLE_AUDIENCE }}
+          CONSOLE_BUCKET_NAME: ${{ vars.CONSOLE_BUCKET_NAME }}
+          CONSOLE_CERTIFICATE_ARN: ${{ vars.CONSOLE_CERTIFICATE_ARN }}
+          CONSOLE_FQDN: ${{ vars.CONSOLE_FQDN }}
+          CONSOLE_RELEASE_SHA256: ${{ vars.CONSOLE_RELEASE_SHA256 }}
+          DEMO_SUBJECT: ${{ vars.DEMO_SUBJECT }}
+          DNS_ZONE_ID: ${{ vars.DNS_ZONE_ID }}
+          ENABLE_LIVE_TRACE: ${{ vars.ENABLE_LIVE_TRACE }}
+          KEYCLOAK_IMAGE_DIGEST: ${{ vars.KEYCLOAK_IMAGE_DIGEST }}
+          LAMBDA_PACKAGE: ${{ vars.LAMBDA_PACKAGE }}
+          LEGACY_STATE_BUCKET_NAMES: ${{ vars.LEGACY_STATE_BUCKET_NAMES }}
+          LIVE_DEMO_CONTEXT: ${{ vars.LIVE_DEMO_CONTEXT }}
+          PRIVATE_BUCKET: ${{ vars.PRIVATE_BUCKET }}
+          PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN }}
+          PROCESSOR_CERTIFICATE_ARN: ${{ vars.PROCESSOR_CERTIFICATE_ARN }}
+          PROCESSOR_FQDN: ${{ vars.PROCESSOR_FQDN }}
+          PROCESSOR_TRUSTSTORE_URI: ${{ vars.PROCESSOR_TRUSTSTORE_URI }}
+          PROCESSOR_TRUSTSTORE_VERSION: ${{ vars.PROCESSOR_TRUSTSTORE_VERSION }}
+          SERVICE_SUBJECTS: ${{ vars.SERVICE_SUBJECTS }}
+          SIMULATOR_AUDIENCE: ${{ vars.SIMULATOR_AUDIENCE }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+          WS_AUDIENCE: ${{ vars.WS_AUDIENCE }}
+          WS_CERTIFICATE_ARN: ${{ vars.WS_CERTIFICATE_ARN }}
+          WS_FQDN: ${{ vars.WS_FQDN }}
+          CURSOR_OUTSIDE: ${{ secrets.HISTORY_CURSOR != '' }}
+        run: python3 -B scripts/terraform_test_plan.py scope
 
   readiness:
     name: Check test inputs without AWS access
@@ -92,12 +123,9 @@ jobs:
           OPERATION: ${{ inputs.operation }}
           GH_TOKEN: ${{ github.token }}
           APPROVAL: ${{ inputs.approval }}
-          TF_TEST_PRIVATE_BUCKET: ${{ vars.TF_TEST_PRIVATE_BUCKET }}
-          OUTSIDE_PRIVATE: ${{ needs.route.outputs.outside_private }}
+          PRIVATE_BUCKET: ${{ vars.PRIVATE_BUCKET }}
+          OUTSIDE_SCOPE: ${{ needs.route.outputs.outside_scope }}
           GITHUB_REF_PROTECTED: ${{ github.ref_protected }}
-          CANDIDATE_RUN: ${{ inputs.candidate_run }}
-          CANDIDATE_ARTIFACT: ${{ inputs.candidate_artifact }}
-          CANDIDATE_MANIFEST: ${{ inputs.candidate_manifest }}
           OUTSIDE_AWS_ACCOUNT_ID: ${{ needs.route.outputs.outside_account_id }}
           OUTSIDE_AWS_ROLE_ARN: ${{ needs.route.outputs.outside_role_arn }}
           AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
@@ -105,50 +133,44 @@ jobs:
           AWS_REGION: ${{ vars.AWS_REGION }}
           TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
           TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
-          TF_TEST_AVAILABILITY_ZONES: ${{ vars.TF_TEST_AVAILABILITY_ZONES }}
-          TF_TEST_CONSOLE_FQDN: ${{ vars.TF_TEST_CONSOLE_FQDN }}
-          TF_TEST_AUTH_FQDN: ${{ vars.TF_TEST_AUTH_FQDN }}
-          TF_TEST_WS_FQDN: ${{ vars.TF_TEST_WS_FQDN }}
-          TF_TEST_API_FQDN: ${{ vars.TF_TEST_API_FQDN }}
-          TF_TEST_ACL_FQDN: ${{ vars.TF_TEST_ACL_FQDN }}
-          TF_TEST_PROCESSOR_FQDN: ${{ vars.TF_TEST_PROCESSOR_FQDN }}
-          TF_TEST_DNS_ZONE_ID: ${{ vars.TF_TEST_DNS_ZONE_ID }}
-          TF_TEST_CONSOLE_BUCKET_NAME: ${{ vars.TF_TEST_CONSOLE_BUCKET_NAME }}
-          TF_TEST_RELEASE_ARTIFACT_BUCKET_NAME: ${{ vars.TF_TEST_RELEASE_ARTIFACT_BUCKET_NAME }}
-          TF_TEST_LEGACY_STATE_BUCKET_NAMES: ${{ vars.TF_TEST_LEGACY_STATE_BUCKET_NAMES }}
-          TF_TEST_CONSOLE_CERTIFICATE_ARN: ${{ vars.TF_TEST_CONSOLE_CERTIFICATE_ARN }}
-          TF_TEST_AUTH_CERTIFICATE_ARN: ${{ vars.TF_TEST_AUTH_CERTIFICATE_ARN }}
-          TF_TEST_WS_CERTIFICATE_ARN: ${{ vars.TF_TEST_WS_CERTIFICATE_ARN }}
-          TF_TEST_API_CERTIFICATE_ARN: ${{ vars.TF_TEST_API_CERTIFICATE_ARN }}
-          TF_TEST_ACL_CERTIFICATE_ARN: ${{ vars.TF_TEST_ACL_CERTIFICATE_ARN }}
-          TF_TEST_PROCESSOR_CERTIFICATE_ARN: ${{ vars.TF_TEST_PROCESSOR_CERTIFICATE_ARN }}
-          TF_TEST_CONSOLE_AUDIENCE: ${{ vars.TF_TEST_CONSOLE_AUDIENCE }}
-          TF_TEST_ACL_AUDIENCE: ${{ vars.TF_TEST_ACL_AUDIENCE }}
-          TF_TEST_SIMULATOR_AUDIENCE: ${{ vars.TF_TEST_SIMULATOR_AUDIENCE }}
-          TF_TEST_WS_AUDIENCE: ${{ vars.TF_TEST_WS_AUDIENCE }}
-          TF_TEST_DEMO_SUBJECT: ${{ vars.TF_TEST_DEMO_SUBJECT }}
-          TF_TEST_CONSOLE_API_ARTIFACT: ${{ vars.TF_TEST_CONSOLE_API_ARTIFACT }}
-          TF_TEST_MTLS_AUTHORIZER_ARTIFACT: ${{ vars.TF_TEST_MTLS_AUTHORIZER_ARTIFACT }}
-          TF_TEST_WS_AUTHORIZER_ARTIFACT: ${{ vars.TF_TEST_WS_AUTHORIZER_ARTIFACT }}
-          TF_TEST_WS_NOTIFIER_ARTIFACT: ${{ vars.TF_TEST_WS_NOTIFIER_ARTIFACT }}
-          TF_TEST_ACL_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.TF_TEST_ACL_BACKEND_LAMBDA_INVOKE_ARN }}
-          TF_TEST_ACL_BACKEND_LAMBDA_NAME: ${{ vars.TF_TEST_ACL_BACKEND_LAMBDA_NAME }}
-          TF_TEST_PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.TF_TEST_PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN }}
-          TF_TEST_PROCESSOR_BACKEND_LAMBDA_NAME: ${{ vars.TF_TEST_PROCESSOR_BACKEND_LAMBDA_NAME }}
-          TF_TEST_ACL_TRUSTSTORE_URI: ${{ vars.TF_TEST_ACL_TRUSTSTORE_URI }}
-          TF_TEST_ACL_TRUSTSTORE_VERSION: ${{ vars.TF_TEST_ACL_TRUSTSTORE_VERSION }}
-          TF_TEST_PROCESSOR_TRUSTSTORE_URI: ${{ vars.TF_TEST_PROCESSOR_TRUSTSTORE_URI }}
-          TF_TEST_PROCESSOR_TRUSTSTORE_VERSION: ${{ vars.TF_TEST_PROCESSOR_TRUSTSTORE_VERSION }}
-          TF_TEST_KEYCLOAK_IMAGE_DIGEST: ${{ vars.TF_TEST_KEYCLOAK_IMAGE_DIGEST }}
-          TF_TEST_BOOTSTRAP_ADMIN_SECRET_ARN: ${{ vars.TF_TEST_BOOTSTRAP_ADMIN_SECRET_ARN }}
-          TF_TEST_ALARM_TOPIC_ARN: ${{ vars.TF_TEST_ALARM_TOPIC_ARN }}
-          TF_TEST_TEST_HISTORY_CURSOR: ${{ secrets.TF_TEST_TEST_HISTORY_CURSOR }}
-          TF_TEST_CONNECTIONS_TTL_ATTRIBUTE: ${{ vars.TF_TEST_CONNECTIONS_TTL_ATTRIBUTE }}
-          TF_TEST_TEST_SERVICE_SUBJECTS: ${{ vars.TF_TEST_TEST_SERVICE_SUBJECTS }}
-          TF_TEST_TEST_ACL_IDENTITY: ${{ vars.TF_TEST_TEST_ACL_IDENTITY }}
-          TF_TEST_ENABLE_TEST_LIVE_TRACE: ${{ vars.TF_TEST_ENABLE_TEST_LIVE_TRACE }}
-          TF_TEST_TEST_LIVE_DEMO_CONTEXT: ${{ vars.TF_TEST_TEST_LIVE_DEMO_CONTEXT }}
-          TF_TEST_TEST_CONSOLE_RELEASE_SHA256: ${{ vars.TF_TEST_TEST_CONSOLE_RELEASE_SHA256 }}
+          ACL_AUDIENCE: ${{ vars.ACL_AUDIENCE }}
+          ACL_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.ACL_BACKEND_LAMBDA_INVOKE_ARN }}
+          ACL_CERTIFICATE_ARN: ${{ vars.ACL_CERTIFICATE_ARN }}
+          ACL_FQDN: ${{ vars.ACL_FQDN }}
+          ACL_TRUSTSTORE_URI: ${{ vars.ACL_TRUSTSTORE_URI }}
+          ACL_TRUSTSTORE_VERSION: ${{ vars.ACL_TRUSTSTORE_VERSION }}
+          ALARM_TOPIC_ARN: ${{ vars.ALARM_TOPIC_ARN }}
+          API_CERTIFICATE_ARN: ${{ vars.API_CERTIFICATE_ARN }}
+          API_FQDN: ${{ vars.API_FQDN }}
+          AUTH_CERTIFICATE_ARN: ${{ vars.AUTH_CERTIFICATE_ARN }}
+          AUTH_FQDN: ${{ vars.AUTH_FQDN }}
+          AVAILABILITY_ZONES: ${{ vars.AVAILABILITY_ZONES }}
+          BOOTSTRAP_ADMIN_SECRET_ARN: ${{ vars.BOOTSTRAP_ADMIN_SECRET_ARN }}
+          CONNECTIONS_TTL_ATTRIBUTE: ${{ vars.CONNECTIONS_TTL_ATTRIBUTE }}
+          CONSOLE_AUDIENCE: ${{ vars.CONSOLE_AUDIENCE }}
+          CONSOLE_BUCKET_NAME: ${{ vars.CONSOLE_BUCKET_NAME }}
+          CONSOLE_CERTIFICATE_ARN: ${{ vars.CONSOLE_CERTIFICATE_ARN }}
+          CONSOLE_FQDN: ${{ vars.CONSOLE_FQDN }}
+          DEMO_SUBJECT: ${{ vars.DEMO_SUBJECT }}
+          DNS_ZONE_ID: ${{ vars.DNS_ZONE_ID }}
+          ENABLE_LIVE_TRACE: ${{ vars.ENABLE_LIVE_TRACE }}
+          KEYCLOAK_IMAGE_DIGEST: ${{ vars.KEYCLOAK_IMAGE_DIGEST }}
+          LAMBDA_PACKAGE: ${{ vars.LAMBDA_PACKAGE }}
+          LEGACY_STATE_BUCKET_NAMES: ${{ vars.LEGACY_STATE_BUCKET_NAMES }}
+          PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN }}
+          PROCESSOR_CERTIFICATE_ARN: ${{ vars.PROCESSOR_CERTIFICATE_ARN }}
+          PROCESSOR_FQDN: ${{ vars.PROCESSOR_FQDN }}
+          PROCESSOR_TRUSTSTORE_URI: ${{ vars.PROCESSOR_TRUSTSTORE_URI }}
+          PROCESSOR_TRUSTSTORE_VERSION: ${{ vars.PROCESSOR_TRUSTSTORE_VERSION }}
+          SIMULATOR_AUDIENCE: ${{ vars.SIMULATOR_AUDIENCE }}
+          ACL_IDENTITY: ${{ vars.ACL_IDENTITY }}
+          CONSOLE_RELEASE_SHA256: ${{ vars.CONSOLE_RELEASE_SHA256 }}
+          HISTORY_CURSOR: ${{ secrets.HISTORY_CURSOR }}
+          LIVE_DEMO_CONTEXT: ${{ vars.LIVE_DEMO_CONTEXT }}
+          SERVICE_SUBJECTS: ${{ vars.SERVICE_SUBJECTS }}
+          WS_AUDIENCE: ${{ vars.WS_AUDIENCE }}
+          WS_CERTIFICATE_ARN: ${{ vars.WS_CERTIFICATE_ARN }}
+          WS_FQDN: ${{ vars.WS_FQDN }}
         run: python3 -B scripts/provision_test.py check
 
   plan:
