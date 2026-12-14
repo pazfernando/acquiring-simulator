@@ -19,8 +19,6 @@ def valid_role(account, role):
 
 
 def publish_outside_scope(environ, output):
-    if "TF_TEST_PRIVATE_BUCKET" in environ:
-        print("outside_private=" + scope_digest(environ["TF_TEST_PRIVATE_BUCKET"]), file=output)
     for field in ("account_id", "role_arn"):
         value = environ.get("AWS_" + field.upper(), "")
         print(f"outside_{field}={scope_digest(value)}", file=output)

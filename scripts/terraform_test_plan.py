@@ -9,7 +9,7 @@ import re
 import subprocess
 from tempfile import TemporaryFile
 
-from test_aws_binding import BindingError, test_identity
+from test_aws_binding import BindingError, scope_digest, test_identity
 from test_terraform_root import guard_state
 
 REGION = "us-east-2"
@@ -39,14 +39,13 @@ ARTIFACTS = ("console_api", "mtls_authorizer", "ws_authorizer", "ws_notifier")
 BACKENDS = ("acl", "processor")
 SUPPLIED = {
     "availability_zones", "dns_zone_id", "console_bucket_name", "demo_subject",
-    "release_artifact_bucket_name",
+    "lambda_package",
     "keycloak_image_digest", "test_history_cursor", "connections_ttl_attribute",
     *(f"{name}_fqdn" for name in DOMAINS),
     *(f"{name}_certificate_arn" for name in DOMAINS),
     *(f"{name}_audience" for name in AUDIENCES),
-    *(f"{name}_artifact" for name in ARTIFACTS),
     *(f"{name}_{suffix}" for name in BACKENDS for suffix in (
-        "backend_lambda_invoke_arn", "backend_lambda_name", "truststore_uri", "truststore_version",
+        "backend_lambda_invoke_arn", "truststore_uri", "truststore_version",
     )),
 }
 OPTIONAL = {
@@ -75,7 +74,37 @@ class PlanError(Exception):
 
 
 def input_name(field):
-    return f"TF_TEST_{field.upper()}"
+    if field == "enable_test_live_trace":
+        return "ENABLE_LIVE_TRACE"
+    return field.removeprefix("test_").upper()
+
+
+STAGE_FIELDS = {"legacy_state_bucket_names", "console_bucket_name", "acl_truststore_uri",
+                "processor_truststore_uri"}
+
+
+def scoped_names(staging=False):
+    selected = STAGE_FIELDS if staging else (SUPPLIED | OPTIONAL) - SENSITIVE_INPUTS
+    return {"TF_STATE_BUCKET", "TF_STATE_KEY", "PRIVATE_BUCKET", *map(input_name, selected)}
+
+
+def outside_scope(environ, staging=False):
+    return {name: scope_digest(environ[name]) for name in sorted(scoped_names(staging))}
+
+
+def check_scope(environ, staging=False):
+    try:
+        outside = strict_json(environ.get("OUTSIDE_SCOPE", ""))
+    except ValueError:
+        raise PlanError("missing outside Environment scope evidence") from None
+    if not isinstance(outside, dict) or outside.keys() != scoped_names(staging):
+        raise PlanError("incomplete outside Environment scope evidence")
+    for name, digest in outside.items():
+        value = environ.get(name, "")
+        if (not matches("[a-f0-9]{64}", digest)
+                or (name == "PRIVATE_BUCKET" and digest != scope_digest(""))
+                or (value and digest == scope_digest(value))):
+            raise PlanError(f"cannot prove test Environment scope for {name}; remove fallback or supply distinct value")
 
 
 def matches(pattern, value):
@@ -197,13 +226,24 @@ def live_trace_validators(account):
     }
 
 
-def stack_inputs(environ, binding):
+def package_valid(value):
+    coordinate = {
+        "bucket": lambda b: matches(BUCKET, b),
+        "key": lambda k: matches(r"releases/test/[a-f0-9]{64}/lambda\.zip", k),
+        "version": lambda v: object_version(v) and len(v.encode()) <= 1024,
+        "sha256_b64": lambda d: matches(r"[A-Za-z0-9+/]{43}=", d)
+        and base64.b64encode(base64.b64decode(d, validate=True)).decode() == d,
+    }
+    ids = dict.fromkeys(("run", "artifact_id"), lambda v: matches("[1-9][0-9]{0,19}", v))
+    return fields(value, coordinate) or fields(value, coordinate | ids)
+
+
+def stack_inputs(environ, binding, *, stage_bucket=None):
     failures = []
     account = re.escape(binding["account"])
     validators = {
         "dns_zone_id": lambda v: matches(r"Z[A-Z0-9]{1,32}", v),
         "console_bucket_name": lambda v: matches(BUCKET, v) and v != binding["state_bucket"],
-        "release_artifact_bucket_name": lambda v: matches(BUCKET, v),
         "keycloak_image_digest": lambda v: matches(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}", v),
         "bootstrap_admin_secret_arn": lambda v: matches(
             rf"arn:aws:secretsmanager:{REGION}:{account}:secret:[A-Za-z0-9/_+=.@-]+", v),
@@ -212,6 +252,7 @@ def stack_inputs(environ, binding):
         "connections_ttl_attribute": lambda v: matches(r"[A-Za-z][A-Za-z0-9_]{0,63}", v),
     }
     structured = {
+        "lambda_package": package_valid,
         "legacy_state_bucket_names": lambda v: isinstance(v, list) and all(matches(BUCKET, b) for b in v),
         "availability_zones": lambda v: (isinstance(v, list) and len(v) == 2
                                          and all(matches(rf"{REGION}[a-z]", az) for az in v)
@@ -230,35 +271,33 @@ def stack_inputs(environ, binding):
             lambda v, region=region: matches(rf"arn:aws:acm:{region}:{account}:certificate/{UUID}", v)
         )
     validators["api_fqdn"] = lambda v: matches(FQDN, v) and "execute-api" not in v
-    for name in ARTIFACTS:
-        structured[f"{name}_artifact"] = lambda v: fields(v, {
-            "bucket": lambda b: matches(BUCKET, b),
-            "key": text,
-            "version": object_version,
-            "sha256_b64": lambda digest: matches(r"[A-Za-z0-9+/]{43}=", digest),
-        })
     for backend in BACKENDS:
-        validators[f"{backend}_backend_lambda_name"] = lambda v: matches(r"[A-Za-z0-9_-]{1,64}", v)
         validators[f"{backend}_truststore_uri"] = lambda v: matches(TRUSTSTORE_URI, v)
         validators[f"{backend}_truststore_version"] = object_version
         validators[f"{backend}_backend_lambda_invoke_arn"] = lambda v: matches(
             rf"arn:aws:apigateway:{REGION}:lambda:path/2015-03-31/functions/"
-            rf"arn:aws:lambda:{REGION}:{account}:function:[A-Za-z0-9_-]+:[1-9][0-9]*/invocations", v)
+            rf"arn:aws:lambda:{REGION}:{account}:function:[A-Za-z0-9_-]{{1,64}}:[1-9][0-9]*/invocations", v)
 
     inputs = {}
-    for field in sorted(SUPPLIED | OPTIONAL):
+    required = SUPPLIED if stage_bucket is None else STAGE_FIELDS
+    selected = required | OPTIONAL if stage_bucket is None else required
+    for field in sorted(selected):
         raw = environ.get(input_name(field), "")
         if raw:
             validator = structured.get(field) or validators.get(field, text)
             parse_input(field, raw, validator, inputs, failures, structured=field in structured)
-        elif field in SUPPLIED:
+        elif field in required:
             failures.append(f"missing {input_name(field)}")
 
+    if stage_bucket is not None:
+        inputs["release_artifact_bucket_name"] = stage_bucket
+    elif package := inputs.pop("lambda_package", None):
+        inputs["release_artifact_bucket_name"] = package["bucket"]
+        for name in ARTIFACTS:
+            inputs[f"{name}_artifact"] = {k: package[k] for k in ("bucket", "key", "version", "sha256_b64")}
     for backend in BACKENDS:
-        name = inputs.get(f"{backend}_backend_lambda_name")
-        invoke_arn = inputs.get(f"{backend}_backend_lambda_invoke_arn")
-        if name and invoke_arn and f":function:{name}:" not in invoke_arn:
-            failures.append(f"mismatched {input_name(f'{backend}_backend_lambda_invoke_arn')}")
+        if arn := inputs.get(f"{backend}_backend_lambda_invoke_arn"):
+            inputs[f"{backend}_backend_lambda_name"] = arn.split(":")[-2]
     domains = [inputs[f"{domain}_fqdn"] for domain in DOMAINS if f"{domain}_fqdn" in inputs]
     if len(set(domains)) != len(domains):
         failures.append("test FQDNs must be distinct")
@@ -271,6 +310,10 @@ def stack_inputs(environ, binding):
         failures.append(f"live trace requires {input_name('test_live_demo_context')}")
     if not valid_bucket_separation(inputs, binding["state_bucket"], allow_missing_history=True):
         failures.append("fresh state, historical state and application bucket bindings must be separate")
+    if inputs.get("release_artifact_bucket_name") in {
+        inputs[f"{b}_truststore_uri"].split("/")[2] for b in BACKENDS if f"{b}_truststore_uri" in inputs
+    }:
+        failures.append("release bucket must be separate from truststores")
     if failures:
         raise PlanError("\n".join(failures))
     return inputs | {
@@ -312,10 +355,10 @@ def verify_bucket(read, bucket_args, region, error):
     """Fail closed on the shared owner, region, versioning and SSE-S3 contract."""
     location = read("s3api", "get-bucket-location", *bucket_args)
     if location.get("LocationConstraint") != region:
-        raise error("unexpected test state bucket region")
+        raise error("unexpected test bucket region; require us-east-2")
     versioning = read("s3api", "get-bucket-versioning", *bucket_args)
     if versioning.get("Status") != "Enabled":
-        raise error("test state bucket is not versioned")
+        raise error("test bucket requires enabled versioning")
     encryption = read("s3api", "get-bucket-encryption", *bucket_args)
     configuration = encryption.get("ServerSideEncryptionConfiguration")
     rules = configuration.get("Rules") if isinstance(configuration, dict) else None
@@ -367,3 +410,15 @@ def read_state(env, binding, work):
 
 def interrupted(signum, frame):
     raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    import sys
+    from test_aws_binding import publish_outside_scope
+
+    staging = sys.argv[1:] == ["stage-scope"]
+    if not staging and os.environ.get("CURSOR_OUTSIDE") != "false":
+        sys.exit("HISTORY_CURSOR must exist only in the test Environment; remove outside fallback")
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        publish_outside_scope(os.environ, output)
+        print("outside_scope=" + json.dumps(outside_scope(os.environ, staging)), file=output)
