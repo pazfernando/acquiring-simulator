@@ -1101,10 +1101,11 @@ def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
         and plan.get("permissions") == {"contents": "read", "actions": "read", "id-token": "write"},
     )
     ready = ("inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' "
-             "&& needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != ''")
+             "&& needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != '' "
+             "&& needs.plan.outputs.gate_digest != ''")
     report.check("only saved changes reach the unprivileged native gate",
                  plan.get("outputs") == {key: "${{ steps.stack.outputs." + key + " }}"
-                                         for key in ("apply_ready", "review_digest")}
+                                         for key in ("apply_ready", "review_digest", "gate_digest")}
                  and job_map.get("approval") == {
                      "needs": ["plan"], "if": ready, "environment": "test-apply-approval",
                      "runs-on": "ubuntu-latest", "timeout-minutes": 5, "permissions": {},
@@ -1115,7 +1116,8 @@ def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
                  job_map.get("apply") == writer | {
                      "name": "Apply the reviewed test stack", "needs": ["route", "plan", "approval"],
                      "if": ready + " && needs.approval.result == 'success'",
-                     "env": {"REVIEW_DIGEST": "${{ needs.plan.outputs.review_digest }}"},
+                     "env": {"REVIEW_DIGEST": "${{ needs.plan.outputs.review_digest }}",
+                             "GATE_DIGEST": "${{ needs.plan.outputs.gate_digest }}"},
                  })
 
     report.check("manual Terraform uses the same static checks",

@@ -297,6 +297,8 @@ class WorkflowTests(unittest.TestCase):
             lambda doc: job(doc, "apply").update(needs=["route", "plan"]),
             lambda doc: job(doc, "apply").update({"if": "always()"}),
             lambda doc: job(doc, "apply")["env"].update(REVIEW_DIGEST="${{ inputs.approval }}"),
+            lambda doc: job(doc, "apply")["env"].pop("GATE_DIGEST"),
+            lambda doc: job(doc, "plan")["outputs"].pop("gate_digest"),
             lambda doc: job(doc, "apply").pop("concurrency"),
             lambda doc: job(doc, "plan")["outputs"].update(apply_ready="true"),
             lambda doc: job(doc, "plan").update(environment="production"),
