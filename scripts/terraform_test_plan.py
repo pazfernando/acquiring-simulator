@@ -31,19 +31,25 @@ BACKEND_VARIABLES = {
     "TF_STATE_BUCKET": "state_bucket",
     "TF_STATE_KEY": "state_key",
 }
-SENSITIVE_INPUTS = {"test_history_cursor"}
+SENSITIVE_INPUTS = set()
 
 DOMAINS = ("console", "auth", "ws", "api", "acl", "processor")
 AUDIENCES = ("console", "acl", "simulator", "ws")
 ARTIFACTS = ("console_api", "mtls_authorizer", "ws_authorizer", "ws_notifier")
 BACKENDS = ("acl", "processor")
-DERIVED = {"console_bucket_name", "connections_ttl_attribute", *(f"{name}_fqdn" for name in DOMAINS)}
+IDENTITY = {
+    "console_audience": "acq-test-console",
+    "ws_audience": "acq-test-observation",
+    "acl_audience": "acq-test-acl",
+    "simulator_audience": "acq-test-simulator",
+    "demo_subject": "acq-test-console-demo",
+}
+DERIVED = {"console_bucket_name", "connections_ttl_attribute", *IDENTITY, *(f"{name}_fqdn" for name in DOMAINS)}
 SUPPLIED = {
-    "availability_zones", "dns_zone_id", "base_domain", "demo_subject",
+    "availability_zones", "dns_zone_id", "base_domain",
     "lambda_package",
-    "keycloak_image_digest", "test_history_cursor",
+    "keycloak_image_digest",
     *(f"{name}_certificate_arn" for name in DOMAINS),
-    *(f"{name}_audience" for name in AUDIENCES),
     *(f"{name}_{suffix}" for name in BACKENDS for suffix in (
         "backend_lambda_invoke_arn", "truststore_uri", "truststore_version",
     )),
@@ -250,7 +256,7 @@ def derived_inputs(environ, binding):
             or base.split(".")[-1].isdigit() or "execute-api" in base):
         raise PlanError("invalid BASE_DOMAIN")
     values = {f"{name}_fqdn": f"{name}.{base}" for name in DOMAINS}
-    values.update(console_bucket_name=console_bucket(binding),
+    values.update(IDENTITY, console_bucket_name=console_bucket(binding),
                   connections_ttl_attribute="expiresAt")
     for field, expected in values.items():
         name = input_name(field)
@@ -259,7 +265,9 @@ def derived_inputs(environ, binding):
     return values
 
 
-def stack_inputs(environ, binding, *, stage_bucket=None):
+def stack_inputs(environ, binding, *, stage_bucket=None, discover_package=False, discover_network=False):
+    if environ.get("HISTORY_CURSOR"):
+        raise PlanError("manual cursor material is forbidden")
     failures = []
     account = re.escape(binding["account"])
     validators = {
@@ -279,10 +287,6 @@ def stack_inputs(environ, binding, *, stage_bucket=None):
                                          and all(matches(rf"{REGION}[a-z]", az) for az in v)
                                          and v[0] != v[1]),
         "enable_test_live_trace": lambda v: isinstance(v, bool),
-        "test_history_cursor": lambda v: fields(v, {
-            "key_id": text,
-            "key_b64": lambda key: text(key) and len(base64.b64decode(key, validate=True)) >= 32,
-        }),
         **live_trace_validators(binding["account"]),
     }
     for domain in DOMAINS:
@@ -301,6 +305,12 @@ def stack_inputs(environ, binding, *, stage_bucket=None):
     if stage_bucket is None:
         inputs = derived_inputs(environ, binding)
         required = SUPPLIED - {"base_domain"}
+        if discover_network:
+            required -= {"availability_zones", *(f"{domain}_certificate_arn" for domain in DOMAINS)}
+            inputs["base_domain"] = environ["BASE_DOMAIN"]
+        if discover_package:
+            required.remove("lambda_package")
+            inputs["release_artifact_bucket_name"] = f"acq-sim-test-releases-{binding['account']}-{REGION}"
     else:
         inputs = {"console_bucket_name": console_bucket(binding)}
         if environ.get("CONSOLE_BUCKET_NAME") and environ["CONSOLE_BUCKET_NAME"] != console_bucket(binding):
@@ -433,6 +443,10 @@ def read_state(env, binding, work):
                 or not isinstance(snapshot.get("resources"), list)):
             raise PlanError("invalid test state structure or lineage")
         guard_state(snapshot, binding["role"], PlanError, binding["state_bucket"])
+        if binding.get("preview") or binding.get("discover_network"):
+            from test_preview import existing
+            return {"version": binding["state_version"], "lineage": snapshot["lineage"],
+                    "serial": snapshot["serial"], **existing(snapshot, binding)}
         return {"version": binding["state_version"], "lineage": snapshot["lineage"], "serial": snapshot["serial"]}
 
 
@@ -446,7 +460,7 @@ if __name__ == "__main__":
 
     staging = sys.argv[1:] == ["stage-scope"]
     if not staging and os.environ.get("CURSOR_OUTSIDE") != "false":
-        sys.exit("HISTORY_CURSOR must exist only in the test Environment; remove outside fallback")
+        sys.exit("remove obsolete HISTORY_CURSOR configuration")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         publish_outside_scope(os.environ, output)
         print("outside_scope=" + json.dumps(outside_scope(os.environ, staging)), file=output)

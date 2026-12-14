@@ -1023,6 +1023,7 @@ def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
         name = input_name(field)
         context = "secrets" if field in SENSITIVE_INPUTS else "vars"
         enrolled[name] = "${{ " + context + "." + name + " }}"
+    enrolled["CURSOR_CONFIGURED"] = "${{ secrets.HISTORY_CURSOR != '' }}"
     helper = "python3 -B scripts/provision_test.py "
 
     def assume(binding):

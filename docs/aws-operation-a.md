@@ -33,7 +33,7 @@ Set `AWS_REGION=us-east-1`, the existing `TF_STATE_BUCKET` and a dedicated test 
 
 #### Exact `test` Environment settings
 
-The local test revision is incomplete. Do not dispatch it. It still requires the additional inputs below beyond the seven target settings. No `us-east-1` extension publisher or Keycloak image digest has been verified offline. Do not reuse a regional layer ARN by changing its region.
+The seven settings below select an **unsaved foundation PLAN**. It covers the network, data tables, cursor secret and wildcard certificate. It cannot activate a release. No `us-east-1` extension publisher or Keycloak image digest has been verified offline. Do not reuse a regional layer ARN by changing its region.
 
 Use a lowercase `BASE_DOMAIN` without a wildcard or trailing dot. The test workflow adds `api`, `console`, `auth`, `ws`, `acl` and `processor` as single labels. It derives `acq-sim-test-console-<account>-us-east-1` and uses `expiresAt` for connections. Conflicting legacy values stop the run. Existing state must identify the test journal in the bound account and region. An explicit null S3 location is accepted for `us-east-1`; a missing field is not. Never migrate state or change the external bucket.
 
@@ -41,20 +41,22 @@ Use a lowercase `BASE_DOMAIN` without a wildcard or trailing dot. The test workf
 | --- | --- |
 | Identity and state (5) | `AWS_ACCOUNT_ID`, `AWS_ROLE_ARN`, `AWS_REGION`, `TF_STATE_BUCKET`, `TF_STATE_KEY` |
 | Hosts and zone (2) | `BASE_DOMAIN`, `DNS_ZONE_ID` |
-| Certificates (6) | `API_CERTIFICATE_ARN`, `CONSOLE_CERTIFICATE_ARN`, `AUTH_CERTIFICATE_ARN`, `WS_CERTIFICATE_ARN`, `ACL_CERTIFICATE_ARN`, `PROCESSOR_CERTIFICATE_ARN` |
-| Identity and runtime (7) | `CONSOLE_AUDIENCE`, `ACL_AUDIENCE`, `SIMULATOR_AUDIENCE`, `WS_AUDIENCE`, `DEMO_SUBJECT`, `KEYCLOAK_IMAGE_DIGEST`, `AVAILABILITY_ZONES` (JSON pair) |
-| Synthetic dependencies (6) | `ACL_BACKEND_LAMBDA_INVOKE_ARN`, `PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN`, `ACL_TRUSTSTORE_URI`, `ACL_TRUSTSTORE_VERSION`, `PROCESSOR_TRUSTSTORE_URI`, `PROCESSOR_TRUSTSTORE_VERSION` |
-| Publication (1) | `LAMBDA_PACKAGE` (JSON below) |
 
-The secret is `HISTORY_CURSOR`. Custody adds `PRIVATE_BUCKET` and `LEGACY_STATE_BUCKET_NAMES`. Conditional variables: `ALARM_TOPIC_ARN`, `BOOTSTRAP_ADMIN_SECRET_ARN`, `SERVICE_SUBJECTS`, `ACL_IDENTITY`, `ENABLE_LIVE_TRACE`, `LIVE_DEMO_CONTEXT`, `CONSOLE_RELEASE_SHA256`. See [stack formats](../infra/terraform/README.md#required-inputs-fail-closed). Leave LIVE and console release inactive for a new stack. Backend names come only from distinct, same-account, regional API Gateway Lambda invoke ARNs with positive numeric versions.
+Discovery checks the exact public zone, host collisions and available regional AZs. It preserves both existing subnet placements. A single verified issued Amazon wildcard with the base wildcard as primary name is reused; otherwise a new certificate and non-overwriting DNS challenge are planned when none is present. Ambiguous or incomplete evidence stops the run. The preview rejects drift, deletion and replacement. A state containing additional hosted resources is **not** compatible with a foundation-only preview. Never truncate state to make it fit.
+
+The full stack path remains incomplete. It still depends on `KEYCLOAK_IMAGE_DIGEST`, both backend invoke ARNs, versioned truststores and `ACL_IDENTITY` including the extension. Omit the six certificate ARNs and `AVAILABILITY_ZONES` together to use discovery. The product expects `acq-test-console`, `acq-test-observation`, `acq-test-acl` and `acq-test-simulator` as separate audiences, and `acq-test-console-demo` as the single subject. These values grant no mandate. Keycloak enrollment and service identity automation remain outstanding. LIVE and console release start inactive.
+
+Saved plans require `PRIVATE_BUCKET` and explicit `LEGACY_STATE_BUCKET_NAMES`. No GitHub cursor secret is accepted. The test stack sends an ephemeral value to Secrets Manager through a write-only argument. Only the console role receives read access to that ARN. The runtime requires the pinned version to be current. Prior plaintext cursor state requires separate private reconciliation.
 
 For the 16 reported duplicate names and any future overlaps, compare the outside and bound views before OIDC and again at execution. Equal nonempty variable values cannot prove Environment origin and block even if intentionally identical; resolve externally. The sole fixed region is validated as `us-east-1` regardless of scope. `PRIVATE_BUCKET` must be absent outside `test`; an outside cursor secret blocks the route by presence alone. No cursor value or digest is exported. Freeze settings through review and execution; independently verify actual Environment enrollment, permissions and external dependencies. No settings discovery permission is assumed.
 
-Use `TF_STATE_KEY` matching `(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate` in full (maximum 1024 bytes including `.test-release`). The legacy path still expects Environment secret `HISTORY_CURSOR` (JSON with exactly `key_id` and `key_b64`; nonempty ID, base64 key of at least 32 decoded bytes).
+Use `TF_STATE_KEY` matching `(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate` in full (maximum 1024 bytes including `.test-release`).
 
 Choose the existing `test` Environment in `target`. The route rejects every other value before either Environment job. Required reviewers gate PLAN even for standalone inspection. PLAN validates inputs before requesting AWS identity. Without custody or verified retention, a diagnostic can report changes without saving a plan. Missing historical exclusions with configured custody block `APPLY`. Invalid or conflicting bindings stop the run. Terraform takes its native lock in every mode. Diagnostic and unchanged plans skip APPLY and its second review.
 
 #### First ZIP, separately authorized
+
+When `LAMBDA_PACKAGE` is absent on the full path, the resolver checks the unique protected-main push run for the revision, verifies its bundle and requires one matching immutable object under `releases/test/<manifest SHA-256>/lambda.zip` in `acq-sim-test-releases-<account>-us-east-1`. Both phases check provenance. PLAN never stages missing bytes. The following legacy staging procedure is separate from the seven-input diagnostic.
 
 1. Confirm the existing private versioned **test release** bucket, its dedicated writer scope, SSE-S3, public blocks and existing role access for bucket checks, version listing, conditional put and version readback. Verify exclusions first: the five identity/state variables above, `CONSOLE_BUCKET_NAME`, both truststore URIs, reviewed `LEGACY_STATE_BUCKET_NAMES` and any `PRIVATE_BUCKET`. Missing access, bucket, certificates, synthetic backends, truststores, approved identity or image are external gaps; stop rather than bootstrap or grant permissions.
 2. Only with separate authorization, Fernando dispatches **stage-initial-zip** on current protected `main`, first attempt, with `authorization` exactly `STAGE:test:<release-bucket>:<ci-run-id>:<artifact-id>:<release-manifest-sha256>`. Use successful first-attempt push CI for that commit. This is a separate writer under the same lock and test role. It verifies the bundle and conditionally stages only its Lambda ZIP at `releases/test/<manifest-sha256>/lambda.zip`. Prior history or uncertain completion requires private reconciliation, never blind overwrite. PLAN never stages release objects.

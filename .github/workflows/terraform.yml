@@ -176,7 +176,7 @@ jobs:
           SIMULATOR_AUDIENCE: ${{ vars.SIMULATOR_AUDIENCE }}
           ACL_IDENTITY: ${{ vars.ACL_IDENTITY }}
           CONSOLE_RELEASE_SHA256: ${{ vars.CONSOLE_RELEASE_SHA256 }}
-          HISTORY_CURSOR: ${{ secrets.HISTORY_CURSOR }}
+          CURSOR_CONFIGURED: ${{ secrets.HISTORY_CURSOR != '' }}
           LIVE_DEMO_CONTEXT: ${{ vars.LIVE_DEMO_CONTEXT }}
           SERVICE_SUBJECTS: ${{ vars.SERVICE_SUBJECTS }}
           WS_AUDIENCE: ${{ vars.WS_AUDIENCE }}

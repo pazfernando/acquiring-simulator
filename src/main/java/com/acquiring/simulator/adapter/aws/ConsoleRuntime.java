@@ -15,7 +15,6 @@ import com.acquiring.simulator.console.jwt.HttpJwksSource;
 import com.acquiring.simulator.console.jwt.TrustedIssuerConfiguration;
 import java.net.URI;
 import java.time.Clock;
-import java.util.Base64;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
@@ -77,17 +76,28 @@ final class ConsoleRuntime {
         String passes = required(environment, "CONNECTIONS_TABLE");
         String ttl = required(environment, "CONNECTIONS_TTL_ATTRIBUTE");
         String events = required(environment, "EVENT_TABLE");
-        var cursors = new ConsoleHistoryCursorCodec(required(environment, "HISTORY_CURSOR_KEY_ID"),
-                Base64.getDecoder().decode(required(environment, "HISTORY_CURSOR_KEY_B64")));
+        String keyId = required(environment, "HISTORY_CURSOR_KEY_ID");
+        String secret = required(environment, "HISTORY_CURSOR_SECRET_ARN");
         var authorizer = ConsoleTokenComposition.bearerAccessTokenAuthorizer(token,
                 HttpJwksSource.forConfiguration(token), clock);
         var db = AwsRuntime.db();
         var mandates = new HostedDemoMandates(db, registry, token.issuer(), token.demoSubject());
-        var history = new ConsoleHistoryRoute(authorizer, mandates,
-                context -> DynamoEventStore.readHead(db, events, context),
-                new DynamoEventHistoryReader(db, events), cursors, "test",
-                ConsoleHistoryRoute.MAX_CURSOR_TTL_SECONDS, clock,
-                new DynamoHistoryReadPassStore(db, passes, ttl));
+        // The local extension is available during invocation, not Lambda initialization.
+        var history = new java.util.function.Supplier<ConsoleHistoryRoute>() {
+            private ConsoleHistoryRoute route;
+
+            @Override public synchronized ConsoleHistoryRoute get() {
+                if (route == null) {
+                    ConsoleHistoryCursorCodec cursors = TestCursorSecret.load(environment, secret, keyId);
+                    route = new ConsoleHistoryRoute(authorizer, mandates,
+                            context -> DynamoEventStore.readHead(db, events, context),
+                            new DynamoEventHistoryReader(db, events), cursors, "test",
+                            ConsoleHistoryRoute.MAX_CURSOR_TTL_SECONDS, clock,
+                            new DynamoHistoryReadPassStore(db, passes, ttl));
+                }
+                return route;
+            }
+        };
 
         var unavailable = deployedApplication();
         var purchase = "true".equals(environment.apply("TEST_ACL_ENABLED"))
@@ -103,7 +113,7 @@ final class ConsoleRuntime {
             var routed = new ConsoleHttpRequest(request.method(), request.path().substring(4),
                     request.headers(), request.body(), request.query());
             if (ConsoleHistoryRoute.transactionIdOf(routed.path()) != null) {
-                return history.handle(routed);
+                return history.get().handle(routed);
             }
             if (purchase != null && ConsoleAuthorizationRoute.PATH.equals(routed.path())) {
                 return purchase.handle(routed);

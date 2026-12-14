@@ -32,7 +32,7 @@ class InitialZip(unittest.TestCase):
         self.calls = []
         self.enterContext(patch.object(staging, "verify_source"))
         self.enterContext(patch.object(staging, "require_current_main"))
-        self.enterContext(patch.object(staging, "candidate_zip", return_value=self.path))
+        self.enterContext(patch.object(staging, "candidate_zip", return_value=(self.path, *self.coords[2:])))
 
     def test_owner_scope_and_exclusions_before_identity(self):
         del self.env["CONSOLE_BUCKET_NAME"]

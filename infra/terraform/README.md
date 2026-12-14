@@ -58,7 +58,11 @@ Never migrate a `us-east-2` stack or change its backend to satisfy this check.
 The test release path is incomplete; see the [operational limits](../../docs/aws-operation-a.md#plan).
 
 The [manual test workflow](../../docs/aws-operation-a.md#manual-test-terraform)
-uses only `envs/stack`. The test state bucket and its settings are externally
+materializes a private root using the pinned backend and providers from `envs/stack`.
+The seven-input diagnostic uses `test-diagnostic/` with the same network, data and cursor
+addresses, without hosted workloads or deployment trust. It is not an applyable bootstrap.
+The full discovered root uses the same wildcard binding for all six hosts.
+The test state bucket and its settings are externally
 managed. Both initial and subsequent `PLAN` runs check ownership, region,
 versioning, privacy, [SSE-S3](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/state-encryption-sse-s3.md)
 and exact key history. Only confirmed absence of state permits a new stack.
@@ -105,7 +109,7 @@ has a fabricated default. `terraform plan` fails rather than improvising.
 | Domains/DNS | `console_fqdn`, `api_fqdn`, `auth_fqdn`, `ws_fqdn`, `acl_fqdn`, `processor_fqdn`, `dns_zone_id`, `console_bucket_name` |
 | Certificates | `console_certificate_arn` (us-east-1), `api_certificate_arn`, `auth_certificate_arn`, `ws_certificate_arn`, `acl_certificate_arn`, `processor_certificate_arn` (us-east-2) |
 | State and publication isolation | `state_bucket_arn`, `state_key`, `release_artifact_bucket_name`; `legacy_state_bucket_names` (reviewed set for custody and release enrollment; optional for manual diagnostic PLAN, empty only if none exist) |
-| Connections and history | `connections_ttl_attribute` (`CONNECTIONS_TTL_ATTRIBUTE`, `[A-Za-z][A-Za-z0-9_]{0,63}`); `test_history_cursor` (Environment secret `HISTORY_CURSOR`, JSON object with exactly `key_id` and `key_b64`, nonempty identifier and base64 encoding of at least 32 bytes) |
+| Connections and history | Test uses `expiresAt` and a version-pinned Secrets Manager reference. Never supply cursor key material through variables or GitHub secrets. |
 | Deployment identity | Test: the GitHub `test` Environment's existing `AWS_ROLE_ARN` and same-account `AWS_ACCOUNT_ID`. Base production root: `github_oidc_subject`, `create_oidc_provider`, `existing_oidc_provider_arn`. |
 | Audiences/identity | `console_audience`, `acl_audience`, `simulator_audience`, `ws_audience`, `demo_subject` |
 | Test live trace (reviewed normal updates) | `enable_test_live_trace`: JSON `true`; `test_live_demo_context`: `acquirerRef`, `merchantRef`, `terminalRef`, `currency` from the approved synthetic demo context; `test_service_subjects`: `console`, `acl` with exact approved service subjects; `test_acl_identity`: `parameter_name` (under `/test/`), `parameter_version` (positive integer), `kms_key_arn` (test-account key in `us-east-2`), `extension_arn` (versioned ARM64 Parameters and Secrets Lambda extension), `assertion_key_id` (approved key identifier). First provisioning leaves LIVE disabled. |

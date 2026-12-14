@@ -34,6 +34,26 @@ def saved_plan(changes):
 
 
 class ProvisioningChecks(unittest.TestCase):
+    def test_resolve_single_publication_without_package_receipt(self):
+        run = {"total_count": 1, "workflow_runs": [{"id": 101}]}
+        published = {"Key": ARTIFACT["key"], "VersionId": ARTIFACT["version"], "IsLatest": True}
+        inputs = {"release_artifact_bucket_name": ARTIFACT["bucket"]}
+        with (patch.object(provision, "github", return_value=run),
+              patch.object(provision, "candidate_zip", return_value=(Path("lambda.zip"), "105", "b"*64)),
+              patch.object(provision, "history", return_value=([published], [])) as history,
+              patch.object(provision, "verify_artifact", return_value=ARTIFACT) as verify):
+            def resolve():
+                return provision.resolve_package(None, None, BACKEND, inputs, "a"*40)
+            self.assertEqual(resolve(), (ARTIFACT, ["101", "105"]))
+            verify.assert_called_once()
+            for invalid in (([], []), ([published, published], []), ([published], [published])):
+                history.return_value = invalid
+                with self.assertRaisesRegex(ReleaseRefused, "immutable publication"):
+                    resolve()
+            run["total_count"] = 2
+            with self.assertRaisesRegex(ReleaseRefused, "ambiguous initial CI"):
+                resolve()
+
     def test_lifecycle_exact_values(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "mode"
@@ -427,6 +447,67 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(status, expected, out.getvalue())
         return out.getvalue()
 
+    def test_seven_input_unsaved_plan_and_update(self):
+        import terraform_test_plan as config
+        for field in config.SUPPLIED | config.OPTIONAL | config.DERIVED:
+            if field not in {"base_domain", "dns_zone_id"}:
+                self.env.pop(config.input_name(field), None)
+        self.env.pop("PRIVATE_BUCKET")
+        read = self.aws
+        placements = []
+
+        def lookup(env, stage, service, action, *args, **kwargs):
+            if action == "get-hosted-zone":
+                return {"HostedZone": {"Id": "/hostedzone/ZFIXTURE", "Name": "test.example.",
+                                       "Config": {"PrivateZone": False}}}
+            if action == "list-resource-record-sets":
+                return {"ResourceRecordSets": [], "IsTruncated": False}
+            if action == "list-certificates":
+                return {"CertificateSummaryList": []}
+            if action == "describe-availability-zones":
+                return {"AvailabilityZones": [
+                    dict(RegionName="us-east-1", ZoneName="us-east-1"+suffix, State="available",
+                         ZoneType="availability-zone", OptInStatus="opted-in") for suffix in "cba"]}
+            self.assertIn(action, ("get-caller-identity", "list-object-versions"))
+            return read(env, stage, service, action, *args, **kwargs)
+
+        def plan(args, **kwargs):
+            self.assertEqual(args[1], "plan")
+            self.assertIn("-json", args)
+            self.assertIn("-lock=true", args)
+            self.assertFalse(any(arg.startswith("-out") for arg in args))
+            root = kwargs["cwd"]
+            self.assertTrue((root / "certificate.tf").exists())
+            self.assertTrue((root / "cursor.tf").exists())
+            values = json.loads((root.parents[1] / "inputs.tfvars.json").read_text())
+            self.assertIsNone(values["existing_certificate"])
+            placements.append(values["availability_zones"])
+            self.assertNotIn("test_history_cursor", values)
+            self.assertNotIn("legacy_state_bucket_names", values)
+            action = "update" if self.state else "create"
+            kwargs["stdout"].write(json.dumps({"type": "planned_change", "change": {"action": action},
+                                               "@message": "private diagnostic"}).encode() + b"\n")
+            kwargs["stdout"].write(json.dumps({"type": "change_summary", "changes": {
+                "add": int(not self.state), "change": int(bool(self.state)), "remove": 0}}).encode())
+            manager = MagicMock()
+            manager.__enter__.return_value.wait.return_value = 2
+            return manager
+
+        with patch.object(provision, "aws_json", lookup), patch.object(provision.subprocess, "Popen", plan):
+            self.dispatch("bind")
+            self.assertIn("Diagnostic only", self.dispatch("execute"))
+            self.state = "v1"
+            with patch.object(provision, "read_state", return_value={
+                    "zones": ["us-east-1c", "us-east-1a"], "certs": [], "version": "v1",
+                    "lineage": "fixture", "serial": 1}):
+                self.assertIn("Diagnostic only", self.dispatch("execute"))
+        self.assertEqual(placements, [["us-east-1a", "us-east-1b"], ["us-east-1c", "us-east-1a"]])
+        self.assertEqual(self.objects, {})
+        for invalid in ({"OPERATION": "APPLY"}, {"CURSOR_CONFIGURED": "true"},
+                        {"ENABLE_LIVE_TRACE": "true"}, {"DNS_ZONE_ID": ""}, {"BASE_DOMAIN": ""},
+                        {"AWS_REGION": "us-east-2"}, {"ACL_FQDN": "processor.test.example"}):
+            self.dispatch("bind", expected=1, **invalid)
+
     def plan(self):
         self.env.update(OPERATION="APPLY")
         self.dispatch("bind")
@@ -448,7 +529,7 @@ class StackDispatch(unittest.TestCase):
         self.dispatch("bind")
         self.dispatch("execute")
         self.assertEqual(self.main_checks, ["202"]*6)
-        self.assertEqual(self.downloads, ["101"])
+        self.assertEqual(self.downloads, ["101", "101"])
         self.assertIn("previous apply", self.dispatch("execute", 1))
         self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply"])
         self.assertEqual(len(self.objects), 2)
@@ -637,7 +718,7 @@ class StackDispatch(unittest.TestCase):
         self.assertIn("reviewed inputs changed", self.dispatch("execute", 1, LAMBDA_PACKAGE=json.dumps(ARTIFACT)))
         self.assertEqual(len(self.objects), 1)
         self.dispatch("execute")
-        self.assertEqual(self.downloads, ["101"])
+        self.assertEqual(self.downloads, ["101", "101"])
 
     def test_unverified_retention_is_diagnostic_only(self):
         rule = self.rule

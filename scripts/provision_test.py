@@ -13,12 +13,13 @@ import signal
 import subprocess
 import sys
 import time
+import test_preview
 from tempfile import mkdtemp
 from zipfile import BadZipFile
 
 from deploy_test_release import TEST_REPOSITORY, provenance_env, require_current_main
 from terraform_test_plan import (
-    BACKENDS, BUCKET, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, PlanError, REGION, SESSION, check_scope,
+    BACKENDS, BUCKET, DOMAINS, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, PlanError, REGION, SESSION, check_scope,
     aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, read_state, stack_inputs, strict_json,
     verify_bucket, SESSION_SECONDS, AWS_TIMEOUT,
 )
@@ -70,15 +71,38 @@ def candidate_zip(work, commit, run, artifact_id, manifest):
     name = f"bundle-{commit}-{run}"
     found = command("gh", "api", prefix + "/artifacts", "--paginate", "--jq",
                     f'.artifacts[] | select(.name == "{name}" and .expired == false) | .id')
-    require(found.splitlines() == [artifact_id.encode()], "wrong or expired initial CI artifact")
+    ids = found.decode().splitlines()
+    require(len(ids) == 1 and matches("[1-9][0-9]*", ids[0]) and (artifact_id is None or ids == [artifact_id]),
+            "wrong or expired initial CI artifact")
     bundle = work / "bundle"
     command("gh", "run", "download", run, "--repo", TEST_REPOSITORY, "--name", name, "--dir", str(bundle))
-    require(verify_bundle(bundle, {
+    digest = verify_bundle(bundle, {
         "source_commit": commit, "source_ref": "refs/heads/main", "repository": TEST_REPOSITORY,
         "workflow_ref": f"{TEST_REPOSITORY}/.github/workflows/ci.yml@refs/heads/main",
         "workflow_run_id": run, "workflow_run_attempt": "1",
-    }) == manifest, "initial bundle differs from the dispatch manifest")
-    return bundle / "lambda/lambda.zip"
+    })
+    require(matches(HASH, digest) and (manifest is None or digest == manifest),
+            "initial bundle differs from the dispatch manifest")
+    return bundle / "lambda/lambda.zip", ids[0], digest
+
+
+def resolve_package(read, work, binding, inputs, commit):
+    require(matches("[a-f0-9]{40}", commit), "invalid test release revision")
+    result = github("actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=" + commit)
+    require(result["total_count"] == 1 and len(result["workflow_runs"]) == 1, "ambiguous initial CI run")
+    run = str(result["workflow_runs"][0]["id"])
+    require(matches("[1-9][0-9]*", run), "invalid initial CI run")
+    path, artifact_id, digest = candidate_zip(work, commit, run, None, None)
+    account = binding["account"]
+    bucket = inputs["release_artifact_bucket_name"]
+    args = ("--bucket", bucket, "--expected-bucket-owner", account)
+    key = f"releases/test/{digest}/lambda.zip"
+    versions, deletes = history(read, args, key)
+    require(not deletes and len(versions) == 1 and versions[0]["Key"] == key and versions[0]["IsLatest"],
+            "missing or ambiguous immutable publication; reconcile before retry")
+    artifact = verify_artifact(read, path, {"bucket": bucket, "key": key, "version": versions[0]["VersionId"]},
+                               account)
+    return artifact, [run, artifact_id]
 
 
 def verify_absent_bucket(env, bucket_args):
@@ -207,6 +231,14 @@ def check_plan(plan, binding, inputs, fresh, read, env):
                 verify_absent_bucket(env, ("--bucket", after["bucket"], "--expected-bucket-owner", binding["account"]))
         if item["type"] == "aws_route53_record":
             unknown = change.get("after_unknown", {})
+            if create and binding.get("discover_network") and address == "aws_route53_record.validation[0]":
+                # ACM selects the challenge name after issuance is requested.
+                # Only native CREATE is safe here: never UPSERT an unknown name.
+                require(inputs["existing_certificate"] is None and after.get("allow_overwrite") is False
+                        and after.get("type") == "CNAME" and after.get("zone_id") == inputs["dns_zone_id"]
+                        and not any(unknown.get(k) for k in ("allow_overwrite", "zone_id", "type"))
+                        and unknown.get("name") is True, "unsafe ACM challenge")
+                continue
             require(after.get("allow_overwrite") is False
                     and not any(unknown.get(k) for k in ("allow_overwrite", "zone_id", "type", "name"))
                     and isinstance(after.get("name"), str) and after["name"].rstrip(".")
@@ -251,7 +283,7 @@ def verify_installs(environ, work, read, installs, plan_run, account):
     artifact = installs[0]
     require(all(item == artifact for item in installs)
             and artifact["key"] == f"releases/test/{manifest}/lambda.zip", "unexpected candidate object")
-    path = candidate_zip(work, environ["GITHUB_SHA"], run, artifact_id, manifest)
+    path, _, _ = candidate_zip(work, environ["GITHUB_SHA"], run, artifact_id, manifest)
     require(verify_artifact(read, path, artifact, account) == artifact, "candidate checksum differs from plan")
 
 
@@ -452,11 +484,12 @@ def custody_bucket(environ, binding, inputs):
 
 
 @contextmanager
-def private_root(environ, inputs):
+def private_root(environ, inputs, *, preview=False):
     work = Path(mkdtemp(prefix="test-stack-", dir=environ["RUNNER_TEMP"]))
     root = None
     try:
-        root = materialize(work, omit_recovery_input="legacy_state_bucket_names" not in inputs)
+        root = materialize(work, omit_recovery_input="legacy_state_bucket_names" not in inputs,
+                           diagnostic=preview, discover_network=not preview and "base_domain" in inputs)
         yield work, root
     finally:
         (work / "review.tfplan").unlink(missing_ok=True)
@@ -469,11 +502,11 @@ def private_root(environ, inputs):
         shutil.rmtree(work)
 
 
-def locked_process(operation, root, env, *options):
+def locked_process(operation, root, env, *options, output=subprocess.DEVNULL):
     applying = operation == "apply"
     args = ["terraform", operation, "-input=false", "-lock=true", "-lock-timeout=60s", *options]
     with subprocess.Popen(args, env=env, cwd=root, start_new_session=True, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+                          stdout=output, stderr=subprocess.DEVNULL) as process:
         try:
             status = process.wait(timeout=APPLY_TIMEOUT if applying else PLAN_TIMEOUT)
             require(status == 0 or (status == 2 and "-detailed-exitcode" in options), f"{operation} failed")
@@ -523,7 +556,8 @@ def run_stack(environ, binding, inputs, plan_run, approval):
     require(all(environ.get(key) for key in keys), "missing temporary GitHub OIDC session")
     account, role = binding["account"], binding["role"]
     custody = binding["custody"]
-    with private_root(environ, inputs) as (work, root):
+    preview = binding.get("preview", False)
+    with private_root(environ, inputs, preview=preview) as (work, root):
         env = {key: environ[key] for key in keys}
         env.update(HOME=str(work), AWS_REGION=REGION, AWS_PAGER="", AWS_EC2_METADATA_DISABLED="true",
                    AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true", TF_IN_AUTOMATION="true",
@@ -556,7 +590,16 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         require(observed is not None or not (inputs.get("enable_test_live_trace")
                                              or inputs.get("test_console_release_sha256")),
                 "initial stack must leave LIVE and console release inactive")
-        binding = binding | {"state": observed, "dependencies": dependencies(read, inputs)}
+        if preview or binding.get("discover_network"):
+            inputs = test_preview.discover(read, inputs, observed)
+        if preview:
+            require(not custody and not approval and environ["OPERATION"] == "PLAN", "diagnostic only")
+        else:
+            if not environ.get("LAMBDA_PACKAGE"):
+                artifact, candidate = resolve_package(read, work, binding, inputs, environ["GITHUB_SHA"])
+                inputs = inputs | dict.fromkeys(RELEASE_FUNCTIONS.values(), artifact)
+                binding = binding | {"candidate": candidate}
+            binding = binding | {"state": observed, "dependencies": dependencies(read, inputs)}
         backend = (f"-backend-config=bucket={bucket}", f"-backend-config=key={key}",
                    f"-backend-config=region={REGION}", f'-backend-config=allowed_account_ids=["{account}"]',
                    "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
@@ -576,7 +619,16 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             path.write_text(json.dumps(inputs, allow_nan=False).replace("${", "$${").replace("%{", "%%{"))
             require_budget(environ, PLAN_TIMEOUT + LOCK_CLEANUP_TIMEOUT + 8 * AWS_TIMEOUT)
             if diagnostic:
-                status = locked_process("plan", root, env, f"-var-file={path}", "-detailed-exitcode")
+                if preview:
+                    from tempfile import TemporaryFile
+                    with TemporaryFile(dir=work) as events:
+                        status = locked_process("plan", root, env, f"-var-file={path}", "-detailed-exitcode",
+                                                "-json", output=events)
+                        events.seek(0)
+                        counts = test_preview.validate_events(events.read(), observed is None, status)
+                    print("Foundation diagnostic:", counts["add"], "creates,", counts["change"], "updates.")
+                else:
+                    status = locked_process("plan", root, env, f"-var-file={path}", "-detailed-exitcode")
                 require_current_main()
                 require(observe_backend(read, env, work, binding, bucket_args) == observed, "backend changed")
                 print("Diagnostic only: no saved plan; APPLY unavailable.",
@@ -591,6 +643,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                     "code installation requires independent CI run and artifact_id in LAMBDA_PACKAGE")
         if approval:
             require(installs is not None, "no changes to apply")
+        if installs and environ.get("LAMBDA_PACKAGE"):
             verify_installs(environ, work, read, installs, plan_run, account)
         require_current_main()
         require(observe_backend(read, env, work, binding, bucket_args) == observed, "backend changed")
@@ -644,12 +697,24 @@ def main():
         os.umask(0o077)
         binding = backend_binding(os.environ)
         check_scope(os.environ)
-        inputs = stack_inputs(os.environ, binding)
-        package = strict_json(os.environ["LAMBDA_PACKAGE"])
-        binding["candidate"] = [package.get("run"), package.get("artifact_id")]
-        binding["custody"] = custody_bucket(os.environ, binding, inputs)
-        require(all(inputs[field]["bucket"] == inputs["release_artifact_bucket_name"]
-                    for field in RELEASE_FUNCTIONS.values()), "unexpected Lambda artifact bucket")
+        require(os.environ.get("CURSOR_CONFIGURED", "false") == "false" and not os.environ.get("HISTORY_CURSOR"),
+                "manual cursor material is forbidden")
+        if not os.environ.get("LAMBDA_PACKAGE") and not os.environ.get("KEYCLOAK_IMAGE_DIGEST"):
+            inputs = test_preview.bind(os.environ, binding)
+            binding.update(preview=True, custody="", base_domain=inputs["base_domain"], dns_zone_id=inputs["dns_zone_id"])
+        else:
+            manual = os.environ.get("LAMBDA_PACKAGE")
+            network = not any(os.environ.get(key) for key in
+                              ["AVAILABILITY_ZONES", *(name.upper() + "_CERTIFICATE_ARN" for name in DOMAINS)])
+            inputs = stack_inputs(os.environ, binding, discover_package=not manual, discover_network=network)
+            if network:
+                binding.update(discover_network=True, base_domain=inputs["base_domain"], dns_zone_id=inputs["dns_zone_id"])
+            binding["custody"] = custody_bucket(os.environ, binding, inputs)
+            if manual:
+                package = strict_json(manual)
+                binding["candidate"] = [package.get("run"), package.get("artifact_id")]
+                require(all(inputs[field]["bucket"] == inputs["release_artifact_bucket_name"]
+                            for field in RELEASE_FUNCTIONS.values()), "unexpected Lambda artifact bucket")
         verify_source(os.environ)
         plan_run, approval = operation(os.environ)
         if approval:

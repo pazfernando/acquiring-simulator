@@ -127,6 +127,7 @@ def load_request(bundle, inventory_path, policy_path):
     except (ValueError, RecursionError):
         raise ReleaseRefused("invalid TEST_STACK_INPUTS JSON") from None
     require(isinstance(inputs, dict), "TEST_STACK_INPUTS must be a JSON object")
+    require("test_history_cursor" not in inputs, "manual cursor material is forbidden")
     require(not inputs.keys() & {"github_oidc_subject", "create_oidc_provider", "existing_oidc_provider_arn"},
             "omit deployment identity inputs from the test stack")
     require(all(inputs.get(key) == value for key, value in {

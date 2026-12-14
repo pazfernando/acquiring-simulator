@@ -9,19 +9,27 @@ DEPLOY_TYPES = {"aws_iam_role", "aws_iam_policy", "aws_iam_role_policy_attachmen
 OIDC_TYPE = "aws_iam_openid_connect_provider"
 
 
-def materialize(destination, *, omit_recovery_input=False):
+def materialize(destination, *, omit_recovery_input=False, diagnostic=False, discover_network=False):
     root = destination / "envs/stack"
     root.mkdir(parents=True)
     source = SOURCE / root.relative_to(destination)
     for path in (*source.glob("*.tf"), source / ".terraform.lock.hcl"):
+        if diagnostic and path.name not in {"backend.tf", "versions.tf", "cursor.tf", ".terraform.lock.hcl"}:
+            continue
         shutil.copyfile(path, root / path.name)
     modules = destination / "modules"
     for path in (SOURCE / "modules").glob("*/*.tf"):
+        if diagnostic and path.parent.name not in {"network", "data"}:
+            continue
         if path.parent.name == "identity" and path.name not in {"runtime.tf", "variables.tf"}:
             continue
         target = modules / path.relative_to(SOURCE / "modules")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, target)
+    if diagnostic:
+        for path in (SOURCE / "test-diagnostic").glob("*.tf"):
+            shutil.copyfile(path, root / path.name)
+        return root
     shutil.copyfile(SOURCE / "modules/identity/test/outputs.tftpl",
                     modules / "identity/outputs.tf")
     # Only the private test copy changes region. Never rewrite the bootstrap
@@ -46,6 +54,21 @@ def materialize(destination, *, omit_recovery_input=False):
     records = re.findall(r'^resource "aws_route53_record" "(\w+)" \{$', (root / "dns.tf").read_text(), re.M)
     if len(set(records)) != 7:
         raise ValueError("unexpected test DNS records")
+    if discover_network:
+        shutil.copyfile(SOURCE / "test-diagnostic/certificate.tf", root / "certificate.tf")
+        main = root / "main.tf"
+        variables = root / "variables.tf"
+        text, names = main.read_text(), variables.read_text()
+        for label in ("api", "auth", "console", "ws", "acl", "processor"):
+            field = f"{label}_certificate_arn"
+            if text.count("var." + field) != 1:
+                raise ValueError("unexpected certificate wiring")
+            text = text.replace("var." + field, "local.test_certificate_arn")
+            names, count = re.subn(rf'^variable "{field}" \{{.*?^\}}\n', "", names, flags=re.M | re.S)
+            if count != 1:
+                raise ValueError("unexpected certificate declaration")
+        main.write_text(text)
+        variables.write_text(names)
     (root / "test_override.tf").write_text(
         '# The private test module never constructs deployment trust.\n'
         'variable "github_oidc_subject" {\n'
@@ -74,6 +97,10 @@ def deployment_identity(resource, role, values):
 
 
 def guard_resource(resource, values, role, bucket, error):
+    if resource["type"] == "aws_lambda_function":
+        for environment in values.get("environment") or []:
+            if "HISTORY_CURSOR_KEY_B64" in (environment.get("variables") or {}):
+                raise error("legacy cursor material requires private reconciliation")
     if deployment_identity(resource, role, values):
         raise error("test cannot manage a deployment identity")
     if bucket and resource["type"].startswith("aws_s3"):
@@ -129,4 +156,5 @@ def guard_plan(plan, role, error, bucket=None):
 
 if __name__ == "__main__":
     destination = Path(sys.argv[1])
-    materialize(destination)
+    materialize(destination, diagnostic=sys.argv[2:] == ["--diagnostic"],
+                discover_network=sys.argv[2:] == ["--discover-network"])

@@ -35,7 +35,7 @@ def stage(read, work, account, commit, coordinates):
     bucket, run, artifact_id, manifest = coordinates
     args = ("--bucket", bucket, "--expected-bucket-owner", account)
     key = f"releases/test/{manifest}/lambda.zip"
-    path = candidate_zip(work, commit, run, artifact_id, manifest)
+    path, _, _ = candidate_zip(work, commit, run, artifact_id, manifest)
     verify_private_bucket(read, args)
     require(history(read, args, key) == ([], []), "ZIP history exists; reconcile the exact version before reuse")
     require_current_main()

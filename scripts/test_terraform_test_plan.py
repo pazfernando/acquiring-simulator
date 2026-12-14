@@ -45,16 +45,15 @@ def workload_fixture():
         "console_bucket_name": f"acq-sim-test-console-{ACCOUNT}-us-east-1",
         "release_artifact_bucket_name": "fixture-artifacts",
         "legacy_state_bucket_names": ["fixture-historical-state"],
-        "demo_subject": "synthetic-test-subject",
+        "demo_subject": "acq-test-console-demo",
         "keycloak_image_digest": f"fixture.invalid/keycloak@sha256:{'a' * 64}",
-        "test_history_cursor": {"key_id": "fixture", "key_b64": "A" * 43 + "="},
     }
     for domain in plan.DOMAINS:
         region = "us-east-1"
         values[f"{domain}_fqdn"] = f"{domain}.test.example"
         values[f"{domain}_certificate_arn"] = f"arn:aws:acm:{region}:{ACCOUNT}:certificate/{KEY_ID}"
     for audience in plan.AUDIENCES:
-        values[f"{audience}_audience"] = f"test-{audience}"
+        values[f"{audience}_audience"] = "acq-test-" + ("observation" if audience == "ws" else audience)
     for artifact in plan.ARTIFACTS:
         values[f"{artifact}_artifact"] = {
             "bucket": "fixture-artifacts", "key": f"{artifact}.zip",

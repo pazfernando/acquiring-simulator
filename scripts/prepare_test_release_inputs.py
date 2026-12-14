@@ -44,6 +44,7 @@ def check_stack(inputs, inventory, policy):
     # checks the live run and protected main, so it is exercised only in tests here.
     account = inventory["account_id"]
     backend = inventory["backend"]
+    require("test_history_cursor" not in inputs, "manual cursor material is forbidden")
     require(not inputs.keys() & {"github_oidc_subject", "create_oidc_provider", "existing_oidc_provider_arn"}
             and all(inputs.get(key) == value for key, value in {
         "environment": inventory["environment"],
