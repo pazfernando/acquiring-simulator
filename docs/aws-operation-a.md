@@ -29,26 +29,28 @@ Both operations use the exact `test` Environment's `AWS_ROLE_ARN` and `AWS_ACCOU
 
 ### PLAN
 
-Set `AWS_REGION=us-east-2`, the existing `TF_STATE_BUCKET` and a dedicated test `TF_STATE_KEY`. The workflow never provisions, imports or configures the backend bucket. It checks owner, region, versioning, SSE-S3, public access controls and version history. Only a complete listing with no state history allows a new stack. Existing state requires a bounded, encrypted read of the current version with valid lineage and serial. Deleted state, an active writer, ambiguous or truncated history, denied reads and changed versions stop the run.
+Set `AWS_REGION=us-east-1`, the existing `TF_STATE_BUCKET` and a dedicated test `TF_STATE_KEY`. The workflow never provisions, imports or configures the backend bucket. It checks owner, region, versioning, SSE-S3, public access controls and version history. Only a complete listing with no state history allows a new stack. Existing state requires a bounded, encrypted read of the current version with valid lineage and serial. Deleted state, an active writer, ambiguous or truncated history, denied reads and changed versions stop the run.
 
 #### Exact `test` Environment settings
 
-PLAN requires **34 variables and one secret** (previously 40 and one). Custodial PLAN and APPLY require **36 variables and one secret** (previously 42 and one). Including all conditional settings: **43 variables and one secret** instead of 49 and one. The only dispatch fields are `target` and `operation`. Use these names directly, without environment prefixes or aliases:
+The local test revision is incomplete. Do not dispatch it. It still requires the additional inputs below beyond the seven target settings. No `us-east-1` extension publisher or Keycloak image digest has been verified offline. Do not reuse a regional layer ARN by changing its region.
+
+Use a lowercase `BASE_DOMAIN` without a wildcard or trailing dot. The test workflow adds `api`, `console`, `auth`, `ws`, `acl` and `processor` as single labels. It derives `acq-sim-test-console-<account>-us-east-1` and uses `expiresAt` for connections. Conflicting legacy values stop the run. Existing state must identify the test journal in the bound account and region. An explicit null S3 location is accepted for `us-east-1`; a missing field is not. Never migrate state or change the external bucket.
 
 | Required variables | Names |
 | --- | --- |
 | Identity and state (5) | `AWS_ACCOUNT_ID`, `AWS_ROLE_ARN`, `AWS_REGION`, `TF_STATE_BUCKET`, `TF_STATE_KEY` |
-| Hosts and zone (7, reported configured) | `API_FQDN`, `CONSOLE_FQDN`, `AUTH_FQDN`, `WS_FQDN`, `ACL_FQDN`, `PROCESSOR_FQDN`, `DNS_ZONE_ID` |
+| Hosts and zone (2) | `BASE_DOMAIN`, `DNS_ZONE_ID` |
 | Certificates (6) | `API_CERTIFICATE_ARN`, `CONSOLE_CERTIFICATE_ARN`, `AUTH_CERTIFICATE_ARN`, `WS_CERTIFICATE_ARN`, `ACL_CERTIFICATE_ARN`, `PROCESSOR_CERTIFICATE_ARN` |
-| Identity and runtime (8) | `CONSOLE_AUDIENCE`, `ACL_AUDIENCE`, `SIMULATOR_AUDIENCE`, `WS_AUDIENCE`, `DEMO_SUBJECT`, `KEYCLOAK_IMAGE_DIGEST`, `CONNECTIONS_TTL_ATTRIBUTE`, `AVAILABILITY_ZONES` (JSON pair) |
+| Identity and runtime (7) | `CONSOLE_AUDIENCE`, `ACL_AUDIENCE`, `SIMULATOR_AUDIENCE`, `WS_AUDIENCE`, `DEMO_SUBJECT`, `KEYCLOAK_IMAGE_DIGEST`, `AVAILABILITY_ZONES` (JSON pair) |
 | Synthetic dependencies (6) | `ACL_BACKEND_LAMBDA_INVOKE_ARN`, `PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN`, `ACL_TRUSTSTORE_URI`, `ACL_TRUSTSTORE_VERSION`, `PROCESSOR_TRUSTSTORE_URI`, `PROCESSOR_TRUSTSTORE_VERSION` |
-| Publication (2) | `CONSOLE_BUCKET_NAME`, `LAMBDA_PACKAGE` (JSON below) |
+| Publication (1) | `LAMBDA_PACKAGE` (JSON below) |
 
 The secret is `HISTORY_CURSOR`. Custody adds `PRIVATE_BUCKET` and `LEGACY_STATE_BUCKET_NAMES`. Conditional variables: `ALARM_TOPIC_ARN`, `BOOTSTRAP_ADMIN_SECRET_ARN`, `SERVICE_SUBJECTS`, `ACL_IDENTITY`, `ENABLE_LIVE_TRACE`, `LIVE_DEMO_CONTEXT`, `CONSOLE_RELEASE_SHA256`. See [stack formats](../infra/terraform/README.md#required-inputs-fail-closed). Leave LIVE and console release inactive for a new stack. Backend names come only from distinct, same-account, regional API Gateway Lambda invoke ARNs with positive numeric versions.
 
-For the 16 reported duplicate names and any future overlaps, compare the outside and bound views before OIDC and again at execution. Equal nonempty variable values cannot prove Environment origin and block even if intentionally identical; resolve externally. The sole fixed region is validated as `us-east-2` regardless of scope. `PRIVATE_BUCKET` must be absent outside `test`; an outside cursor secret blocks the route by presence alone. No cursor value or digest is exported. Freeze settings through review and execution; independently verify actual Environment enrollment, permissions and external dependencies. No settings discovery permission is assumed.
+For the 16 reported duplicate names and any future overlaps, compare the outside and bound views before OIDC and again at execution. Equal nonempty variable values cannot prove Environment origin and block even if intentionally identical; resolve externally. The sole fixed region is validated as `us-east-1` regardless of scope. `PRIVATE_BUCKET` must be absent outside `test`; an outside cursor secret blocks the route by presence alone. No cursor value or digest is exported. Freeze settings through review and execution; independently verify actual Environment enrollment, permissions and external dependencies. No settings discovery permission is assumed.
 
-Use `TF_STATE_KEY` matching `(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate` in full (maximum 1024 bytes including `.test-release`). Set `CONNECTIONS_TTL_ATTRIBUTE` and Environment secret `HISTORY_CURSOR` (JSON with exactly `key_id` and `key_b64`; nonempty ID, base64 key of at least 32 decoded bytes).
+Use `TF_STATE_KEY` matching `(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate` in full (maximum 1024 bytes including `.test-release`). The legacy path still expects Environment secret `HISTORY_CURSOR` (JSON with exactly `key_id` and `key_b64`; nonempty ID, base64 key of at least 32 decoded bytes).
 
 Choose the existing `test` Environment in `target`. The route rejects every other value before either Environment job. Required reviewers gate PLAN even for standalone inspection. PLAN validates inputs before requesting AWS identity. Without custody or verified retention, a diagnostic can report changes without saving a plan. Missing historical exclusions with configured custody block `APPLY`. Invalid or conflicting bindings stop the run. Terraform takes its native lock in every mode. Diagnostic and unchanged plans skip APPLY and its second review.
 
@@ -66,7 +68,7 @@ Before activation, independently verify that GitHub gates APPLY separately after
 
 The workflow must be able to read `environments/test` with its existing permissions. Missing proof (including an omitted `can_admins_bypass: false`), an unsafe policy or a changed protection rule ID blocks the saved-plan APPLY path. Do not grant additional permissions as a workaround.
 
-Set `PRIVATE_BUCKET` **only** in `test` after verifying the existing custody location in the test account (`us-east-2`, SSE-S3, versioning, public access blocked). Confirm state-equivalent access for the existing writer and state-authorized reviewers only, encrypted transport and temporary storage, and isolation from application, historical and state buckets. Check actual grants and retention externally; workflow readbacks alone cannot establish every effective grant. Never put plan contents, state or private inputs in Git, logs, outputs, tickets or GitHub artifacts.
+Set `PRIVATE_BUCKET` **only** in `test` after verifying the existing custody location in the test account (`us-east-1`, SSE-S3, versioning, public access blocked). Confirm state-equivalent access for the existing writer and state-authorized reviewers only, encrypted transport and temporary storage, and isolation from application, historical and state buckets. Check actual grants and retention externally; workflow readbacks alone cannot establish every effective grant. Never put plan contents, state or private inputs in Git, logs, outputs, tickets or GitHub artifacts.
 
 Verify existing enabled, unconditional day-based expiry for current and noncurrent versions at the exact `first-test/<TF_STATE_BUCKET>/stack/plans/` prefix, with no retained version count. Confirm no holds or other barriers to removal. The writer must be able to read lifecycle configuration and version history and remove individual plan versions only. Do not broaden deletion rights. Leave custody unset if these prerequisites are unconfirmed.
 

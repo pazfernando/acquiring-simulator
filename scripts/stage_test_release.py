@@ -18,7 +18,7 @@ MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
 
 def aws(*args):
     return subprocess.run(
-        ["aws", "--region", "us-east-2", "--no-cli-pager", "--output", "json", *args],
+        ["aws", "--region", "us-east-1", "--no-cli-pager", "--output", "json", *args],
         check=True, capture_output=True, timeout=90,
         env={**os.environ, "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true"},
     ).stdout

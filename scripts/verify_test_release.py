@@ -145,7 +145,7 @@ def validate_target(config, account):
                               "backend", "apply_role_arn", "dependencies", "stack_inputs_sha256"},
             "unknown inventory fields")
     require(type(config["schema_version"]) is int and config["schema_version"] == 1
-             and config["environment"] == "test" and config["region"] == "us-east-2"
+             and config["environment"] == "test" and config["region"] == "us-east-1"
              and re.fullmatch(r"[0-9]{12}", account or "") and config["account_id"] == account,
              "unknown test account, region or environment; check AWS_ACCOUNT_ID against the inventory")
     backend = config["backend"]
@@ -163,7 +163,7 @@ def validate_target(config, account):
         record = config["dependencies"][name]
         require(record.keys() == {"function_arn", "code_sha256", "scope", "owner_ref"}
                 and re.fullmatch(
-                    rf"arn:aws:lambda:us-east-2:{account}:function:[A-Za-z0-9_-]+:[1-9][0-9]*",
+                    rf"arn:aws:lambda:us-east-1:{account}:function:[A-Za-z0-9_-]+:[1-9][0-9]*",
                     record["function_arn"])
                 and re.fullmatch(r"[0-9a-f]{64}", record["code_sha256"])
                 and record["scope"] == scope,

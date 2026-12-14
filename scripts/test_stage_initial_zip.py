@@ -35,6 +35,7 @@ class InitialZip(unittest.TestCase):
         self.enterContext(patch.object(staging, "candidate_zip", return_value=self.path))
 
     def test_owner_scope_and_exclusions_before_identity(self):
+        del self.env["CONSOLE_BUCKET_NAME"]
         self.assertEqual(staging.authorize(self.env)[1], self.coords)
         for delta in ({"GITHUB_ACTOR_ID": "2"}, {"AUTHORIZATION": "PLAN"}, {"OUTSIDE_SCOPE": "{}"},
                       {"LEGACY_STATE_BUCKET_NAMES": '["fixture-artifacts"]'},

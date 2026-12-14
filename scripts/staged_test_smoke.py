@@ -118,7 +118,7 @@ class StagedSmokeRunner:
 
     def __call__(self, request, stage_receipt):
         require(isinstance(request, RunnerSmokeRequest)
-                and request.environment == "test" and request.region == "us-east-2"
+                and request.environment == "test" and request.region == "us-east-1"
                 and isinstance(request.account, str) and re.fullmatch(r"\d{12}", request.account, re.ASCII)
                 and digest(request.candidate_sha256) and digest(request.source_commit, 40)
                 and type(request.started_at) is int, "invalid staged smoke request")

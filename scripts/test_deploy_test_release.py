@@ -35,7 +35,7 @@ IDENTITY = {"AWS_ACCOUNT_ID": ACCOUNT, "AWS_ROLE_ARN": ROLE,
             "OUTSIDE_AWS_ACCOUNT_ID": scope_digest("999999999999"),
             "OUTSIDE_AWS_ROLE_ARN": scope_digest("arn:aws:iam::999999999999:role/RepositoryWriter")}
 BACKEND = {"bucket": "fixture-state", "key": "acq-sim/test/stack/terraform.tfstate", "lineage": "c" * 36}
-ACL_KEY = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/dddddddd-dddd-dddd-dddd-dddddddddddd"
+ACL_KEY = f"arn:aws:kms:us-east-1:{ACCOUNT}:key/dddddddd-dddd-dddd-dddd-dddddddddddd"
 POLICY = {"artifact_bucket": "fixture-artifacts", "console_bucket": "fixture-console"}
 OLD_CODE = "request.uri = '/auth/callback.html';\nreturn request;"
 PREFIX = f"/releases/test/{DIGEST}"
@@ -73,7 +73,7 @@ class FakeAdapters:
             return "{}"
         if service == "ssm":
             assert "--no-with-decryption" in args
-            return json.dumps({"ARN": f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter/test/fixture",
+            return json.dumps({"ARN": f"arn:aws:ssm:us-east-1:{ACCOUNT}:parameter/test/fixture",
                                "Version": 1, "Type": "SecureString"})
         if service == "lambda":
             if action == "wait":
@@ -85,7 +85,7 @@ class FakeAdapters:
             return '{"Status":"Enabled"}'
         if action == "get-bucket-location":
             assert arg("--expected-bucket-owner") == ACCOUNT and arg("--bucket") == BACKEND["bucket"]
-            return json.dumps({"LocationConstraint": "us-east-1" if self.fault == "backend region" else "us-east-2"})
+            return json.dumps({"LocationConstraint": "us-east-2" if self.fault == "backend region" else None})
         if action == "get-bucket-encryption":
             assert arg("--expected-bucket-owner") == ACCOUNT
             algorithm = "aws:kms" if self.fault == "bucket KMS" else "AES256"
@@ -149,6 +149,10 @@ class FakeAdapters:
         if operation == "state":
             assert options == ["pull"]
             return json.dumps({"lineage": BACKEND["lineage"], "serial": self.serial, "resources": [{
+                "module": "module.data", "mode": "managed", "type": "aws_dynamodb_table", "name": "this",
+                "instances": [{"index_key": "journal", "attributes": {
+                    "arn": f"arn:aws:dynamodb:us-east-1:{ACCOUNT}:table/acq-sim-test-journal"}}],
+            }, {
                 "module": "module.console", "mode": "managed", "type": "aws_cloudfront_function",
                 "name": "spa_fallback", "instances": [{"attributes": {
                     "name": "acq-sim-test-spa-fallback", "publish": True, "code": self.code}}],
@@ -254,7 +258,7 @@ class TestReleaseInputs(unittest.TestCase):
         self.policy = work / "test-stage-policy.json"
         self.policy.write_text(json.dumps(POLICY))
         inputs = {
-            "environment": "test", "aws_account_id": ACCOUNT, "aws_region": "us-east-2",
+            "environment": "test", "aws_account_id": ACCOUNT, "aws_region": "us-east-1",
             "console_bucket_name": POLICY["console_bucket"], "state_bucket_arn": "arn:aws:s3:::fixture-state",
             "state_key": BACKEND["key"], "release_artifact_bucket_name": POLICY["artifact_bucket"],
             "legacy_state_bucket_names": ["fixture-historical-state"],
@@ -268,21 +272,21 @@ class TestReleaseInputs(unittest.TestCase):
             "test_acl_identity": {
                 "parameter_name": "/test/fixture", "parameter_version": 1,
                 "kms_key_arn": ACL_KEY, "assertion_key_id": "fixture",
-                "extension_arn": "arn:aws:lambda:us-east-2:590474943231:layer:"
+                "extension_arn": "arn:aws:lambda:us-east-1:590474943231:layer:"
                                  "AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:1",
             },
         }
         dependencies = {}
         for name, scope in DEPENDENCIES.items():
-            arn = f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:{name}-fixture:1"
+            arn = f"arn:aws:lambda:us-east-1:{ACCOUNT}:function:{name}-fixture:1"
             dependencies[name] = {"function_arn": arn, "scope": scope, "code_sha256": DIGEST,
                                   "owner_ref": "fixture"}
             inputs[f"{name}_backend_lambda_name"] = f"{name}-fixture"
             inputs[f"{name}_backend_lambda_invoke_arn"] = (
-                f"arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/{arn}/invocations")
+                f"arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/{arn}/invocations")
         raw = json.dumps(inputs)
         self.inventory.write_text(json.dumps({
-            "schema_version": 1, "environment": "test", "region": "us-east-2", "account_id": ACCOUNT,
+            "schema_version": 1, "environment": "test", "region": "us-east-1", "account_id": ACCOUNT,
             "apply_role_arn": ROLE, "backend": BACKEND, "dependencies": dependencies,
             "stack_inputs_sha256": hashlib.sha256(raw.encode()).hexdigest(),
         }))
@@ -592,7 +596,7 @@ class TestReleaseInputs(unittest.TestCase):
             release.main()
         download.assert_called_once_with(self.bundle)
         aws.assert_not_called()
-        self.assertEqual(output.read_text(), f"account_id={ACCOUNT}\nrole_arn={ROLE}\nregion=us-east-2\n")
+        self.assertEqual(output.read_text(), f"account_id={ACCOUNT}\nrole_arn={ROLE}\nregion=us-east-1\n")
 
     def test_download_requires_exact_unexpired_producer_id_in_current_run(self):
         destination = self.bundle.parent / "download"
@@ -729,7 +733,7 @@ class TestDeployRelease(unittest.TestCase):
             with ZipFile(bundle / "console/console.zip", "w") as archive:
                 for name in CONSOLE_FILES:
                     archive.writestr(name, f"synthetic {name}")
-            inventory = {"account_id": ACCOUNT, "region": "us-east-2", "apply_role_arn": ROLE,
+            inventory = {"account_id": ACCOUNT, "region": "us-east-1", "apply_role_arn": ROLE,
                          "backend": BACKEND, "dependencies": {}}
             inputs = {"test_acl_identity": {"parameter_name": "/test/fixture", "parameter_version": 1}}
             cutover_time = 1000 + SMOKE_WINDOW_SECONDS if adapter.fault == "expired smoke" else 1001

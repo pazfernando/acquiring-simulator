@@ -52,6 +52,11 @@ is deliberate rather than duplicating application packaging.
 
 ## Existing test backend
 
+The December 14 local test override targets `us-east-1` only. The private
+test copy uses regional validation distinct from the shared root below.
+Never migrate a `us-east-2` stack or change its backend to satisfy this check.
+The test release path is incomplete; see the [operational limits](../../docs/aws-operation-a.md#plan).
+
 The [manual test workflow](../../docs/aws-operation-a.md#manual-test-terraform)
 uses only `envs/stack`. The test state bucket and its settings are externally
 managed. Both initial and subsequent `PLAN` runs check ownership, region,

@@ -146,7 +146,7 @@ def load_request(bundle, inventory_path, policy_path):
         arn = dependency["function_arn"]
         require(inputs.get(f"{name}_backend_lambda_name") == arn.split(":")[-2]
                 and inputs.get(f"{name}_backend_lambda_invoke_arn") ==
-                "arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/" + arn + "/invocations",
+                "arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/" + arn + "/invocations",
                 "stack inputs point to a different synthetic dependency")
     require_current_main()
     return digest, inventory, policy, inputs
@@ -157,7 +157,7 @@ def verify_acl_identity(inputs, account):
     name, version = acl["parameter_name"], acl["parameter_version"]
     metadata = parse(aws("ssm", "get-parameter", "--name", f"{name}:{version}", "--no-with-decryption",
                          "--query", "Parameter.{ARN:ARN,Version:Version,Type:Type}"))
-    require(metadata == {"ARN": f"arn:aws:ssm:us-east-2:{account}:parameter{name}",
+    require(metadata == {"ARN": f"arn:aws:ssm:us-east-1:{account}:parameter{name}",
                          "Version": version, "Type": "SecureString"},
             "pinned test ACL identity parameter metadata differs")
 
@@ -216,7 +216,7 @@ def check_lambda_readback(plan, receipt, account):
         if artifact is None:
             continue
         name = RELEASE_FUNCTION_NAMES[item["address"]]
-        arn = f"arn:aws:lambda:us-east-2:{account}:function:{name}"
+        arn = f"arn:aws:lambda:us-east-1:{account}:function:{name}"
         aws("lambda", "wait", "function-updated-v2", "--function-name", arn)
         actual = parse(aws("lambda", "get-function-configuration", "--function-name", arn))
         require(actual["FunctionArn"] == arn and actual["State"] == "Active"

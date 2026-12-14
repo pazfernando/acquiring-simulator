@@ -126,7 +126,10 @@ def observe_backend(read, env, work, binding, bucket):
             require(len(latest) == 1 and latest[0] not in versions, "active or ambiguous test writer lock")
     states = [item for item in versions if item["Key"] == key]
     if not states:
+        require(not any(item["Key"] == key + ".test-release" for item in versions + deletes),
+                "release history without test state; reconcile privately")
         return None
+    require(len({item["VersionId"] for item in states}) == len(states), "duplicate state version")
     current = [item["VersionId"] for item in states if item["IsLatest"]]
     require(len(current) == 1, "ambiguous current state version")
     return read_state(env, binding | {"state_version": current[0]}, work)
@@ -203,7 +206,10 @@ def check_plan(plan, binding, inputs, fresh, read, env):
             if create and item["type"] == "aws_s3_bucket":
                 verify_absent_bucket(env, ("--bucket", after["bucket"], "--expected-bucket-owner", binding["account"]))
         if item["type"] == "aws_route53_record":
-            require(after.get("allow_overwrite") is False and not change.get("after_unknown", {}).get("allow_overwrite")
+            unknown = change.get("after_unknown", {})
+            require(after.get("allow_overwrite") is False
+                    and not any(unknown.get(k) for k in ("allow_overwrite", "zone_id", "type", "name"))
+                    and isinstance(after.get("name"), str) and after["name"].rstrip(".")
                     and after["zone_id"] == inputs["dns_zone_id"], "DNS overwrite or unexpected zone")
             if create:
                 dns.add((after["name"].lower().rstrip("."), after["type"]))
@@ -227,8 +233,10 @@ def check_plan(plan, binding, inputs, fresh, read, env):
     if dns:
         records = read("route53", "list-resource-record-sets", "--hosted-zone-id", inputs["dns_zone_id"])
         require(not records.get("IsTruncated") and not records.get("NextToken")
-                and not dns.intersection((r["Name"].lower().rstrip("."), r["Type"])
-                                         for r in records["ResourceRecordSets"]), "test DNS collision")
+                and not any(name == record["Name"].lower().rstrip(".")
+                            and (kind == record["Type"] or "CNAME" in (kind, record["Type"]))
+                            for name, kind in dns for record in records["ResourceRecordSets"]),
+                "test DNS collision")
     return installs
 
 

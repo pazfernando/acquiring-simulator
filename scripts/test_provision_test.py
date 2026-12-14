@@ -151,6 +151,8 @@ class ProvisioningChecks(unittest.TestCase):
         self.assertIsNone(provision.observe_backend(read, {}, None, BACKEND, bucket))
         for bad in ({"Versions": [lock]}, {"Versions": [lock | {"Key": key, "IsLatest": False}]},
                     {"DeleteMarkers": [lock | {"Key": key}]},
+                    {"DeleteMarkers": [lock | {"Key": key + ".test-release"}]},
+                    {"Versions": [lock | {"Key": key}, lock | {"Key": key, "IsLatest": False}]},
                     {"Versions": [lock | {"Key": key + ".test-release"}]},
                     {"Prefix": "wrong"}, {"Name": "wrong"}, {"NextToken": "unread"},
                     {"IsTruncated": True}, {"IsTruncated": None}):
@@ -181,7 +183,7 @@ class ProvisioningChecks(unittest.TestCase):
         pins = {"acl": "b"*64, "processor": "c"*64}
         responses = []
         for name, pin in pins.items():
-            responses.append({"FunctionArn": f"arn:aws:lambda:us-east-2:{BACKEND['account']}:function:test-{name}:3",
+            responses.append({"FunctionArn": f"arn:aws:lambda:us-east-1:{BACKEND['account']}:function:test-{name}:3",
                               "CodeSha256": base64.b64encode(bytes.fromhex(pin)).decode(), "State": "Active"})
         self.assertEqual(provision.dependencies(MagicMock(side_effect=responses), inputs),
                          {name: response["CodeSha256"] for name, response in zip(pins, responses)})
@@ -356,7 +358,8 @@ class StackDispatch(unittest.TestCase):
                         s3_object_version=ARTIFACT["version"], source_code_hash=ARTIFACT["sha256_b64"])
             changes = [change(a, code, "aws_lambda_function") for a in provision.RELEASE_FUNCTIONS]
             changes.append(change(provision.CONSOLE_SWITCH, {"code": "inactive"}, "aws_cloudfront_function"))
-            changes.append(change("module.console.aws_s3_bucket.console", {"bucket": "fixture-test-console"}))
+            changes.append(change("module.console.aws_s3_bucket.console",
+                                  {"bucket": workload_fixture()["console_bucket_name"]}))
             changes.append(change("aws_route53_record.console_a",
                                   {"name": "console.test.example", "type": "A", "zone_id": "ZFIXTURE"} | self.dns,
                                   "aws_route53_record"))
@@ -697,16 +700,18 @@ class StackDispatch(unittest.TestCase):
 
         def occupied(env, stage, service, action, *args):
             if service == "route53":
-                return {"ResourceRecordSets": [{"Name": "console.test.example.", "Type": "A"}]}
+                return {"ResourceRecordSets": [{"Name": "Console.test.example.", "Type": kind}]}
             return original(env, stage, service, action, *args)
 
         with patch.object(provision, "aws_json", occupied):
-            self.assertIn("DNS collision", self.dispatch("execute", 1))
+            for kind in ("A", "CNAME"):
+                self.assertIn("DNS collision", self.dispatch("execute", 1))
         self.assertFalse(self.objects)
 
     def test_dns_requires_known_false(self):
         for self.dns, self.unknown in (({}, {}), ({"allow_overwrite": True}, {}),
-                                       ({"allow_overwrite": False}, {"allow_overwrite": True})):
+                                       ({"allow_overwrite": False}, {"allow_overwrite": True}),
+                                       ({"allow_overwrite": False}, {"name": True})):
             self.assertIn("DNS overwrite", self.dispatch("execute", 1))
         self.assertFalse(self.objects)
 

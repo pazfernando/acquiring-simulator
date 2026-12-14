@@ -92,7 +92,7 @@ def check_apply(request, approval, *, reviewers, writer, now, observed, protecte
     require(isinstance(request, ApplyRequest) and isinstance(approval, Approval), "missing request or approval")
     binding = request.binding
     require(isinstance(binding, ReleaseBinding) and binding.environment == "test"
-            and binding.region == "us-east-2" and re.fullmatch(r"[0-9]{12}", binding.account)
+            and binding.region == "us-east-1" and re.fullmatch(r"[0-9]{12}", binding.account)
             and binding.backend and binding.lineage and type(binding.serial) is int and binding.serial >= 0
             and type(binding.generation) is int and binding.generation >= 0,
             "invalid test target binding")

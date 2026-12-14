@@ -24,6 +24,13 @@ def materialize(destination, *, omit_recovery_input=False):
         shutil.copyfile(path, target)
     shutil.copyfile(SOURCE / "modules/identity/test/outputs.tftpl",
                     modules / "identity/outputs.tf")
+    # Only the private test copy changes region. Never rewrite the bootstrap
+    # configuration or the external deployment policy.
+    for path in (root / "variables.tf", modules / "api/variables.tf"):
+        text = path.read_text()
+        if "us-east-2" not in text:
+            raise ValueError("unexpected shared region constraints")
+        path.write_text(text.replace("us-east-2", "us-east-1"))
     if omit_recovery_input:
         # The deployment policy that consumes this set is absent in test.
         # Remove its unused wiring rather than asserting an empty inventory.
@@ -78,6 +85,8 @@ def guard_resource(resource, values, role, bucket, error):
 
 
 def guard_state(state, role, error, bucket=None):
+    journal = []
+    account = role.split(":")[4]
     for resource in state["resources"]:
         if bucket and (resource["mode"] not in ("managed", "data")
                        or not isinstance(resource.get("instances"), list)):
@@ -85,7 +94,18 @@ def guard_state(state, role, error, bucket=None):
         if resource["mode"] == "managed":
             guard_resource(resource, {}, role, bucket, error)
             for instance in resource["instances"]:
-                guard_resource(resource, instance["attributes"], role, bucket, error)
+                values = instance["attributes"]
+                guard_resource(resource, values, role, bucket, error)
+                arn = values.get("arn", "")
+                if (instance.get("deposed") or instance.get("status") == "tainted"
+                        or values.get("region") not in (None, "us-east-1")
+                        or (arn and not re.fullmatch(rf"arn:aws:[^:]+:(?:us-east-1)?:(?:{account})?:.+", arn))):
+                    raise error("incompatible managed test state")
+                if (resource.get("module"), resource["type"], resource.get("name"),
+                        instance.get("index_key")) == ("module.data", "aws_dynamodb_table", "this", "journal"):
+                    journal.append(arn)
+    if journal != [f"arn:aws:dynamodb:us-east-1:{account}:table/acq-sim-test-journal"]:
+        raise error("missing or ambiguous test journal identity")
 
 
 def guard_plan(plan, role, error, bucket=None):

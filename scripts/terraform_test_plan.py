@@ -12,7 +12,7 @@ from tempfile import TemporaryFile
 from test_aws_binding import BindingError, scope_digest, test_identity
 from test_terraform_root import guard_state
 
-REGION = "us-east-2"
+REGION = "us-east-1"
 SESSION = "terraform-test-plan"
 MAX_STATE_BYTES = 16 * 1024 * 1024
 STATE_LOCK_SUFFIX = ".tflock"
@@ -37,11 +37,11 @@ DOMAINS = ("console", "auth", "ws", "api", "acl", "processor")
 AUDIENCES = ("console", "acl", "simulator", "ws")
 ARTIFACTS = ("console_api", "mtls_authorizer", "ws_authorizer", "ws_notifier")
 BACKENDS = ("acl", "processor")
+DERIVED = {"console_bucket_name", "connections_ttl_attribute", *(f"{name}_fqdn" for name in DOMAINS)}
 SUPPLIED = {
-    "availability_zones", "dns_zone_id", "console_bucket_name", "demo_subject",
+    "availability_zones", "dns_zone_id", "base_domain", "demo_subject",
     "lambda_package",
-    "keycloak_image_digest", "test_history_cursor", "connections_ttl_attribute",
-    *(f"{name}_fqdn" for name in DOMAINS),
+    "keycloak_image_digest", "test_history_cursor",
     *(f"{name}_certificate_arn" for name in DOMAINS),
     *(f"{name}_audience" for name in AUDIENCES),
     *(f"{name}_{suffix}" for name in BACKENDS for suffix in (
@@ -84,7 +84,7 @@ STAGE_FIELDS = {"legacy_state_bucket_names", "console_bucket_name", "acl_trustst
 
 
 def scoped_names(staging=False):
-    selected = STAGE_FIELDS if staging else (SUPPLIED | OPTIONAL) - SENSITIVE_INPUTS
+    selected = STAGE_FIELDS if staging else (SUPPLIED | OPTIONAL | DERIVED) - SENSITIVE_INPUTS
     return {"TF_STATE_BUCKET", "TF_STATE_KEY", "PRIVATE_BUCKET", *map(input_name, selected)}
 
 
@@ -238,6 +238,27 @@ def package_valid(value):
     return fields(value, coordinate) or fields(value, coordinate | ids)
 
 
+def console_bucket(binding):
+    return f"acq-sim-test-console-{binding['account']}-{REGION}"
+
+
+def derived_inputs(environ, binding):
+    base = environ.get("BASE_DOMAIN", "")
+    if not base:
+        raise PlanError("missing BASE_DOMAIN")
+    if (not matches(FQDN, base) or len(base) + len("processor.") > 253
+            or base.split(".")[-1].isdigit() or "execute-api" in base):
+        raise PlanError("invalid BASE_DOMAIN")
+    values = {f"{name}_fqdn": f"{name}.{base}" for name in DOMAINS}
+    values.update(console_bucket_name=console_bucket(binding),
+                  connections_ttl_attribute="expiresAt")
+    for field, expected in values.items():
+        name = input_name(field)
+        if environ.get(name) and environ[name] != expected:
+            raise PlanError(f"conflicting derived test variable: {name}")
+    return values
+
+
 def stack_inputs(environ, binding, *, stage_bucket=None):
     failures = []
     account = re.escape(binding["account"])
@@ -265,10 +286,9 @@ def stack_inputs(environ, binding, *, stage_bucket=None):
         **live_trace_validators(binding["account"]),
     }
     for domain in DOMAINS:
-        region = "us-east-1" if domain == "console" else REGION
         validators[f"{domain}_fqdn"] = lambda v: matches(FQDN, v)
         validators[f"{domain}_certificate_arn"] = (
-            lambda v, region=region: matches(rf"arn:aws:acm:{region}:{account}:certificate/{UUID}", v)
+            lambda v: matches(rf"arn:aws:acm:{REGION}:{account}:certificate/{UUID}", v)
         )
     validators["api_fqdn"] = lambda v: matches(FQDN, v) and "execute-api" not in v
     for backend in BACKENDS:
@@ -278,8 +298,14 @@ def stack_inputs(environ, binding, *, stage_bucket=None):
             rf"arn:aws:apigateway:{REGION}:lambda:path/2015-03-31/functions/"
             rf"arn:aws:lambda:{REGION}:{account}:function:[A-Za-z0-9_-]{{1,64}}:[1-9][0-9]*/invocations", v)
 
-    inputs = {}
-    required = SUPPLIED if stage_bucket is None else STAGE_FIELDS
+    if stage_bucket is None:
+        inputs = derived_inputs(environ, binding)
+        required = SUPPLIED - {"base_domain"}
+    else:
+        inputs = {"console_bucket_name": console_bucket(binding)}
+        if environ.get("CONSOLE_BUCKET_NAME") and environ["CONSOLE_BUCKET_NAME"] != console_bucket(binding):
+            raise PlanError("conflicting derived test variable: CONSOLE_BUCKET_NAME")
+        required = STAGE_FIELDS - {"console_bucket_name"}
     selected = required | OPTIONAL if stage_bucket is None else required
     for field in sorted(selected):
         raw = environ.get(input_name(field), "")
@@ -354,8 +380,10 @@ def is_sse_s3(metadata):
 def verify_bucket(read, bucket_args, region, error):
     """Fail closed on the shared owner, region, versioning and SSE-S3 contract."""
     location = read("s3api", "get-bucket-location", *bucket_args)
-    if location.get("LocationConstraint") != region:
-        raise error("unexpected test bucket region; require us-east-2")
+    if (region != REGION or not isinstance(location, dict)
+            or "LocationConstraint" not in location
+            or location["LocationConstraint"] not in (None, REGION)):
+        raise error("unexpected test bucket region; require us-east-1")
     versioning = read("s3api", "get-bucket-versioning", *bucket_args)
     if versioning.get("Status") != "Enabled":
         raise error("test bucket requires enabled versioning")

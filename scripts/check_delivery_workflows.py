@@ -936,7 +936,7 @@ def check_release(doc: dict, report: Report) -> None:
 
 def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
     from terraform_test_plan import (
-        BACKEND_VARIABLES, JOB_MINUTES, OPTIONAL, SENSITIVE_INPUTS, SESSION_SECONDS, SUPPLIED, input_name, scoped_names,
+        BACKEND_VARIABLES, DERIVED, JOB_MINUTES, OPTIONAL, SENSITIVE_INPUTS, SESSION_SECONDS, SUPPLIED, input_name, scoped_names,
     )
 
     job_map = jobs(doc)
@@ -1019,7 +1019,7 @@ def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
         "OUTSIDE_AWS_ACCOUNT_ID": "${{ needs.route.outputs.outside_account_id }}",
         "OUTSIDE_AWS_ROLE_ARN": "${{ needs.route.outputs.outside_role_arn }}",
     })
-    for field in SUPPLIED | OPTIONAL:
+    for field in SUPPLIED | OPTIONAL | DERIVED:
         name = input_name(field)
         context = "secrets" if field in SENSITIVE_INPUTS else "vars"
         enrolled[name] = "${{ " + context + "." + name + " }}"
