@@ -1,6 +1,9 @@
 # Private, unsaved test preview. Keep addresses identical to the stack.
 variable "aws_account_id" { type = string }
-variable "environment" { default = "test" }
+variable "environment" {
+  type    = string
+  default = "test"
+}
 variable "aws_region" { type = string }
 variable "availability_zones" { type = list(string) }
 variable "connections_ttl_attribute" { type = string }

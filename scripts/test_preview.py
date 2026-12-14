@@ -3,7 +3,7 @@ import time
 from datetime import datetime
 
 from terraform_test_plan import (
-    BUCKET, DOMAINS, OPTIONAL, REGION, SUPPLIED, UUID, PlanError, derived_inputs, input_name, matches, strict_json,
+    BUCKET, DOMAINS, OPTIONAL, REGION, SUPPLIED, UUID, PlanError, derived_inputs, input_name, matches, release_bucket, strict_json,
 )
 
 
@@ -24,13 +24,14 @@ def bind(env, binding):
     history = env.get("LEGACY_STATE_BUCKET_NAMES")
     excluded = strict_json(history) if history else None
     custody = env.get("PRIVATE_BUCKET")
-    buckets = [binding["state_bucket"], derived["console_bucket_name"]]
+    buckets = [binding["state_bucket"], derived["console_bucket_name"], release_bucket(binding)]
     if custody:
         check(matches(BUCKET, custody), "invalid private custody binding")
         buckets.append(custody)
     check(len(set(buckets)) == len(buckets), "incompatible bucket bindings")
     if history:
-        check(isinstance(excluded, list) and all(matches(BUCKET, v) and v not in buckets for v in excluded),
+        check(isinstance(excluded, list) and all(matches(BUCKET, v) and v not in buckets for v in excluded)
+              and len(set(excluded)) == len(excluded),
               "invalid historical exclusions")
     return dict(aws_region=REGION, aws_account_id=binding["account"], dns_zone_id=zone,
                 base_domain=env["BASE_DOMAIN"], connections_ttl_attribute=derived["connections_ttl_attribute"])
@@ -38,12 +39,20 @@ def bind(env, binding):
 
 def existing(snapshot, binding):
     subnets, certs, records = {}, [], []
+    challenges = []
     for resource in snapshot["resources"]:
         if resource["mode"] != "managed":
             continue
         kind, module = resource["type"], resource.get("module")
         for instance in resource["instances"]:
             attrs = instance["attributes"]
+            if kind == "aws_route53_record" and resource["name"] == "validation":
+                name = attrs["name"].lower().rstrip(".")
+                check(not module and instance["index_key"] == 0 and attrs["type"] == "CNAME"
+                      and attrs["zone_id"] == binding["dns_zone_id"] and attrs["allow_overwrite"] is False
+                      and name.startswith("_") and name.partition(".")[2] == binding["base_domain"]
+                      and len(attrs["records"]) == 1, "foreign wildcard validation record")
+                challenges.append([name, attrs["records"][0].rstrip(".")])
             if not module and kind == "aws_route53_record" and resource["name"] != "validation":
                 label, _, rr = resource["name"].partition("_")
                 host = label + "." + binding["base_domain"]
@@ -51,7 +60,10 @@ def existing(snapshot, binding):
                       and attrs["name"].rstrip(".") == host and attrs["zone_id"] == binding["dns_zone_id"]
                       and attrs["type"] == rr.upper() and attrs["allow_overwrite"] is False,
                       "foreign DNS ownership")
-                records.append([host, rr.upper(), attrs["alias"][0]["name"].rstrip(".")])
+                check(len(attrs["alias"]) == 1 and not attrs.get("set_identifier"), "ambiguous DNS alias")
+                alias = attrs["alias"][0]
+                records.append([host, rr.upper(), alias["name"].rstrip("."), alias["zone_id"],
+                                alias["evaluate_target_health"]])
             if module == "module.network" and kind == "aws_subnet":
                 index = instance["index_key"]
                 check(type(index) is int and index in (0, 1)
@@ -62,7 +74,9 @@ def existing(snapshot, binding):
                       and attrs["domain_name"] == "*." + binding["base_domain"], "foreign certificate")
                 certs.append(attrs["arn"])
     check(len(certs) <= 1 and len(subnets) == 2 and subnets[0] != subnets[1], "incomplete test foundation")
-    return {"zones": [subnets[0], subnets[1]], "certs": certs, "records": sorted(records)}
+    check(len(challenges) == len(certs), "incomplete wildcard validation ownership")
+    return {"zones": [subnets[0], subnets[1]], "certs": certs, "records": sorted(records),
+            "challenges": challenges}
 
 
 def discover(read, inputs, state):
@@ -72,9 +86,22 @@ def discover(read, inputs, state):
           and hosted["Config"]["PrivateZone"] is False, "unexpected public DNS zone")
     records = read("route53", "list-resource-record-sets", "--hosted-zone-id", zone, "--no-paginate")
     hosts = {f"{name}.{base}" for name in DOMAINS}
-    actual = [[r["Name"].lower().rstrip("."), r["Type"], r.get("AliasTarget", {}).get("DNSName", "").rstrip(".")]
-              for r in records["ResourceRecordSets"] if r["Name"].lower().rstrip(".") in hosts]
+    actual = []
+    challenges = state.get("challenges", []) if state else []
+    seen = []
+    for record in records["ResourceRecordSets"]:
+        name = record["Name"].lower().rstrip(".")
+        if name in hosts:
+            alias = record.get("AliasTarget", {})
+            check(not record.get("SetIdentifier") and alias, "test DNS collision")
+            actual.append([name, record["Type"], alias["DNSName"].rstrip("."), alias["HostedZoneId"],
+                           alias["EvaluateTargetHealth"]])
+        if challenges and name == challenges[0][0]:
+            check(record["Type"] == "CNAME" and not record.get("SetIdentifier")
+                  and len(record["ResourceRecords"]) == 1, "unexpected wildcard validation record")
+            seen.append([name, record["ResourceRecords"][0]["Value"].rstrip(".")])
     check(records["IsTruncated"] is False and not records.get("NextToken")
+          and seen == challenges
           and sorted(actual) == (state.get("records", []) if state else []),
           "test DNS collision or incomplete listing")
     zones = sorted(z["ZoneName"] for z in read("ec2", "describe-availability-zones")["AvailabilityZones"]
@@ -106,6 +133,12 @@ def discover(read, inputs, state):
               and datetime.fromisoformat(cert["NotAfter"]).timestamp() > now + 86400,
               "unverified wildcard certificate")
         candidates.append(arn)
+        if challenges:
+            validation = [v["ResourceRecord"] for v in cert["DomainValidationOptions"]
+                          if v["DomainName"] == wildcard and v["ValidationStatus"] == "SUCCESS"]
+            check(len(validation) == 1 and validation[0]["Type"] == "CNAME"
+                  and challenges == [[validation[0]["Name"].lower().rstrip("."),
+                                      validation[0]["Value"].rstrip(".")]], "unverified ACM challenge")
     owned = state and state["certs"]
     check(len(candidates) <= 1 and (not owned or owned == candidates), "ambiguous wildcard ownership")
     return inputs | {"availability_zones": chosen,

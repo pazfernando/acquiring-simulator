@@ -203,7 +203,7 @@ resource "aws_lambda_function" "console" {
         can(regex("^[A-Za-z][A-Za-z0-9_]{0,63}$", var.test_history.ttl_attribute)) &&
         length(trimspace(var.test_history.cursor_key_id)) > 0 &&
         var.test_acl_identity != null &&
-        startswith(var.test_history.cursor_secret_arn, "arn:aws:secretsmanager:us-east-1:") &&
+        startswith(var.test_history.cursor_secret_arn, "arn:aws:secretsmanager:${var.test_acl_identity.region}:${var.test_acl_identity.account_id}:") &&
         var.test_history.ws_audience != var.api_audience,
         false
       )

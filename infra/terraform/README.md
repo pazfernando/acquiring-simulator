@@ -61,7 +61,10 @@ The [manual test workflow](../../docs/aws-operation-a.md#manual-test-terraform)
 materializes a private root using the pinned backend and providers from `envs/stack`.
 The seven-input diagnostic uses `test-diagnostic/` with the same network, data and cursor
 addresses, without hosted workloads or deployment trust. It is not an applyable bootstrap.
-The full discovered root uses the same wildcard binding for all six hosts.
+Both test writers use the same wildcard binding for all six hosts. No test
+extension ARN is trusted until the exact regional version is verified.
+Full provisioning and APPLY remain blocked; run-level review counts do
+not prove independent approval of the two jobs.
 The test state bucket and its settings are externally
 managed. Both initial and subsequent `PLAN` runs check ownership, region,
 versioning, privacy, [SSE-S3](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/state-encryption-sse-s3.md)
@@ -112,11 +115,11 @@ has a fabricated default. `terraform plan` fails rather than improvising.
 | Connections and history | Test uses `expiresAt` and a version-pinned Secrets Manager reference. Never supply cursor key material through variables or GitHub secrets. |
 | Deployment identity | Test: the GitHub `test` Environment's existing `AWS_ROLE_ARN` and same-account `AWS_ACCOUNT_ID`. Base production root: `github_oidc_subject`, `create_oidc_provider`, `existing_oidc_provider_arn`. |
 | Audiences/identity | `console_audience`, `acl_audience`, `simulator_audience`, `ws_audience`, `demo_subject` |
-| Test live trace (reviewed normal updates) | `enable_test_live_trace`: JSON `true`; `test_live_demo_context`: `acquirerRef`, `merchantRef`, `terminalRef`, `currency` from the approved synthetic demo context; `test_service_subjects`: `console`, `acl` with exact approved service subjects; `test_acl_identity`: `parameter_name` (under `/test/`), `parameter_version` (positive integer), `kms_key_arn` (test-account key in `us-east-2`), `extension_arn` (versioned ARM64 Parameters and Secrets Lambda extension), `assertion_key_id` (approved key identifier). First provisioning leaves LIVE disabled. |
+| Test live trace | `enable_test_live_trace` defaults to `false`. Only an approved opt-in requires `test_live_demo_context`. Both modes require `test_service_subjects` and `test_acl_identity`, including the pinned regional ARM64 extension and versioned service identity. |
 | Artifacts (built by CI, recorded by digest) | `console_api_artifact`, `mtls_authorizer_artifact`, `ws_authorizer_artifact`, `ws_notifier_artifact` (bucket, key, S3 version, base64 SHA-256) |
 | Backends | `acl_backend_lambda_invoke_arn`, `acl_backend_lambda_name`, `processor_backend_lambda_invoke_arn`, `processor_backend_lambda_name` |
 | mTLS custody | `acl_truststore_uri`, `acl_truststore_version`, `processor_truststore_uri`, `processor_truststore_version` (exact S3 version, never `latest`) |
-| Keycloak | `keycloak_image_digest` (`@sha256:` required), optional `bootstrap_admin_secret_arn` |
+| Keycloak | `keycloak_image_digest` (`@sha256:` required); `bootstrap_admin_secret_arn` is forbidden for test |
 | Operations | optional `alarm_topic_arn`; sizing/proposal defaults are variables and are confirmed in the cost statement |
 
 Manual `TF_STATE_KEY` must fully match `(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate`

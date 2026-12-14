@@ -1,19 +1,18 @@
 name: stage-initial-zip
 
 on:
-  workflow_dispatch:
-    inputs:
-      authorization:
-        description: "Owner only: STAGE:test:bucket:ci-run:artifact-id:manifest-sha256"
-        type: string
-        required: true
+  workflow_run:
+    workflows: [ci]
+    branches: [main]
+    types: [completed]
 
 permissions:
   contents: read
 
 jobs:
   route:
-    name: Validate staging dispatch
+    name: Validate staging source
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_sha == github.sha && github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.head_repository.id == 1464183820
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -30,13 +29,13 @@ jobs:
           REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
           REF_PROTECTED: ${{ github.ref_protected }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ||
+          if [[ "$GITHUB_EVENT_NAME" != workflow_run ||
                 "$GITHUB_REPOSITORY" != pazfernando/acquiring-simulator ||
                 "$GITHUB_REPOSITORY_ID" != 1464183820 ||
                 "$REPOSITORY_OWNER_ID" != 819418 ||
                 "$GITHUB_REF" != refs/heads/main || "$REF_PROTECTED" != true ||
                 "$TARGET" != test || "$OPERATION" != STAGE || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
-            echo "::error::Staging requires manual test dispatch on protected main in the canonical repository."
+            echo "::error::Staging requires successful CI on protected main in the canonical repository."
             exit 1
           fi
       - &checkout
@@ -80,7 +79,6 @@ jobs:
       - name: Recheck reviewed bindings before requesting AWS identity
         id: binding
         env: &stage_inputs
-          AUTHORIZATION: ${{ inputs.authorization }}
           GH_TOKEN: ${{ github.token }}
           PRIVATE_BUCKET: ${{ vars.PRIVATE_BUCKET }}
           OUTSIDE_SCOPE: ${{ needs.route.outputs.outside_scope }}

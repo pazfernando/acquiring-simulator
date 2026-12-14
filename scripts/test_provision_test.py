@@ -17,7 +17,7 @@ import provision_test as provision
 from test_lifecycle import PENDING, READY, read_mode
 from test_terraform_test_plan import BACKEND, enrolled, workload_fixture
 from test_terraform_root import guard_state, guard_plan
-from verify_test_release import ReleaseRefused
+from verify_test_release import DEPENDENCIES, ReleaseRefused
 
 ARTIFACT = {"bucket": "fixture-artifacts", "key": "releases/test/" + "b"*64 + "/lambda.zip",
             "version": "fixture-version", "sha256_b64": "A"*43 + "="}
@@ -34,6 +34,11 @@ def saved_plan(changes):
 
 
 class ProvisioningChecks(unittest.TestCase):
+    def test_legacy_enrollment_cannot_replace_product_pins(self):
+        from test_terraform_test_plan import OPTIONAL_FIXTURE
+        with self.assertRaisesRegex(ReleaseRefused, "regional extension"):
+            provision.product_release(workload_fixture() | OPTIONAL_FIXTURE)
+
     def test_resolve_single_publication_without_package_receipt(self):
         run = {"total_count": 1, "workflow_runs": [{"id": 101}]}
         published = {"Key": ARTIFACT["key"], "VersionId": ARTIFACT["version"], "IsLatest": True}
@@ -205,14 +210,19 @@ class ProvisioningChecks(unittest.TestCase):
         for name, pin in pins.items():
             responses.append({"FunctionArn": f"arn:aws:lambda:us-east-1:{BACKEND['account']}:function:test-{name}:3",
                               "CodeSha256": base64.b64encode(bytes.fromhex(pin)).decode(), "State": "Active"})
-        self.assertEqual(provision.dependencies(MagicMock(side_effect=responses), inputs),
+        inputs["aws_account_id"] = BACKEND["account"]
+        builds = {name: dict(function_arn=r["FunctionArn"], code_sha256=pins[name],
+                             scope=DEPENDENCIES[name], owner_ref="Fixture") for name, r in zip(pins, responses)}
+        with self.assertRaises(ReleaseRefused):
+            provision.dependencies(MagicMock(side_effect=responses), inputs)
+        self.assertEqual(provision.dependencies(MagicMock(side_effect=responses), inputs, builds),
                          {name: response["CodeSha256"] for name, response in zip(pins, responses)})
         for index, delta in ((0, {"State": "Pending"}), (0, {"FunctionArn": "unversioned"}),
-                             (1, {"CodeSha256": "AA=="})):
+                             (1, {"CodeSha256": "A"*43 + "="}), (0, {"CodeSha256": "A"*43 + "="})):
             bad = deepcopy(responses)
             bad[index].update(delta)
             with self.assertRaises(ReleaseRefused):
-                provision.dependencies(MagicMock(side_effect=bad), inputs)
+                provision.dependencies(MagicMock(side_effect=bad), inputs, builds)
 
     @patch.object(provision, "verify_private_bucket")
     def test_first_object_requires_verified_zip_bytes_and_version(self, _private):
@@ -270,6 +280,19 @@ class StackDispatch(unittest.TestCase):
             ACTIONS_ID_TOKEN_REQUEST_TOKEN="private", ACTIONS_ID_TOKEN_REQUEST_URL="private",
             TEST_STACK_INPUTS="private")
         self.objects, self.verbs, self.downloads, self.main_checks = {}, [], [], []
+        for key in list(self.env):
+            if key == "AVAILABILITY_ZONES" or key.endswith("_CERTIFICATE_ARN"):
+                del self.env[key]
+        builds = {name: dict(function_arn=workload_fixture()[name+"_backend_lambda_invoke_arn"].split("/")[3],
+                             code_sha256="0"*64, scope=DEPENDENCIES[name], owner_ref="Fixture")
+                  for name in provision.BACKENDS}
+        self.enterContext(patch.object(provision, "product_release", return_value=builds))
+        self.attribution = provision.require_job_attribution
+        self.enterContext(patch.object(provision, "require_job_attribution"))
+        discover = provision.test_preview.discover
+        self.enterContext(patch.object(provision.test_preview, "discover", side_effect=lambda read, inputs, state:
+            discover(read, inputs, state) if "environment" not in inputs else inputs | {
+                "availability_zones": ["us-east-1a", "us-east-1b"], "existing_certificate": None}))
         self.state = None
         self.code_update = False
         self.version = "v1"
@@ -357,7 +380,7 @@ class StackDispatch(unittest.TestCase):
             if args[2] == f"repos/{provision.TEST_REPOSITORY}/environments/test":
                 return result(self.gate)
             if args[2].endswith("/approvals"):
-                self.assertEqual(args[2], f"repos/{provision.TEST_REPOSITORY}/actions/runs/202/approvals")
+                self.assertEqual(args[2], f"repos/{provision.TEST_REPOSITORY}/actions/runs/{os.environ['GITHUB_RUN_ID']}/approvals")
                 return result(self.history)
             run = int(args[2].split("/")[-1])
             repo = {"id": 1464183820}
@@ -402,13 +425,19 @@ class StackDispatch(unittest.TestCase):
     def locked(self, args, **kwargs):
         self.verbs.append(args[1])
         self.assertIn("-lock=true", args)
-        self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+        if "-json" not in args:
+            self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
         self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
         manager = MagicMock()
         process = manager.__enter__.return_value
         if args[1] == "plan":
             self.assertEqual(kwargs["cwd"].relative_to(kwargs["env"]["HOME"]), Path("envs/stack"))
             if "-detailed-exitcode" in args:
+                self.assertIn("-json", args)
+                if not self.noop:
+                    kwargs["stdout"].write(b'{"type":"planned_change","change":{"action":"create"}}\n')
+                kwargs["stdout"].write(json.dumps({"type": "change_summary", "changes": {
+                    "add": int(not self.noop), "change": 0, "remove": 0}}).encode())
                 self.assertFalse(any(arg.startswith("-out") for arg in args))
                 process.wait.return_value = 0 if self.noop else 2
                 return manager
@@ -533,6 +562,7 @@ class StackDispatch(unittest.TestCase):
         self.assertIn("previous apply", self.dispatch("execute", 1))
         self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply"])
         self.assertEqual(len(self.objects), 2)
+        self.history.pop()
         self.dispatch("execute", OPERATION="PLAN", GITHUB_JOB="plan", GITHUB_RUN_ID="404")
         self.assertIn("Run: `404`", (self.work / "summary").read_text())
 
@@ -543,13 +573,28 @@ class StackDispatch(unittest.TestCase):
         self.assertFalse((self.work / "output").exists())
         self.dispatch("bind", 1, GITHUB_JOB="apply", OPERATION="APPLY", PRIVATE_BUCKET="")
 
+    def test_standalone_plan_requires_independent_protection(self):
+        for self.history in ([], [self.review]*2, [self.review | {"bypassed": True}]):
+            self.dispatch("bind", 1)
+            self.dispatch("execute", 1)
+        self.assertFalse(self.verbs)
+
+    def test_no_job_attribution_even_if_rows_look_different(self):
+        self.plan()
+        with patch.object(provision, "require_job_attribution", self.attribution):
+            for comment in ("Reviewed", "Apply"):
+                self.history[1]["comment"] = comment
+                self.assertIn("attribution unavailable", self.dispatch("bind", 1))
+                self.dispatch("execute", 1)
+        self.assertNotIn("apply", self.verbs)
+
     def test_changed_apply_needs_one_plan_review_before_saving(self):
         avatar = self.review | {"user": self.review["user"] | {"avatar_url": "changed"}}
         for self.history in ([], [self.review]*2, [self.review, avatar], [self.review | {"state": "rejected"}]):
             self.dispatch("execute", 1, OPERATION="APPLY")
         self.assertFalse(self.objects)
-        with patch.object(provision, "github", side_effect=AssertionError):
-            self.dispatch("execute")
+        self.history = [self.review]
+        self.dispatch("execute")
         self.assertTrue(self.objects)
         self.assertFalse((self.work / "output").exists())
 
@@ -803,8 +848,7 @@ class StackDispatch(unittest.TestCase):
         state.return_value = {"version": "v2", "serial": 2, "lineage": "fixture"}
         self.assertIn("Changes detected", self.dispatch("execute", PRIVATE_BUCKET=""))
         self.noop = True
-        with patch.object(provision, "github", side_effect=AssertionError):
-            self.assertIn("No changes", self.dispatch("execute", OPERATION="APPLY"))
+        self.assertIn("No changes", self.dispatch("execute", OPERATION="APPLY"))
         self.assertFalse((self.work / "output").exists())
         self.assertFalse(self.objects)
         self.noop = False
@@ -890,10 +934,12 @@ class StackDispatch(unittest.TestCase):
         self.plan()
         self.failure = provision.ReleaseRefused("private diagnostic")
         self.assertIn("incident 202", self.dispatch("execute", 1))
+        self.history.pop()
         self.assertIn("previous apply incident", self.dispatch(
             "execute", 1, GITHUB_RUN_ID="404", OPERATION="PLAN", GITHUB_JOB="plan"))
         self.assertEqual(self.objects["private-test", self.prefix+"incidents/202/errored.tfstate"],
                          b"private emergency state")
+        self.history.append(deepcopy(self.review))
         self.assertIn("previous apply", self.dispatch("execute", 1))
         self.assertEqual(self.verbs.count("apply"), 1)
 

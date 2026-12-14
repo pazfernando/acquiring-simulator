@@ -10,8 +10,9 @@ import sys
 from zipfile import ZipFile
 
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS, PROVENANCE, ROOT, files, handlers
-from terraform_test_plan import live_trace_validators, valid_state_key
+from terraform_test_plan import live_trace_validators, object_version, valid_state_key
 from test_aws_binding import test_identity, valid_role
+from test_terraform_root import TEST_EXTENSION_ARN
 
 DEPENDENCIES = {
     "acl": "console.dispatch",
@@ -56,10 +57,56 @@ def require(condition, label):
         raise ReleaseRefused(label)
 
 
+def history(read, bucket, prefix):
+    listing = read("s3api", "list-object-versions", *bucket, "--prefix", prefix, "--no-paginate")
+    require(listing.get("Name") == bucket[1] and listing.get("Prefix") == prefix
+            and listing.get("IsTruncated") is False and not any(listing.get(field) for field in (
+        "NextToken", "NextKeyMarker", "NextVersionIdMarker", "CommonPrefixes",
+    )), "incomplete object history")
+    versions, deletes = listing.get("Versions", []), listing.get("DeleteMarkers", [])
+    require(isinstance(versions, list) and isinstance(deletes, list)
+            and all(item["Key"].startswith(prefix) and type(item["IsLatest"]) is bool
+                    and object_version(item["VersionId"]) for item in versions + deletes),
+            "ambiguous object history")
+    return versions, deletes
+
+
+def state_version(read, bucket, key):
+    versions, deletes = history(read, bucket, key)
+    require(all(item["Key"] in {key, key + ".tflock", key + ".test-release"} for item in versions + deletes)
+            and not any(item["Key"] == key for item in deletes), "incompatible state history")
+    for suffix in (".tflock", ".test-release"):
+        entries = [item for item in versions + deletes if item["Key"] == key + suffix]
+        if entries:
+            latest = [item for item in entries if item["IsLatest"]]
+            require(len(latest) == 1 and latest[0] not in versions, "active or ambiguous test writer lock")
+    states = [item for item in versions if item["Key"] == key]
+    if not states:
+        require(not any(item["Key"] == key + ".test-release" for item in versions + deletes),
+                "release history without test state; reconcile privately")
+        return None
+    require(len({item["VersionId"] for item in states}) == len(states), "duplicate state version")
+    current = [item["VersionId"] for item in states if item["IsLatest"]]
+    require(len(current) == 1, "ambiguous current state version")
+    return current[0]
+
+
 def require_live_trace_inputs(inputs, account):
-    require(inputs.get("enable_test_live_trace") is True, "enable_test_live_trace must be true")
+    require("bootstrap_admin_secret_arn" not in inputs, "omit bootstrap_admin_secret_arn")
+    enabled = inputs.get("enable_test_live_trace", False)
+    require(type(enabled) is bool, "invalid enable_test_live_trace")
     for key, validate in live_trace_validators(account).items():
+        if key == "test_live_demo_context" and not enabled:
+            continue
         require(validate(inputs.get(key)), f"missing or invalid {key}")
+
+
+def product_release(inputs):
+    # Neither workflow variables nor observed AWS metadata are producer
+    # evidence. No reviewed image, layer, issuer, mTLS or backend build exists.
+    require(TEST_EXTENSION_ARN and (inputs.get("test_acl_identity") or {}).get("extension_arn") == TEST_EXTENSION_ARN,
+            "verified regional extension pin required")
+    raise ReleaseRefused("product release unavailable: verified image, issuer, trust and backend builds required")
 
 
 def unique_fields(pairs):
@@ -158,9 +205,13 @@ def validate_target(config, account):
     require(valid_role(account, config["apply_role_arn"])
             and re.fullmatch(r"[0-9a-f]{64}", config["stack_inputs_sha256"]),
             "missing test role or exact configuration binding")
-    require(config["dependencies"].keys() == DEPENDENCIES.keys(), "incomplete synthetic dependency inventory")
+    validate_builds(config["dependencies"], account)
+
+
+def validate_builds(builds, account):
+    require(isinstance(builds, dict) and builds.keys() == DEPENDENCIES.keys(), "incomplete synthetic dependency inventory")
     for name, scope in DEPENDENCIES.items():
-        record = config["dependencies"][name]
+        record = builds[name]
         require(record.keys() == {"function_arn", "code_sha256", "scope", "owner_ref"}
                 and re.fullmatch(
                     rf"arn:aws:lambda:us-east-1:{account}:function:[A-Za-z0-9_-]+:[1-9][0-9]*",
@@ -172,7 +223,7 @@ def validate_target(config, account):
         require(isinstance(owner_ref, str) and 1 <= len(owner_ref) <= 32
                 and re.fullmatch(r"[A-Za-z]+(?:-[A-Za-z0-9]+)*", owner_ref),
                 "dependency owner_ref must be a short public ID")
-    require(len({r["function_arn"] for r in config["dependencies"].values()}) == len(DEPENDENCIES),
+    require(len({r["function_arn"].rsplit(":", 1)[0] for r in builds.values()}) == len(DEPENDENCIES),
             "synthetic integrations must have distinct versions")
 
 
@@ -180,7 +231,8 @@ def check_saved_plan(plan, approved_addresses, reviewed_additions=frozenset()):
     """A test reconcile may update provisioned, explicitly reviewed resources only."""
     require(plan.get("format_version") == "1.2"
             and plan.get("errored") is False and plan.get("complete") is True
-            and not plan.get("deferred_changes") and not plan.get("resource_drift"),
+            and not plan.get("deferred_changes") and not plan.get("resource_drift")
+            and not plan.get("action_invocations"),
             "incomplete plan, unknown format, or detected drift")
     require(plan.get("resource_changes") is not None, "resource changes absent")
     seen = set()
@@ -189,7 +241,7 @@ def check_saved_plan(plan, approved_addresses, reviewed_additions=frozenset()):
         operation = change["change"]
         actions = operation["actions"]
         require(address not in seen and not change.get("previous_address") and not change.get("deposed")
-                and not operation.get("importing"), "cannot move or import during automatic test delivery")
+                and operation.get("importing") is None, "cannot move or import during automatic test delivery")
         seen.add(address)
         if actions == ["no-op"] or (change["mode"] == "data" and actions == ["read"]):
             continue

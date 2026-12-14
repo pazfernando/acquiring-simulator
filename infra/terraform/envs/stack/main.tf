@@ -208,7 +208,7 @@ module "keycloak" {
   aurora_engine_version      = var.aurora_engine_version
   db_min_acu                 = var.db_min_acu
   db_max_acu                 = var.db_max_acu
-  bootstrap_admin_secret_arn = var.bootstrap_admin_secret_arn
+  bootstrap_admin_secret_arn = var.environment == "test" ? null : var.bootstrap_admin_secret_arn
   enable_container_insights  = var.enable_container_insights
   waf_rate_limit             = var.waf_login_rate_limit
   create_waf                 = var.create_keycloak_waf

@@ -19,12 +19,15 @@ from zipfile import BadZipFile
 
 from deploy_test_release import TEST_REPOSITORY, provenance_env, require_current_main
 from terraform_test_plan import (
-    BACKENDS, BUCKET, DOMAINS, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, PlanError, REGION, SESSION, check_scope,
+    BACKENDS, BUCKET, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, PlanError, REGION, SESSION, check_scope,
     aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, read_state, stack_inputs, strict_json,
     verify_bucket, SESSION_SECONDS, AWS_TIMEOUT,
 )
 from test_terraform_root import guard_plan, materialize
-from verify_test_release import CODE_FIELDS, CONSOLE_SWITCH, RELEASE_FUNCTIONS, ReleaseRefused, require, sha256, verify_bundle
+from verify_test_release import (
+    CODE_FIELDS, CONSOLE_SWITCH, RELEASE_FUNCTIONS, ReleaseRefused, product_release, require,
+    history, sha256, state_version, validate_builds, verify_bundle,
+)
 
 HASH = r"[a-f0-9]{64}"
 APPLY_TIMEOUT = 720
@@ -48,13 +51,13 @@ def command(*args, env=None, timeout=90, cwd=None):
     return result.stdout
 
 
-def verify_source(environ):
-    require(environ.get("GITHUB_ACTIONS") == "true" and environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+def verify_source(environ, event="workflow_dispatch"):
+    require(environ.get("GITHUB_ACTIONS") == "true" and environ.get("GITHUB_EVENT_NAME") == event
             and environ.get("GITHUB_REPOSITORY") == TEST_REPOSITORY
             and environ.get("GITHUB_REF") == "refs/heads/main"
             and environ.get("GITHUB_REF_PROTECTED") == "true"
             and environ.get("GITHUB_RUN_ATTEMPT") == "1",
-            "Terraform requires the first attempt of a manual test dispatch on protected main")
+            "unexpected trigger or unprotected test revision")
     require(command("git", "rev-parse", "HEAD").decode().strip() == environ["GITHUB_SHA"],
             "checked-out source differs from the dispatch")
     require_current_main()
@@ -76,6 +79,9 @@ def candidate_zip(work, commit, run, artifact_id, manifest):
             "wrong or expired initial CI artifact")
     bundle = work / "bundle"
     command("gh", "run", "download", run, "--repo", TEST_REPOSITORY, "--name", name, "--dir", str(bundle))
+    require(command("gh", "api", prefix + "/artifacts", "--paginate", "--jq",
+                    f'.artifacts[] | select(.name == "{name}" and .expired == false) | .id') == found,
+            "CI artifact changed during download")
     digest = verify_bundle(bundle, {
         "source_commit": commit, "source_ref": "refs/heads/main", "repository": TEST_REPOSITORY,
         "workflow_ref": f"{TEST_REPOSITORY}/.github/workflows/ci.yml@refs/heads/main",
@@ -86,12 +92,17 @@ def candidate_zip(work, commit, run, artifact_id, manifest):
     return bundle / "lambda/lambda.zip", ids[0], digest
 
 
-def resolve_package(read, work, binding, inputs, commit):
+def candidate_run(commit):
     require(matches("[a-f0-9]{40}", commit), "invalid test release revision")
     result = github("actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=" + commit)
     require(result["total_count"] == 1 and len(result["workflow_runs"]) == 1, "ambiguous initial CI run")
     run = str(result["workflow_runs"][0]["id"])
     require(matches("[1-9][0-9]*", run), "invalid initial CI run")
+    return run
+
+
+def resolve_package(read, work, binding, inputs, commit):
+    run = candidate_run(commit)
     path, artifact_id, digest = candidate_zip(work, commit, run, None, None)
     account = binding["account"]
     bucket = inputs["release_artifact_bucket_name"]
@@ -123,40 +134,12 @@ def verify_private_bucket(read, bucket_args):
             "test bucket privacy could not be verified; check public blocks and bucket policy")
 
 
-def history(read, bucket, prefix):
-    listing = read("s3api", "list-object-versions", *bucket, "--prefix", prefix, "--no-paginate")
-    require(listing.get("Name") == bucket[1] and listing.get("Prefix") == prefix
-            and listing.get("IsTruncated") is False and not any(listing.get(field) for field in (
-        "NextToken", "NextKeyMarker", "NextVersionIdMarker", "CommonPrefixes",
-    )), "incomplete object history")
-    versions, deletes = listing.get("Versions", []), listing.get("DeleteMarkers", [])
-    require(isinstance(versions, list) and isinstance(deletes, list)
-            and all(item["Key"].startswith(prefix) and type(item["IsLatest"]) is bool
-                    and object_version(item["VersionId"]) for item in versions + deletes),
-            "ambiguous object history")
-    return versions, deletes
-
-
 def observe_backend(read, env, work, binding, bucket):
     verify_private_bucket(read, bucket)
-    key = binding["state_key"]
-    versions, deletes = history(read, bucket, key)
-    require(all(item["Key"] in {key, key + ".tflock", key + ".test-release"} for item in versions + deletes)
-            and not any(item["Key"] == key for item in deletes), "incompatible state history")
-    for suffix in (".tflock", ".test-release"):
-        entries = [item for item in versions + deletes if item["Key"] == key + suffix]
-        if entries:
-            latest = [item for item in entries if item["IsLatest"]]
-            require(len(latest) == 1 and latest[0] not in versions, "active or ambiguous test writer lock")
-    states = [item for item in versions if item["Key"] == key]
-    if not states:
-        require(not any(item["Key"] == key + ".test-release" for item in versions + deletes),
-                "release history without test state; reconcile privately")
+    version = state_version(read, bucket, binding["state_key"])
+    if version is None:
         return None
-    require(len({item["VersionId"] for item in states}) == len(states), "duplicate state version")
-    current = [item["VersionId"] for item in states if item["IsLatest"]]
-    require(len(current) == 1, "ambiguous current state version")
-    return read_state(env, binding | {"state_version": current[0]}, work)
+    return read_state(env, binding | {"state_version": version}, work)
 
 
 def check_attempts(read, private, prefix, plan_run):
@@ -174,13 +157,17 @@ def check_attempts(read, private, prefix, plan_run):
     require(f"{attempts}{plan_run}/start" not in keys, "previous apply consumed this plan")
 
 
-def dependencies(read, inputs):
+def dependencies(read, inputs, expected=None):
+    validate_builds(expected, inputs["aws_account_id"])
     observed = {}
     for name in BACKENDS:
         arn = inputs[f"{name}_backend_lambda_invoke_arn"].split("/")[3]
         live = read("lambda", "get-function-configuration", "--function-name", arn)
-        require(live["FunctionArn"] == arn and live.get("State") == "Active"
-                and len(base64.b64decode(live["CodeSha256"], validate=True)) == 32,
+        build = expected[name]
+        require(build["function_arn"] == arn
+                and base64.b64encode(bytes.fromhex(build["code_sha256"])).decode() == live["CodeSha256"]
+                and live["FunctionArn"] == arn and live.get("State") == "Active"
+                and live.get("LastUpdateStatus", "Successful") == "Successful",
                 "invalid synthetic dependency version")
         observed[name] = live["CodeSha256"]
     return observed
@@ -292,7 +279,10 @@ def fingerprint(payload):
 
 
 def github(path):
-    return strict_json(command("gh", "api", f"repos/{TEST_REPOSITORY}/{path}"))
+    # Read all pages. Multiple JSON documents fail strict parsing rather
+    # than silently treating the first page as complete approval history.
+    pages = ("--paginate",) if path.endswith("/approvals") else ()
+    return strict_json(command("gh", "api", f"repos/{TEST_REPOSITORY}/{path}", *pages))
 
 
 def matches_id(value, expected):
@@ -314,6 +304,12 @@ def reject_bypass(value):
     elif isinstance(value, list):
         for child in value:
             reject_bypass(child)
+
+
+def require_job_attribution(run, history):
+    # The run-level list has no trusted link to each dependent job.
+    # Even different comments or distinct-looking rows cannot supply it.
+    raise ReleaseRefused("independent native PLAN and APPLY job attribution unavailable")
 
 
 def review_baseline(run, *, baseline=None):
@@ -354,6 +350,8 @@ def review_baseline(run, *, baseline=None):
                 and isinstance(environments, list) and len(environments) == 1
                 and environments[0]["name"] == "test" and matches_id(environments[0]["id"], gate["id"]),
                 "independent native test owner review required")
+    if baseline is not None:
+        require_job_attribution(run, history)
     return f"{len(history)}:{protection}"
 
 
@@ -362,17 +360,11 @@ def operation(environ):
     action = environ["OPERATION"]
     require(action in ("PLAN", "APPLY") and re.fullmatch("[1-9][0-9]*", run)
             and environ["GITHUB_RUN_ATTEMPT"] == "1", "invalid dispatch")
-    if action == "APPLY":
-        sender = strict_json(Path(environ["GITHUB_EVENT_PATH"]).read_bytes())["sender"]
-        reject_bypass(sender)
-        require(human(sender, int(environ["GITHUB_ACTOR_ID"]), environ["GITHUB_ACTOR"])
-                and sender["id"] != 819418 and str(sender["id"]) == environ["GITHUB_ACTOR_ID"],
-                "APPLY requires an independent planner")
-    if job == "plan":
-        return run, None
-    digest = environ.get("REVIEW_DIGEST", "")
-    require(job == "apply" and action == "APPLY" and re.fullmatch(HASH, digest)
-            and environ.get("PRIVATE_BUCKET"), "missing reviewed plan binding")
+    sender = strict_json(Path(environ["GITHUB_EVENT_PATH"]).read_bytes())["sender"]
+    reject_bypass(sender)
+    require(human(sender, int(environ["GITHUB_ACTOR_ID"]), environ["GITHUB_ACTOR"])
+            and sender["id"] != 819418 and str(sender["id"]) == environ["GITHUB_ACTOR_ID"],
+            "independent planner required")
     record = github(f"actions/runs/{run}")
     reject_bypass(record)
     require(matches_id(record["id"], int(run)) and all(record[k] == v for k, v in {
@@ -382,6 +374,12 @@ def operation(environ):
     }.items()) and all(matches_id(record[key]["id"], 1464183820) for key in ("repository", "head_repository"))
             and type(record["run_attempt"]) is int
             and human(record["actor"], sender["id"], sender["login"]), "invalid current run")
+    if job == "plan":
+        review_baseline(run)
+        return run, None
+    digest = environ.get("REVIEW_DIGEST", "")
+    require(job == "apply" and action == "APPLY" and re.fullmatch(HASH, digest)
+            and environ.get("PRIVATE_BUCKET"), "missing reviewed plan binding")
     review_baseline(run, baseline=environ["PLAN_REVIEW"])
     return run, digest
 
@@ -489,7 +487,7 @@ def private_root(environ, inputs, *, preview=False):
     root = None
     try:
         root = materialize(work, omit_recovery_input="legacy_state_bucket_names" not in inputs,
-                           diagnostic=preview, discover_network=not preview and "base_domain" in inputs)
+                           diagnostic=preview)
         yield work, root
     finally:
         (work / "review.tfplan").unlink(missing_ok=True)
@@ -590,8 +588,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         require(observed is not None or not (inputs.get("enable_test_live_trace")
                                              or inputs.get("test_console_release_sha256")),
                 "initial stack must leave LIVE and console release inactive")
-        if preview or binding.get("discover_network"):
-            inputs = test_preview.discover(read, inputs, observed)
+        inputs = test_preview.discover(read, inputs, observed)
         if preview:
             require(not custody and not approval and environ["OPERATION"] == "PLAN", "diagnostic only")
         else:
@@ -599,7 +596,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                 artifact, candidate = resolve_package(read, work, binding, inputs, environ["GITHUB_SHA"])
                 inputs = inputs | dict.fromkeys(RELEASE_FUNCTIONS.values(), artifact)
                 binding = binding | {"candidate": candidate}
-            binding = binding | {"state": observed, "dependencies": dependencies(read, inputs)}
+            binding = binding | {"state": observed, "dependencies": dependencies(read, inputs, binding["builds"])}
         backend = (f"-backend-config=bucket={bucket}", f"-backend-config=key={key}",
                    f"-backend-config=region={REGION}", f'-backend-config=allowed_account_ids=["{account}"]',
                    "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
@@ -619,16 +616,13 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             path.write_text(json.dumps(inputs, allow_nan=False).replace("${", "$${").replace("%{", "%%{"))
             require_budget(environ, PLAN_TIMEOUT + LOCK_CLEANUP_TIMEOUT + 8 * AWS_TIMEOUT)
             if diagnostic:
-                if preview:
-                    from tempfile import TemporaryFile
-                    with TemporaryFile(dir=work) as events:
-                        status = locked_process("plan", root, env, f"-var-file={path}", "-detailed-exitcode",
-                                                "-json", output=events)
-                        events.seek(0)
-                        counts = test_preview.validate_events(events.read(), observed is None, status)
-                    print("Foundation diagnostic:", counts["add"], "creates,", counts["change"], "updates.")
-                else:
-                    status = locked_process("plan", root, env, f"-var-file={path}", "-detailed-exitcode")
+                from tempfile import TemporaryFile
+                with TemporaryFile(dir=work) as events:
+                    status = locked_process("plan", root, env, f"-var-file={path}", "-detailed-exitcode",
+                                            "-json", output=events)
+                    events.seek(0)
+                    counts = test_preview.validate_events(events.read(), observed is None, status)
+                print("Diagnostic:", counts["add"], "creates,", counts["change"], "updates.")
                 require_current_main()
                 require(observe_backend(read, env, work, binding, bucket_args) == observed, "backend changed")
                 print("Diagnostic only: no saved plan; APPLY unavailable.",
@@ -704,11 +698,9 @@ def main():
             binding.update(preview=True, custody="", base_domain=inputs["base_domain"], dns_zone_id=inputs["dns_zone_id"])
         else:
             manual = os.environ.get("LAMBDA_PACKAGE")
-            network = not any(os.environ.get(key) for key in
-                              ["AVAILABILITY_ZONES", *(name.upper() + "_CERTIFICATE_ARN" for name in DOMAINS)])
-            inputs = stack_inputs(os.environ, binding, discover_package=not manual, discover_network=network)
-            if network:
-                binding.update(discover_network=True, base_domain=inputs["base_domain"], dns_zone_id=inputs["dns_zone_id"])
+            inputs = stack_inputs(os.environ, binding, discover_package=not manual, discover_network=True)
+            binding["builds"] = product_release(inputs)
+            binding.update(discover_network=True, base_domain=inputs["base_domain"], dns_zone_id=inputs["dns_zone_id"])
             binding["custody"] = custody_bucket(os.environ, binding, inputs)
             if manual:
                 package = strict_json(manual)

@@ -57,7 +57,7 @@ jobs:
           python3 -B scripts/test_terraform_root.py "$work/preview" --diagnostic
           terraform -chdir="$work/preview/envs/stack" init -backend=false -lockfile=readonly -input=false -no-color
           terraform -chdir="$work/preview/envs/stack" validate -no-color
-          python3 -B scripts/test_terraform_root.py "$work/discovered" --discover-network
+          python3 -B scripts/test_terraform_root.py "$work/discovered" --omit-recovery-input
           terraform -chdir="$work/discovered/envs/stack" init -backend=false -lockfile=readonly -input=false -no-color
           terraform -chdir="$work/discovered/envs/stack" validate -no-color
 
@@ -73,7 +73,14 @@ jobs:
         working-directory: infra/terraform
 
       - name: tflint
-        run: tflint --recursive --format compact
+        run: |
+          tflint --recursive --format compact
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          for variant in discover-network diagnostic omit-recovery-input; do
+            python3 -B ../../scripts/test_terraform_root.py "$work/$variant" "--$variant"
+            tflint --chdir="$work/$variant/envs/stack" --config="$PWD/.tflint.hcl" --format compact
+          done
         working-directory: infra/terraform
 
       - name: Set up Python

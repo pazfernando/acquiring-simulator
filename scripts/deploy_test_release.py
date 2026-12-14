@@ -15,13 +15,14 @@ from cutover_test_release import RunnerSmokeRequest, check_runner_cutover, check
 from stage_test_release import aws, MIME, read_stage_policy, stage, verify_dependencies
 from test_aws_binding import BindingError, test_identity
 from test_terraform_root import guard_plan, guard_state, materialize
+from test_preview import discover, existing
 from terraform_test_plan import (
     MAX_STATE_BYTES, RELEASE_MARKER_SUFFIX, is_sse_s3, object_version, strict_json, valid_bucket_separation,
     verify_bucket,
 )
 from verify_test_release import (
     CONSOLE_SWITCH, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, check_lambda_release_plan, parse,
-    require, require_live_trace_inputs, sha256, verify_run_bundle, verify_target,
+    product_release, require, require_live_trace_inputs, sha256, state_version, verify_run_bundle, verify_target,
 )
 
 APPROVAL_VARIABLES = ("APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256")
@@ -233,8 +234,15 @@ def resolve_smoke_runner():
                          "missing isolated preview binding and authoritative claim/send reader")
 
 
+def release_network(inputs, state):
+    require(not any(k.endswith("_certificate_arn") or k in ("existing_certificate", "availability_zones")
+                    for k in inputs), "manual test network bindings forbidden")
+    return discover(lambda *args: parse(aws(*args)), inputs, existing(state, inputs))
+
+
 def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
     require(callable(smoke_runner), "missing staged test smoke runner")
+    require(product_release(inputs) == inventory["dependencies"], "unverified product dependencies")
     account, backend = inventory["account_id"], inventory["backend"]
     bound_account, bound_role = test_identity(os.environ)
     require((account, inventory["apply_role_arn"]) == (bound_account, bound_role),
@@ -258,6 +266,8 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
         return version
 
     version = current_state_version()
+    require(state_version(lambda *args: parse(aws(*args)), backend_bucket, backend["key"]) == version,
+            "ambiguous test state history")
     with TemporaryDirectory(prefix="test-release-") as directory:
         work = Path(directory)
         root = materialize(work)
@@ -274,7 +284,8 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
            f'-backend-config=allowed_account_ids=["{account}"]',
            "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
         original, state = read_state(tf, backend)
-        guard_state(state, bound_role, ReleaseRefused)
+        guard_state(state, bound_role, ReleaseRefused, backend["bucket"])
+        network = release_network(inputs, state)
         require(current_state_version() == version, "test state changed during initialization")
         code = serving_code(state)
         check_live_code(work / "live.js", code)
@@ -300,7 +311,7 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
 
         require_reservation()
         receipt = stage(bundle, inventory, policy, digest)
-        config = inputs | receipt["lambda_inputs"]
+        config = network | receipt["lambda_inputs"]
         varfile = work / "inputs.tfvars.json"
 
         def apply_phase(phase, expected_state, prefix, *, authorize_cutover=None):
@@ -313,7 +324,7 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
                f"-var-file={varfile}", f"-out={saved}")
             plan_hash = sha256(saved)
             plan = parse(tf("show", "-json", str(saved)))
-            guard_plan(plan, bound_role, ReleaseRefused)
+            guard_plan(plan, bound_role, ReleaseRefused, backend["bucket"])
             check_lambda_release_plan(plan, receipt["lambda_inputs"], prefix if activation_only else None,
                                       activation_only=activation_only,
                                       runtime_plan_sha256=policy.get("runtime_plan_sha256"))
@@ -329,6 +340,7 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
             observed_payloads = check_payloads(receipt, account)
             verify_dependencies(inventory)
             verify_acl_identity(inputs, account)
+            require(release_network(inputs, state) == network, "test network changed")
             check_live_code(work / "live.js", code)
             require(read_state(tf, backend)[0] == expected_state, "test state changed after planning")
             require_reservation()

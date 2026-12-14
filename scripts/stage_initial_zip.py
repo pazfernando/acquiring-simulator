@@ -1,5 +1,4 @@
-"""Owner-dispatched single-object staging. No Terraform, state writes or console publication."""
-import json
+"""Stage only successful protected-main CI bytes, independently of Terraform."""
 import os
 from pathlib import Path
 import re
@@ -9,37 +8,57 @@ from tempfile import TemporaryDirectory
 from zipfile import BadZipFile
 
 from provision_test import (
-    BUCKET, HASH, REGION, SESSION, PlanError, ReleaseRefused, aws_json, backend_binding, candidate_zip,
-    check_scope, custody_bucket, history, put_once, require, require_current_main, stack_inputs,
+    BUCKET, REGION, SESSION, PlanError, ReleaseRefused, aws_json, backend_binding, candidate_run, candidate_zip,
+    check_scope, history, put_once, require, require_current_main, review_baseline,
     strict_json, verify_artifact, verify_private_bucket, verify_source,
 )
+from terraform_test_plan import console_bucket, matches, release_bucket
+from test_lifecycle import PENDING, read_mode
 
 
 def authorize(env):
-    sender = strict_json(Path(env["GITHUB_EVENT_PATH"]).read_bytes())["sender"]
-    match = re.fullmatch(
-        rf"STAGE:test:({BUCKET}):([1-9][0-9]{{0,19}}):([1-9][0-9]{{0,19}}):({HASH})",
-        env.get("AUTHORIZATION", ""))
-    require(match and env.get("GITHUB_ACTOR") == "pazfernando" and env.get("GITHUB_ACTOR_ID") == "819418"
-            and sender["id"] == 819418 and sender["type"] == "User"
-            and match[2] != env["GITHUB_RUN_ID"], "owner STAGE authorization required for this test ZIP")
+    require(read_mode() == PENDING, "initial staging is unavailable after provisioning")
+    source = strict_json(Path(env["GITHUB_EVENT_PATH"]).read_bytes())["workflow_run"]
+    run = str(source["id"])
+    require(re.fullmatch("[1-9][0-9]*", run) and run != env["GITHUB_RUN_ID"]
+            and source["event"] == "push" and source["conclusion"] == "success"
+            and source["head_sha"] == env["GITHUB_SHA"] and source["head_branch"] == "main"
+            and source["head_repository"]["id"] == 1464183820 and source["run_attempt"] == 1
+            and env["GITHUB_ACTOR_ID"] != "819418", "independent successful main CI required")
     binding = backend_binding(env)
     check_scope(env, staging=True)
-    inputs = stack_inputs(env, binding, stage_bucket=match[1])
-    custody_bucket(env, binding, inputs)
-    verify_source(env)
-    return binding, match.groups()
+    bucket = release_bucket(binding)
+    legacy = strict_json(env.get("LEGACY_STATE_BUCKET_NAMES") or "null")
+    require(isinstance(legacy, list) and all(matches(BUCKET, name) for name in legacy),
+            "verified historical exclusions required")
+    names = [bucket, binding["state_bucket"], console_bucket(binding), *legacy]
+    if env.get("PRIVATE_BUCKET"):
+        names.append(env["PRIVATE_BUCKET"])
+    require(len(set(names)) == len(names) and all(matches(BUCKET, name) for name in names)
+            and not any(env.get(k) for k in ("CONSOLE_BUCKET_NAME", "ACL_TRUSTSTORE_URI", "PROCESSOR_TRUSTSTORE_URI")),
+            "conflicting staging bindings")
+    verify_source(env, "workflow_run")
+    review_baseline(env["GITHUB_RUN_ID"])
+    require(candidate_run(env["GITHUB_SHA"]) == run, "staging trigger differs from verified CI run")
+    return binding, (bucket, run)
 
 
 def stage(read, work, account, commit, coordinates):
-    bucket, run, artifact_id, manifest = coordinates
+    bucket, run = coordinates
+    path, artifact_id, manifest = candidate_zip(work, commit, run, None, None)
     args = ("--bucket", bucket, "--expected-bucket-owner", account)
     key = f"releases/test/{manifest}/lambda.zip"
-    path, _, _ = candidate_zip(work, commit, run, artifact_id, manifest)
     verify_private_bucket(read, args)
-    require(history(read, args, key) == ([], []), "ZIP history exists; reconcile the exact version before reuse")
+    versions, deletes = history(read, args, key)
+    require(not deletes and len(versions) <= 1, "ambiguous ZIP history; reconcile before retry")
     require_current_main()
-    result = put_once(read, args, key, path)
+    if versions:
+        result, = versions
+    else:
+        result = put_once(read, args, key, path)
+        versions, deletes = history(read, args, key)
+    require(not deletes and len(versions) == 1 and versions[0]["Key"] == key and versions[0]["IsLatest"]
+            and versions[0]["VersionId"] == result["VersionId"], "unconfirmed ZIP publication; reconcile")
     package = verify_artifact(read, path, {"bucket": bucket, "key": key, "version": result["VersionId"]}, account)
     return package | {"run": run, "artifact_id": artifact_id}
 
@@ -66,8 +85,8 @@ def main(env, mode):
         role = binding["role"].rsplit("/", 1)[-1]
         require(caller["Account"] == account and caller["Arn"] ==
                 f"arn:aws:sts::{account}:assumed-role/{role}/{SESSION}", "unexpected staging session")
-        receipt = stage(read, Path(temp), account, env["GITHUB_SHA"], coordinates)
-        print("LAMBDA_PACKAGE=" + json.dumps(receipt, sort_keys=True))
+        stage(read, Path(temp), account, env["GITHUB_SHA"], coordinates)
+        print("Verified immutable test ZIP.")
 
 
 if __name__ == "__main__":

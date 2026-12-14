@@ -7,9 +7,11 @@ import sys
 SOURCE = Path(__file__).resolve().parents[1] / "infra/terraform"
 DEPLOY_TYPES = {"aws_iam_role", "aws_iam_policy", "aws_iam_role_policy_attachment"}
 OIDC_TYPE = "aws_iam_openid_connect_provider"
+# Empty until publisher, region, architecture and exact version are verified.
+TEST_EXTENSION_ARN = None
 
 
-def materialize(destination, *, omit_recovery_input=False, diagnostic=False, discover_network=False):
+def materialize(destination, *, omit_recovery_input=False, diagnostic=False):
     root = destination / "envs/stack"
     root.mkdir(parents=True)
     source = SOURCE / root.relative_to(destination)
@@ -27,18 +29,32 @@ def materialize(destination, *, omit_recovery_input=False, diagnostic=False, dis
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, target)
     if diagnostic:
-        for path in (SOURCE / "test-diagnostic").glob("*.tf"):
-            shutil.copyfile(path, root / path.name)
+        for path in (SOURCE / "test-diagnostic").glob("*.tftpl"):
+            shutil.copyfile(path, root / path.with_suffix(".tf").name)
+        versions = root / "versions.tf"
+        primary, _, alias = versions.read_text().partition("# CloudFront viewer certificates")
+        if alias.count('provider "aws"') != 1 or 'alias  = "us_east_1"' not in alias:
+            raise ValueError("unexpected diagnostic providers")
+        versions.write_text(primary.rstrip() + "\n")
         return root
     shutil.copyfile(SOURCE / "modules/identity/test/outputs.tftpl",
                     modules / "identity/outputs.tf")
     # Only the private test copy changes region. Never rewrite the bootstrap
     # configuration or the external deployment policy.
-    for path in (root / "variables.tf", modules / "api/variables.tf"):
-        text = path.read_text()
-        if "us-east-2" not in text:
-            raise ValueError("unexpected shared region constraints")
-        path.write_text(text.replace("us-east-2", "us-east-1"))
+    path = root / "variables.tf"
+    text = path.read_text()
+    if "us-east-2" not in text:
+        raise ValueError("unexpected shared region constraints")
+    path.write_text(text.replace("us-east-2", "us-east-1"))
+    # Never transpose another region's publisher. An empty allowlist denies
+    # every extension until an independently verified regional pin is supplied.
+    api = modules / "api/variables.tf"
+    text, count = re.subn(r'^      can\(regex\("\^arn:aws:lambda:us-east-2:.*extension_arn\)\) &&$',
+                          f'      var.test_acl_identity.extension_arn == "{TEST_EXTENSION_ARN or ""}" &&\n'
+                          '      length(var.test_acl_identity.extension_arn) > 0 &&', api.read_text(), flags=re.M)
+    if count != 1:
+        raise ValueError("unexpected extension validation")
+    api.write_text(text)
     if omit_recovery_input:
         # The deployment policy that consumes this set is absent in test.
         # Remove its unused wiring rather than asserting an empty inventory.
@@ -54,21 +70,20 @@ def materialize(destination, *, omit_recovery_input=False, diagnostic=False, dis
     records = re.findall(r'^resource "aws_route53_record" "(\w+)" \{$', (root / "dns.tf").read_text(), re.M)
     if len(set(records)) != 7:
         raise ValueError("unexpected test DNS records")
-    if discover_network:
-        shutil.copyfile(SOURCE / "test-diagnostic/certificate.tf", root / "certificate.tf")
-        main = root / "main.tf"
-        variables = root / "variables.tf"
-        text, names = main.read_text(), variables.read_text()
-        for label in ("api", "auth", "console", "ws", "acl", "processor"):
-            field = f"{label}_certificate_arn"
-            if text.count("var." + field) != 1:
-                raise ValueError("unexpected certificate wiring")
-            text = text.replace("var." + field, "local.test_certificate_arn")
-            names, count = re.subn(rf'^variable "{field}" \{{.*?^\}}\n', "", names, flags=re.M | re.S)
-            if count != 1:
-                raise ValueError("unexpected certificate declaration")
-        main.write_text(text)
-        variables.write_text(names)
+    shutil.copyfile(SOURCE / "test-diagnostic/certificate.tftpl", root / "certificate.tf")
+    main = root / "main.tf"
+    variables = root / "variables.tf"
+    text, names = main.read_text(), variables.read_text()
+    for label in ("api", "auth", "console", "ws", "acl", "processor"):
+        field = f"{label}_certificate_arn"
+        if text.count("var." + field) != 1:
+            raise ValueError("unexpected certificate wiring")
+        text = text.replace("var." + field, "local.test_certificate_arn")
+        names, count = re.subn(rf'^variable "{field}" \{{.*?^\}}\n', "", names, flags=re.M | re.S)
+        if count != 1:
+            raise ValueError("unexpected certificate declaration")
+    main.write_text(text)
+    variables.write_text(names)
     (root / "test_override.tf").write_text(
         '# The private test module never constructs deployment trust.\n'
         'variable "github_oidc_subject" {\n'
@@ -157,4 +172,4 @@ def guard_plan(plan, role, error, bucket=None):
 if __name__ == "__main__":
     destination = Path(sys.argv[1])
     materialize(destination, diagnostic=sys.argv[2:] == ["--diagnostic"],
-                discover_network=sys.argv[2:] == ["--discover-network"])
+                omit_recovery_input=sys.argv[2:] == ["--omit-recovery-input"])

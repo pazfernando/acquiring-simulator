@@ -220,9 +220,9 @@ def live_trace_validators(account):
             "parameter_name": lambda name: matches(r"/test(?:/[A-Za-z0-9_.-]+)+", name),
             "parameter_version": lambda version: type(version) is int and version > 0,
             "kms_key_arn": lambda arn: matches(rf"arn:aws:kms:{REGION}:{account}:key/{UUID}", arn),
-            # This is the AWS-owned extension already pinned by the API module.
+            # Syntax only. The product release check owns publisher and version.
             "extension_arn": lambda arn: matches(
-                rf"arn:aws:lambda:{REGION}:590474943231:"
+                rf"arn:aws:lambda:{REGION}:[0-9]{{12}}:"
                 r"layer:AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:[1-9][0-9]*", arn),
             "assertion_key_id": lambda key: matches(r"[A-Za-z0-9_.-]{1,128}", key),
         }),
@@ -242,6 +242,10 @@ def package_valid(value):
     }
     ids = dict.fromkeys(("run", "artifact_id"), lambda v: matches("[1-9][0-9]{0,19}", v))
     return fields(value, coordinate) or fields(value, coordinate | ids)
+
+
+def release_bucket(binding):
+    return f"acq-sim-test-releases-{binding['account']}-{REGION}"
 
 
 def console_bucket(binding):
@@ -265,7 +269,7 @@ def derived_inputs(environ, binding):
     return values
 
 
-def stack_inputs(environ, binding, *, stage_bucket=None, discover_package=False, discover_network=False):
+def stack_inputs(environ, binding, *, discover_package=False, discover_network=False):
     if environ.get("HISTORY_CURSOR"):
         raise PlanError("manual cursor material is forbidden")
     failures = []
@@ -274,8 +278,7 @@ def stack_inputs(environ, binding, *, stage_bucket=None, discover_package=False,
         "dns_zone_id": lambda v: matches(r"Z[A-Z0-9]{1,32}", v),
         "console_bucket_name": lambda v: matches(BUCKET, v) and v != binding["state_bucket"],
         "keycloak_image_digest": lambda v: matches(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}", v),
-        "bootstrap_admin_secret_arn": lambda v: matches(
-            rf"arn:aws:secretsmanager:{REGION}:{account}:secret:[A-Za-z0-9/_+=.@-]+", v),
+        "bootstrap_admin_secret_arn": lambda v: False,
         "alarm_topic_arn": lambda v: matches(rf"arn:aws:sns:{REGION}:{account}:[A-Za-z0-9_.-]+", v),
         "test_console_release_sha256": lambda v: matches(r"[a-f0-9]{64}", v),
         "connections_ttl_attribute": lambda v: matches(r"[A-Za-z][A-Za-z0-9_]{0,63}", v),
@@ -302,21 +305,18 @@ def stack_inputs(environ, binding, *, stage_bucket=None, discover_package=False,
             rf"arn:aws:apigateway:{REGION}:lambda:path/2015-03-31/functions/"
             rf"arn:aws:lambda:{REGION}:{account}:function:[A-Za-z0-9_-]{{1,64}}:[1-9][0-9]*/invocations", v)
 
-    if stage_bucket is None:
-        inputs = derived_inputs(environ, binding)
-        required = SUPPLIED - {"base_domain"}
-        if discover_network:
-            required -= {"availability_zones", *(f"{domain}_certificate_arn" for domain in DOMAINS)}
-            inputs["base_domain"] = environ["BASE_DOMAIN"]
-        if discover_package:
-            required.remove("lambda_package")
-            inputs["release_artifact_bucket_name"] = f"acq-sim-test-releases-{binding['account']}-{REGION}"
-    else:
-        inputs = {"console_bucket_name": console_bucket(binding)}
-        if environ.get("CONSOLE_BUCKET_NAME") and environ["CONSOLE_BUCKET_NAME"] != console_bucket(binding):
-            raise PlanError("conflicting derived test variable: CONSOLE_BUCKET_NAME")
-        required = STAGE_FIELDS - {"console_bucket_name"}
-    selected = required | OPTIONAL if stage_bucket is None else required
+    inputs = derived_inputs(environ, binding)
+    required = SUPPLIED - {"base_domain"}
+    if discover_network:
+        network = {"availability_zones", *(f"{domain}_certificate_arn" for domain in DOMAINS)}
+        if any(environ.get(input_name(field)) for field in network):
+            raise PlanError("manual test network bindings forbidden")
+        required -= network
+        inputs["base_domain"] = environ["BASE_DOMAIN"]
+    if discover_package:
+        required.remove("lambda_package")
+        inputs["release_artifact_bucket_name"] = release_bucket(binding)
+    selected = required | OPTIONAL
     for field in sorted(selected):
         raw = environ.get(input_name(field), "")
         if raw:
@@ -325,9 +325,7 @@ def stack_inputs(environ, binding, *, stage_bucket=None, discover_package=False,
         elif field in required:
             failures.append(f"missing {input_name(field)}")
 
-    if stage_bucket is not None:
-        inputs["release_artifact_bucket_name"] = stage_bucket
-    elif package := inputs.pop("lambda_package", None):
+    if package := inputs.pop("lambda_package", None):
         inputs["release_artifact_bucket_name"] = package["bucket"]
         for name in ARTIFACTS:
             inputs[f"{name}_artifact"] = {k: package[k] for k in ("bucket", "key", "version", "sha256_b64")}
@@ -335,6 +333,8 @@ def stack_inputs(environ, binding, *, stage_bucket=None, discover_package=False,
         if arn := inputs.get(f"{backend}_backend_lambda_invoke_arn"):
             inputs[f"{backend}_backend_lambda_name"] = arn.split(":")[-2]
     domains = [inputs[f"{domain}_fqdn"] for domain in DOMAINS if f"{domain}_fqdn" in inputs]
+    if len({inputs.get(f"{domain}_certificate_arn") for domain in DOMAINS}) > 1:
+        failures.append("test requires a single wildcard certificate")
     if len(set(domains)) != len(domains):
         failures.append("test FQDNs must be distinct")
     if (inputs.get("acl_backend_lambda_name")

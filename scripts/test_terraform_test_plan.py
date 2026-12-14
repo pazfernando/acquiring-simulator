@@ -259,7 +259,7 @@ class WorkflowTests(unittest.TestCase):
         doc, _ = delivery.load(delivery.DEFAULT_TERRAFORM.with_name("stage-initial-zip.yml"))
         for mutate in (lambda d: delivery.on_block(d).update(push={}),
                        lambda d: d["jobs"]["stage"].pop("concurrency"),
-                       lambda d: d["jobs"]["stage"]["steps"][2]["env"].pop("AUTHORIZATION"),
+                       lambda d: d["jobs"]["route"].pop("if"),
                        lambda d: d["jobs"]["stage"]["steps"][-1].update(run="terraform apply"),
                        lambda d: d["jobs"]["route"]["steps"][-1]["env"].pop("TF_STATE_BUCKET")):
             altered = copy.deepcopy(doc)

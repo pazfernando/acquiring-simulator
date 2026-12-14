@@ -942,13 +942,14 @@ def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
     job_map = jobs(doc)
     dispatch = on_block(doc)
     inputs = ((dispatch or {}).get("workflow_dispatch") or {}).get("inputs") or {}
-    expected = {"authorization": {"type": "string", "required": True}} if staging else {
+    expected = {} if staging else {
         "target": {"type": "environment", "required": True, "default": "test"},
         "operation": {"type": "choice", "required": True, "options": ["PLAN", "APPLY"], "default": "PLAN"},
     }
     report.check(
-        "Only explicitly authorized manual dispatch inputs",
-        set(dispatch or {}) == {"workflow_dispatch"}
+        "Only the approved trigger and inputs",
+        (dispatch == {"workflow_run": {"workflows": ["ci"], "branches": ["main"], "types": ["completed"]}}
+         if staging else set(dispatch or {}) == {"workflow_dispatch"})
         and {name: {k: v for k, v in spec.items() if k != "description"}
              for name, spec in inputs.items()} == expected,
     )
@@ -962,7 +963,11 @@ def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
     operation_guard = '"$OPERATION" != STAGE' if staging else '( "$OPERATION" != PLAN && "$OPERATION" != APPLY )'
     report.check(
         "the unbound resolver rejects dispatch outside canonical protected main test",
-        set(route) == {"name", "runs-on", "timeout-minutes", "permissions", "steps", "outputs"}
+        set(route) == {"name", "runs-on", "timeout-minutes", "permissions", "steps", "outputs"} | ({"if"} if staging else set())
+        and (not staging or route.get("if") == (
+            "github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && "
+            "github.event.workflow_run.head_sha == github.sha && github.event.workflow_run.run_attempt == 1 && "
+            "github.event.workflow_run.head_repository.id == 1464183820"))
         and route.get("runs-on") == "ubuntu-latest"
         and len(route_steps) == 4
         and all(
@@ -977,12 +982,12 @@ def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
             for step in route_steps[:1]
         )
         and " ".join(route_steps[0]["run"].split()) == (
-            'if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || '
+            f'if [[ "$GITHUB_EVENT_NAME" != {"workflow_run" if staging else "workflow_dispatch"} || '
             '"$GITHUB_REPOSITORY" != pazfernando/acquiring-simulator || '
             '"$GITHUB_REPOSITORY_ID" != 1464183820 || "$REPOSITORY_OWNER_ID" != 819418 || '
             '"$GITHUB_REF" != refs/heads/main || "$REF_PROTECTED" != true || '
             f'"$TARGET" != test || {operation_guard} || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then '
-            f'echo "::error::{"Staging" if staging else "Terraform"} requires manual test dispatch on protected main in the canonical repository." '
+            f'echo "::error::{"Staging requires successful CI" if staging else "Terraform requires manual test dispatch"} on protected main in the canonical repository." '
             'exit 1 fi'
         ),
     )
@@ -1047,9 +1052,9 @@ def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
         stage = job_map.get("stage", {})
         allowed = scoped_names(True) | set(BACKEND_VARIABLES) | {
             "GH_TOKEN", "GITHUB_REF_PROTECTED", "OUTSIDE_SCOPE", "OUTSIDE_AWS_ACCOUNT_ID", "OUTSIDE_AWS_ROLE_ARN"}
-        env = {k: enrolled[k] for k in allowed} | {"AUTHORIZATION": "${{ inputs.authorization }}"}
+        env = {k: enrolled[k] for k in allowed}
         script = "python3 -B scripts/stage_initial_zip.py "
-        report.check("isolated owner staging with the same test role and writer lock",
+        report.check("isolated CI staging with the same test role and writer lock",
                      set(doc) in ({"name", "on", "permissions", "jobs"}, {"name", True, "permissions", "jobs"})
                      and set(job_map) == {"route", "stage"}
                      and doc.get("permissions") == route.get("permissions") == {"contents": "read"}
