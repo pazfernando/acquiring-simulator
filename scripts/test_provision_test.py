@@ -209,30 +209,6 @@ class ProvisioningChecks(unittest.TestCase):
                 with self.assertRaises(ReleaseRefused):
                     provision.verify_artifact(read, path, ARTIFACT, BACKEND["account"])
 
-    @patch.object(provision, "command")
-    def test_approval_must_follow_independent_success_on_current_revision(self, command):
-        with TemporaryDirectory() as directory:
-            event = Path(directory) / "event"
-            event.write_text(json.dumps({"sender": {"id": 819418, "type": "User"}}))
-            env = dict(OPERATION="APPLY", GITHUB_ACTOR_ID="819418", GITHUB_ACTOR="pazfernando",
-                       GITHUB_EVENT_PATH=str(event), GITHUB_SHA="a"*40, GITHUB_RUN_ID="13",
-                       PRIVATE_BUCKET="private-test", APPROVAL="APPROVE:test:stack:12:"+"b"*64)
-            repo = {"id": 1464183820}
-            record = dict(id=12, event="workflow_dispatch", head_branch="main", head_sha=env["GITHUB_SHA"],
-                          path=".github/workflows/terraform.yml", run_attempt=1, status="completed",
-                          conclusion="success", repository=repo, head_repository=repo, actor={"id": 7})
-            command.return_value = json.dumps(record)
-            self.assertEqual(provision.operation(env), ("12", "b"*64))
-            for delta in ({"APPROVAL": ""}, {"GITHUB_ACTOR_ID": "7"}, {"PRIVATE_BUCKET": ""},
-                          {"GITHUB_RUN_ID": "12"}, {"APPROVAL": env["APPROVAL"].replace("test", "production")}):
-                with self.assertRaises(ReleaseRefused):
-                    provision.operation(env | delta)
-            for delta in ({"actor": {"id": 819418}}, {"conclusion": "failure"}, {"run_attempt": 2},
-                          {"head_sha": "c"*40}, {"event": "push"}):
-                command.return_value = json.dumps(record | delta)
-                with self.assertRaises(ReleaseRefused):
-                    provision.operation(env)
-
 
 class StackDispatch(unittest.TestCase):
     """Exercise bind and execute with synthetic tool responses and private storage."""
@@ -242,14 +218,31 @@ class StackDispatch(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.work = Path(temp.name)
         event = self.work / "event"
-        event.write_text(json.dumps({"sender": {"type": "User", "id": 819418}}))
+        self.actor = dict(type="User", id=17, login="planner", node_id="planner-node",
+                          site_admin=False, user_view_type="public")
+        event.write_text(json.dumps({"sender": self.actor}))
+        owner = dict(type="User", id=819418, login="pazfernando", node_id="owner-node",
+                     avatar_url="https://example.invalid/avatar", site_admin=False,
+                     user_view_type="public", gravatar_id="")
+        gate = {"id": 42, "name": "test"}
+        self.gate = gate | {
+            "can_admins_bypass": False,
+            "deployment_branch_policy": {"protected_branches": True, "custom_branch_policies": False},
+            "protection_rules": [
+                {"type": "required_reviewers", "id": 76, "prevent_self_review": True,
+                 "reviewers": [{"type": "User", "reviewer": owner}]},
+                {"type": "branch_policy", "id": 77},
+            ],
+        }
+        self.review = dict(state="approved", environments=[gate], user=owner.copy(), comment="Reviewed")
+        self.history = [self.review]
         self.env = enrolled(dict.fromkeys(provision.RELEASE_FUNCTIONS.values(), ARTIFACT)) | dict(
             RUNNER_TEMP=temp.name, GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(self.work / "output"),
             PATH="/offline", HOME=temp.name, GH_TOKEN="fixture", GITHUB_ACTIONS="true",
             GITHUB_REF_PROTECTED="true", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ATTEMPT="1",
             GITHUB_REPOSITORY=provision.TEST_REPOSITORY, GITHUB_REF="refs/heads/main", GITHUB_SHA="a"*40,
             GITHUB_RUN_ID="202", GITHUB_ACTOR="planner", GITHUB_ACTOR_ID="17", OPERATION="PLAN",
-            PRIVATE_BUCKET="private-test",
+            PRIVATE_BUCKET="private-test", GITHUB_JOB="plan", GITHUB_STEP_SUMMARY=str(self.work / "summary"),
             TEST_BUDGET_START=str(int(provision.time.clock_gettime(provision.time.CLOCK_BOOTTIME))),
             AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture", AWS_SESSION_TOKEN="fixture",
             ACTIONS_ID_TOKEN_REQUEST_TOKEN="private", ACTIONS_ID_TOKEN_REQUEST_URL="private",
@@ -339,13 +332,19 @@ class StackDispatch(unittest.TestCase):
                 return result(b"")
             if args[2].endswith("/artifacts"):
                 return result(b"105")
+            if args[2] == f"repos/{provision.TEST_REPOSITORY}/environments/test":
+                return result(self.gate)
+            if args[2].endswith("/approvals"):
+                self.assertEqual(args[2], f"repos/{provision.TEST_REPOSITORY}/actions/runs/202/approvals")
+                return result(self.history)
             run = int(args[2].split("/")[-1])
             repo = {"id": 1464183820}
             return result(dict(id=run, event="push" if run == 101 else "workflow_dispatch",
                                path=".github/workflows/" + ("ci.yml" if run == 101 else "terraform.yml"),
                                head_sha=self.env["GITHUB_SHA"], head_branch="main", run_attempt=1,
-                               status="completed", conclusion="success", repository=repo,
-                               head_repository=repo, actor={"id": self.planner}))
+                               status="completed" if run == 101 else "in_progress",
+                               conclusion="success" if run == 101 else None, repository=repo,
+                               head_repository=repo, actor=self.actor | {"id": self.planner}))
         self.assertEqual(args[0], "terraform")
         self.assertTrue(args[1].endswith("/envs/stack"))
         if args[2] == "init":
@@ -396,7 +395,7 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(args[1], "apply")
         self.assertNotIn(("private-test", self.prefix+"plans/202.tfplan"), self.objects)
         self.assertEqual(Path(args[-1]).read_bytes(), self.plan_bytes)
-        self.assertTrue(self.objects["private-test", self.prefix+"attempts/202/start"].startswith(b"303:"))
+        self.assertTrue(self.objects["private-test", self.prefix+"attempts/202/start"].startswith(b"202:"))
 
         def wait(timeout):
             if not self.failure:
@@ -426,32 +425,139 @@ class StackDispatch(unittest.TestCase):
         return out.getvalue()
 
     def plan(self):
-        self.dispatch("check")
-        self.dispatch("bind")
-        ref = self.dispatch("execute").split("Private review reference: ")[1].strip()
-        self.assertRegex(ref, r"^test:stack:202:[a-f0-9]{64}$")
-        self.assertEqual(self.objects["private-test", self.prefix+"plans/202.tfplan"], self.plan_bytes)
-        self.env.update(OPERATION="APPLY", GITHUB_RUN_ID="303", GITHUB_ACTOR_ID="819418",
-                        GITHUB_ACTOR="pazfernando", APPROVAL="APPROVE:"+ref)
-
-    def test_stack_exact_plan_three_runs_and_provenance_environments(self):
-        self.assertEqual(read_mode(), PENDING)
-        self.plan()
-        self.dispatch("check")
+        self.env.update(OPERATION="APPLY")
         self.dispatch("bind")
         self.dispatch("execute")
-        self.assertEqual(self.main_checks, ["202"]*3 + ["303"]*3)
+        output = dict(line.split("=", 1) for line in (self.work / "output").read_text().splitlines())
+        self.assertEqual(output["apply_ready"], "true")
+        summary = (self.work / "summary").read_text()
+        self.assertIn(output["review_digest"], summary)
+        self.assertTrue(output["plan_review"].startswith("1:42:"))
+        self.history.append(deepcopy(self.review))
+        self.assertIn(hashlib.sha256(self.plan_bytes).hexdigest(), summary)
+        self.assertNotIn("private", summary)
+        self.assertEqual(self.objects["private-test", self.prefix+"plans/202.tfplan"], self.plan_bytes)
+        self.env.update(GITHUB_JOB="apply", REVIEW_DIGEST=output["review_digest"], PLAN_REVIEW=output["plan_review"])
+
+    def test_stack_exact_plan_same_run_and_provenance_environments(self):
+        self.assertEqual(read_mode(), PENDING)
+        self.plan()
+        self.dispatch("bind")
+        self.dispatch("execute")
+        self.assertEqual(self.main_checks, ["202"]*6)
         self.assertEqual(self.downloads, ["101"])
         self.assertIn("previous apply", self.dispatch("execute", 1))
         self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply"])
         self.assertEqual(len(self.objects), 2)
-        self.assertIn("Private review reference: test:stack:404:", self.dispatch(
-            "execute", OPERATION="PLAN", APPROVAL="", GITHUB_RUN_ID="404"))
+        self.dispatch("execute", OPERATION="PLAN", GITHUB_JOB="plan", GITHUB_RUN_ID="404")
+        self.assertIn("Run: `404`", (self.work / "summary").read_text())
 
     def test_diagnostic_cannot_apply(self):
         self.assertIn("Diagnostic only", self.dispatch("execute", PRIVATE_BUCKET=""))
         self.assertFalse(self.objects)
-        self.dispatch("bind", 1, OPERATION="APPLY", PRIVATE_BUCKET="")
+        self.dispatch("execute", OPERATION="APPLY", PRIVATE_BUCKET="")
+        self.assertFalse((self.work / "output").exists())
+        self.dispatch("bind", 1, GITHUB_JOB="apply", OPERATION="APPLY", PRIVATE_BUCKET="")
+
+    def test_changed_apply_needs_one_plan_review_before_saving(self):
+        avatar = self.review | {"user": self.review["user"] | {"avatar_url": "changed"}}
+        for self.history in ([], [self.review]*2, [self.review, avatar], [self.review | {"state": "rejected"}]):
+            self.dispatch("execute", 1, OPERATION="APPLY")
+        self.assertFalse(self.objects)
+        with patch.object(provision, "github", side_effect=AssertionError):
+            self.dispatch("execute")
+        self.assertTrue(self.objects)
+        self.assertFalse((self.work / "output").exists())
+
+    def test_plan_review_alone_never_authorizes_apply(self):
+        self.plan()
+        self.history.pop()
+        self.dispatch("bind", 1)
+        self.dispatch("execute", 1)
+        self.assertEqual(len(self.objects), 1)
+        self.assertNotIn("apply", self.verbs)
+
+    def test_metadata_cannot_create_or_invalidate_an_approval(self):
+        self.plan()
+        second = self.history.pop()
+        self.history[0]["user"]["avatar_url"] = "changed"
+        self.dispatch("bind", 1)
+        self.history[0]["comment"] = "Different"
+        self.dispatch("bind", 1)
+        self.history.append(second)
+        self.history.reverse()
+        self.dispatch("bind")
+        self.dispatch("bind", 1, PLAN_REVIEW="")
+        self.dispatch("bind", 1, PLAN_REVIEW="0" + self.env["PLAN_REVIEW"][1:])
+        self.dispatch("execute")
+
+    def test_missing_or_changed_native_policy_blocks_apply(self):
+        self.plan()
+        rule = self.gate["protection_rules"][0]
+        for delta in ({"protection_rules": []}, {"can_admins_bypass": True}, {"id": 43},
+                      {"deployment_branch_policy": {"protected_branches": False}}):
+            with patch.dict(self.gate, delta):
+                self.dispatch("bind", 1)
+        for delta in ({"id": 78}, {"prevent_self_review": False}, {"reviewers": []}):
+            with patch.dict(rule, delta):
+                self.dispatch("bind", 1)
+        del self.gate["can_admins_bypass"]
+        self.dispatch("execute", 1)
+        self.assertNotIn("apply", self.verbs)
+
+    def test_native_review_required_before_identity(self):
+        self.plan()
+        invalid = (
+            {"state": "pending"}, {"state": "rejected"}, {"state": "bypassed"}, {"bypassed": True},
+            {"user": self.review["user"] | {"id": 17}}, {"user": self.review["user"] | {"type": "Bot"}},
+            {"environments": [{"id": 42, "name": "production"}]}, {"environments": []},
+            {"environments": [{"id": 43, "name": "test"}]},
+        )
+        for history in [[], [self.review]*3, {}, b"invalid"] + [[self.review, self.review | delta] for delta in invalid]:
+            self.history = history
+            self.dispatch("bind", 1)
+        self.history = [self.review, self.review | {"comment": "Apply"}]
+        self.dispatch("bind", 1, GITHUB_RUN_ATTEMPT="2")
+        with patch.object(provision, "github", side_effect=subprocess.TimeoutExpired("gh", 90)):
+            self.dispatch("bind", 1)
+        with patch.object(provision, "github", side_effect=PermissionError):
+            self.dispatch("bind", 1)
+        Path(self.env["GITHUB_EVENT_PATH"]).write_text(json.dumps({"sender": self.review["user"]}))
+        self.dispatch("bind", 1, GITHUB_JOB="plan", GITHUB_ACTOR_ID="819418")
+
+    def test_nested_bypass_blocks_native_review(self):
+        self.plan()
+        self.history[1]["user"] = self.review["user"] | {"bypassed": True}
+        self.dispatch("bind", 1)
+
+    def test_review_cannot_transfer_between_runs_or_attempts(self):
+        self.plan()
+        github = provision.github
+        for delta in ({"id": 201}, {"event": "push"}, {"head_sha": "b"*40}, {"run_attempt": 2},
+                      {"status": "completed"}, {"head_repository": {"id": 123}},
+                      {"id": 202.0}, {"repository": {"id": 1464183820.0}},
+                      {"head_repository": {"id": 1464183820.0}},
+                      {"actor": self.actor | {"type": "Bot"}}, {"actor": self.actor | {"id": 17.0}},
+                      {"actor": self.actor | {"login": "another-user"}}):
+            def read(path):
+                record = github(path)
+                return record | delta if path == "actions/runs/202" else record
+
+            with self.subTest(delta=delta), patch.object(provision, "github", read):
+                self.assertIn("invalid current run", self.dispatch("bind", 1))
+
+    def test_review_lost_before_reservation(self):
+        self.plan()
+        github = provision.github
+        reviews = iter([self.history, []])
+
+        def read(path):
+            return next(reviews) if path.endswith("/approvals") else github(path)
+
+        with patch.object(provision, "github", read):
+            self.assertIn("ambiguous native review", self.dispatch("execute", 1))
+        self.assertEqual(len(self.objects), 1)
+        self.assertNotIn("apply", self.verbs)
 
     def test_fresh_install_without_provenance_cannot_save(self):
         self.assertIn("independent CI", self.dispatch("execute", 1, LAMBDA_PACKAGE=json.dumps(ARTIFACT)))
@@ -546,7 +652,7 @@ class StackDispatch(unittest.TestCase):
         for scope in ({"Filter": {"Prefix": self.prefix}}, {"Prefix": ""},
                       {"Prefix": self.prefix + "attempt"},
                       {"Filter": {"Prefix": self.prefix + "attempts/202/start"}},
-                      {"Filter": {"And": {"Prefix": self.prefix + "incidents/303/",
+                      {"Filter": {"And": {"Prefix": self.prefix + "incidents/202/",
                                           "ObjectSizeGreaterThan": 0}}},
                       {"Filter": {"Prefix": self.prefix, "And": {"Prefix": "other/"}}},
                       {"Filter": {"Tag": {"Key": "scope", "Value": "fixture"}}},
@@ -611,7 +717,9 @@ class StackDispatch(unittest.TestCase):
         state.return_value = {"version": "v2", "serial": 2, "lineage": "fixture"}
         self.assertIn("Changes detected", self.dispatch("execute", PRIVATE_BUCKET=""))
         self.noop = True
-        self.assertIn("No changes", self.dispatch("execute"))
+        with patch.object(provision, "github", side_effect=AssertionError):
+            self.assertIn("No changes", self.dispatch("execute", OPERATION="APPLY"))
+        self.assertFalse((self.work / "output").exists())
         self.assertFalse(self.objects)
         self.noop = False
         self.plan()
@@ -647,13 +755,12 @@ class StackDispatch(unittest.TestCase):
         del self.env["TEST_STACK_INPUTS"]
         for self.state in (None, "v2"):
             for bucket in ("", "private-test"):
-                self.dispatch("check", PRIVATE_BUCKET=bucket)
                 self.dispatch("bind", PRIVATE_BUCKET=bucket)
                 self.assertIn("Diagnostic only", self.dispatch("execute", PRIVATE_BUCKET=bucket))
         self.assertEqual(self.verbs, ["init", "plan"]*4)
         self.assertFalse(self.objects)
-        self.dispatch("check", 1, OPERATION="APPLY")
-        self.dispatch("check", 1, PRIVATE_BUCKET=BACKEND["state_bucket"])
+        self.dispatch("bind", 1, OPERATION="APPLY")
+        self.dispatch("bind", 1, PRIVATE_BUCKET=BACKEND["state_bucket"])
 
     def test_slow_preflight_and_slow_reservation(self):
         self.plan()
@@ -666,14 +773,13 @@ class StackDispatch(unittest.TestCase):
 
     def test_approval_tampering_fails_before_reservation(self):
         self.plan()
-        approval = self.env["APPROVAL"]
-        self.dispatch("bind", 1, APPROVAL="")
+        self.dispatch("bind", 1, REVIEW_DIGEST="")
         self.planner = 819418
         self.dispatch("bind", 1)
         self.planner = 17
         for delta in (dict(LAMBDA_PACKAGE=json.dumps(ARTIFACT)), dict(DEMO_SUBJECT="different"),
                       dict(TF_STATE_KEY="test/other.tfstate"), dict(GITHUB_SHA="c"*40),
-                      dict(APPROVAL=approval.rsplit(":", 1)[0]+":"+"0"*64)):
+                      dict(REVIEW_DIGEST="0"*64)):
             self.dispatch("execute", 1, **delta)
         self.objects["private-test", self.prefix+"plans/202.tfplan"] = b"altered"
         self.assertIn("saved plan", self.dispatch("execute", 1))
@@ -697,10 +803,10 @@ class StackDispatch(unittest.TestCase):
     def test_emergency_state_private_and_attempt_retained(self):
         self.plan()
         self.failure = provision.ReleaseRefused("private diagnostic")
-        self.assertIn("incident 303", self.dispatch("execute", 1))
+        self.assertIn("incident 202", self.dispatch("execute", 1))
         self.assertIn("previous apply incident", self.dispatch(
-            "execute", 1, GITHUB_RUN_ID="404", OPERATION="PLAN", APPROVAL=""))
-        self.assertEqual(self.objects["private-test", self.prefix+"incidents/303/errored.tfstate"],
+            "execute", 1, GITHUB_RUN_ID="404", OPERATION="PLAN", GITHUB_JOB="plan"))
+        self.assertEqual(self.objects["private-test", self.prefix+"incidents/202/errored.tfstate"],
                          b"private emergency state")
         self.assertIn("previous apply", self.dispatch("execute", 1))
         self.assertEqual(self.verbs.count("apply"), 1)
@@ -721,7 +827,7 @@ class StackDispatch(unittest.TestCase):
         self.failure = subprocess.TimeoutExpired("terraform", 600)
         self.denied.add("private-test")
         self.assertIn("test state bucket", self.dispatch("execute", 1))
-        self.assertEqual(self.objects[BACKEND["state_bucket"], self.prefix+"incidents/303/errored.tfstate"],
+        self.assertEqual(self.objects[BACKEND["state_bucket"], self.prefix+"incidents/202/errored.tfstate"],
                          b"private emergency state")
 
     def test_interruption_with_both_writes_denied_preserves_local_copy(self):

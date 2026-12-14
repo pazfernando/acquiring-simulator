@@ -56,8 +56,10 @@ deployment stays disabled. On protected `main`, use `PLAN` for both a new
 test stack and updates. Both support private saved plans under the
 [test demo ADR](docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md).
 The state bucket already exists outside the pipeline.
-`APPLY` requires private custody of the exact saved plan and a separate
-digest-bound owner dispatch after review. It does not change the lifecycle.
+Select the existing `test` Environment. Its Required reviewers gate PLAN.
+`APPLY` plans first, then requires another owner approval of the exact
+private plan in the same run. [Provider verification](docs/aws-operation-a.md#private-review-and-apply)
+is required before enablement. It does not change the lifecycle.
 
 All test cloud jobs use the existing GitHub `test` Environment's `AWS_ROLE_ARN`
 and `AWS_ACCOUNT_ID` through OIDC. Repository-scope fallback and unproven scope

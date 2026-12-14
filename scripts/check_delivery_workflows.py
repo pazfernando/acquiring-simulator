@@ -943,9 +943,8 @@ def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
     dispatch = on_block(doc)
     inputs = ((dispatch or {}).get("workflow_dispatch") or {}).get("inputs") or {}
     expected = {"authorization": {"type": "string", "required": True}} if staging else {
-        "target": {"type": "choice", "required": True, "options": ["test"], "default": "test"},
+        "target": {"type": "environment", "required": True, "default": "test"},
         "operation": {"type": "choice", "required": True, "options": ["PLAN", "APPLY"], "default": "PLAN"},
-        "approval": {"type": "string"},
     }
     report.check(
         "Only explicitly authorized manual dispatch inputs",
@@ -988,7 +987,6 @@ def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
         ),
     )
 
-    readiness = job_map.get("readiness") or {}
     plan = job_map.get("plan") or {}
     common_keys = {"name", "needs", "environment", "runs-on", "timeout-minutes", "steps"}
 
@@ -1014,7 +1012,6 @@ def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
     )
     enrolled = {name: "${{ vars." + name + " }}" for name in BACKEND_VARIABLES}
     enrolled.update({
-        "APPROVAL": "${{ inputs.approval }}",
         "PRIVATE_BUCKET": "${{ vars.PRIVATE_BUCKET }}",
         "OUTSIDE_SCOPE": "${{ needs.route.outputs.outside_scope }}",
         "OPERATION": "${{ inputs.operation }}", "GH_TOKEN": "${{ github.token }}",
@@ -1065,19 +1062,12 @@ def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
                          assume("binding"), {"env": env, "run": script + "stage"}])
         return
     report.check(
-        "readiness and plan require successful dependencies and the literal test environment",
-        set(readiness) == common_keys and set(plan) == common_keys | {"permissions", "concurrency"}
-        and sorted(needs_of(readiness)) == ["route", "static"]
-        and sorted(needs_of(plan)) == ["readiness", "route", "static"]
-        and readiness.get("environment") == plan.get("environment") == "test"
-        and readiness.get("runs-on") == plan.get("runs-on") == "ubuntu-latest"
+        "plan requires route and static checks before entering the selected environment",
+        set(plan) == common_keys | {"permissions", "concurrency", "outputs"}
+        and sorted(needs_of(plan)) == ["route", "static"]
+        and plan.get("environment") == "${{ inputs.target }}"
+        and plan.get("runs-on") == "ubuntu-latest"
         and plan.get("timeout-minutes") == JOB_MINUTES,
-    )
-    report.check(
-        "readiness checks direct test variables and workload inputs for both operations",
-        list(map(action, steps_of(readiness))) == [
-            checkout, verify, {"run": helper + "check", "env": enrolled},
-        ],
     )
     report.check(
         "both operations bind the same Environment role before OIDC and use only the guarded helper",
@@ -1091,17 +1081,31 @@ def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
                 "with": {"terraform_version": "1.17.2", "terraform_wrapper": False},
             },
             assume("binding"),
-            {"run": helper + "execute", "env": enrolled},
+            {"run": helper + "execute", "env": enrolled, "id": "stack"},
         ],
     )
     report.check(
-        "only the plan job grants OIDC; no alternate workflow-level configuration",
-        set(job_map) == {"static", "route", "readiness", "plan"}
+        "only the two test writers grant OIDC; no alternate workflow-level configuration",
+        set(job_map) == {"static", "route", "plan", "apply"}
         and set(doc) in ({"name", "on", "permissions", "jobs"}, {"name", True, "permissions", "jobs"})
         and doc.get("permissions") == {"contents": "read"}
         and route.get("permissions") == {"contents": "read"}
         and plan.get("permissions") == {"contents": "read", "actions": "read", "id-token": "write"},
     )
+    ready = ("inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' "
+             "&& needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != '' "
+             "&& needs.plan.outputs.plan_review != ''")
+    report.check("only saved changes with PLAN review evidence reach APPLY",
+                 plan.get("outputs") == {key: "${{ steps.stack.outputs." + key + " }}"
+                                         for key in ("apply_ready", "review_digest", "plan_review")})
+    writer = {key: value for key, value in plan.items() if key not in ("name", "outputs")}
+    report.check("same-run APPLY requires saved changes and reuses the exact test writer",
+                 job_map.get("apply") == writer | {
+                     "name": "Apply the reviewed test stack", "needs": ["route", "plan"],
+                     "if": ready,
+                     "env": {"REVIEW_DIGEST": "${{ needs.plan.outputs.review_digest }}",
+                             "PLAN_REVIEW": "${{ needs.plan.outputs.plan_review }}"},
+                 })
 
     report.check("manual Terraform uses the same static checks",
                  job_map.get("static") == {"uses": TERRAFORM_CHECKS})
@@ -1113,13 +1117,15 @@ def check_terraform(doc: dict, report: Report, *, staging=False) -> None:
 
 def check_environments(files: dict, report: Report) -> None:
     found = {label: sorted(set(environment_names(doc))) for label, (doc, _) in files.items()}
-    unapproved = {
-        label: [name for name in names if name not in ALLOWED_ENVIRONMENTS]
-        for label, names in found.items()
-        if any(name not in ALLOWED_ENVIRONMENTS for name in names)
-    }
+    unapproved = [
+        (label, name, job_environment(job))
+        for label, (doc, _) in files.items() for name, job in jobs(doc).items()
+        if job_environment(job) is not None and str(job_environment(job)) not in ALLOWED_ENVIRONMENTS
+        and not (label == "terraform.yml" and name in ("plan", "apply")
+                 and job_environment(job) == "${{ inputs.target }}")
+    ]
     report.check(
-        "only the two approved environment names appear in any workflow",
+        "only routed Terraform jobs may use the selected environment",
         not unapproved,
         f"found={found}"
         if not unapproved
@@ -1145,19 +1151,21 @@ def check_environments(files: dict, report: Report) -> None:
             if not isinstance(job, dict):
                 continue
             text = run_text(job)
-            provisioning = "provision_test" in text.replace("python3 -B scripts/provision_test.py check", "")
+            provisioning = "provision_test" in text
             helper = provisioning or "deploy_test_release.py" in text or "stage_initial_zip" in text
             direct = any(re.search(pattern, text) for pattern in MUTATION_PATTERNS)
             if not helper and not direct:
                 continue
             environment = job_environment(job)
+            expected = "${{ inputs.target }}" if label == "terraform.yml" else "test"
             guarded = (label, name) in {
-                ("terraform.yml", "plan"), ("ci.yml", "test-stage"), ("ci.yml", "test-release-preflight"),
+                ("terraform.yml", "plan"), ("terraform.yml", "apply"),
+                ("ci.yml", "test-stage"), ("ci.yml", "test-release-preflight"),
                 ("stage-initial-zip.yml", "stage"),
             }
             if environment is None:
                 ungated.append(f"{label}:{name}")
-            elif (helper and (direct or not guarded or environment != "test")) or (
+            elif (helper and (direct or not guarded or environment != expected)) or (
                     not helper and environment != REVIEWER_ENVIRONMENT):
                 misdirected.append(f"{label}:{name}->{environment}")
     report.check(

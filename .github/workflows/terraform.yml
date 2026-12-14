@@ -5,19 +5,15 @@ on:
     inputs:
       target:
         description: Terraform environment
-        type: choice
+        type: environment
         required: true
         default: test
-        options: [test]
       operation:
         description: Terraform operation
         type: choice
         required: true
         default: PLAN
         options: [PLAN, APPLY]
-      approval:
-        description: "Owner only: APPROVE:test:stack:plan-run:review-sha256 (APPLY)"
-        type: string
 
 permissions:
   contents: read
@@ -109,20 +105,33 @@ jobs:
           CURSOR_OUTSIDE: ${{ secrets.HISTORY_CURSOR != '' }}
         run: python3 -B scripts/terraform_test_plan.py scope
 
-  readiness:
-    name: Check test inputs without AWS access
+  plan:
+    name: Plan the test stack
+    outputs:
+      apply_ready: ${{ steps.stack.outputs.apply_ready }}
+      review_digest: ${{ steps.stack.outputs.review_digest }}
+      plan_review: ${{ steps.stack.outputs.plan_review }}
     needs: [route, static]
-    environment: test
+    environment: ${{ inputs.target }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
+    timeout-minutes: 24
+    concurrency: &writer
+      group: acquiring-simulator-test-writer
+      cancel-in-progress: false
+    permissions: &writer_permissions
+      contents: read
+      actions: read
+      id-token: write
+    steps: &writer_steps
+      - name: Start conservative job and session budget before setup and OIDC
+        run: echo "TEST_BUDGET_START=$(cut -d. -f1 /proc/uptime)" >> "$GITHUB_ENV"
       - *checkout
       - *verify_revision
-      - name: Validate dispatch and stack inputs
+      - name: Recheck reviewed bindings before requesting AWS identity
+        id: binding
         env: &test_inputs
           OPERATION: ${{ inputs.operation }}
           GH_TOKEN: ${{ github.token }}
-          APPROVAL: ${{ inputs.approval }}
           PRIVATE_BUCKET: ${{ vars.PRIVATE_BUCKET }}
           OUTSIDE_SCOPE: ${{ needs.route.outputs.outside_scope }}
           GITHUB_REF_PROTECTED: ${{ github.ref_protected }}
@@ -171,29 +180,6 @@ jobs:
           WS_AUDIENCE: ${{ vars.WS_AUDIENCE }}
           WS_CERTIFICATE_ARN: ${{ vars.WS_CERTIFICATE_ARN }}
           WS_FQDN: ${{ vars.WS_FQDN }}
-        run: python3 -B scripts/provision_test.py check
-
-  plan:
-    name: Plan or apply the test stack
-    needs: [route, static, readiness]
-    environment: test
-    runs-on: ubuntu-latest
-    timeout-minutes: 24
-    concurrency:
-      group: acquiring-simulator-test-writer
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    steps:
-      - name: Start conservative job and session budget before setup and OIDC
-        run: echo "TEST_BUDGET_START=$(cut -d. -f1 /proc/uptime)" >> "$GITHUB_ENV"
-      - *checkout
-      - *verify_revision
-      - name: Recheck reviewed bindings before requesting AWS identity
-        id: binding
-        env: *test_inputs
         run: python3 -B scripts/provision_test.py bind
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
@@ -212,6 +198,21 @@ jobs:
           unset-current-credentials: true
           translate-env-variables: false
           action-timeout-s: 60
-      - name: Plan privately or apply the approved saved plan
+      - name: Execute the guarded stack phase
+        id: stack
         env: *test_inputs
         run: python3 -B scripts/provision_test.py execute
+
+  apply:
+    name: Apply the reviewed test stack
+    needs: [route, plan]
+    if: inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != '' && needs.plan.outputs.plan_review != ''
+    environment: ${{ inputs.target }}
+    env:
+      REVIEW_DIGEST: ${{ needs.plan.outputs.review_digest }}
+      PLAN_REVIEW: ${{ needs.plan.outputs.plan_review }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    concurrency: *writer
+    permissions: *writer_permissions
+    steps: *writer_steps

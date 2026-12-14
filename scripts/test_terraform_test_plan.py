@@ -290,10 +290,19 @@ class WorkflowTests(unittest.TestCase):
 
         self.assertTrue(valid(self.doc))
         for mutate in (
+            lambda doc: delivery.on_block(doc)["workflow_dispatch"]["inputs"]["target"].update(type="string"),
+            lambda doc: doc["jobs"].update(approval={"environment": "test"}),
+            lambda doc: job(doc, "apply").update(environment="production"),
+            lambda doc: job(doc, "apply").update(needs=["route"]),
+            lambda doc: job(doc, "apply").update({"if": "always()"}),
+            lambda doc: job(doc, "apply")["env"].update(REVIEW_DIGEST="${{ inputs.approval }}"),
+            lambda doc: job(doc, "apply")["env"].pop("PLAN_REVIEW"),
+            lambda doc: job(doc, "plan")["outputs"].pop("plan_review"),
+            lambda doc: job(doc, "apply").pop("concurrency"),
+            lambda doc: job(doc, "plan")["outputs"].update(apply_ready="true"),
             lambda doc: job(doc, "plan").update(environment="production"),
-            lambda doc: job(doc, "plan").update(needs=["route", "readiness"]),
+            lambda doc: job(doc, "plan").update(needs=["static"]),
             lambda doc: job(doc, "plan").update({"if": "${{ always() }}"}),
-            lambda doc: job(doc, "readiness").update(permissions={"id-token": "write"}),
             lambda doc: job(doc, "plan")["steps"].pop(0),
             lambda doc: job(doc, "plan")["steps"][3]["env"].update(DNS_ZONE_ID="${{ vars.TF_TEST_DNS_ZONE_ID }}"),
             lambda doc: job(doc, "plan")["steps"][3]["env"].update(
@@ -308,7 +317,7 @@ class WorkflowTests(unittest.TestCase):
             lambda doc: job(doc, "plan")["steps"][5]["with"].update(
                 {"inline-session-policy": "${{ vars.UNREVIEWED_POLICY }}"}),
             lambda doc: job(doc, "plan")["steps"][6].update(run="terraform plan"),
-            lambda doc: job(doc, "readiness")["steps"][2].update({"if": "false"}),
+            lambda doc: job(doc, "plan")["steps"][3].update({"if": "false"}),
             lambda doc: job(doc, "route")["steps"][3].update(run="true"),
             lambda doc: job(doc, "plan")["steps"].append({"run": "terraform apply"}),
             lambda doc: job(doc, "plan")["steps"].reverse(),
@@ -318,6 +327,12 @@ class WorkflowTests(unittest.TestCase):
             self.assertFalse(valid(altered))
 
     def test_unguarded_mutation_paths_are_detected(self):
+        for label, name in (("fixture.yml", "approval"), ("terraform.yml", "other")):
+            doc = {"jobs": {name: {"environment": "${{ inputs.target }}"}}}
+            with redirect_stdout(io.StringIO()):
+                report = delivery.Report("fixture")
+                delivery.check_environments({label: (doc, "")}, report)
+                self.assertFalse(report.emit())
         for command in ('terraform -chdir="$work/bootstrap-sse-s3" plan', "terraform apply",
                         "python3 -B scripts/provision_test.py  execute"):
             doc = {"jobs": {"unguarded": {"steps": [{"run": command}]}}}

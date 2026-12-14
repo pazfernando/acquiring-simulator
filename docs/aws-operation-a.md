@@ -19,7 +19,7 @@ export JAVA_HOME="$HOME/.local/opt/jdk-25"
 
 ## Manual test Terraform
 
-Use `PLAN` for both new stacks and updates. The [test demo ADR](ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md) permits a temporary state-protected plan for separate owner `APPLY` in either case. CI still reports **Test not deployed by CI** while `pending-first-provisioning` is checked in. Manual dispatch neither reads nor changes that lifecycle.
+Use `PLAN` for inspection or `APPLY` to plan first and request owner review in the same run. The [test demo ADR](ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md) permits a temporary state-protected plan for new stacks and updates. CI still reports **Test not deployed by CI** while `pending-first-provisioning` is checked in. Manual dispatch neither reads nor changes that lifecycle.
 
 ### Before dispatch
 
@@ -33,7 +33,7 @@ Set `AWS_REGION=us-east-2`, the existing `TF_STATE_BUCKET` and a dedicated test 
 
 #### Exact `test` Environment settings
 
-PLAN requires **34 variables and one secret** (previously 40 and one). Custodial PLAN and APPLY require **36 variables and one secret** (previously 42 and one). Including all conditional settings: **43 variables and one secret** instead of 49 and one. Dispatch fields drop from six to three: `target`, `operation`, `approval`. Use these names directly, without environment prefixes or aliases:
+PLAN requires **34 variables and one secret** (previously 40 and one). Custodial PLAN and APPLY require **36 variables and one secret** (previously 42 and one). Including all conditional settings: **43 variables and one secret** instead of 49 and one. The only dispatch fields are `target` and `operation`. Use these names directly, without environment prefixes or aliases:
 
 | Required variables | Names |
 | --- | --- |
@@ -50,7 +50,7 @@ For the 16 reported duplicate names and any future overlaps, compare the outside
 
 Use `TF_STATE_KEY` matching `(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate` in full (maximum 1024 bytes including `.test-release`). Set `CONNECTIONS_TTL_ATTRIBUTE` and Environment secret `HISTORY_CURSOR` (JSON with exactly `key_id` and `key_b64`; nonempty ID, base64 key of at least 32 decoded bytes).
 
-Dispatch `PLAN` with empty approval. Without custody, historical exclusions or verified plan retention, only an unsaved change/no-change diagnostic is available. It cannot authorize APPLY. Invalid or conflicting bindings stop the run. Terraform takes its native lock in every mode. A no-change result needs no APPLY and produces no review reference.
+Choose the existing `test` Environment in `target`. The route rejects every other value before either Environment job. Required reviewers gate PLAN even for standalone inspection. PLAN validates inputs before requesting AWS identity. Without custody or verified retention, a diagnostic can report changes without saving a plan. Missing historical exclusions with configured custody block `APPLY`. Invalid or conflicting bindings stop the run. Terraform takes its native lock in every mode. Diagnostic and unchanged plans skip APPLY and its second review.
 
 #### First ZIP, separately authorized
 
@@ -60,6 +60,12 @@ Dispatch `PLAN` with empty approval. Without custody, historical exclusions or v
 
 ### Private review and APPLY
 
+**Provider verification required before use.** Under separate authority, confirm Required reviewers on the existing `test` Environment, Fernando (`pazfernando`, user ID `819418`) as independent reviewer, self-review prevented, administrator bypass disabled and access restricted to protected `main`. Confirm the impact on other jobs using `test`. Freeze settings through execution.
+
+Before activation, independently verify that GitHub gates APPLY separately after PLAN publishes its summary and records one additional decision in [run review history](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run). A count increase cannot distinguish a duplicated row from a new decision or prove job attribution. Comments may be identical or absent; profile changes never establish timing. Keep APPLY disabled if separate job attribution, complete history, or bypass prevention cannot be verified. There is no manual fallback.
+
+The workflow must be able to read `environments/test` with its existing permissions. Missing proof (including an omitted `can_admins_bypass: false`), an unsafe policy or a changed protection rule ID blocks the saved-plan APPLY path. Do not grant additional permissions as a workaround.
+
 Set `PRIVATE_BUCKET` **only** in `test` after verifying the existing custody location in the test account (`us-east-2`, SSE-S3, versioning, public access blocked). Confirm state-equivalent access for the existing writer and state-authorized reviewers only, encrypted transport and temporary storage, and isolation from application, historical and state buckets. Check actual grants and retention externally; workflow readbacks alone cannot establish every effective grant. Never put plan contents, state or private inputs in Git, logs, outputs, tickets or GitHub artifacts.
 
 Verify existing enabled, unconditional day-based expiry for current and noncurrent versions at the exact `first-test/<TF_STATE_BUCKET>/stack/plans/` prefix, with no retained version count. Confirm no holds or other barriers to removal. The writer must be able to read lifecycle configuration and version history and remove individual plan versions only. Do not broaden deletion rights. Leave custody unset if these prerequisites are unconfirmed.
@@ -68,9 +74,9 @@ Verify existing enabled, unconditional day-based expiry for current and noncurre
 
 Confirm all writers respect locking. Fresh stacks allow only managed creates. Existing stacks also allow unchanged resources and reviewed in-place updates. DNS and console bucket absence checks apply to creates; DNS overwrite stays disabled. Imports, moves, drift, replacements, deletes and manual console release activation are refused. Unchanged Lambda code needs no installation evidence.
 
-1. A maintainer other than Fernando dispatches `PLAN`. Under `first-test/<TF_STATE_BUCKET>/stack/` the workflow conditionally writes `plans/<plan-run-id>.tfplan`. Confirm successful completion at the current protected commit.
-2. Review the sole version privately with pinned Terraform. Check its storage expiry and compare its SHA-256 with the producer log. Inspect every change, dependency, identity and backend. The review digest binds the plan hash, private version and expiry, run, commit, account, role, backend version/lineage/serial, custody, parsed inputs and observed dependency code hashes. Remove private review copies immediately after review.
-3. Fernando dispatches `APPLY` on that same protected `main` with `approval` set to `APPROVE:` followed by the printed `test:stack:<plan-run-id>:<review-sha256>` reference. The owner dispatch records approval. The workflow verifies sender, immutable owner ID, different planner, run provenance and current revision before OIDC.
+1. A maintainer other than Fernando dispatches `APPLY` once. Fernando approves PLAN in `test`. For saved changes, PLAN requires exactly one approved owner review, binds that count, Environment ID and validated protection rules into the digest, writes `first-test/<TF_STATE_BUCKET>/stack/plans/<plan-run-id>.tfplan` and publishes a sanitized summary. A previous standalone `PLAN` cannot be promoted.
+2. Fernando checks the commit, run, target, change counts, expiry and hashes in the summary. Review the sole version privately with pinned Terraform. Compare its SHA-256 and expiry, and inspect every change, dependency, identity and backend. The review digest binds the plan hash, private version and expiry, run, commit, account, role, backend version/lineage/serial, custody, parsed inputs and observed dependency code hashes. Remove private review copies immediately after review.
+3. Only after review, approve APPLY via **Review deployments** for `test` in that run. Reject any discrepancy. Before requesting OIDC and again before reservation, APPLY checks the current run, protected Environment binding and exactly two approved owner reviews against the PLAN baseline of one. Missing or ambiguous evidence, rejection, API errors or retries block APPLY. Never rerun a job to reuse a plan.
 4. For Lambda installs the writer revalidates CI provenance at that commit and compares the reviewed SSE-S3 object version, size and checksum with the verified CI bundle before reservation. Missing or expired CI evidence blocks installation.
 5. APPLY reads the exact version, checks the digest before rendering and rechecks the backend and expiry. After reserving `attempts/<plan-run-id>/start`, it deletes that plan version and verifies empty history **before** applying the private runner copy. It never replans. A confirmed `success` beside `start` permits a new plan, never reuse. Legacy reservations, deleted records or incomplete attempts block further custodial runs pending separate reconciliation.
 6. Check the sanitized removal confirmation. Expired plans are unusable. For expiry, abandonment, cancellation or uncertain cleanup, verify lifecycle removal of all versions privately; expiration can leave noncurrent bytes pending asynchronous removal. Record only run ID, time and cleanup outcome. Reconcile any remaining copies privately. A delete marker is not proof of removal.
