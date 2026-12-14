@@ -437,7 +437,7 @@ class StackDispatch(unittest.TestCase):
                 if not self.noop:
                     kwargs["stdout"].write(b'{"type":"planned_change","change":{"action":"create"}}\n')
                 kwargs["stdout"].write(json.dumps({"type": "change_summary", "changes": {
-                    "add": int(not self.noop), "change": 0, "remove": 0}}).encode())
+                    "operation": "plan", "add": int(not self.noop), "change": 0, "remove": 0}}).encode())
                 self.assertFalse(any(arg.startswith("-out") for arg in args))
                 process.wait.return_value = 0 if self.noop else 2
                 return manager
@@ -517,7 +517,7 @@ class StackDispatch(unittest.TestCase):
             kwargs["stdout"].write(json.dumps({"type": "planned_change", "change": {"action": action},
                                                "@message": "private diagnostic"}).encode() + b"\n")
             kwargs["stdout"].write(json.dumps({"type": "change_summary", "changes": {
-                "add": int(not self.state), "change": int(bool(self.state)), "remove": 0}}).encode())
+                "operation": "plan", "add": int(not self.state), "change": int(bool(self.state)), "remove": 0}}).encode())
             manager = MagicMock()
             manager.__enter__.return_value.wait.return_value = 2
             return manager
@@ -526,16 +526,82 @@ class StackDispatch(unittest.TestCase):
             self.dispatch("bind")
             self.assertIn("Diagnostic only", self.dispatch("execute"))
             self.state = "v1"
-            with patch.object(provision, "read_state", return_value={
-                    "zones": ["us-east-1c", "us-east-1a"], "certs": [], "version": "v1",
-                    "lineage": "fixture", "serial": 1}):
-                self.assertIn("Diagnostic only", self.dispatch("execute"))
-        self.assertEqual(placements, [["us-east-1a", "us-east-1b"], ["us-east-1c", "us-east-1a"]])
+            self.check_cursor_admission(config)
+        self.assertEqual(placements, [["us-east-1a", "us-east-1b"]] + [["us-east-1c", "us-east-1a"]] * 2)
         self.assertEqual(self.objects, {})
         for invalid in ({"OPERATION": "APPLY"}, {"CURSOR_CONFIGURED": "true"},
                         {"ENABLE_LIVE_TRACE": "true"}, {"DNS_ZONE_ID": ""}, {"BASE_DOMAIN": ""},
                         {"AWS_REGION": "us-east-2"}, {"ACL_FQDN": "processor.test.example"}):
             self.dispatch("bind", expected=1, **invalid)
+
+    def check_cursor_admission(self, config):
+        account = BACKEND["account"]
+        name = "/acq-sim/test/history-cursor"
+        arn = f"arn:aws:secretsmanager:us-east-1:{account}:secret:{name}-ABC123"
+        key = "terraform-" + "1"*26
+        secret = dict(name=name, id=arn, arn=arn)
+        version = dict(arn=arn, id=arn+"|"+key, secret_id=arn, version_id=key, version_stages=["AWSCURRENT"],
+                       secret_string_wo_version=1, secret_string=None, secret_binary=None, secret_string_wo=None)
+
+        def resource(kind, attrs, index=0, **extra):
+            return dict(mode="managed", type=kind, name="history_cursor",
+                        instances=[dict(index_key=index, attributes=attrs)]) | extra
+
+        journal = resource("aws_dynamodb_table",
+                           {"arn": f"arn:aws:dynamodb:us-east-1:{account}:table/acq-sim-test-journal"},
+                           "journal", module="module.data", name="this")
+        subnets = [resource("aws_subnet", {"availability_zone": "us-east-1"+suffix}, i,
+                            module="module.network", name="public") for i, suffix in enumerate("ca")]
+        meta = resource("aws_secretsmanager_secret", secret)
+        current = resource("aws_secretsmanager_secret_version", version)
+
+        def attempt(pair, valid=False):
+            body = json.dumps(dict(version=4, serial=7, lineage="12345678-1234-1234-1234-123456789012",
+                                   resources=[journal, *subnets, *pair])).encode()
+            head = dict(ContentLength=len(body), VersionId=self.state, ServerSideEncryption="AES256")
+
+            def state_read(env, stage, service, action, *args, **kwargs):
+                if action == "head-object":
+                    return head
+                self.assertEqual(action, "get-object")
+                self.assertEqual(args[args.index("--version-id")+1], self.state)
+                with open(args[-1], "wb") as output:
+                    output.write(body)
+                return head | {"ContentRange": f"bytes 0-{len(body)-1}/{len(body)}"}
+
+            self.verbs.clear()
+            with patch.object(config, "aws_json", state_read):
+                result = self.dispatch("execute", expected=0 if valid else 1)
+            self.assertEqual(self.verbs, ["init"] if valid else [])
+            self.assertIn("Diagnostic only" if valid else "cursor state", result)
+            self.assertNotIn(arn, result)
+            self.assertNotIn(key, result)
+
+        def consumer(cursor_arn, cursor_key):
+            variables = dict(HISTORY_CURSOR_SECRET_ARN=cursor_arn, HISTORY_CURSOR_KEY_ID=cursor_key)
+            return resource("aws_lambda_function", dict(environment=[dict(variables=variables)]), name="console")
+
+        attempt([], True)
+        attempt([meta, current, consumer(arn, key)], True)
+        attempt([meta, current, consumer(arn, "2"*36)])
+        attempt([meta, current, consumer(arn+"x", key)])
+        attempt([consumer(arn, key)])
+        attempt([resource("random_password", dict(result="private diagnostic"), name="cursor")])
+        for pair in ([meta], [current], [meta, meta, current], [meta, current, current],
+                     [meta | {"module": "module.other"}, current], [meta, current | {"instances": []}],
+                     [resource(meta["type"], secret, False), current],
+                     [resource(meta["type"], secret | {"name": "/other"}), current]):
+            attempt(pair)
+        for foreign in (arn.replace(name, "/other"), arn.replace(account, "999999999999"),
+                        arn.replace("east-1", "east-2"), arn[:-1]):
+            attempt([resource(meta["type"], secret | dict(id=foreign, arn=foreign)),
+                     resource(current["type"], version | dict(arn=foreign, secret_id=foreign, id=foreign+"|"+key))])
+        for delta in (dict(arn=arn+"x"), dict(secret_id=arn+"x"), dict(id=arn+"|other"),
+                      dict(version_id="bad", id=arn+"|bad"), dict(version_stages=["AWSPREVIOUS"]),
+                      dict(secret_string_wo_version=True), dict(secret_string_wo_version=2),
+                      dict(secret_string_wo_version=None), dict(secret_string="private diagnostic"),
+                      dict(secret_binary="private diagnostic"), dict(secret_string_wo="private diagnostic")):
+            attempt([meta, resource(current["type"], version | delta)])
 
     def plan(self):
         self.env.update(OPERATION="APPLY")

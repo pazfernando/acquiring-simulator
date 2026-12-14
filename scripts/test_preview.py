@@ -79,6 +79,26 @@ def existing(snapshot, binding):
             "challenges": challenges}
 
 
+def certificate_summaries(read):
+    # Use CLI continuation tokens with the same page boundary on every read.
+    continuation = ()
+    tokens = set()
+    while True:
+        page = read("acm", "list-certificates", "--certificate-statuses", "ISSUED",
+                    "--includes", "keyTypes=RSA_2048,EC_prime256v1", "--max-items", "100", *continuation)
+        summaries = page["CertificateSummaryList"]
+        check(isinstance(summaries, list), "invalid certificate listing")
+        yield from summaries
+        token = page.get("NextToken")
+        if token is None:
+            check(not page.get("IsTruncated"), "incomplete certificate listing")
+            return
+        check(isinstance(token, str) and token.strip() and token not in tokens and len(tokens) < 100,
+              "incomplete certificate listing")
+        tokens.add(token)
+        continuation = ("--starting-token", token)
+
+
 def discover(read, inputs, state):
     base, zone = inputs["base_domain"], inputs["dns_zone_id"]
     hosted = read("route53", "get-hosted-zone", "--id", zone)["HostedZone"]
@@ -112,34 +132,41 @@ def discover(read, inputs, state):
     chosen = state["zones"] if state else zones[:2]
     check(len(set(zones)) == len(zones) and len(set(chosen)) == 2 and set(chosen) <= set(zones),
           "two usable stable test zones required")
-    listing = read("acm", "list-certificates", "--certificate-statuses", "ISSUED",
-                   "--includes", "keyTypes=RSA_2048,EC_prime256v1", "--no-paginate")
-    check(not listing.get("NextToken"), "incomplete certificate listing")
     candidates = []
     wildcard = "*." + base
-    for summary in listing["CertificateSummaryList"]:
-        if summary["DomainName"] != wildcard:
+    owned = state["certs"] if state else []
+    for summary in certificate_summaries(read):
+        primary = summary["DomainName"].lower()
+        names = summary.get("SubjectAlternativeNameSummaries")
+        check(names is None or isinstance(names, list), "invalid certificate SAN summary")
+        advertised = primary == wildcard or any(n.lower() == wildcard for n in names or [])
+        if not advertised and names and summary.get("HasAdditionalSubjectAlternativeNames") is False:
             continue
         arn = summary["CertificateArn"]
         check(matches(rf"arn:aws:acm:{REGION}:{inputs['aws_account_id']}:certificate/{UUID}", arn),
               "foreign certificate")
         cert = read("acm", "describe-certificate", "--certificate-arn", arn)["Certificate"]
+        sans = cert["SubjectAlternativeNames"]
+        check(cert["CertificateArn"] == arn and cert["DomainName"].lower() == primary
+              and isinstance(sans, list) and sans, "unverified certificate identity")
+        if wildcard not in {name.lower() for name in sans}:
+            check(not advertised, "unverified wildcard certificate")
+            continue
         now = time.time()
-        check(cert["CertificateArn"] == arn and cert["DomainName"] == wildcard
-              and cert["Status"] == "ISSUED" and cert["Type"] == "AMAZON_ISSUED"
-              and wildcard in cert["SubjectAlternativeNames"]
+        check(cert["Status"] == "ISSUED" and cert["Type"] == "AMAZON_ISSUED"
               and cert["KeyAlgorithm"] in ("RSA_2048", "EC_prime256v1")
               and datetime.fromisoformat(cert["NotBefore"]).timestamp() <= now
               and datetime.fromisoformat(cert["NotAfter"]).timestamp() > now + 86400,
               "unverified wildcard certificate")
         candidates.append(arn)
-        if challenges:
+        if arn in owned:
+            check(primary == wildcard, "unexpected managed wildcard identity")
+        if challenges and arn in owned:
             validation = [v["ResourceRecord"] for v in cert["DomainValidationOptions"]
                           if v["DomainName"] == wildcard and v["ValidationStatus"] == "SUCCESS"]
             check(len(validation) == 1 and validation[0]["Type"] == "CNAME"
                   and challenges == [[validation[0]["Name"].lower().rstrip("."),
                                       validation[0]["Value"].rstrip(".")]], "unverified ACM challenge")
-    owned = state and state["certs"]
     check(len(candidates) <= 1 and (not owned or owned == candidates), "ambiguous wildcard ownership")
     return inputs | {"availability_zones": chosen,
                      "existing_certificate": candidates[0] if candidates and not owned else None}
@@ -154,14 +181,23 @@ def validate_events(raw, fresh, status):
         check(kind not in ("resource_drift", "deferred_change", "action_invocation")
               and event.get("@level") != "error", "unsafe diagnostic result")
         if kind == "planned_change":
-            action = event["change"]["action"]
+            change = event["change"]
+            markers = {"previous_resource", "previous_address", "importing"}
+            check(markers.isdisjoint(change) and markers.isdisjoint(event),
+                  "diagnostic migration refused")
+            action = change["action"]
             check(action in ("create", "read") or (not fresh and action == "update"),
                   "unsafe diagnostic action")
             if action != "read":
                 counts["add" if action == "create" else "change"] += 1
         if kind == "change_summary":
-            summaries.append(event["changes"])
-    check(len(summaries) == 1 and all(summaries[0][key] == n for key, n in counts.items())
+            summary = event["changes"]
+            check(summary.get("operation") == "plan"
+                  and all(type(value) is int and value == 0 for key, value in summary.items()
+                          if key not in counts and key != "operation"), "unsafe diagnostic summary")
+            summaries.append(summary)
+    check(len(summaries) == 1 and all(type(summaries[0].get(key)) is int and summaries[0][key] == n
+                                    for key, n in counts.items())
           and status == (2 if any(counts.values()) else 0) and (not fresh or counts["add"]),
           "incomplete diagnostic result")
     return counts

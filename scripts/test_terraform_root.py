@@ -126,9 +126,56 @@ def guard_resource(resource, values, role, bucket, error):
                 raise error("test cannot manage its state backend")
 
 
+def guard_cursor(resources, account, error):
+    """Only the root count[0] pair in cursor.tf may supply runtime references."""
+    secret = "aws_secretsmanager_secret"
+    version = secret + "_version"
+    pair = {}
+    references = []
+    message = "incompatible cursor state requires private reconciliation"
+    for resource in resources:
+        kind = resource["type"]
+        if kind == "random_password" and resource.get("name") == "cursor":
+            raise error(message)
+        if kind == "aws_lambda_function":
+            for instance in resource["instances"]:
+                for environment in instance["attributes"].get("environment") or []:
+                    variables = environment.get("variables") or {}
+                    if "HISTORY_CURSOR_SECRET_ARN" in variables or "HISTORY_CURSOR_KEY_ID" in variables:
+                        references.append((variables.get("HISTORY_CURSOR_SECRET_ARN"),
+                                           variables.get("HISTORY_CURSOR_KEY_ID")))
+        if kind not in (secret, version) and resource.get("name") != "history_cursor":
+            continue
+        instances = resource.get("instances")
+        if (kind not in (secret, version) or kind in pair or resource.get("module") is not None
+                or resource.get("name") != "history_cursor" or resource["mode"] != "managed"
+                or not isinstance(instances, list) or len(instances) != 1):
+            raise error(message)
+        index = instances[0].get("index_key")
+        attrs = instances[0].get("attributes")
+        if (type(index) is not int or index != 0 or not isinstance(attrs, dict)
+                or any(attrs.get(k) is not None for k in ("secret_string", "secret_binary", "secret_string_wo"))):
+            raise error(message)
+        pair[kind] = attrs
+    if not pair and not references:
+        return
+    metadata, current = pair.get(secret, {}), pair.get(version, {})
+    name = "/acq-sim/test/history-cursor"
+    arn, key = metadata.get("arn"), current.get("version_id")
+    marker = current.get("secret_string_wo_version")
+    if (metadata.get("name") != name or not isinstance(arn, str)
+            or not re.fullmatch(rf"arn:aws:secretsmanager:us-east-1:{account}:secret:{name}-[A-Za-z0-9]{{6}}", arn)
+            or metadata.get("id") != arn or current.get("secret_id") != arn or current.get("arn") != arn
+            or not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9-]{32,64}", key)
+            or current.get("id") != f"{arn}|{key}" or current.get("version_stages") != ["AWSCURRENT"]
+            or type(marker) is not int or marker != 1 or any(ref != (arn, key) for ref in references)):
+        raise error(message)
+
+
 def guard_state(state, role, error, bucket=None):
     journal = []
     account = role.split(":")[4]
+    guard_cursor(state["resources"], account, error)
     for resource in state["resources"]:
         if bucket and (resource["mode"] not in ("managed", "data")
                        or not isinstance(resource.get("instances"), list)):

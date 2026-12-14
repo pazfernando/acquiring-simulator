@@ -57,13 +57,39 @@ class PreviewChecks(unittest.TestCase):
                       State="available", OptInStatus="opted-in") for s in "ab"]
         inputs = dict(base_domain="test.example", dns_zone_id="ZTEST", aws_account_id=BACKEND["account"])
 
-        def select(state=None):
+        def select(state=None, replies=None):
             read = MagicMock(side_effect=[{"HostedZone": hosted}, records, {"AvailabilityZones": zones},
-                                          {"CertificateSummaryList": [cert]}, {"Certificate": cert}])
-            return preview.discover(read, inputs, state)["existing_certificate"]
+                                          *(replies or [{"CertificateSummaryList": [cert]}, {"Certificate": cert}])])
+            selected = preview.discover(read, inputs, state)["existing_certificate"]
+            if replies and replies[0].get("NextToken"):
+                self.assertEqual(read.call_args_list[4].args[-2:], ("--starting-token", replies[0]["NextToken"]))
+            return selected
 
+        apex = cert | dict(DomainName="test.example", SubjectAlternativeNames=["test.example", "*.test.example"])
+        summary = dict(DomainName="test.example", CertificateArn=arn,
+                       SubjectAlternativeNameSummaries=apex["SubjectAlternativeNames"],
+                       HasAdditionalSubjectAlternativeNames=False)
+        self.assertEqual(select(replies=[{"CertificateSummaryList": [summary]}, {"Certificate": apex}]), arn)
+        partial = summary | dict(SubjectAlternativeNameSummaries=["test.example"],
+                                 HasAdditionalSubjectAlternativeNames=True)
+        page = {"CertificateSummaryList": [], "NextToken": "continuation"}
+        self.assertEqual(select(replies=[page, {"CertificateSummaryList": [partial]}, {"Certificate": apex}]), arn)
+        self.assertIsNone(select(replies=[{"CertificateSummaryList": [partial]},
+                                         {"Certificate": apex | dict(SubjectAlternativeNames=["test.example"])}]))
+        with self.assertRaisesRegex(preview.PlanError, "incomplete"):
+            select(replies=[page, page])
+        other = cert | dict(CertificateArn=arn[:-1] + ("1" if arn[-1] != "1" else "2"))
+        with self.assertRaisesRegex(preview.PlanError, "ambiguous"):
+            select(replies=[page | {"CertificateSummaryList": [summary]}, {"Certificate": apex},
+                            {"CertificateSummaryList": [other]}, {"Certificate": other}])
+        with self.assertRaisesRegex(preview.PlanError, "ownership"):
+            select({"zones": ["us-east-1a", "us-east-1b"], "certs": [arn]},
+                   [{"CertificateSummaryList": [other]}, {"Certificate": other}])
         self.assertEqual(select(), arn)
         self.assertIsNone(select({"zones": ["us-east-1a", "us-east-1b"], "certs": [arn]}))
+        with self.assertRaisesRegex(preview.PlanError, "managed wildcard"):
+            select({"zones": ["us-east-1a", "us-east-1b"], "certs": [arn]},
+                   [{"CertificateSummaryList": [summary]}, {"Certificate": apex}])
         state = {"zones": ["us-east-1a", "us-east-1b"], "certs": [arn],
                  "challenges": [["_proof.test.example", "_value.example"]]}
         cert["DomainValidationOptions"] = [dict(DomainName="*.test.example", ValidationStatus="SUCCESS",
@@ -88,3 +114,22 @@ class PreviewChecks(unittest.TestCase):
                       {"type": "planned_change", "change": {"action": "create"}}]:
             with self.assertRaises(preview.PlanError):
                 preview.validate_events(json.dumps(event), False, 2)
+
+    def test_matching_totals_cannot_hide_migration(self):
+        def validate(action, metadata=None, **overrides):
+            updates = int(action == "update")
+            changes = {"operation": "plan", "add": 0, "change": updates, "remove": 0, "import": 0} | overrides
+            events = [{"type": "change_summary", "changes": changes}]
+            if action:
+                events.insert(0, {"type": "planned_change", "change": {"action": action} | (metadata or {})})
+            return preview.validate_events("\n".join(map(json.dumps, events)), False, 2 if updates else 0)
+
+        self.assertEqual(validate("update")["change"], 1)
+        self.assertEqual(validate(None)["change"], 0)
+        for action in ("update", "no-op", "read"):
+            for marker in ("previous_resource", "previous_address", "importing"):
+                with self.assertRaisesRegex(preview.PlanError, "migration"):
+                    validate(action, {marker: {"addr": "terraform_data.old"}})
+        for delta in ({"import": 1}, {"forget": 1}, {"operation": "apply"}, {"operation": None}):
+            with self.assertRaisesRegex(preview.PlanError, "summary"):
+                validate("update", **delta)
