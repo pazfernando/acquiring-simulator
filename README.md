@@ -51,10 +51,11 @@ Defaults are local-development placeholders only; no credentials are committed.
 ## Delivery configuration
 
 CI tests and publishes one immutable protected-main candidate. **deploy-product**
-is the single TEST operator workflow. It calls the full Terraform workflow,
-then requires validated deployed outputs from a no-change PLAN or successful
-APPLY of the exact reviewed plan before installing product Lambdas, staging
-the console and running smoke. Standalone **terraform** is an unsaved
+is the single TEST operator workflow. Its full Terraform PLAN approval covers
+product execution only on verified no-change. Changes require independent
+APPLY approval and successful application of the exact reviewed plan. The
+terminal job verifies deployed outputs, installs product Lambdas, stages the
+console and runs smoke without a third review. Standalone **terraform** is an unsaved
 foundation diagnostic only. Both use the existing `test` Environment.
 
 **Hosted delivery remains blocked.** See [TEST operation and limits](docs/aws-operation-a.md#manual-test-terraform)

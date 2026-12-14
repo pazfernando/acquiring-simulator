@@ -17,7 +17,6 @@ from stage_test_release import aws, inspect_console, stage_console
 from terraform_test_plan import (
     BACKENDS, REGION, PlanError, backend_binding, check_scope, console_bucket, matches, release_bucket, strict_json,
 )
-from test_aws_binding import publish_outside_scope
 from verify_test_release import ReleaseRefused, require
 
 
@@ -56,19 +55,28 @@ def validate(env, raw):
     return data
 
 
-def result(env):
-    if env["OUTCOME"] == "unchanged":
-        require(env["APPLY_RESULT"] == "skipped" and not any(env[key] for key in (
-            "APPLY_RELEASE", "REVIEW", "READY", "BASELINE")), "ambiguous unchanged plan")
-        data = validate(env, env["PLAN_RELEASE"])
-        require(data["outcome"] == "unchanged", "unexpected plan receipt")
+def terminal(env):
+    """Only a changed PLAN may finish the full stack step without a receipt."""
+    require(env["OPERATION"] == "APPLY" and env["STACK"] == "success", "incomplete stack")
+    job = env["GITHUB_JOB"]
+    review, baseline = env.get("REVIEW_DIGEST", ""), env.get("PLAN_REVIEW", "")
+    if job == "plan":
+        require(not review and not baseline, "unexpected APPLY inputs")
+        if env["OUTCOME"] == "changed":
+            require(not env["RELEASE"] and env["READY"] == "true" and matches(stack.HASH, env["REVIEW"])
+                    and matches(r"1:[1-9][0-9]*:" + stack.HASH, env["BASELINE"]), "invalid saved PLAN")
+            return None
+        require(env["OUTCOME"] == "unchanged", "invalid PLAN outcome")
     else:
-        require(env["OUTCOME"] == "changed" and env["READY"] == "true" and not env["PLAN_RELEASE"]
-                and env["APPLY_RESULT"] == "success" and matches(stack.HASH, env["REVIEW"])
-                and matches(r"1:[1-9][0-9]*:" + stack.HASH, env["BASELINE"]), "missing successful reviewed apply")
-        data = validate(env, env["APPLY_RELEASE"])
-        require(data["outcome"] == "applied" and data["review"] == env["REVIEW"], "wrong apply receipt")
-    return json.dumps(data, separators=(",", ":"))
+        require(job == "apply" and env["OUTCOME"] == "applied" and matches(stack.HASH, review)
+                and matches(r"1:[1-9][0-9]*:" + stack.HASH, baseline), "missing reviewed APPLY")
+    require(not any(env[key] for key in ("REVIEW", "READY", "BASELINE")), "ambiguous terminal result")
+    data = validate(env, env["RELEASE"])
+    require(data["outcome"] == env["OUTCOME"] and data["review"] == review
+            and data["target"] == target(env), "wrong stack receipt")
+    require(stack.operation(env, terminal_plan=job == "plan") == (env["GITHUB_RUN_ID"], review or None),
+            "authorization changed")
+    return data
 
 
 def install(call, account, api, backend, spec, package, refresh):
@@ -206,10 +214,9 @@ def deploy(env, binding, data, runtime, smoke, work):
 
 def main(env, phase):
     os.umask(0o077)
-    if phase == "result":
-        with open(env["GITHUB_OUTPUT"], "a") as out:
-            print("release=" + result(env), file=out)
-        return
+    if phase == "bind":
+        require(not any(env.get(k) for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")),
+                "Terraform session not cleared")
     stack.verify_source(env)
     with TemporaryDirectory(dir=env["RUNNER_TEMP"]) as tmp:
         work = Path(tmp)
@@ -217,17 +224,13 @@ def main(env, phase):
             run = stack.candidate_run(env["GITHUB_SHA"])
             _, artifact, digest = stack.candidate_zip(work, env["GITHUB_SHA"], run, None, None)
             with open(env["GITHUB_OUTPUT"], "a") as out:
-                publish_outside_scope(env, out)
                 print(f"candidate={run}:{artifact}:{digest}", file=out)
             return
-        data = validate(env, env["RELEASE"])
-        require(phase in ("bind", "deploy") and data["target"] == target(env), "target changed")
+        data = terminal(env)
+        if phase == "bind" and data is None:
+            return
+        require(phase in ("bind", "deploy") and data is not None, "nonterminal product invocation")
         binding = backend_binding(env)
-        # Run history alone does not identify a particular native job approval.
-        jobs = ("plan", "product") if data["outcome"] == "unchanged" else ("plan", "apply", "product")
-        history = stack.github(f"actions/runs/{env['GITHUB_RUN_ID']}/approvals")
-        stack.reject_bypass(history)
-        stack.require_job_attribution(env["GITHUB_RUN_ID"], history, jobs=jobs)
         runtime = stack.verified_runtime(env, stack.test_preview.basic_inputs(env, binding))
         smoke = resolve_smoke_runner()
         require(callable(smoke), "missing smoke transport")

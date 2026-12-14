@@ -21,7 +21,7 @@ export JAVA_HOME="$HOME/.local/opt/jdk-25"
 
 **Hosted release blocked.** `deploy-product` is the only TEST deployment dispatch. It takes no operator inputs. CI builds and checks an immutable candidate; neither CI nor a separate ZIP workflow deploys. The standalone `terraform` dispatch only performs an unsaved foundation `PLAN`. It cannot supply deployment evidence or be promoted. The [test demo ADR](ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md) covers private plan custody.
 
-With separate authorization, the product route on current protected `main` verifies the unique first-attempt successful push CI run, artifact ID, manifest and bundle for that SHA. It calls the local `terraform.yml` at the same revision with `test` and `APPLY` fixed. This always requires a **full** PLAN. Missing runtime or custody evidence fails preflight rather than selecting the foundation root. The outer release and inner test writer use distinct concurrency groups; PLAN, APPLY and the product writer each use the same `test` Environment and writer lock.
+With separate authorization, the product route on current protected `main` verifies the unique first-attempt successful push CI run, artifact ID, manifest and bundle for that SHA. It calls the local `terraform.yml` at the same revision with `test` and `APPLY` fixed. This always requires a **full** PLAN. Missing runtime or custody evidence fails preflight rather than selecting the foundation root. The outer release and inner test writer use distinct concurrency groups. PLAN and APPLY each hold the `test` writer lock through any product steps.
 
 | Full PLAN | APPLY | Product handoff |
 | --- | --- | --- |
@@ -103,7 +103,9 @@ If neither write is confirmed, the job reports runner-only recovery. The restric
 
 ## Product consumption and remaining blockers
 
-The called workflow returns non-environment scope fingerprints and an allowlisted `release` through `needs`: two REST API IDs, distribution ID, result, issue time and digests binding the reviewed change, CI candidate, run, target, publication and state. It checks non-sensitive string outputs against actual managed instances, including the proxy resource, ANY/CUSTOM method, request authorizer and POST integration. The console bucket contains the masked account ID, so the writer re-derives and verifies it locally. No raw state, plan, role, credentials or transfer file crosses the workflow boundary. A missing, masked, mismatched or 20-minute-old handoff stops the writer. A new run must start with PLAN.
+For `deploy-product` only, Fernando's 2026-12-14 decision authorizes product steps under the native PLAN approval on verified full no-change. For changes, only the independent native APPLY approval covers product execution after successful application of the exact reviewed plan. There is no PRODUCT review. Product runs before that protected job finalizes, only after Terraform checks, private workspace cleanup and clearing the Terraform session. Recheck authorization and obtain a distinct `test-release` session with the same role. Both phases share the 24-minute job limit.
+
+The terminal job consumes its own stack step's allowlisted `release`: two REST API IDs, distribution ID, result, issue time and digests binding the reviewed change, CI candidate, run, target, publication and state. It checks non-sensitive string outputs against actual managed instances, including the proxy resource, ANY/CUSTOM method, request authorizer and POST integration. The console bucket contains the masked account ID, so the writer re-derives and verifies it locally. No raw state, plan, role, credentials or transfer file crosses the workflow boundary. A missing, masked, mismatched or 20-minute-old handoff stops the writer. A new run must start with PLAN.
 
 Full PLAN consumes the protected revision's issuer, image, service identity and trust pins independently of backend installation. The regional extension pin and TEST profile are absent here, so binding stops before OIDC. With verified pins, the writer must also confirm the SecureString version without decryption and the current truststore versions and checksums before ZIP publication. APPLY and the consumer separately require reviewed service handlers, execution settings and ownership evidence matching the verified CI package. The existing four stack handlers cannot substitute for these services.
 
@@ -113,7 +115,7 @@ Under the same writer lock, recheck protected main, approval attribution, identi
 
 **Unavailable:** trusted per-job approval attribution, verified runtime pins, issuer and service identity, mTLS lifecycle, authenticated backend builds/configuration, isolated preview transport and authoritative smoke evidence. Run-level approval counts are insufficient. The existing CI package does not prove the two backend contracts. Console staging is not public activation; this route does not replan or take over Terraform's serving function. No release inventory, manual ARN, private stack JSON, lifecycle flip or second dispatch unlocks this path. Independent QA, Security and human acceptance remain pending.
 
-The separate protected product job would also require its own `test` decision after PLAN or APPLY. This is an unresolved extra gate. Do not drop Environment protection or start product writes inside an upstream job before its final result is known.
+Product failure fails the protected job and caller. A status-only job checks completion on the correct branch, including refusal of skipped required APPLY or missing product success. It has no deployment permissions.
 
 ## Registry provisioning
 

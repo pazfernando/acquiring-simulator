@@ -2,6 +2,7 @@
 from copy import deepcopy
 from contextlib import ExitStack
 import json
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -151,12 +152,29 @@ class ProductGate(unittest.TestCase):
             ("infrastructure", {"uses": "other.yml"}), ("infrastructure", {"concurrency": caller["concurrency"]}),
             ("result", {"if": "always()"}), ("result", {"outputs": {"release": "ready"}}),
             ("apply", {"if": "success()"}), ("apply", {"continue-on-error": True}),
-            ("product", {"if": "!cancelled()"}), ("product", {"needs": ["candidate"]}),
-            ("product", {"permissions": {"contents": "write"}}), ("product", {"environment": "other"}),
+            ("plan", {"permissions": {"contents": "write"}}), ("plan", {"environment": "other"}),
         ]:
             a, b = deepcopy(caller), deepcopy(infra)
             (a if job in a["jobs"] else b)["jobs"][job].update(delta)
             self.assertFalse(valid(a, b), job)
+        for index, delta in [(-4, {"run": "true"}), (-3, {"if": "always()"}),
+                             (-2, {"if": "always()"}), (-1, {"continue-on-error": True})]:
+            b = deepcopy(infra)
+            b["jobs"]["plan"]["steps"][index].update(delta)
+            self.assertFalse(valid(caller, b))
+
+    def test_caller_requires_terminal_product_success(self):
+        infra, _ = policy.load(policy.DEFAULT_TERRAFORM)
+        script = infra["jobs"]["result"]["steps"][0]["run"]
+        for values in (("success", "unchanged", "success", "skipped", ""),
+                       ("success", "changed", "skipped", "success", "success")):
+            env = dict(zip(("PLAN", "OUTCOME", "PLAN_PRODUCT", "APPLY", "APPLY_PRODUCT"), values))
+            self.assertEqual(subprocess.run(["bash", "-c", script], env=env).returncode, 0)
+            for key in env:
+                for value in ("failure", "cancelled", "skipped", "", "success"):
+                    if value != env[key]:
+                        self.assertNotEqual(subprocess.run(["bash", "-c", script],
+                                                           env=env | {key: value}).returncode, 0)
 
     def test_exit_requires_consistent_rendered_actions(self):
         for changed in (True, False):
@@ -177,21 +195,38 @@ class ProductGate(unittest.TestCase):
         state = {"resources": IDS, "serial": 1234, "lineage": "private", "version": "hidden"}
         noop = product.receipt(env, state, "unchanged", "", {"version": "v1"})
         applied = product.receipt(env, state, "applied", review, {"version": "v1"})
-        for raw, fields in [
-            (noop, dict(OUTCOME="unchanged", APPLY_RESULT="skipped", PLAN_RELEASE=noop,
-                        APPLY_RELEASE="", READY="", REVIEW="", BASELINE="")),
-            (applied, dict(OUTCOME="changed", APPLY_RESULT="success", PLAN_RELEASE="", APPLY_RELEASE=applied,
-                           READY="true", REVIEW=review, BASELINE="1:42:" + "d"*64)),
+        fields = dict(STACK="success", READY="", REVIEW="", BASELINE="")
+        baseline = "1:42:" + "d"*64
+        saved = env | dict(STACK="success", GITHUB_JOB="plan", OUTCOME="changed", RELEASE="",
+                           READY="true", REVIEW=review, BASELINE=baseline)
+        self.assertIsNone(product.terminal(saved))
+        for delta in ({"READY": ""}, {"BASELINE": ""}, {"REVIEW": ""}, {"RELEASE": noop}):
+            with self.assertRaises(ReleaseRefused):
+                product.terminal(saved | delta)
+        for raw, branch in [
+            (noop, dict(GITHUB_JOB="plan", OUTCOME="unchanged", RELEASE=noop)),
+            (applied, dict(GITHUB_JOB="apply", OUTCOME="applied", RELEASE=applied,
+                           REVIEW_DIGEST=review, PLAN_REVIEW=baseline)),
         ]:
-            case = env | fields
-            self.assertEqual(product.result(case), raw)
+            case = env | fields | branch
+            with patch.object(stack, "operation", return_value=("202", review if raw == applied else None)) as op:
+                self.assertEqual(product.terminal(case), json.loads(raw))
+                op.assert_called_once_with(case, terminal_plan=raw == noop)
+            with patch.object(stack, "operation", side_effect=ReleaseRefused("attribution unavailable")):
+                with self.assertRaisesRegex(ReleaseRefused, "attribution"):
+                    product.terminal(case)
             self.assertNotIn("private", raw)
-            for k, v in fields.items():
+            for k, v in (fields | branch).items():
                 with self.assertRaises((ValueError, ReleaseRefused)):
-                    product.result(case | {k: "" if v else "unexpected"})
-            for bad in ("failure", "cancelled", "unknown", "skipped" if raw == applied else "success"):
+                    product.terminal(case | {k: "" if v else "unexpected"})
+            for delta in ({"STACK": "failure"}, {"STACK": "cancelled"}, {"STACK": "skipped"},
+                          {"OPERATION": "PLAN"}, {"REVIEW_DIGEST": "a"*64},
+                          {"RELEASE": applied if raw == noop else noop}):
                 with self.assertRaises(ReleaseRefused):
-                    product.result(case | {"APPLY_RESULT": bad})
+                    product.terminal(case | delta)
+            for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+                with self.assertRaisesRegex(ReleaseRefused, "session not cleared"):
+                    product.main(case | {key: "fixture"}, "bind")
             for delta in ({"GITHUB_RUN_ID": "other"}, {"GITHUB_RUN_ATTEMPT": "2"},
                           {"GITHUB_SHA": "e"*40}, {"CANDIDATE": "101:106:" + "b"*64}):
                 with self.assertRaises(ReleaseRefused):

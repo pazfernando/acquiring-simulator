@@ -726,6 +726,17 @@ class StackDispatch(unittest.TestCase):
             self.dispatch("execute", 1)
         self.assertFalse(self.verbs)
 
+    def test_terminal_no_change_needs_attributed_plan_not_just_one_review(self):
+        with patch.dict(os.environ, self.env | {"OPERATION": "APPLY"}, clear=True):
+            with patch.object(provision, "require_job_attribution", self.attribution):
+                with self.assertRaisesRegex(ReleaseRefused, "native PLAN job attribution unavailable"):
+                    provision.operation(os.environ, terminal_plan=True)
+            self.assertEqual(provision.operation(os.environ, terminal_plan=True), ("202", None))
+            provision.require_job_attribution.assert_called_once_with("202", self.history, jobs=("plan",))
+            self.history.append(deepcopy(self.review))
+            with self.assertRaisesRegex(ReleaseRefused, "ambiguous"):
+                provision.operation(os.environ, terminal_plan=True)
+
     def test_no_job_attribution_even_if_rows_look_different(self):
         self.plan()
         with patch.object(provision, "require_job_attribution", self.attribution):

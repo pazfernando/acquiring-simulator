@@ -76,7 +76,10 @@ and version expiry for saved plans. See the [manual procedure](../../docs/aws-op
 A missing state bucket, ambiguous history,
 active lock or changed state stops the run. `APPLY` consumes only a privately
 saved plan approved by the owner after PLAN. Both jobs use the selected
-`test` Environment directly. The first approval permits planning only.
+`test` Environment directly. In `deploy-product` only, PLAN approval also
+authorizes product steps after verified full no-change. With changes, only
+independent APPLY approval covers those steps, after successful exact APPLY.
+The terminal job must complete Terraform validation and cleanup first.
 Enablement requires verified provider enforcement. Standalone runs are unsaved diagnostics only.
 
 State is environment-separated by key and locked with S3-native `use_lockfile`.

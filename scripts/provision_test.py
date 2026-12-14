@@ -321,7 +321,7 @@ def require_job_attribution(run, history, *, jobs=("plan", "apply")):
     raise ReleaseRefused(f"independent native {phases} job attribution unavailable")
 
 
-def review_baseline(run, *, baseline=None):
+def review_baseline(run, *, baseline=None, terminal_plan=False):
     """Bind the PLAN count and stable protection identities, not review metadata."""
     gate = github("environments/test")
     reject_bypass(gate)
@@ -361,10 +361,12 @@ def review_baseline(run, *, baseline=None):
                 "independent native test owner review required")
     if baseline is not None:
         require_job_attribution(run, history)
+    elif terminal_plan:
+        require_job_attribution(run, history, jobs=("plan",))
     return f"{len(history)}:{protection}"
 
 
-def operation(environ):
+def operation(environ, *, terminal_plan=False):
     run, job = environ["GITHUB_RUN_ID"], environ["GITHUB_JOB"]
     action = environ["OPERATION"]
     require(action in ("PLAN", "APPLY") and re.fullmatch("[1-9][0-9]*", run)
@@ -385,7 +387,7 @@ def operation(environ):
             and type(record["run_attempt"]) is int
             and human(record["actor"], sender["id"], sender["login"]), "invalid current run")
     if job == "plan":
-        review_baseline(run)
+        review_baseline(run, terminal_plan=terminal_plan)
         return run, None
     digest = environ.get("REVIEW_DIGEST", "")
     require(job == "apply" and action == "APPLY" and re.fullmatch(HASH, digest)
@@ -671,6 +673,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
 
         def publish(outcome):
             from deploy_product import receipt
+            require(not (root / "errored.tfstate").exists(), "emergency state requires reconciliation")
             current = observe_backend(read, env, work, binding | {"release_outputs": True}, bucket_args)
             require(current is not None, "missing deployed TEST state")
             outputs = strict_json(tf("output", "-json"))

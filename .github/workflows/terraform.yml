@@ -8,13 +8,6 @@ on:
       candidate: {type: string, required: true}
     secrets:
       HISTORY_CURSOR: {required: false}
-    outputs:
-      outside_scope:
-        description: Non-environment fingerprints for product scope verification
-        value: ${{ jobs.route.outputs.outside_scope }}
-      release:
-        description: Validated public TEST resource IDs and run-bound receipt
-        value: ${{ jobs.result.outputs.release }}
   workflow_dispatch:
     inputs:
       target:
@@ -124,7 +117,7 @@ jobs:
     name: Plan the test stack
     outputs:
       outcome: ${{ steps.stack.outputs.outcome }}
-      release: ${{ steps.stack.outputs.release }}
+      product: ${{ steps.product.outcome }}
       apply_ready: ${{ steps.stack.outputs.apply_ready }}
       review_digest: ${{ steps.stack.outputs.review_digest }}
       plan_review: ${{ steps.stack.outputs.plan_review }}
@@ -221,11 +214,59 @@ jobs:
         id: stack
         env: *test_inputs
         run: python3 -B scripts/provision_test.py execute
+      - name: Clear Terraform session before product binding
+        if: always()
+        run: printf '%s\n' AWS_ACCESS_KEY_ID= AWS_SECRET_ACCESS_KEY= AWS_SESSION_TOKEN= >> "$GITHUB_ENV"
+      - name: Verify stack handoff and terminal authorization
+        id: terminal
+        if: inputs.operation == 'APPLY'
+        env: &product_inputs
+          OPERATION: ${{ inputs.operation }}
+          CANDIDATE: ${{ inputs.candidate }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REF_PROTECTED: ${{ github.ref_protected }}
+          OUTSIDE_SCOPE: ${{ needs.route.outputs.outside_scope }}
+          OUTSIDE_AWS_ACCOUNT_ID: ${{ needs.route.outputs.outside_account_id }}
+          OUTSIDE_AWS_ROLE_ARN: ${{ needs.route.outputs.outside_role_arn }}
+          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+          BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
+          DNS_ZONE_ID: ${{ vars.DNS_ZONE_ID }}
+          PRIVATE_BUCKET: ${{ vars.PRIVATE_BUCKET }}
+          LEGACY_STATE_BUCKET_NAMES: ${{ vars.LEGACY_STATE_BUCKET_NAMES }}
+          STACK: ${{ steps.stack.outcome }}
+          OUTCOME: ${{ steps.stack.outputs.outcome }}
+          RELEASE: ${{ steps.stack.outputs.release }}
+          READY: ${{ steps.stack.outputs.apply_ready }}
+          REVIEW: ${{ steps.stack.outputs.review_digest }}
+          BASELINE: ${{ steps.stack.outputs.plan_review }}
+        run: python3 -B scripts/deploy_product.py bind
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        if: steps.terminal.outputs.role != ''
+        with:
+          role-to-assume: ${{ steps.terminal.outputs.role }}
+          allowed-account-ids: ${{ steps.terminal.outputs.account }}
+          aws-region: ${{ steps.terminal.outputs.region }}
+          audience: sts.amazonaws.com
+          role-session-name: test-release
+          role-duration-seconds: 1200
+          mask-aws-account-id: true
+          unset-current-credentials: true
+          translate-env-variables: false
+          action-timeout-s: 60
+      - name: Install synthetic backends, stage console and verify smoke
+        id: product
+        if: steps.terminal.outputs.role != ''
+        env: *product_inputs
+        run: python3 -B scripts/deploy_product.py deploy
 
   apply:
     name: Apply the reviewed test stack
     needs: [route, plan]
-    if: inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' && needs.plan.outputs.outcome == 'changed' && needs.plan.outputs.release == '' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != '' && needs.plan.outputs.plan_review != ''
+    if: inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' && needs.plan.outputs.outcome == 'changed' && needs.plan.outputs.product == 'skipped' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != '' && needs.plan.outputs.plan_review != ''
     environment: ${{ inputs.target }}
     env:
       REVIEW_DIGEST: ${{ needs.plan.outputs.review_digest }}
@@ -235,30 +276,25 @@ jobs:
     concurrency: *writer
     permissions: *writer_permissions
     outputs:
-      release: ${{ steps.stack.outputs.release }}
+      product: ${{ steps.product.outcome }}
     steps: *writer_steps
 
   result:
     needs: [plan, apply]
-    # A skipped dependency is legitimate only for an independently verified zero exit.
-    if: ${{ !cancelled() && inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' }}
-    permissions:
-      contents: read
+    if: ${{ !cancelled() && inputs.operation == 'APPLY' }}
+    permissions: {}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    outputs:
-      release: ${{ steps.verify.outputs.release }}
     steps:
-      - *checkout
-      - *verify_revision
-      - id: verify
+      - name: Require successful product completion on the correct branch
         env:
-          CANDIDATE: ${{ inputs.candidate }}
+          PLAN: ${{ needs.plan.result }}
           OUTCOME: ${{ needs.plan.outputs.outcome }}
-          READY: ${{ needs.plan.outputs.apply_ready }}
-          REVIEW: ${{ needs.plan.outputs.review_digest }}
-          BASELINE: ${{ needs.plan.outputs.plan_review }}
-          PLAN_RELEASE: ${{ needs.plan.outputs.release }}
-          APPLY_RESULT: ${{ needs.apply.result }}
-          APPLY_RELEASE: ${{ needs.apply.outputs.release }}
-        run: python3 -B scripts/deploy_product.py result
+          PLAN_PRODUCT: ${{ needs.plan.outputs.product }}
+          APPLY: ${{ needs.apply.result }}
+          APPLY_PRODUCT: ${{ needs.apply.outputs.product }}
+        run: |
+          case "$PLAN:$OUTCOME:$PLAN_PRODUCT:$APPLY:$APPLY_PRODUCT" in
+            success:unchanged:success:skipped:|success:changed:skipped:success:success) exit 0 ;;
+            *) exit 1 ;;
+          esac

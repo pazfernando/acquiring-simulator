@@ -822,10 +822,6 @@ def check_terraform(doc: dict, report: Report) -> None:
         and dispatch["workflow_call"] == {
             "inputs": {k: {"type": "string", "required": True} for k in ("target", "operation", "candidate")},
             "secrets": {"HISTORY_CURSOR": {"required": False}},
-            "outputs": {"outside_scope": {"description": "Non-environment fingerprints for product scope verification",
-                                          "value": "${{ jobs.route.outputs.outside_scope }}"},
-                        "release": {"description": "Validated public TEST resource IDs and run-bound receipt",
-                                    "value": "${{ jobs.result.outputs.release }}"}},
         }
         and {name: {k: v for k, v in spec.items() if k != "description"}
              for name, spec in inputs.items()} == expected,
@@ -928,6 +924,17 @@ def check_terraform(doc: dict, report: Report) -> None:
         and plan.get("runs-on") == "ubuntu-latest"
         and plan.get("timeout-minutes") == JOB_MINUTES,
     )
+    product_env = {k: enrolled[k] for k in (
+        "OPERATION", "CANDIDATE", "GH_TOKEN", "GITHUB_REF_PROTECTED", "OUTSIDE_SCOPE",
+        "OUTSIDE_AWS_ACCOUNT_ID", "OUTSIDE_AWS_ROLE_ARN", "AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "AWS_REGION",
+        "TF_STATE_BUCKET", "TF_STATE_KEY", "BASE_DOMAIN", "DNS_ZONE_ID", "PRIVATE_BUCKET", "LEGACY_STATE_BUCKET_NAMES")}
+    product_env["STACK"] = "${{ steps.stack.outcome }}"
+    product_env.update({key: "${{ steps.stack.outputs." + value + " }}" for key, value in {
+        "OUTCOME": "outcome", "RELEASE": "release", "READY": "apply_ready", "REVIEW": "review_digest",
+        "BASELINE": "plan_review"}.items()})
+    terminal = "steps.terminal.outputs.role != ''"
+    session = assume("terminal")
+    session["with"]["role-session-name"] = "test-release"
     report.check(
         "both operations bind the same Environment role before OIDC and use only the guarded helper",
         list(map(action, steps_of(plan))) == [
@@ -941,6 +948,12 @@ def check_terraform(doc: dict, report: Report) -> None:
             },
             assume("binding"),
             {"run": helper + "execute", "env": enrolled, "id": "stack"},
+            {"if": "always()", "run": "printf '%s\\n' AWS_ACCESS_KEY_ID= AWS_SECRET_ACCESS_KEY= AWS_SESSION_TOKEN= "
+                                      '>> "$GITHUB_ENV"'},
+            {"id": "terminal", "if": "inputs.operation == 'APPLY'", "env": product_env,
+             "run": "python3 -B scripts/deploy_product.py bind"},
+            session | {"if": terminal},
+            {"id": "product", "if": terminal, "env": product_env, "run": "python3 -B scripts/deploy_product.py deploy"},
         ],
     )
     report.check(
@@ -952,16 +965,17 @@ def check_terraform(doc: dict, report: Report) -> None:
         and plan.get("permissions") == {"contents": "read", "actions": "read", "id-token": "write"},
     )
     ready = ("inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' "
-             "&& needs.plan.outputs.outcome == 'changed' && needs.plan.outputs.release == '' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != '' "
+             "&& needs.plan.outputs.outcome == 'changed' && needs.plan.outputs.product == 'skipped' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != '' "
              "&& needs.plan.outputs.plan_review != ''")
     report.check("only saved changes with PLAN review evidence reach APPLY",
                  plan.get("outputs") == {key: "${{ steps.stack.outputs." + key + " }}"
-                                         for key in ("apply_ready", "review_digest", "plan_review", "outcome", "release")})
+                                         for key in ("apply_ready", "review_digest", "plan_review", "outcome")}
+                 | {"product": "${{ steps.product.outcome }}"})
     writer = {key: value for key, value in plan.items() if key not in ("name", "outputs")}
     report.check("same-run APPLY requires saved changes and reuses the exact test writer",
                  job_map.get("apply") == writer | {
                      "name": "Apply the reviewed test stack", "needs": ["route", "plan"],
-                     "if": ready, "outputs": {"release": "${{ steps.stack.outputs.release }}"},
+                     "if": ready, "outputs": {"product": "${{ steps.product.outcome }}"},
                      "env": {"REVIEW_DIGEST": "${{ needs.plan.outputs.review_digest }}",
                              "PLAN_REVIEW": "${{ needs.plan.outputs.plan_review }}"},
                  })
@@ -977,12 +991,11 @@ def check_terraform(doc: dict, report: Report) -> None:
 def check_product(doc, terraform, report):
     flow = jobs(doc)
     candidate = flow.get("candidate", {})
-    product = flow.get("product", {})
     writer = jobs(terraform)["plan"]
     gate = jobs(terraform).get("result", {})
     report.check("one serialized manual TEST entry; no cloud identity in candidate",
                  on_block(doc) == {"workflow_dispatch": None}
-                 and set(flow) == {"candidate", "infrastructure", "product"}
+                 and set(flow) == {"candidate", "infrastructure"}
                  and doc.get("permissions") == {"contents": "read"}
                  and doc.get("concurrency") == {"group": "acquiring-simulator-test-product",
                                                 "cancel-in-progress": False}
@@ -999,38 +1012,17 @@ def check_product(doc, terraform, report):
                      "with": {"target": "test", "operation": "APPLY", "candidate": "${{ needs.candidate.outputs.candidate }}"},
                      "secrets": {"HISTORY_CURSOR": "${{ secrets.HISTORY_CURSOR }}"},
                  })
-    report.check("the resolver admits only successful PLAN and checks both native job results",
-                 gate.get("needs") == ["plan", "apply"] and gate.get("permissions") == {"contents": "read"}
-                 and gate.get("if") == ("${{ !cancelled() && inputs.operation == 'APPLY' && github.run_attempt == '1' "
-                                        "&& needs.plan.result == 'success' }}")
-                 and gate.get("outputs") == {"release": "${{ steps.verify.outputs.release }}"}
-                 and steps_of(gate) == writer["steps"][1:3] + [{
-                     "id": "verify", "run": "python3 -B scripts/deploy_product.py result",
-                     "env": {"CANDIDATE": "${{ inputs.candidate }}", "APPLY_RESULT": "${{ needs.apply.result }}",
-                             "APPLY_RELEASE": "${{ needs.apply.outputs.release }}",
-                             **{k: "${{ needs.plan.outputs." + v + " }}" for k, v in {
-                                 "OUTCOME": "outcome", "READY": "apply_ready", "REVIEW": "review_digest",
-                                 "BASELINE": "plan_review", "PLAN_RELEASE": "release"}.items()}},
-                 }])
-    steps = steps_of(product)
-    report.check("only the guarded product consumer can take the writer lock and use TEST identity",
-                 product.get("needs") == ["candidate", "infrastructure"]
-                 and product.get("if") == ("success() && github.run_attempt == '1' && needs.candidate.result == 'success' "
-                                           "&& needs.infrastructure.result == 'success' && needs.infrastructure.outputs.release != ''")
-                 and product.get("environment") == "test" and product.get("permissions") == writer["permissions"]
-                 and product.get("concurrency") == writer["concurrency"]
-                 and len(steps) == 4 and steps[0] == writer["steps"][1]
-                 and steps[1]["run"] == "python3 -B scripts/deploy_product.py bind"
-                 and steps[1]["env"] == steps[3]["env"]
-                 and steps[1]["env"]["RELEASE"] == "${{ needs.infrastructure.outputs.release }}"
-                 and steps[1]["env"]["OUTSIDE_SCOPE"] == "${{ needs.infrastructure.outputs.outside_scope }}"
-                 and on_block(terraform)["workflow_call"]["outputs"]["outside_scope"]["value"]
-                 == "${{ jobs.route.outputs.outside_scope }}"
-                 and steps[1]["env"]["CANDIDATE"] == "${{ needs.candidate.outputs.candidate }}"
-                 and steps[2] == {"uses": writer["steps"][5]["uses"],
-                                  "with": writer["steps"][5]["with"] | {"role-session-name": "test-release"}}
-                 and steps[3]["run"] == "python3 -B scripts/deploy_product.py deploy"
-                 and all("if" not in step for step in steps))
+    report.check("status only: require product success on exactly the terminal branch",
+                 gate == {"needs": ["plan", "apply"], "permissions": {}, "runs-on": "ubuntu-latest",
+                          "timeout-minutes": 5, "if": "${{ !cancelled() && inputs.operation == 'APPLY' }}",
+                          "steps": [{"name": "Require successful product completion on the correct branch",
+                                     "env": {"PLAN": "${{ needs.plan.result }}", "APPLY": "${{ needs.apply.result }}",
+                                             "OUTCOME": "${{ needs.plan.outputs.outcome }}",
+                                             "PLAN_PRODUCT": "${{ needs.plan.outputs.product }}",
+                                             "APPLY_PRODUCT": "${{ needs.apply.outputs.product }}"},
+                                     "run": 'case "$PLAN:$OUTCOME:$PLAN_PRODUCT:$APPLY:$APPLY_PRODUCT" in\n'
+                                            '  success:unchanged:success:skipped:|success:changed:skipped:success:success) exit 0 ;;\n'
+                                            '  *) exit 1 ;;\nesac\n'}]})
     report.check("no error suppression in release graph",
                  all("continue-on-error" not in node for job in [*flow.values(), gate]
                      for node in [job, *steps_of(job)]))
@@ -1081,7 +1073,6 @@ def check_environments(files: dict, report: Report) -> None:
             expected = "${{ inputs.target }}" if label == "terraform.yml" else "test"
             guarded = (label, name) in {
                 ("terraform.yml", "plan"), ("terraform.yml", "apply"),
-                ("deploy-product.yml", "product"),
             }
             if environment is None:
                 ungated.append(f"{label}:{name}")
