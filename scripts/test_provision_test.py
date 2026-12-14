@@ -224,18 +224,7 @@ class StackDispatch(unittest.TestCase):
         owner = dict(type="User", id=819418, login="pazfernando", node_id="owner-node",
                      avatar_url="https://example.invalid/avatar", site_admin=False,
                      user_view_type="public", gravatar_id="")
-        gate = {"id": 42, "name": "test-apply-approval", "node_id": "fixture",
-                "created_at": "2026-12-13T00:00:00Z", "url": "https://example.invalid/api",
-                "updated_at": "2026-12-14T00:00:00Z", "html_url": "https://example.invalid"}
-        self.evidence = {}
-        self.gate = gate | {
-            "can_admins_bypass": False,
-            "deployment_branch_policy": {"protected_branches": True, "custom_branch_policies": False},
-            "protection_rules": [
-                {"type": "required_reviewers", "id": 76, "node_id": "review", "prevent_self_review": True,
-                 "reviewers": [{"type": "User", "reviewer": owner}]},
-                {"type": "branch_policy", "id": 77, "node_id": "branch"},
-            ]}
+        gate = {"id": 42, "name": "test"}
         self.review = dict(state="approved", environments=[gate], user=owner.copy(), comment="Reviewed")
         self.history = [self.review]
         self.env = enrolled(dict.fromkeys(provision.RELEASE_FUNCTIONS.values(), ARTIFACT)) | dict(
@@ -325,9 +314,6 @@ class StackDispatch(unittest.TestCase):
             keys = {"PATH", "HOME", "GH_TOKEN"} if args[0] == "gh" else {"PATH", "HOME"}
             self.assertEqual(env, {k: self.env[k] for k in keys})
             if args[0] == "git":
-                if args[1] == "show":
-                    self.assertEqual(args[2], "HEAD:.github/test-apply-approval.json")
-                    return result(self.evidence)
                 return result(self.env["GITHUB_SHA"].encode())
             if args[2].endswith("/branches/main"):
                 self.main_checks.append(os.environ["GITHUB_RUN_ID"])
@@ -337,8 +323,6 @@ class StackDispatch(unittest.TestCase):
                 return result(b"")
             if args[2].endswith("/artifacts"):
                 return result(b"105")
-            if args[2].endswith("/environments/test-apply-approval"):
-                return result(self.gate)
             if args[2].endswith("/approvals"):
                 self.assertEqual(args[2], f"repos/{provision.TEST_REPOSITORY}/actions/runs/202/approvals")
                 return result(self.history)
@@ -431,20 +415,18 @@ class StackDispatch(unittest.TestCase):
 
     def plan(self):
         self.env.update(OPERATION="APPLY")
-        self.dispatch("check", GITHUB_JOB="readiness")
         self.dispatch("bind")
         self.dispatch("execute")
         output = dict(line.split("=", 1) for line in (self.work / "output").read_text().splitlines())
         self.assertEqual(output["apply_ready"], "true")
         summary = (self.work / "summary").read_text()
         self.assertIn(output["review_digest"], summary)
-        self.assertIn(output["gate_digest"], summary)
-        self.assertIn(f"ID `{self.gate['id']}`", summary)
-        self.assertIn('"branch_policy": 77', summary)
+        self.assertEqual(output["plan_review"], provision.fingerprint(self.review))
+        self.history.append(self.review | {"comment": "Apply"})
         self.assertIn(hashlib.sha256(self.plan_bytes).hexdigest(), summary)
         self.assertNotIn("private", summary)
         self.assertEqual(self.objects["private-test", self.prefix+"plans/202.tfplan"], self.plan_bytes)
-        self.env.update(GITHUB_JOB="apply", REVIEW_DIGEST=output["review_digest"], GATE_DIGEST=output["gate_digest"])
+        self.env.update(GITHUB_JOB="apply", REVIEW_DIGEST=output["review_digest"], PLAN_REVIEW=output["plan_review"])
 
     def test_stack_exact_plan_same_run_and_provenance_environments(self):
         self.assertEqual(read_mode(), PENDING)
@@ -466,101 +448,62 @@ class StackDispatch(unittest.TestCase):
         self.assertFalse((self.work / "output").exists())
         self.dispatch("bind", 1, GITHUB_JOB="apply", OPERATION="APPLY", PRIVATE_BUCKET="")
 
-    def test_unverified_gate_blocks_only_changed_apply(self):
-        for key in ("id", "deployment_branch_policy", "can_admins_bypass"):
-            with patch.dict(self.gate):
-                del self.gate[key]
-                self.dispatch("execute", 1, OPERATION="APPLY")
+    def test_changed_apply_needs_one_plan_review_before_saving(self):
+        for self.history in ([], [self.review]*2, [self.review | {"state": "rejected"}]):
+            self.dispatch("execute", 1, OPERATION="APPLY")
         self.assertFalse(self.objects)
         with patch.object(provision, "github", side_effect=AssertionError):
             self.dispatch("execute")
         self.assertTrue(self.objects)
         self.assertFalse((self.work / "output").exists())
 
-    def test_external_evidence_only_for_omitted_bypass_setting(self):
-        del self.gate["can_admins_bypass"]
-        self.evidence = dict(snapshot_sha256=provision.fingerprint(self.gate), can_admins_bypass=False,
-                             expires=4102444800, evidence_sha256="d"*64)
+    def test_plan_review_alone_never_authorizes_apply(self):
         self.plan()
-        self.dispatch("bind")
-        with patch.dict(self.evidence, expires=1):
-            self.dispatch("bind", 1)
-        with patch.dict(self.gate, can_admins_bypass=True):
-            self.dispatch("bind", 1)
-        self.history = []
+        self.history.pop()
         self.dispatch("bind", 1)
-
-    def test_dynamic_gate_replacement_and_policy_drift(self):
-        self.gate["id"] = self.review["environments"][0]["id"] = 987
-        self.plan()
-        self.dispatch("bind")
-        self.dispatch("bind", 1, GATE_DIGEST="")
-        for value in (None, {}, {"protected_branches": False, "custom_branch_policies": True}):
-            with patch.dict(self.gate, deployment_branch_policy=value):
-                self.dispatch("bind", 1)
-        for rule in self.gate["protection_rules"]:
-            with patch.dict(rule, id=999):
-                self.assertIn("environment changed", self.dispatch("bind", 1))
-        self.gate["id"] = self.review["environments"][0]["id"] = 988
-        self.assertIn("environment changed", self.dispatch("bind", 1))
-        with patch.dict(os.environ, self.env, clear=True):
-            _, substituted = provision.verify_gate(self.env)
-        self.assertIn("reviewed inputs changed", self.dispatch("execute", 1, GATE_DIGEST=substituted))
-        self.assertEqual(len(self.objects), 1)
-
-    def test_gate_changed_before_reservation(self):
-        self.plan()
-        replacement = deepcopy(self.gate)
-        replacement["protection_rules"][0]["id"] += 1
-        gates = iter([self.gate, replacement])
-        github = provision.github
-
-        def read(path):
-            return next(gates) if path.startswith("environments/") else github(path)
-
-        with patch.object(provision, "github", read):
-            self.assertIn("environment changed", self.dispatch("execute", 1))
+        self.dispatch("execute", 1)
         self.assertEqual(len(self.objects), 1)
         self.assertNotIn("apply", self.verbs)
+
+    def test_history_order_and_original_review_binding(self):
+        self.plan()
+        self.history.reverse()
+        self.dispatch("bind")
+        self.dispatch("bind", 1, PLAN_REVIEW="")
+        self.history[1] = self.review | {"comment": "Different"}
+        self.dispatch("bind", 1)
+        substituted = provision.fingerprint(self.history[1])
+        self.assertIn("reviewed inputs changed", self.dispatch("execute", 1, PLAN_REVIEW=substituted))
+
+    def test_duplicate_plan_record_is_not_an_additional_review(self):
+        self.plan()
+        self.history = [self.review, deepcopy(self.review)]
+        self.assertIn("indistinguishable", self.dispatch("bind", 1))
 
     def test_native_review_required_before_identity(self):
         self.plan()
         invalid = (
             {"state": "pending"}, {"state": "rejected"}, {"state": "bypassed"}, {"bypassed": True},
             {"user": self.review["user"] | {"id": 17}}, {"user": self.review["user"] | {"type": "Bot"}},
-            {"environments": [{"id": 42, "name": "test"}]}, {"environments": []},
-            {"environments": [{"id": 43, "name": provision.GATE}]},
+            {"environments": [{"id": 42, "name": "production"}]}, {"environments": []},
+            {"environments": [{"id": 43, "name": "test"}]},
         )
-        for history in [[], [self.review]*2, {}, b"invalid"] + [[self.review | delta] for delta in invalid]:
+        for history in [[], [self.review]*3, {}, b"invalid"] + [[self.review, self.review | delta] for delta in invalid]:
             self.history = history
             self.dispatch("bind", 1)
-        self.history = [self.review]
+        self.history = [self.review, self.review | {"comment": "Apply"}]
         self.dispatch("bind", 1, GITHUB_RUN_ATTEMPT="2")
         with patch.object(provision, "github", side_effect=subprocess.TimeoutExpired("gh", 90)):
             self.dispatch("bind", 1)
         with patch.object(provision, "github", side_effect=PermissionError):
             self.dispatch("bind", 1)
-        for delta in ({"can_admins_bypass": True}, {"protection_rules": []}, {"id": 43}):
-            with patch.dict(self.gate, delta):
-                self.dispatch("bind", 1)
-        self.gate["protection_rules"][0]["prevent_self_review"] = False
-        self.dispatch("bind", 1)
         Path(self.env["GITHUB_EVENT_PATH"]).write_text(json.dumps({"sender": self.review["user"]}))
         self.dispatch("bind", 1, GITHUB_JOB="plan", GITHUB_ACTOR_ID="819418")
 
-    def test_nested_bypass_and_invalid_comment_block_native_review(self):
+    def test_nested_bypass_blocks_native_review(self):
         self.plan()
-        rule = self.gate["protection_rules"][0]
-        for target, delta in (
-            (self.review, {"comment": {}}),
-            (self.review["user"], {"bypassed": True}),
-            (rule, {"can_admins_bypass": True}),
-            (rule["reviewers"][0]["reviewer"], {"bypassed": True}),
-            (rule["reviewers"][0], {"can_admins_bypass": True}),
-        ):
-            with self.subTest(target=target, delta=delta), patch.dict(target, delta):
-                self.dispatch("bind", 1)
-        self.dispatch("bind")
+        self.history[1]["user"] = self.review["user"] | {"bypassed": True}
+        self.dispatch("bind", 1)
 
     def test_review_cannot_transfer_between_runs_or_attempts(self):
         self.plan()
@@ -787,13 +730,12 @@ class StackDispatch(unittest.TestCase):
         del self.env["TEST_STACK_INPUTS"]
         for self.state in (None, "v2"):
             for bucket in ("", "private-test"):
-                self.dispatch("check", PRIVATE_BUCKET=bucket)
                 self.dispatch("bind", PRIVATE_BUCKET=bucket)
                 self.assertIn("Diagnostic only", self.dispatch("execute", PRIVATE_BUCKET=bucket))
         self.assertEqual(self.verbs, ["init", "plan"]*4)
         self.assertFalse(self.objects)
-        self.dispatch("check", 1, OPERATION="APPLY")
-        self.dispatch("check", 1, PRIVATE_BUCKET=BACKEND["state_bucket"])
+        self.dispatch("bind", 1, OPERATION="APPLY")
+        self.dispatch("bind", 1, PRIVATE_BUCKET=BACKEND["state_bucket"])
 
     def test_slow_preflight_and_slow_reservation(self):
         self.plan()

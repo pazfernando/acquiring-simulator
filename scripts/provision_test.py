@@ -247,9 +247,6 @@ def verify_installs(environ, work, read, installs, plan_run, account):
     require(verify_artifact(read, path, artifact, account) == artifact, "candidate checksum differs from plan")
 
 
-GATE = "test-apply-approval"
-
-
 def fingerprint(payload):
     return hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
@@ -279,45 +276,23 @@ def reject_bypass(value):
             reject_bypass(child)
 
 
-def verify_gate(environ):
-    gate = github(f"environments/{GATE}")
-    reject_bypass(gate)
-    policy = gate["deployment_branch_policy"]
-    require(gate["name"] == GATE and type(gate["id"]) is int and gate["id"] > 0
-            and isinstance(policy, dict) and policy["protected_branches"] is True
-            and policy["custom_branch_policies"] is False, "unsafe native review environment")
-    rules = {}
-    for rule in gate["protection_rules"]:
-        kind = rule["type"]
-        require(kind in ("required_reviewers", "branch_policy", "wait_timer") and kind not in rules
-                and type(rule["id"]) is int and rule["id"] > 0, "invalid protection rule")
-        rules[kind] = rule
-    review = rules["required_reviewers"]
-    require(review["prevent_self_review"] is True and len(review["reviewers"]) == 1
-            and review["reviewers"][0]["type"] == "User"
-            and human(review["reviewers"][0]["reviewer"], 819418, "pazfernando"), "unsafe native review rules")
-    ids = {kind: rule["id"] for kind, rule in rules.items()}
-    snapshot = dict(repository=TEST_REPOSITORY, name=GATE, id=gate["id"], rules=ids,
-                    updated_at=gate.get("updated_at"), policy=policy, reviewer=819418,
-                    prevent_self_review=True, can_admins_bypass=False)
-    if "wait_timer" in rules:
-        snapshot["wait_timer"] = rules["wait_timer"]["wait_timer"]
-        require(type(snapshot["wait_timer"]) is int and 0 <= snapshot["wait_timer"] <= 43200,
-                "invalid wait timer")
-    if "can_admins_bypass" in gate:
-        require(gate["can_admins_bypass"] is False, "administrator bypass not disabled")
-    else:
-        # Optional protected-main evidence, never a dispatch input or a substitute for review.
-        evidence = strict_json(command("git", "show", "HEAD:.github/test-apply-approval.json"))
-        reject_bypass(evidence)
-        require(isinstance(snapshot["updated_at"], str) and snapshot["updated_at"]
-                and evidence["snapshot_sha256"] == fingerprint(gate)
-                and evidence["can_admins_bypass"] is False and matches(HASH, evidence["evidence_sha256"])
-                and type(evidence["expires"]) is int and time.time() < evidence["expires"],
-                "missing or stale independent bypass evidence")
-        snapshot["external_evidence"] = fingerprint(evidence)
-    digest = fingerprint([environ["GITHUB_RUN_ID"], environ["GITHUB_SHA"], snapshot])
-    return snapshot, digest
+def owner_reviews(run, expected):
+    """Only PLAN and its dependent APPLY can request test review in this run."""
+    history = github(f"actions/runs/{run}/approvals")
+    require(isinstance(history, list) and len(history) == expected, "missing or ambiguous native review")
+    reject_bypass(history)
+    ids = set()
+    for review in history:
+        environments = review["environments"]
+        require(review["state"] == "approved" and human(review["user"], 819418, "pazfernando")
+                and isinstance(environments, list) and len(environments) == 1
+                and environments[0]["name"] == "test" and type(environments[0]["id"]) is int
+                and environments[0]["id"] > 0, "independent native test owner review required")
+        ids.add(environments[0]["id"])
+    require(len(ids) == 1, "review environment changed")
+    reviews = {fingerprint(review) for review in history}
+    require(len(reviews) == expected, "indistinguishable native reviews")
+    return reviews
 
 
 def operation(environ):
@@ -331,13 +306,11 @@ def operation(environ):
         require(human(sender, int(environ["GITHUB_ACTOR_ID"]), environ["GITHUB_ACTOR"])
                 and sender["id"] != 819418 and str(sender["id"]) == environ["GITHUB_ACTOR_ID"],
                 "APPLY requires an independent planner")
-    if job in ("readiness", "plan"):
+    if job == "plan":
         return run, None
     digest = environ.get("REVIEW_DIGEST", "")
     require(job == "apply" and action == "APPLY" and re.fullmatch(HASH, digest)
             and environ.get("PRIVATE_BUCKET"), "missing reviewed plan binding")
-    gate, gate_digest = verify_gate(environ)
-    require(gate_digest == environ.get("GATE_DIGEST"), "review environment changed")
     record = github(f"actions/runs/{run}")
     reject_bypass(record)
     require(matches_id(record["id"], int(run)) and all(record[k] == v for k, v in {
@@ -347,18 +320,7 @@ def operation(environ):
     }.items()) and all(matches_id(record[key]["id"], 1464183820) for key in ("repository", "head_repository"))
             and type(record["run_attempt"]) is int
             and human(record["actor"], sender["id"], sender["login"]), "invalid current run")
-    history = github(f"actions/runs/{run}/approvals")
-    require(isinstance(history, list) and len(history) == 1, "missing or ambiguous native review")
-    review = history[0]
-    reject_bypass(review)
-    environments = review["environments"]
-    require(set(review) == {"state", "user", "environments", "comment"}
-            and review["state"] == "approved" and isinstance(review["comment"], str)
-            and human(review["user"], 819418, "pazfernando")
-            and isinstance(environments, list) and len(environments) == 1
-            and environments[0]["name"] == GATE and matches_id(environments[0]["id"], gate["id"])
-            and set(environments[0]) <= {"name", "id", "node_id", "url", "html_url", "created_at", "updated_at"},
-            "independent native owner review required")
+    require(environ["PLAN_REVIEW"] in owner_reviews(run, 2), "original PLAN review missing")
     return run, digest
 
 
@@ -607,7 +569,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                 print("No changes. No saved plan or APPLY required.")
                 return
             if environ["OPERATION"] == "APPLY":
-                gate, binding["gate"] = verify_gate(environ)
+                binding["plan_review"], = owner_reviews(plan_run, 1)
             receipt = put_once(read, private, saved_key, plan)
             identity = plan_identity(read, private, saved_key, uploaded=receipt["VersionId"])
             binding["plan"] = identity
@@ -618,17 +580,11 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                       f"Create: {actions.count(['create'])} · Update: {actions.count(['update'])} · Delete: 0",
                       f"Expires (Unix seconds): {identity['expiry']}", f"Plan SHA-256: `{sha256(plan)}`",
                       f"Review SHA-256: `{digest}`", sep="\n\n", file=summary)
-                if "gate" in binding:
-                    source = "reviewed external evidence" if "external_evidence" in gate else "GitHub API"
-                    print(f"\n`{GATE}` ID `{gate['id']}` · protected branches, workflow restricted to main · "
-                          "sole reviewer `pazfernando` "
-                          "(`819418`) · self-review and admin bypass disabled",
-                          f"Bypass verification: {source} · Wait (minutes): {gate.get('wait_timer', 0)}",
-                          f"Rule IDs: `{json.dumps(gate['rules'], sort_keys=True)}`",
-                          f"Gate SHA-256: `{binding['gate']}`", sep="\n\n", file=summary)
+                if "plan_review" in binding:
+                    print("\nA separate test approval is required for this exact plan.", file=summary)
             if environ["OPERATION"] == "APPLY":
                 with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                    print(f"review_digest={digest}\ngate_digest={binding['gate']}\napply_ready=true", file=output)
+                    print(f"review_digest={digest}\nplan_review={binding['plan_review']}\napply_ready=true", file=output)
             return
         require(operation(environ) == (plan_run, digest), "approval changed")
         attempt = f"{prefix}/attempts/{plan_run}"
@@ -654,7 +610,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
 def main():
     try:
         (mode,) = sys.argv[1:]
-        require(mode in {"check", "bind", "execute"}, "unknown provisioning step")
+        require(mode in {"bind", "execute"}, "unknown provisioning step")
         os.umask(0o077)
         binding = backend_binding(os.environ)
         check_scope(os.environ)
@@ -664,13 +620,10 @@ def main():
         binding["custody"] = custody_bucket(os.environ, binding, inputs)
         require(all(inputs[field]["bucket"] == inputs["release_artifact_bucket_name"]
                     for field in RELEASE_FUNCTIONS.values()), "unexpected Lambda artifact bucket")
-        if mode == "check":
-            operation(os.environ)
-            return 0
         verify_source(os.environ)
         plan_run, approval = operation(os.environ)
         if approval:
-            binding["gate"] = os.environ["GATE_DIGEST"]
+            binding["plan_review"] = os.environ["PLAN_REVIEW"]
         if mode == "bind":
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 for name in ("role", "account", "region"):

@@ -56,7 +56,8 @@ deployment stays disabled. On protected `main`, use `PLAN` for both a new
 test stack and updates. Both support private saved plans under the
 [test demo ADR](docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md).
 The state bucket already exists outside the pipeline.
-`APPLY` plans first and requires independent native owner review of the exact
+Select the existing `test` Environment. Its Required reviewers gate PLAN.
+`APPLY` plans first, then requires another owner approval of the exact
 private plan in the same run. [Provider verification](docs/aws-operation-a.md#private-review-and-apply)
 is required before enablement. It does not change the lifecycle.
 

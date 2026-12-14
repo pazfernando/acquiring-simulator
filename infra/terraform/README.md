@@ -63,7 +63,8 @@ new and existing stacks use native locking and require verified private custody
 and version expiry for saved plans. See the [manual procedure](../../docs/aws-operation-a.md#manual-test-terraform).
 A missing state bucket, ambiguous history,
 active lock or changed state stops the run. `APPLY` consumes only a privately
-saved plan approved by the owner through the same run's native Environment gate.
+saved plan approved by the owner after PLAN. Both jobs use the selected
+`test` Environment directly. The first approval permits planning only.
 Enablement requires verified provider enforcement. Manual runs neither
 require nor change automatic release readiness.
 
