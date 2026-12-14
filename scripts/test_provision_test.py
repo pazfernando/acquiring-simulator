@@ -218,9 +218,14 @@ class StackDispatch(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.work = Path(temp.name)
         event = self.work / "event"
-        event.write_text(json.dumps({"sender": {"type": "User", "id": 17}}))
-        owner = {"type": "User", "id": 819418, "login": "pazfernando"}
+        self.actor = dict(type="User", id=17, login="planner", node_id="planner-node",
+                          site_admin=False, user_view_type="public")
+        event.write_text(json.dumps({"sender": self.actor}))
+        owner = dict(type="User", id=819418, login="pazfernando", node_id="owner-node",
+                     avatar_url="https://example.invalid/avatar", site_admin=False,
+                     user_view_type="public", gravatar_id="")
         gate = {"id": 42, "name": "test-apply-approval", "node_id": "fixture",
+                "created_at": "2026-12-13T00:00:00Z", "url": "https://example.invalid/api",
                 "updated_at": "2026-12-14T00:00:00Z", "html_url": "https://example.invalid"}
         self.evidence = {}
         self.gate = gate | {
@@ -231,7 +236,7 @@ class StackDispatch(unittest.TestCase):
                  "reviewers": [{"type": "User", "reviewer": owner}]},
                 {"type": "branch_policy", "id": 77, "node_id": "branch"},
             ]}
-        self.review = dict(state="approved", environments=[gate], user=owner, comment="")
+        self.review = dict(state="approved", environments=[gate], user=owner.copy(), comment="Reviewed")
         self.history = [self.review]
         self.env = enrolled(dict.fromkeys(provision.RELEASE_FUNCTIONS.values(), ARTIFACT)) | dict(
             RUNNER_TEMP=temp.name, GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(self.work / "output"),
@@ -344,7 +349,7 @@ class StackDispatch(unittest.TestCase):
                                head_sha=self.env["GITHUB_SHA"], head_branch="main", run_attempt=1,
                                status="completed" if run == 101 else "in_progress",
                                conclusion="success" if run == 101 else None, repository=repo,
-                               head_repository=repo, actor={"id": self.planner}))
+                               head_repository=repo, actor=self.actor | {"id": self.planner}))
         self.assertEqual(args[0], "terraform")
         self.assertTrue(args[1].endswith("/envs/stack"))
         if args[2] == "init":
@@ -543,11 +548,29 @@ class StackDispatch(unittest.TestCase):
         Path(self.env["GITHUB_EVENT_PATH"]).write_text(json.dumps({"sender": self.review["user"]}))
         self.dispatch("bind", 1, GITHUB_JOB="plan", GITHUB_ACTOR_ID="819418")
 
+    def test_nested_bypass_and_invalid_comment_block_native_review(self):
+        self.plan()
+        rule = self.gate["protection_rules"][0]
+        for target, delta in (
+            (self.review, {"comment": {}}),
+            (self.review["user"], {"bypassed": True}),
+            (rule, {"can_admins_bypass": True}),
+            (rule["reviewers"][0]["reviewer"], {"bypassed": True}),
+            (rule["reviewers"][0], {"can_admins_bypass": True}),
+        ):
+            with self.subTest(target=target, delta=delta), patch.dict(target, delta):
+                self.dispatch("bind", 1)
+        self.dispatch("bind")
+
     def test_review_cannot_transfer_between_runs_or_attempts(self):
         self.plan()
         github = provision.github
         for delta in ({"id": 201}, {"event": "push"}, {"head_sha": "b"*40}, {"run_attempt": 2},
-                      {"status": "completed"}, {"head_repository": {"id": 123}}):
+                      {"status": "completed"}, {"head_repository": {"id": 123}},
+                      {"id": 202.0}, {"repository": {"id": 1464183820.0}},
+                      {"head_repository": {"id": 1464183820.0}},
+                      {"actor": self.actor | {"type": "Bot"}}, {"actor": self.actor | {"id": 17.0}},
+                      {"actor": self.actor | {"login": "another-user"}}):
             def read(path):
                 record = github(path)
                 return record | delta if path == "actions/runs/202" else record

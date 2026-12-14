@@ -258,13 +258,30 @@ def github(path):
     return strict_json(command("gh", "api", f"repos/{TEST_REPOSITORY}/{path}"))
 
 
-def owner(user):
-    return (user.get("type") == "User" and type(user.get("id")) is int
-            and user["id"] == 819418 and user.get("login") == "pazfernando")
+def matches_id(value, expected):
+    return type(value) is int and value > 0 and value == expected
+
+
+def human(user, expected_id, login):
+    return (user.get("type") == "User" and matches_id(user.get("id"), expected_id)
+            and user.get("login") == login)
+
+
+def reject_bypass(value):
+    """Check nested authorization evidence without restricting unrelated metadata."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if "bypass" in key.lower():
+                require(child is False, "conflicting bypass evidence")
+            reject_bypass(child)
+    elif isinstance(value, list):
+        for child in value:
+            reject_bypass(child)
 
 
 def verify_gate(environ):
     gate = github(f"environments/{GATE}")
+    reject_bypass(gate)
     policy = gate["deployment_branch_policy"]
     require(gate["name"] == GATE and type(gate["id"]) is int and gate["id"] > 0
             and isinstance(policy, dict) and policy["protected_branches"] is True
@@ -278,7 +295,7 @@ def verify_gate(environ):
     review = rules["required_reviewers"]
     require(review["prevent_self_review"] is True and len(review["reviewers"]) == 1
             and review["reviewers"][0]["type"] == "User"
-            and owner(review["reviewers"][0]["reviewer"]), "unsafe native review rules")
+            and human(review["reviewers"][0]["reviewer"], 819418, "pazfernando"), "unsafe native review rules")
     ids = {kind: rule["id"] for kind, rule in rules.items()}
     snapshot = dict(repository=TEST_REPOSITORY, name=GATE, id=gate["id"], rules=ids,
                     updated_at=gate.get("updated_at"), policy=policy, reviewer=819418,
@@ -292,6 +309,7 @@ def verify_gate(environ):
     else:
         # Optional protected-main evidence, never a dispatch input or a substitute for review.
         evidence = strict_json(command("git", "show", "HEAD:.github/test-apply-approval.json"))
+        reject_bypass(evidence)
         require(isinstance(snapshot["updated_at"], str) and snapshot["updated_at"]
                 and evidence["snapshot_sha256"] == fingerprint(gate)
                 and evidence["can_admins_bypass"] is False and matches(HASH, evidence["evidence_sha256"])
@@ -309,8 +327,9 @@ def operation(environ):
             and environ["GITHUB_RUN_ATTEMPT"] == "1", "invalid dispatch")
     if action == "APPLY":
         sender = strict_json(Path(environ["GITHUB_EVENT_PATH"]).read_bytes())["sender"]
-        require(type(sender["id"]) is int and sender["id"] > 0 and sender["id"] != 819418
-                and sender["type"] == "User" and str(sender["id"]) == environ["GITHUB_ACTOR_ID"],
+        reject_bypass(sender)
+        require(human(sender, int(environ["GITHUB_ACTOR_ID"]), environ["GITHUB_ACTOR"])
+                and sender["id"] != 819418 and str(sender["id"]) == environ["GITHUB_ACTOR_ID"],
                 "APPLY requires an independent planner")
     if job in ("readiness", "plan"):
         return run, None
@@ -320,21 +339,24 @@ def operation(environ):
     gate, gate_digest = verify_gate(environ)
     require(gate_digest == environ.get("GATE_DIGEST"), "review environment changed")
     record = github(f"actions/runs/{run}")
-    require(all(record[k] == v for k, v in {
-        "id": int(run), "event": "workflow_dispatch", "head_branch": "main",
+    reject_bypass(record)
+    require(matches_id(record["id"], int(run)) and all(record[k] == v for k, v in {
+        "event": "workflow_dispatch", "head_branch": "main",
         "head_sha": environ["GITHUB_SHA"], "path": ".github/workflows/terraform.yml",
         "run_attempt": 1, "status": "in_progress", "conclusion": None,
-    }.items()) and record["repository"]["id"] == record["head_repository"]["id"] == 1464183820
-            and type(record["run_attempt"]) is int and record["actor"]["id"] == sender["id"], "invalid current run")
+    }.items()) and all(matches_id(record[key]["id"], 1464183820) for key in ("repository", "head_repository"))
+            and type(record["run_attempt"]) is int
+            and human(record["actor"], sender["id"], sender["login"]), "invalid current run")
     history = github(f"actions/runs/{run}/approvals")
     require(isinstance(history, list) and len(history) == 1, "missing or ambiguous native review")
     review = history[0]
+    reject_bypass(review)
     environments = review["environments"]
     require(set(review) == {"state", "user", "environments", "comment"}
-            and review["state"] == "approved" and owner(review["user"])
+            and review["state"] == "approved" and isinstance(review["comment"], str)
+            and human(review["user"], 819418, "pazfernando")
             and isinstance(environments, list) and len(environments) == 1
-            and environments[0]["name"] == GATE and type(environments[0]["id"]) is int
-            and environments[0]["id"] == gate["id"]
+            and environments[0]["name"] == GATE and matches_id(environments[0]["id"], gate["id"])
             and set(environments[0]) <= {"name", "id", "node_id", "url", "html_url", "created_at", "updated_at"},
             "independent native owner review required")
     return run, digest
