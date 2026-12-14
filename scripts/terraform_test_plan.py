@@ -248,6 +248,11 @@ def release_bucket(binding):
     return f"acq-sim-test-releases-{binding['account']}-{REGION}"
 
 
+def backend_uri(account, name):
+    return (f"arn:aws:apigateway:{REGION}:lambda:path/2015-03-31/functions/"
+            f"arn:aws:lambda:{REGION}:{account}:function:acq-sim-test-{name}:test/invocations")
+
+
 def console_bucket(binding):
     return f"acq-sim-test-console-{binding['account']}-{REGION}"
 
@@ -269,7 +274,7 @@ def derived_inputs(environ, binding):
     return values
 
 
-def stack_inputs(environ, binding, *, discover_package=False, discover_network=False):
+def stack_inputs(environ, binding, *, discover_package=False, discover_network=False, product=False):
     if environ.get("HISTORY_CURSOR"):
         raise PlanError("manual cursor material is forbidden")
     failures = []
@@ -307,6 +312,11 @@ def stack_inputs(environ, binding, *, discover_package=False, discover_network=F
 
     inputs = derived_inputs(environ, binding)
     required = SUPPLIED - {"base_domain"}
+    if product:
+        for backend in BACKENDS:
+            field = f"{backend}_backend_lambda_invoke_arn"
+            required.remove(field)
+            inputs[field] = backend_uri(account, backend)
     if discover_network:
         network = {"availability_zones", *(f"{domain}_certificate_arn" for domain in DOMAINS)}
         if any(environ.get(input_name(field)) for field in network):
@@ -443,11 +453,52 @@ def read_state(env, binding, work):
                 or not isinstance(snapshot.get("resources"), list)):
             raise PlanError("invalid test state structure or lineage")
         guard_state(snapshot, binding["role"], PlanError, binding["state_bucket"])
+        if binding.get("release_outputs"):
+            return {"version": binding["state_version"], "lineage": snapshot["lineage"],
+                    "serial": snapshot["serial"], "resources": release_outputs(snapshot, binding)}
         if binding.get("preview") or binding.get("discover_network"):
             from test_preview import existing
             return {"version": binding["state_version"], "lineage": snapshot["lineage"],
                     "serial": snapshot["serial"], **existing(snapshot, binding)}
         return {"version": binding["state_version"], "lineage": snapshot["lineage"], "serial": snapshot["serial"]}
+
+
+def release_outputs(snapshot, binding):
+    """Validate non-sensitive outputs against the same version's managed instances."""
+    result = {}
+    for key, module, kind, name, pattern in (
+        ("acl_api_id", "mtls_acl", "aws_api_gateway_rest_api", "this", "[a-z0-9]{10}"),
+        ("processor_api_id", "mtls_processor", "aws_api_gateway_rest_api", "this", "[a-z0-9]{10}"),
+        ("console_distribution_id", "console", "aws_cloudfront_distribution", "console", "E[A-Z0-9]{8,19}"),
+        ("console_bucket_name", "console", "aws_s3_bucket", "console", re.escape(console_bucket(binding))),
+    ):
+        output = snapshot["outputs"][key]
+        resource, = (r for r in snapshot["resources"] if r["mode"] == "managed"
+                     and r.get("module") == "module." + module and r["type"] == kind and r["name"] == name)
+        instance, = resource["instances"]
+        value = output["value"]
+        if (output.get("sensitive", False) is not False or output["type"] != "string"
+                or not matches(pattern, value) or instance["attributes"]["id"] != value
+                or "deposed" in instance or instance.get("status") or "index_key" in instance):
+            raise PlanError("invalid TEST resource output")
+        if kind == "aws_api_gateway_rest_api":
+            backend = module.removeprefix("mtls_")
+            integration, = (r for r in snapshot["resources"] if r["mode"] == "managed"
+                            and r.get("module") == "module." + module
+                            and r["type"] == "aws_api_gateway_integration" and r["name"] == "proxy")
+            proxy, = integration["instances"]
+            attributes = proxy["attributes"]
+            if (instance["attributes"]["name"] != f"acq-sim-test-{backend}-mtls"
+                    or instance["attributes"]["disable_execute_api_endpoint"] is not True
+                    or attributes["rest_api_id"] != value or attributes["type"] != "AWS_PROXY"
+                    or attributes["uri"] != backend_uri(binding["account"], backend)):
+                raise PlanError("unexpected TEST integration")
+        # The derived bucket embeds the masked account. Bind it, never export it.
+        if key != "console_bucket_name":
+            result[key] = value
+    if result["acl_api_id"] == result["processor_api_id"]:
+        raise PlanError("ambiguous TEST API outputs")
+    return result
 
 
 def interrupted(signum, frame):

@@ -19,11 +19,19 @@ export JAVA_HOME="$HOME/.local/opt/jdk-25"
 
 ## Manual test Terraform
 
-Only `PLAN` for unsaved foundation inspection is reachable. With the seven inputs, `APPLY` stops in the plan job before OIDC. Adding private custody does not switch the diagnostic to a full plan. The [test demo ADR](ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md) permits a temporary state-protected plan for new stacks and updates, but release verification and separate job approval attribution still block execution. CI reports **Test not deployed by CI** while `pending-first-provisioning` is checked in. Manual dispatch neither reads nor changes that lifecycle.
+**Hosted release blocked.** `deploy-product` is the only TEST deployment dispatch. It takes no operator inputs. CI builds and checks an immutable candidate; neither CI nor a separate ZIP workflow deploys. The standalone `terraform` dispatch only performs an unsaved foundation `PLAN`. It cannot supply deployment evidence or be promoted. The [test demo ADR](ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md) covers private plan custody.
+
+With separate authorization, the product route on current protected `main` verifies the unique first-attempt successful push CI run, artifact ID, manifest and bundle for that SHA. It calls the local `terraform.yml` at the same revision with `test` and `APPLY` fixed. This always requires a **full** PLAN. Missing runtime or custody evidence fails preflight rather than selecting the foundation root. The outer release and inner test writer use distinct concurrency groups; PLAN, APPLY and the product writer each use the same `test` Environment and writer lock.
+
+| Full PLAN | APPLY | Product handoff |
+| --- | --- | --- |
+| Verified exit 0, complete, no changes | Skipped, no review or APPLY outputs | Current deployed resources only |
+| Verified exit 2, allowed changes | Separate native approval, successful exact saved plan, matching review digest | Post-apply resources only |
+| Anything else, including diagnostics, cancellation or missing evidence | Never retry or replan in APPLY | Blocked |
 
 ### Before dispatch
 
-Use the canonical repository's **terraform** `workflow_dispatch` on protected, current `main`, `target: test`, first run attempt. With separate authorization, confirm actual required checks/review for `main` and the `test` Environment's main-only deployment policy. Confirm the existing role's scoped permissions and trust for the repository-issued immutable subject (`repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test`, audience `sts.amazonaws.com`). Confirm cross-environment and out-of-band writer isolation. These are provider controls and readbacks; the YAML alone does not verify them.
+For inspection only, use the canonical repository's **terraform** `workflow_dispatch` on protected, current `main`, `target: test`, first run attempt. With separate authorization, confirm actual required checks/review for `main` and the `test` Environment's main-only deployment policy. Confirm the existing role's scoped permissions and trust for the repository-issued immutable subject (`repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test`, audience `sts.amazonaws.com`). Confirm cross-environment and out-of-band writer isolation. These are provider controls and readbacks; the YAML alone does not verify them.
 
 Both operations use the exact `test` Environment's `AWS_ROLE_ARN` and `AWS_ACCOUNT_ID`. A role may have a custom path. The job compares each value with a fingerprint taken outside any Environment; an equal value, missing proof, invalid role or cross-account ARN stops the route. A repository-level production value can coexist when the bound test value is provably different. No `OIDC_SUBJECT` variable is consumed. Terraform leaves the existing deployment identity and GitHub OIDC provider outside test state.
 
@@ -33,7 +41,7 @@ Set `AWS_REGION=us-east-1`, the existing `TF_STATE_BUCKET` and a dedicated test 
 
 #### Exact `test` Environment settings
 
-The seven settings below select an **unsaved foundation PLAN**. It covers the network, data tables, cursor secret and wildcard certificate. It cannot activate a release. No `us-east-1` extension publisher or Keycloak image digest has been verified offline. Do not reuse a regional layer ARN by changing its region.
+These are the seven ordinary TEST settings. Standalone Terraform selects an **unsaved foundation PLAN**. It covers the network, data tables, cursor secret and wildcard certificate. It cannot activate a release. No `us-east-1` extension publisher or Keycloak image digest has been verified offline. Do not reuse a regional layer ARN by changing its region.
 
 Use a lowercase `BASE_DOMAIN` without a wildcard or trailing dot. The test workflow adds `api`, `console`, `auth`, `ws`, `acl` and `processor` as single labels. It derives `acq-sim-test-console-<account>-us-east-1` and uses `expiresAt` for connections. Conflicting legacy values stop the run. Existing state must identify the test journal in the bound account and region. An explicit null S3 location is accepted for `us-east-1`; a missing field is not. Never migrate state or change the external bucket.
 
@@ -58,7 +66,7 @@ Choose the existing `test` Environment in `target`. The route rejects every othe
 
 #### First ZIP from protected CI
 
-While first provisioning is pending, `stage-initial-zip` follows successful first-attempt push CI on current protected `main`. The existing `test` Environment requires independent owner review, with self-review and bypass prohibited. The writer verifies the unique run, artifact identity, manifests and ZIP bytes under the shared writer lock. No staging dispatch, receipt enrollment or publication during PLAN is needed.
+After trusted inputs and storage are verified, the full PLAN writer can publish the CI ZIP before planning the five infrastructure functions. It needs no product backend or console bucket to exist. The existing `test` Environment requires independent owner review, with self-review and bypass prohibited. The writer verifies the unique run, artifact identity, manifests and ZIP bytes under the shared writer lock. APPLY and product execution can only read the verified version. Standalone PLAN does not publish.
 
 The dedicated `acq-sim-test-releases-<account>-us-east-1` bucket must already be private, versioned, SSE-S3 and separate from the state, recovery, console and private plan buckets. Missing storage or historical exclusions stop publication. Only `releases/test/<manifest SHA-256>/lambda.zip` is conditionally created. Reuse requires one current version, no deletion history and exact size and checksum readback. Reconcile uncertain writes before retry. This bundle supplies the console, WebSocket and mTLS authorizer functions, **not** the two synthetic services.
 
@@ -76,10 +84,10 @@ Verify existing enabled, unconditional day-based expiry for current and noncurre
 
 `LEGACY_STATE_BUCKET_NAMES` is optional for PLAN. For custody and APPLY supply the reviewed JSON list of historical and recovery buckets (`[]` only if confirmed none). Omission never asserts an empty set. Invalid lists or known overlaps fail even for diagnostics. State and custody must be distinct from each other, historical buckets, console, release and both truststores. Confirm external denial of recovery access even for diagnostic runs.
 
-Confirm all writers respect locking. Fresh stacks allow only managed creates. Existing stacks also allow unchanged resources and reviewed in-place updates. DNS and console bucket absence checks apply to creates; DNS overwrite stays disabled. Imports, moves, drift, replacements, deletes and manual console release activation are refused. Unchanged Lambda code needs no installation evidence.
+Confirm all writers respect locking. Fresh stacks allow only managed creates. Existing stacks also allow unchanged resources and reviewed in-place updates. DNS and console bucket absence checks apply to creates; DNS overwrite stays disabled. Imports, moves, drift, replacements, deletes and manual console release activation are refused. The candidate is verified even for a no-change result.
 
-1. A maintainer other than Fernando dispatches `APPLY` once. Fernando approves PLAN in `test`. For saved changes, PLAN requires exactly one approved owner review, binds that count, Environment ID and validated protection rules into the digest, writes `first-test/<TF_STATE_BUCKET>/stack/plans/<plan-run-id>.tfplan` and publishes a sanitized summary. A previous standalone `PLAN` cannot be promoted.
-2. Fernando checks the commit, run, target, change counts, expiry and hashes in the summary. Review the sole version privately with pinned Terraform. Compare its SHA-256 and expiry, and inspect every change, dependency, identity and backend. The review digest binds the plan hash, private version and expiry, run, commit, account, role, backend version/lineage/serial, custody, parsed inputs and observed dependency code hashes. Remove private review copies immediately after review.
+1. A maintainer other than Fernando dispatches `deploy-product` once. Fernando approves PLAN in `test`. For saved changes, PLAN requires exactly one approved owner review, binds that count, Environment ID and validated protection rules into the digest, writes `first-test/<TF_STATE_BUCKET>/stack/plans/<plan-run-id>.tfplan` and publishes a sanitized summary. A previous standalone `PLAN` cannot be promoted.
+2. Fernando checks the commit, run, target, change counts, expiry and hashes in the summary. Review the sole version privately with pinned Terraform. Compare its SHA-256 and expiry, and inspect every change, dependency, identity and backend. The review digest binds the plan hash, private version and expiry, run, commit, account, role, backend version/lineage/serial, custody, parsed inputs and immutable candidate identity. Remove private review copies immediately after review.
 3. Only after review, approve APPLY via **Review deployments** for `test` in that run. Reject any discrepancy. Before requesting OIDC and again before reservation, APPLY checks the current run, protected Environment binding and exactly two approved owner reviews against the PLAN baseline of one. Missing or ambiguous evidence, rejection, API errors or retries block APPLY. Never rerun a job to reuse a plan.
 4. For Lambda installs the writer revalidates CI provenance at that commit and compares the reviewed SSE-S3 object version, size and checksum with the verified CI bundle before reservation. Missing or expired CI evidence blocks installation.
 5. APPLY reads the exact version, checks the digest before rendering and rechecks the backend and expiry. After reserving `attempts/<plan-run-id>/start`, it deletes that plan version and verifies empty history **before** applying the private runner copy. It never replans. A confirmed `success` beside `start` permits a new plan, never reuse. Legacy reservations, deleted records or incomplete attempts block further custodial runs pending separate reconciliation.
@@ -93,26 +101,13 @@ Stop all writers. Keep attempt records, locks and every state version. Confirm p
 
 If neither write is confirmed, the job reports runner-only recovery. The restricted copy is under `$RUNNER_TEMP/first-recovery-*/errored.tfstate` (original private Terraform root if relocation failed). Hosted runner cleanup can destroy it; cancellation, forced termination or an outage of both destinations can prevent durable recovery. Check both private locations for ambiguous writes. Never print, attach, commit or publish state. Under separate recovery authority, secure any remaining copy privately, compare checksums, lineage, serial, lock ownership and actual resource identities against backend versions, then review a reconciliation plan. If state is missing or ambiguous, escalate for reconstruction. Do not force-unlock, push state, remove the reservation or redispatch as fresh.
 
-## Automatic test release prerequisites
+## Product consumption and remaining blockers
 
-Keep automatic release pending until independent backend, identity and permissions readback, QA, Security and human decisions are complete. The following enrollment is for automatic delivery only.
+The called workflow returns one allowlisted `release` output through `needs`: two REST API IDs, distribution ID, result, issue time and digests binding the reviewed change, CI candidate, run, target, publication and state. It checks non-sensitive string outputs against actual managed instances. The console bucket contains the masked account ID, so the writer re-derives and verifies it locally. No raw state, plan, role, credentials or transfer file crosses the workflow boundary. A missing, masked, mismatched or 20-minute-old handoff stops the writer. A new run must start with PLAN.
 
-Copy the [inventory example](../infra/terraform/examples/test-release-inventory.example.json) and [stage policy example](../infra/terraform/examples/test-stage-policy.example.json) into a private directory outside the checkout. Use independently verified post-apply state for the test account and backend bucket/key/lineage, the exact bound role ARN, distinct versioned publication buckets and both synthetic dependency ARNs and code digests. Dependency `owner_ref` is a shareable immutable ID of 1–32 ASCII characters, with a letter-only first segment and optional hyphen-separated alphanumeric segments (for example `ACL-123`). Pin `runtime_plan_sha256` only for a separately reviewed runtime delta.
+Under the same writer lock, recheck protected main, approval attribution, identity, state, artifact version, distribution and integration targets. The product writer publishes immutable processor and ACL versions and verifies their TEST aliases and invoke grants. It stages the exact console assets under the manifest digest, checks readback, then requires isolated synthetic smoke including no additional claims or sends. An incomplete `first-test/<TF_STATE_BUCKET>/product/attempts/<run>/` pair blocks subsequent releases; reconcile privately before retrying. There is no automatic resend or rollback.
 
-Prepare the exact UTF-8 `TEST_STACK_INPUTS` privately (`0600`). It includes the test target, backend and publication bindings, versioned dependency references, plus reviewed live-trace demo context, service subjects and ACL identity references. Leave out producer-supplied Lambda artifact coordinates and `test_console_release_sha256`. Use finite JSON numbers, omit state CMK fields, and explicitly list `legacy_state_bucket_names` (`[]` if none). Omit `github_oidc_subject`, `create_oidc_provider` and `existing_oidc_provider_arn`.
-
-```sh
-python3 -B scripts/prepare_test_release_inputs.py \
-  --inventory /private/test-release/inventory.json \
-  --stage-policy /private/test-release/stage-policy.json \
-  --stack-inputs /private/test-release/stack-inputs.json \
-  --test-account "$VERIFIED_TEST_ACCOUNT_ID" \
-  --output-dir /private/test-release/candidate
-```
-
-The helper computes `stack_inputs_sha256` over the exact private bytes; omit that field from the inventory draft. After independent review and separate authorization, place the unchanged public files at `infra/terraform/test-release-inventory.json` and `infra/terraform/test-stage-policy.json`. Bind their SHA-256 values using `APPROVED_TEST_INVENTORY_SHA256` and `APPROVED_TEST_STAGE_SHA256` exclusively in `test`, and preserve the exact private bytes in the `test` secret `TEST_STACK_INPUTS`. The role in the inventory is evidence compared against `AWS_ROLE_ARN`; it cannot choose the assumed role. Confirm secret scope through authorized metadata readback. Do not commit or log the private JSON.
-
-The release writer still requires a reviewed smoke runner, isolated staged preview, approved synthetic identity and authoritative admission/dispatch evidence. No hosted smoke is implemented by the manual Terraform path. The writer takes a conditional `.test-release` reservation and keeps it after an interrupted attempt. Reconcile state and serving readback before any separately authorized recovery; the candidate runtime may be installed while the previous console prefix is still active.
+**Unavailable:** trusted per-job approval attribution, verified runtime pins, issuer and service identity, mTLS lifecycle, authenticated backend builds/configuration, isolated preview transport and authoritative smoke evidence. Run-level approval counts are insufficient. The existing CI package does not prove the two backend contracts. Console staging is not public activation; this route does not replan or take over Terraform's serving function. No release inventory, manual ARN, private stack JSON, lifecycle flip or second dispatch unlocks this path. Independent QA, Security and human acceptance remain pending.
 
 ## Registry provisioning
 

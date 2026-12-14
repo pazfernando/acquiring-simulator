@@ -422,4 +422,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit("Retired release entry point. Use the protected deploy-product workflow.")

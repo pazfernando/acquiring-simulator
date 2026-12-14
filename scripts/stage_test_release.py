@@ -75,6 +75,11 @@ def stage(bundle, inventory, config, digest):
     prefix = f"releases/test/{digest}"
     artifact = put(bundle / "lambda/lambda.zip", config["artifact_bucket"],
                    prefix + "/lambda.zip", account, "application/zip")
+    return stage_console(bundle, config["console_bucket"], account, digest, artifact)
+
+
+def stage_console(bundle, bucket, account, digest, artifact):
+    prefix = f"releases/test/{digest}"
     assets = {}
     with ZipFile(bundle / "console/console.zip") as archive, TemporaryDirectory() as directory:
         require(len(archive.namelist()) == len(CONSOLE_FILES)
@@ -82,7 +87,7 @@ def stage(bundle, inventory, config, digest):
         scratch = Path(directory) / "asset"
         for name in sorted(CONSOLE_FILES):
             scratch.write_bytes(archive.read(name))
-            assets[name] = put(scratch, config["console_bucket"], f"{prefix}/{name}",
+            assets[name] = put(scratch, bucket, f"{prefix}/{name}",
                                account, MIME[Path(name).suffix])
     return {"release_sha256": digest, "lambda_inputs": dict.fromkeys(LAMBDA_INPUTS, artifact),
             "staged_console": assets}

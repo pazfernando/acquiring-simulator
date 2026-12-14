@@ -1,6 +1,17 @@
 name: terraform
 
 on:
+  workflow_call:
+    inputs:
+      target: {type: string, required: true}
+      operation: {type: string, required: true}
+      candidate: {type: string, required: true}
+    secrets:
+      HISTORY_CURSOR: {required: false}
+    outputs:
+      release:
+        description: Validated public TEST resource IDs and run-bound receipt
+        value: ${{ jobs.result.outputs.release }}
   workflow_dispatch:
     inputs:
       target:
@@ -13,7 +24,7 @@ on:
         type: choice
         required: true
         default: PLAN
-        options: [PLAN, APPLY]
+        options: [PLAN]
 
 permissions:
   contents: read
@@ -109,6 +120,8 @@ jobs:
   plan:
     name: Plan the test stack
     outputs:
+      outcome: ${{ steps.stack.outputs.outcome }}
+      release: ${{ steps.stack.outputs.release }}
       apply_ready: ${{ steps.stack.outputs.apply_ready }}
       review_digest: ${{ steps.stack.outputs.review_digest }}
       plan_review: ${{ steps.stack.outputs.plan_review }}
@@ -132,6 +145,7 @@ jobs:
         id: binding
         env: &test_inputs
           OPERATION: ${{ inputs.operation }}
+          CANDIDATE: ${{ inputs.candidate }}
           GH_TOKEN: ${{ github.token }}
           PRIVATE_BUCKET: ${{ vars.PRIVATE_BUCKET }}
           OUTSIDE_SCOPE: ${{ needs.route.outputs.outside_scope }}
@@ -208,7 +222,7 @@ jobs:
   apply:
     name: Apply the reviewed test stack
     needs: [route, plan]
-    if: inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != '' && needs.plan.outputs.plan_review != ''
+    if: inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' && needs.plan.outputs.outcome == 'changed' && needs.plan.outputs.release == '' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != '' && needs.plan.outputs.plan_review != ''
     environment: ${{ inputs.target }}
     env:
       REVIEW_DIGEST: ${{ needs.plan.outputs.review_digest }}
@@ -217,4 +231,31 @@ jobs:
     timeout-minutes: 24
     concurrency: *writer
     permissions: *writer_permissions
+    outputs:
+      release: ${{ steps.stack.outputs.release }}
     steps: *writer_steps
+
+  result:
+    needs: [plan, apply]
+    # A skipped dependency is legitimate only for an independently verified zero exit.
+    if: ${{ !cancelled() && inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.verify.outputs.release }}
+    steps:
+      - *checkout
+      - *verify_revision
+      - id: verify
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          OUTCOME: ${{ needs.plan.outputs.outcome }}
+          READY: ${{ needs.plan.outputs.apply_ready }}
+          REVIEW: ${{ needs.plan.outputs.review_digest }}
+          BASELINE: ${{ needs.plan.outputs.plan_review }}
+          PLAN_RELEASE: ${{ needs.plan.outputs.release }}
+          APPLY_RESULT: ${{ needs.apply.result }}
+          APPLY_RELEASE: ${{ needs.apply.outputs.release }}
+        run: python3 -B scripts/deploy_product.py result

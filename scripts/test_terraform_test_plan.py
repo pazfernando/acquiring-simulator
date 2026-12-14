@@ -255,20 +255,6 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.doc, _ = delivery.load(delivery.DEFAULT_TERRAFORM)
 
-    def test_staging_is_separate_and_owner_bound(self):
-        doc, _ = delivery.load(delivery.DEFAULT_TERRAFORM.with_name("stage-initial-zip.yml"))
-        for mutate in (lambda d: delivery.on_block(d).update(push={}),
-                       lambda d: d["jobs"]["stage"].pop("concurrency"),
-                       lambda d: d["jobs"]["route"].pop("if"),
-                       lambda d: d["jobs"]["stage"]["steps"][-1].update(run="terraform apply"),
-                       lambda d: d["jobs"]["route"]["steps"][-1]["env"].pop("TF_STATE_BUCKET")):
-            altered = copy.deepcopy(doc)
-            mutate(altered)
-            with redirect_stdout(io.StringIO()):
-                report = delivery.Report("fixture")
-                delivery.check_terraform(altered, report, staging=True)
-                self.assertFalse(report.emit())
-
     def test_route_accepts_only_exact_context(self):
         script = self.doc["jobs"]["route"]["steps"][0]["run"]
         good = {

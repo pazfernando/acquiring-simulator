@@ -1,15 +1,15 @@
 """Synthetic protected-main CI and object-store responses; no provider calls."""
 import base64
 import hashlib
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import stage_initial_zip as staging
+from verify_test_release import ReleaseRefused
 import terraform_test_plan as plan
-from test_terraform_test_plan import ACCOUNT, enrolled
+from test_terraform_test_plan import ACCOUNT
 
 
 class InitialZip(unittest.TestCase):
@@ -17,39 +17,13 @@ class InitialZip(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name)
-        self.coords = (plan.release_bucket({"account": ACCOUNT}), "101")
-        event = self.work / "event"
-        event.write_text(json.dumps({"workflow_run": dict(id=101, event="push", conclusion="success",
-            head_branch="main", head_sha="a"*40, head_repository={"id": 1464183820}, run_attempt=1)}))
-        self.env = enrolled() | {
-            "GITHUB_SHA": "a"*40, "GITHUB_RUN_ID": "202", "GITHUB_ACTOR_ID": "17",
-            "GITHUB_EVENT_PATH": str(event), "PRIVATE_BUCKET": "fixture-private",
-            "OUTSIDE_SCOPE": json.dumps(plan.outside_scope(dict.fromkeys(plan.scoped_names(True), ""), True)),
-        }
+        self.coords = (plan.release_bucket({"account": ACCOUNT}), "101", "105", "b"*64)
         self.path = self.work / "lambda.zip"
         self.path.write_bytes(b"synthetic verified CI bytes")
         self.digest = base64.b64encode(hashlib.sha256(self.path.read_bytes()).digest()).decode()
         self.calls = []
-        self.enterContext(patch.object(staging, "verify_source"))
         self.enterContext(patch.object(staging, "require_current_main"))
-        self.enterContext(patch.object(staging, "review_baseline"))
-        self.enterContext(patch.object(staging, "candidate_run", return_value="101"))
         self.enterContext(patch.object(staging, "candidate_zip", return_value=(self.path, "105", "b"*64)))
-
-    def test_owner_scope_and_exclusions_before_identity(self):
-        for name in ("CONSOLE_BUCKET_NAME", "ACL_TRUSTSTORE_URI", "PROCESSOR_TRUSTSTORE_URI"):
-            del self.env[name]
-        bucket = self.coords[0]
-        self.assertEqual(staging.authorize(self.env)[1], self.coords)
-        with patch.object(staging, "candidate_run", return_value="999"), self.assertRaises(staging.ReleaseRefused):
-            staging.authorize(self.env)
-        for delta in ({"GITHUB_ACTOR_ID": "819418"}, {"GITHUB_SHA": "c"*40}, {"OUTSIDE_SCOPE": "{}"},
-                      {"LEGACY_STATE_BUCKET_NAMES": json.dumps([bucket])},
-                      {"LEGACY_STATE_BUCKET_NAMES": ""}, {"PRIVATE_BUCKET": bucket},
-                      {"TF_STATE_BUCKET": bucket}, {"CONSOLE_BUCKET_NAME": bucket},
-                      {"ACL_TRUSTSTORE_URI": "s3://fixture-artifacts/ca.pem"}):
-            with self.subTest(delta=delta), self.assertRaises((staging.ReleaseRefused, plan.PlanError)):
-                staging.authorize(self.env | delta)
 
     def store(self, service, action, *args):
         self.assertEqual(service, "s3api")
@@ -94,15 +68,20 @@ class InitialZip(unittest.TestCase):
             def store(service, action, *args):
                 return self.store(service, action, *args) | (change if action == verb else {})
 
-            with self.subTest(verb=verb), self.assertRaises((staging.ReleaseRefused, plan.PlanError)):
+            with self.subTest(verb=verb), self.assertRaises((ReleaseRefused, plan.PlanError)):
                 staging.stage(store, self.work, ACCOUNT, "a"*40, self.coords)
             self.assertEqual(self.calls.count("put-object"), int(verb in {"put-object", "head-object"}))
 
     def test_rejected_ci_never_reaches_storage(self):
-        staging.candidate_zip.side_effect = staging.ReleaseRefused("unverified")
-        with self.assertRaises(staging.ReleaseRefused):
+        staging.candidate_zip.side_effect = ReleaseRefused("unverified")
+        with self.assertRaises(ReleaseRefused):
             staging.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
         self.assertFalse(self.calls)
+
+    def test_apply_never_republishes(self):
+        with self.assertRaises(ReleaseRefused):
+            staging.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords, publish=False)
+        self.assertNotIn("put-object", self.calls)
 
     def test_uncertain_completion_requires_readback_and_never_rewrites(self):
         def interrupted(*args):

@@ -1,0 +1,97 @@
+name: deploy-product
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Serialize the whole release without taking the nested test writer lock.
+concurrency:
+  group: acquiring-simulator-test-product
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    if: github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      candidate: ${{ steps.ci.outputs.candidate }}
+      outside_account_id: ${{ steps.ci.outputs.outside_account_id }}
+      outside_role_arn: ${{ steps.ci.outputs.outside_role_arn }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+        run: python3 -B scripts/deploy_product.py candidate
+
+  infrastructure:
+    needs: candidate
+    if: needs.candidate.result == 'success' && needs.candidate.outputs.candidate != ''
+    permissions: &writer
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/terraform.yml
+    with:
+      target: test
+      operation: APPLY
+      candidate: ${{ needs.candidate.outputs.candidate }}
+    secrets:
+      HISTORY_CURSOR: ${{ secrets.HISTORY_CURSOR }}
+
+  product:
+    needs: [candidate, infrastructure]
+    if: success() && github.run_attempt == '1' && needs.candidate.result == 'success' && needs.infrastructure.result == 'success' && needs.infrastructure.outputs.release != ''
+    environment: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    concurrency:
+      group: acquiring-simulator-test-writer
+      cancel-in-progress: false
+    permissions: *writer
+    steps:
+      - *checkout
+      - id: binding
+        env: &inputs
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ needs.candidate.outputs.candidate }}
+          RELEASE: ${{ needs.infrastructure.outputs.release }}
+          OUTSIDE_AWS_ACCOUNT_ID: ${{ needs.candidate.outputs.outside_account_id }}
+          OUTSIDE_AWS_ROLE_ARN: ${{ needs.candidate.outputs.outside_role_arn }}
+          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+          BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
+          DNS_ZONE_ID: ${{ vars.DNS_ZONE_ID }}
+          PRIVATE_BUCKET: ${{ vars.PRIVATE_BUCKET }}
+          LEGACY_STATE_BUCKET_NAMES: ${{ vars.LEGACY_STATE_BUCKET_NAMES }}
+        run: python3 -B scripts/deploy_product.py bind
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        with:
+          role-to-assume: ${{ steps.binding.outputs.role }}
+          allowed-account-ids: ${{ steps.binding.outputs.account }}
+          aws-region: ${{ steps.binding.outputs.region }}
+          audience: sts.amazonaws.com
+          role-session-name: test-release
+          role-duration-seconds: 1200
+          mask-aws-account-id: true
+          unset-current-credentials: true
+          translate-env-variables: false
+          action-timeout-s: 60
+      - name: Install synthetic backends, stage console and verify smoke
+        env: *inputs
+        run: python3 -B scripts/deploy_product.py deploy

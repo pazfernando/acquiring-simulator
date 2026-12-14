@@ -57,7 +57,7 @@ test copy uses regional validation distinct from the shared root below.
 Never migrate a `us-east-2` stack or change its backend to satisfy this check.
 The test release path is incomplete; see the [operational limits](../../docs/aws-operation-a.md#plan).
 
-The [manual test workflow](../../docs/aws-operation-a.md#manual-test-terraform)
+The [TEST workflow](../../docs/aws-operation-a.md#manual-test-terraform)
 materializes a private root using the pinned backend and providers from `envs/stack`.
 The seven-input diagnostic uses `test-diagnostic/` with the same network, data and cursor
 addresses, without hosted workloads or deployment trust. It is not an applyable bootstrap.
@@ -77,8 +77,7 @@ A missing state bucket, ambiguous history,
 active lock or changed state stops the run. `APPLY` consumes only a privately
 saved plan approved by the owner after PLAN. Both jobs use the selected
 `test` Environment directly. The first approval permits planning only.
-Enablement requires verified provider enforcement. Manual runs neither
-require nor change automatic release readiness.
+Enablement requires verified provider enforcement. Standalone runs are unsaved diagnostics only.
 
 State is environment-separated by key and locked with S3-native `use_lockfile`.
 State, `.tflock` and `.test-release` writes must explicitly request `AES256`.
@@ -103,8 +102,7 @@ outside test workflow access.
 
 ## Required inputs (fail closed)
 
-Every value below is a required variable or a documented deployment input. None
-has a fabricated default. `terraform plan` fails rather than improvising.
+These are shared root inputs, not a list of GitHub variables. The isolated TEST root uses us-east-1, a single wildcard and derived backend alias URIs. `terraform plan` fails rather than improvising.
 
 | Group | Inputs |
 | --- | --- |
@@ -124,8 +122,7 @@ has a fabricated default. `terraform plan` fails rather than improvising.
 
 Manual `TF_STATE_KEY` must fully match `(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate`
 and fit in 1024 bytes including the `.test-release` suffix. Use references only for the ACL identity. The manual stack workflow consumes
-direct test settings, not an inventory. Prepare the private stack JSON only
-for release enrollment after independent readback of actual state.
+direct test settings, not an inventory. No private stack JSON is accepted by deploy-product.
 
 Not authored here because the design is open: the Keycloak realm import
 artifact and client/key registration (blocked on D-5 / G0). No realm JSON is
@@ -309,40 +306,11 @@ protection).
 5. No alarm notification contact exists until `alarm_topic_arn` is supplied.
 6. `aurora_engine_version` defaults to the major version `17`; a minor pin is a
    deployment input for reproducibility.
-# Automatic test release
+## TEST product delivery
 
-With the checked-in test lifecycle set to `ready`, `.github/workflows/ci.yml`
-consumes the verified ZIP bundle from the initial protected-main push. The
-`test-stage` job uses the GitHub `test` Environment's `AWS_ROLE_ARN`.
-It compares the `apply_role_arn` in the digest-pinned
-`test-release-inventory.json` with that role, and verifies the account,
-region, backend and `TEST_STACK_INPUTS`.
-`test-stage-policy.json` binds `artifact_bucket` and `console_bucket`; neither
-may be the state bucket. The existing protected `APPROVED_TEST_INVENTORY_SHA256`
-and `APPROVED_TEST_STAGE_SHA256` bind the exact JSON bytes. These are test
-deployment inputs; this repository supplies no target values.
+Only `deploy-product.yml` invokes the full TEST route. See the [operator guide](../../docs/aws-operation-a.md#manual-test-terraform) for exact PLAN/APPLY gates, outputs and current blockers. CI and the unsaved diagnostic cannot deploy. The external backend, deployment trust and production root remain outside the private TEST configuration.
 
-The consumer reserves `<test state key>.test-release` in the existing encrypted,
-versioned state bucket before staging. It applies the private, shape-checked
-Lambda plan, verifies the five code digests, then generates and applies a separate
-static-only plan. It checks LIVE CloudFront function bytes and the current S3
-static versions before releasing the reservation. Terraform retains its own S3
-state lock for both applies. A retained marker means the attempt needs state and
-serving readback before any separately authorized recovery; the job never clears
-an orphan or rolls back automatically. The provider environment and bucket must
-enforce the single writer and prevent out-of-band overwrites to a served prefix.
-
-For initial wiring on an existing stack, the stage policy can additionally bind
-`runtime_plan_sha256`. This is SHA-256 of UTF-8 JSON with sorted keys and compact
-separators: `{"creates": [...], "console_api": {...}}`. `creates` contains the
-exact reviewed plan resource-change records for the named idle-sweep and console
-identity resources, sorted by address. `console_api` contains changed `layers`
-and `environment` values as `[before, after]` pairs. Review this projection
-privately; the console environment can contain sensitive configuration. Routine
-same-configuration delivery has no wiring diff and needs no per-release pin.
-The writer refuses first provisioning, destructive changes, drift, and changes
-to its own role. The existing pipeline role needs its reviewed test permissions
-in effect before attempting runtime wiring.
+Terraform owns the five infrastructure functions, API integrations and console infrastructure. Full PLAN can conditionally stage their verified CI ZIP in the existing release bucket. The private root targets stable `acq-sim-test-{acl,processor}:test` aliases and exposes the actual API IDs. Product code owns those two functions, published versions, aliases and invoke grants. A prior Terraform-owned grant would require deletion: stop for reconciliation, never migrate it automatically. Product execution checks the deployed resource IDs and exact state version again before writing, stages console bytes and runs smoke without invoking Terraform. Public activation remains blocked.
 
 The test console sends purchases through the pinned S2 ACL only after retrieving
 the exact configured version of the test `SecureString`. Its value is a JSON

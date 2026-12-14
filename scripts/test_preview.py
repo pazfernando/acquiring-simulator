@@ -15,6 +15,10 @@ def check(ok, message):
 def bind(env, binding):
     check(env["OPERATION"] == "PLAN" and env["GITHUB_JOB"] == "plan",
           "verified release and private custody required for APPLY")
+    return basic_inputs(env, binding)
+
+
+def basic_inputs(env, binding):
     for field in sorted((SUPPLIED | OPTIONAL) - {"dns_zone_id", "base_domain", "legacy_state_bucket_names"}):
         if env.get(input_name(field)):
             raise PlanError("unexpected manual test binding: " + input_name(field))

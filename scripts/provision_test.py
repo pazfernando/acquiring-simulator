@@ -30,6 +30,7 @@ from verify_test_release import (
 )
 
 HASH = r"[a-f0-9]{64}"
+CANDIDATE = rf"[1-9][0-9]*:[1-9][0-9]*:{HASH}"
 APPLY_TIMEOUT = 720
 APPLY_GRACE = 60
 RECOVERY_TIMEOUT = 180  # Two destinations, each five checks and one upload at 12s each.
@@ -306,10 +307,11 @@ def reject_bypass(value):
             reject_bypass(child)
 
 
-def require_job_attribution(run, history):
+def require_job_attribution(run, history, *, jobs=("plan", "apply")):
     # The run-level list has no trusted link to each dependent job.
     # Even different comments or distinct-looking rows cannot supply it.
-    raise ReleaseRefused("independent native PLAN and APPLY job attribution unavailable")
+    phases = " and ".join(job.upper() for job in jobs)
+    raise ReleaseRefused(f"independent native {phases} job attribution unavailable")
 
 
 def review_baseline(run, *, baseline=None):
@@ -369,7 +371,8 @@ def operation(environ):
     reject_bypass(record)
     require(matches_id(record["id"], int(run)) and all(record[k] == v for k, v in {
         "event": "workflow_dispatch", "head_branch": "main",
-        "head_sha": environ["GITHUB_SHA"], "path": ".github/workflows/terraform.yml",
+        "head_sha": environ["GITHUB_SHA"], "path": (".github/workflows/deploy-product.yml"
+                                                  if action == "APPLY" else ".github/workflows/terraform.yml"),
         "run_attempt": 1, "status": "in_progress", "conclusion": None,
     }.items()) and all(matches_id(record[key]["id"], 1464183820) for key in ("repository", "head_repository"))
             and type(record["run_attempt"]) is int
@@ -589,7 +592,20 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                                              or inputs.get("test_console_release_sha256")),
                 "initial stack must leave LIVE and console release inactive")
         inputs = test_preview.discover(read, inputs, observed)
-        if preview:
+        product = binding.get("product")
+        if product:
+            from stage_initial_zip import stage
+            require(not diagnostic and not preview, "full plan requires verified custody and history")
+            check_attempts(read, private, f"first-test/{bucket}/product", plan_run)
+            run, artifact_id, manifest = product.split(":")
+            require(run == candidate_run(environ["GITHUB_SHA"]) and run != plan_run, "CI run changed")
+            package = stage(read, work, account, environ["GITHUB_SHA"],
+                            (inputs["release_artifact_bucket_name"], run, artifact_id, manifest),
+                            publish=not approval)
+            require(package.pop("run") == run and package.pop("artifact_id") == artifact_id, "CI identity changed")
+            inputs = inputs | dict.fromkeys(RELEASE_FUNCTIONS.values(), package)
+            binding = binding | {"candidate": [run, artifact_id], "state": observed}
+        elif preview:
             require(not custody and not approval and environ["OPERATION"] == "PLAN", "diagnostic only")
         else:
             if not environ.get("LAMBDA_PACKAGE"):
@@ -629,9 +645,11 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                       "Changes detected." if status == 2 else "No changes.")
                 return
             require(history(read, private, saved_key) == ([], []), "previous saved plan history")
-            locked_process("plan", root, env, f"-var-file={path}", f"-out={plan}")
+            status = locked_process("plan", root, env, "-detailed-exitcode", f"-var-file={path}", f"-out={plan}")
         rendered = strict_json(tf("show", "-json", str(plan)))
         installs = check_plan(rendered, binding, inputs, observed is None, read, env)
+        if not approval:
+            validate_exit(status, rendered, installs)
         if installs:
             require(all(binding["candidate"]) and binding["candidate"][0] != plan_run,
                     "code installation requires independent CI run and artifact_id in LAMBDA_PACKAGE")
@@ -641,8 +659,33 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             verify_installs(environ, work, read, installs, plan_run, account)
         require_current_main()
         require(observe_backend(read, env, work, binding, bucket_args) == observed, "backend changed")
+
+        def publish(outcome):
+            from deploy_product import receipt
+            current = observe_backend(read, env, work, binding | {"release_outputs": True}, bucket_args)
+            require(current is not None, "missing deployed TEST state")
+            outputs = strict_json(tf("output", "-json"))
+            selected = current["resources"] | {"console_bucket_name": inputs["console_bucket_name"]}
+            require(all(outputs.get(k) == {"type": "string", "sensitive": False, "value": v}
+                        for k, v in selected.items()), "missing, sensitive or inconsistent stack outputs")
+            if approval:
+                require(not observed or (current["lineage"] == observed["lineage"]
+                                         and current["serial"] > observed["serial"]
+                                         and current["version"] != observed["version"]), "invalid post-apply state")
+            else:
+                require(all(current[k] == observed[k] for k in ("version", "serial", "lineage")),
+                        "state changed after no-op")
+            require(operation(environ) == (plan_run, approval), "approval changed before handoff")
+            require_current_main()
+            require(state_version(read, bucket_args, key) == current["version"], "state changed during handoff")
+            data = receipt(environ, current, outcome, approval or "", package)
+            with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                print(f"outcome={outcome}\nrelease={data}", file=output)
+
         if not approval:
             if installs is None:
+                if product:
+                    publish("unchanged")
                 print("No changes. No saved plan or APPLY required.")
                 return
             if environ["OPERATION"] == "APPLY":
@@ -661,6 +704,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                     print("\nA separate test approval is required for this exact plan.", file=summary)
             if environ["OPERATION"] == "APPLY":
                 with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                    print("outcome=changed", file=output)
                     print(f"review_digest={digest}\nplan_review={binding['plan_review']}\napply_ready=true", file=output)
             return
         require(operation(environ) == (plan_run, digest), "approval changed")
@@ -682,6 +726,44 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         require(time.time() + APPLY_TIMEOUT + APPLY_GRACE < identity["expiry"], "insufficient time before plan expiry")
         apply_saved(env, plan, root, recover, private, bucket_args, prefix, environ["GITHUB_RUN_ID"])
         put_once(read, private, f"{attempt}/success", marker)
+        if product:
+            publish("applied")
+
+
+def validate_exit(status, rendered, installs):
+    changed = installs is not None
+    require(type(status) is int and status == (2 if changed else 0)
+            and rendered["applyable"] is changed, "inconsistent detailed plan exit")
+    outputs = rendered.get("output_changes", {})
+    require(isinstance(outputs, dict) and all(
+        item["actions"] in (["no-op"], ["create"], ["update"]) for item in outputs.values()),
+        "unexpected output action")
+    actions = [item["change"]["actions"] for item in rendered["resource_changes"]]
+    actions.extend(item["actions"] for item in outputs.values())
+    require(changed == any(action in (["create"], ["update"]) for action in actions),
+            "ambiguous plan actions")
+
+
+def configure(environ, binding):
+    """Dispatch is diagnostic only. The full route has no manual package/ARN fallback."""
+    if environ["OPERATION"] == "PLAN":
+        require(not environ.get("CANDIDATE"), "unexpected diagnostic candidate")
+        inputs = test_preview.bind(environ, binding)
+        binding.update(preview=True, custody="")
+    else:
+        candidate = environ.get("CANDIDATE", "")
+        require(environ["OPERATION"] == "APPLY" and matches(CANDIDATE, candidate), "missing CI candidate")
+        require(environ["GITHUB_WORKFLOW_REF"] == f"{TEST_REPOSITORY}/.github/workflows/deploy-product.yml@refs/heads/main",
+                "unexpected product caller")
+        basic = test_preview.basic_inputs(environ, binding)
+        require(environ.get("PRIVATE_BUCKET") and environ.get("LEGACY_STATE_BUCKET_NAMES"),
+                "full PLAN requires verified private custody and exclusions")
+        runtime = product_release(basic | {"candidate": candidate})
+        inputs = stack_inputs(environ | runtime["settings"], binding, discover_package=True,
+                              discover_network=True, product=True)
+        binding.update(product=candidate, discover_network=True, custody=custody_bucket(environ, binding, inputs))
+    binding.update(base_domain=inputs["base_domain"], dns_zone_id=inputs["dns_zone_id"])
+    return inputs
 
 
 def main():
@@ -693,20 +775,7 @@ def main():
         check_scope(os.environ)
         require(os.environ.get("CURSOR_CONFIGURED", "false") == "false" and not os.environ.get("HISTORY_CURSOR"),
                 "manual cursor material is forbidden")
-        if not os.environ.get("LAMBDA_PACKAGE") and not os.environ.get("KEYCLOAK_IMAGE_DIGEST"):
-            inputs = test_preview.bind(os.environ, binding)
-            binding.update(preview=True, custody="", base_domain=inputs["base_domain"], dns_zone_id=inputs["dns_zone_id"])
-        else:
-            manual = os.environ.get("LAMBDA_PACKAGE")
-            inputs = stack_inputs(os.environ, binding, discover_package=not manual, discover_network=True)
-            binding["builds"] = product_release(inputs)
-            binding.update(discover_network=True, base_domain=inputs["base_domain"], dns_zone_id=inputs["dns_zone_id"])
-            binding["custody"] = custody_bucket(os.environ, binding, inputs)
-            if manual:
-                package = strict_json(manual)
-                binding["candidate"] = [package.get("run"), package.get("artifact_id")]
-                require(all(inputs[field]["bucket"] == inputs["release_artifact_bucket_name"]
-                            for field in RELEASE_FUNCTIONS.values()), "unexpected Lambda artifact bucket")
+        inputs = configure(dict(os.environ), binding)
         verify_source(os.environ)
         plan_run, approval = operation(os.environ)
         if approval:

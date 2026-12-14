@@ -286,7 +286,28 @@ class StackDispatch(unittest.TestCase):
         builds = {name: dict(function_arn=workload_fixture()[name+"_backend_lambda_invoke_arn"].split("/")[3],
                              code_sha256="0"*64, scope=DEPENDENCIES[name], owner_ref="Fixture")
                   for name in provision.BACKENDS}
-        self.enterContext(patch.object(provision, "product_release", return_value=builds))
+        # Exercise lower-level custody/recovery using historical package fixtures,
+        # without accepting any of these operator inputs in a workflow.
+        configure = provision.configure
+        self.configure_product = configure
+
+        def fixture_inputs(env, binding):
+            if not env.get("LAMBDA_PACKAGE") and not env.get("KEYCLOAK_IMAGE_DIGEST"):
+                return configure(env, binding)
+            else:
+                manual = env.get("LAMBDA_PACKAGE")
+                inputs = provision.stack_inputs(env, binding, discover_package=not manual, discover_network=True)
+                binding["builds"] = builds
+                binding.update(discover_network=True, base_domain=inputs["base_domain"], dns_zone_id=inputs["dns_zone_id"])
+                binding["custody"] = provision.custody_bucket(env, binding, inputs)
+                if manual:
+                    package = provision.strict_json(manual)
+                    binding["candidate"] = [package.get("run"), package.get("artifact_id")]
+                    provision.require(all(inputs[field]["bucket"] == inputs["release_artifact_bucket_name"]
+                                for field in provision.RELEASE_FUNCTIONS.values()), "unexpected Lambda artifact bucket")
+            return inputs
+
+        self.enterContext(patch.object(provision, "configure", fixture_inputs))
         self.attribution = provision.require_job_attribution
         self.enterContext(patch.object(provision, "require_job_attribution"))
         discover = provision.test_preview.discover
@@ -385,7 +406,8 @@ class StackDispatch(unittest.TestCase):
             run = int(args[2].split("/")[-1])
             repo = {"id": 1464183820}
             return result(dict(id=run, event="push" if run == 101 else "workflow_dispatch",
-                               path=".github/workflows/" + ("ci.yml" if run == 101 else "terraform.yml"),
+                               path=".github/workflows/" + ("ci.yml" if run == 101 else (
+                                   "deploy-product.yml" if os.environ["OPERATION"] == "APPLY" else "terraform.yml")),
                                head_sha=self.env["GITHUB_SHA"], head_branch="main", run_attempt=1,
                                status="completed" if run == 101 else "in_progress",
                                conclusion="success" if run == 101 else None, repository=repo,
@@ -396,6 +418,9 @@ class StackDispatch(unittest.TestCase):
             self.assertIn("-backend-config=bucket=" + BACKEND["state_bucket"], args)
             self.assertIn("-backend-config=use_lockfile=true", args)
         self.verbs.append(args[2])
+        if args[2] == "output":
+            return result({k: dict(type="string", sensitive=False, value=v)
+                           for k, v in self.deployed_outputs.items()})
         if args[2] == "show":
             code = dict(s3_bucket=ARTIFACT["bucket"], s3_key=ARTIFACT["key"],
                         s3_object_version=ARTIFACT["version"], source_code_hash=ARTIFACT["sha256_b64"])
@@ -432,8 +457,8 @@ class StackDispatch(unittest.TestCase):
         process = manager.__enter__.return_value
         if args[1] == "plan":
             self.assertEqual(kwargs["cwd"].relative_to(kwargs["env"]["HOME"]), Path("envs/stack"))
-            if "-detailed-exitcode" in args:
-                self.assertIn("-json", args)
+            self.assertIn("-detailed-exitcode", args)
+            if "-json" in args:
                 if not self.noop:
                     kwargs["stdout"].write(b'{"type":"planned_change","change":{"action":"create"}}\n')
                 kwargs["stdout"].write(json.dumps({"type": "change_summary", "changes": {
@@ -442,7 +467,7 @@ class StackDispatch(unittest.TestCase):
                 process.wait.return_value = 0 if self.noop else 2
                 return manager
             Path(args[-1].removeprefix("-out=")).write_bytes(self.plan_bytes)
-            process.wait.return_value = 0
+            process.wait.return_value = 0 if self.noop else 2
             return manager
         self.assertEqual(args[1], "apply")
         self.assertNotIn(("private-test", self.prefix+"plans/202.tfplan"), self.objects)
@@ -631,6 +656,57 @@ class StackDispatch(unittest.TestCase):
         self.history.pop()
         self.dispatch("execute", OPERATION="PLAN", GITHUB_JOB="plan", GITHUB_RUN_ID="404")
         self.assertIn("Run: `404`", (self.work / "summary").read_text())
+
+    def product_route(self):
+        from test_deploy_product import IDS, environment
+        from terraform_test_plan import input_name, SUPPLIED, OPTIONAL, DERIVED
+        for field in SUPPLIED | OPTIONAL | DERIVED:
+            self.env.pop(input_name(field), None)
+        self.env.update(environment())
+        settings = {k: v for k, v in enrolled().items() if "TRUSTSTORE" in k or k == "KEYCLOAK_IMAGE_DIGEST"}
+        self.deployed_outputs = IDS | {"console_bucket_name": workload_fixture()["console_bucket_name"]}
+        self.enterContext(patch.object(provision, "configure", self.configure_product))
+        self.enterContext(patch.object(provision, "product_release", return_value={"settings": settings}))
+        self.enterContext(patch.object(provision, "candidate_run", return_value="101"))
+        publication = self.enterContext(patch("stage_initial_zip.stage",
+            return_value=ARTIFACT | dict(run="101", artifact_id="105")))
+
+        def state(env, binding, work):
+            return dict(version=self.state, lineage="fixture", serial=2) | (
+                {"resources": IDS} if binding.get("release_outputs") else {})
+
+        self.enterContext(patch.object(provision, "read_state", state))
+        return publication
+
+    def test_product_noop_uses_deployed_outputs_without_apply(self):
+        self.product_route()
+        self.state, self.noop = "v2", True
+        self.dispatch("execute")
+        output = dict(line.split("=", 1) for line in (self.work / "output").read_text().splitlines())
+        self.assertEqual(set(output), {"outcome", "release"})
+        self.assertEqual(json.loads(output["release"])["outcome"], "unchanged")
+        self.assertEqual(self.verbs, ["init", "plan", "show", "output"])
+        self.deployed_outputs.pop("acl_api_id")
+        self.dispatch("execute", 1)
+
+    def test_product_changed_requires_apply_then_post_state(self):
+        publication = self.product_route()
+        self.plan()
+        output = self.work / "output"
+        self.assertNotIn("release=", output.read_text())
+        publication.return_value = ARTIFACT | dict(run="101", artifact_id="105")
+        apply = provision.apply_saved
+
+        def installed(*args):
+            apply(*args)
+            self.state = "v2"
+
+        with patch.object(provision, "apply_saved", installed):
+            self.dispatch("execute")
+        fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        self.assertEqual(json.loads(fields["release"])["review"], self.env["REVIEW_DIGEST"])
+        self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply", "output"])
+        self.assertEqual([c.kwargs["publish"] for c in publication.call_args_list], [True, False])
 
     def test_diagnostic_cannot_apply(self):
         self.assertIn("Diagnostic only", self.dispatch("execute", PRIVATE_BUCKET=""))

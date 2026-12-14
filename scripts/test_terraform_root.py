@@ -82,8 +82,27 @@ def materialize(destination, *, omit_recovery_input=False, diagnostic=False):
         names, count = re.subn(rf'^variable "{field}" \{{.*?^\}}\n', "", names, flags=re.M | re.S)
         if count != 1:
             raise ValueError("unexpected certificate declaration")
+    text, count = re.subn(r'^  test_backend_version = .*?^  \) : null\n', "\n", text, flags=re.M | re.S)
+    if count != 2:
+        raise ValueError("unexpected numeric backend bindings")
+    text, count = re.subn(r'^  versioned_test_backends = .*?^  \} : null\n', "", text, flags=re.M | re.S)
+    if count != 1:
+        raise ValueError("unexpected versioned backend block")
     main.write_text(text)
     variables.write_text(names)
+    # Only the isolated TEST root points at product-managed aliases. The
+    # writer grants invocation after publishing an immutable version. An
+    # existing managed permission would plan a delete and must be refused.
+    mtls = modules / "mtls/main.tf"
+    body, count = re.subn(r'^resource "aws_lambda_permission" "backend" \{.*?^\}\n',
+                          "", mtls.read_text(), flags=re.M | re.S)
+    if count != 1:
+        raise ValueError("unexpected backend permission ownership")
+    mtls.write_text(body)
+    (root / "product.tf").write_text(
+        'output "acl_api_id" { value = module.mtls_acl.api_id }\n'
+        'output "processor_api_id" { value = module.mtls_processor.api_id }\n'
+    )
     (root / "test_override.tf").write_text(
         '# The private test module never constructs deployment trust.\n'
         'variable "github_oidc_subject" {\n'
