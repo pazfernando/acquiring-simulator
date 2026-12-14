@@ -15,9 +15,6 @@ on:
         required: true
         default: PLAN
         options: [PLAN, APPLY]
-      approval:
-        description: "Owner only: APPROVE:test:stack:plan-run:review-sha256 (APPLY)"
-        type: string
 
 permissions:
   contents: read
@@ -122,7 +119,6 @@ jobs:
         env: &test_inputs
           OPERATION: ${{ inputs.operation }}
           GH_TOKEN: ${{ github.token }}
-          APPROVAL: ${{ inputs.approval }}
           PRIVATE_BUCKET: ${{ vars.PRIVATE_BUCKET }}
           OUTSIDE_SCOPE: ${{ needs.route.outputs.outside_scope }}
           GITHUB_REF_PROTECTED: ${{ github.ref_protected }}
@@ -174,19 +170,22 @@ jobs:
         run: python3 -B scripts/provision_test.py check
 
   plan:
-    name: Plan or apply the test stack
+    name: Plan the test stack
+    outputs:
+      apply_ready: ${{ steps.stack.outputs.apply_ready }}
+      review_digest: ${{ steps.stack.outputs.review_digest }}
     needs: [route, static, readiness]
     environment: test
     runs-on: ubuntu-latest
     timeout-minutes: 24
-    concurrency:
+    concurrency: &writer
       group: acquiring-simulator-test-writer
       cancel-in-progress: false
-    permissions:
+    permissions: &writer_permissions
       contents: read
       actions: read
       id-token: write
-    steps:
+    steps: &writer_steps
       - name: Start conservative job and session budget before setup and OIDC
         run: echo "TEST_BUDGET_START=$(cut -d. -f1 /proc/uptime)" >> "$GITHUB_ENV"
       - *checkout
@@ -212,6 +211,30 @@ jobs:
           unset-current-credentials: true
           translate-env-variables: false
           action-timeout-s: 60
-      - name: Plan privately or apply the approved saved plan
+      - name: Execute the guarded stack phase
+        id: stack
         env: *test_inputs
         run: python3 -B scripts/provision_test.py execute
+
+  approval:
+    needs: [plan]
+    if: inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != ''
+    environment: test-apply-approval
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: echo "Environment gate completed; APPLY independently verifies review history."
+
+  apply:
+    name: Apply the reviewed test stack
+    needs: [route, plan, approval]
+    if: inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != '' && needs.approval.result == 'success'
+    environment: test
+    env:
+      REVIEW_DIGEST: ${{ needs.plan.outputs.review_digest }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    concurrency: *writer
+    permissions: *writer_permissions
+    steps: *writer_steps

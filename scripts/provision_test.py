@@ -247,30 +247,65 @@ def verify_installs(environ, work, read, installs, plan_run, account):
     require(verify_artifact(read, path, artifact, account) == artifact, "candidate checksum differs from plan")
 
 
-def operation(environ, *, local_only=False):
+GATE = "test-apply-approval"
+# Pin only after independent provider evidence establishes bypass semantics.
+VERIFIED_GATE_ID = None
+
+
+def github(path):
+    return strict_json(command("gh", "api", f"repos/{TEST_REPOSITORY}/{path}"))
+
+
+def owner(user):
+    return (user.get("type") == "User" and type(user.get("id")) is int
+            and user["id"] == 819418 and user.get("login") == "pazfernando")
+
+
+def verify_gate():
+    require(type(VERIFIED_GATE_ID) is int and VERIFIED_GATE_ID > 0,
+            "native review enforcement has not been verified")
+    gate = github(f"environments/{GATE}")
+    rules = [rule for rule in gate["protection_rules"] if rule["type"] == "required_reviewers"]
+    require(gate["name"] == GATE and type(gate["id"]) is int and gate["id"] == VERIFIED_GATE_ID
+            and gate["can_admins_bypass"] is False
+            and len(rules) == 1 and rules[0]["prevent_self_review"] is True
+            and len(rules[0]["reviewers"]) == 1 and rules[0]["reviewers"][0]["type"] == "User"
+            and owner(rules[0]["reviewers"][0]["reviewer"]), "unsafe native review rules")
+
+
+def operation(environ):
+    run, job = environ["GITHUB_RUN_ID"], environ["GITHUB_JOB"]
     action = environ["OPERATION"]
-    approval = environ.get("APPROVAL", "")
-    if action == "PLAN":
-        require(not approval, "approval must follow a successful plan")
-        return environ["GITHUB_RUN_ID"], None
-    match = re.fullmatch(rf"APPROVE:test:stack:([1-9][0-9]*):({HASH})", approval)
-    require(action == "APPLY" and match and environ.get("GITHUB_ACTOR_ID") == "819418"
-            and environ.get("GITHUB_ACTOR") == "pazfernando"
-            and environ.get("PRIVATE_BUCKET"), "missing owner approval or private plan custody")
-    run, digest = match.groups()
-    sender = strict_json(Path(environ["GITHUB_EVENT_PATH"]).read_bytes())["sender"]
-    require(sender["id"] == 819418 and sender["type"] == "User"
-            and run != environ["GITHUB_RUN_ID"], "invalid approval sender or run")
-    if local_only:
-        return run, digest
-    record = strict_json(command("gh", "api", f"repos/{TEST_REPOSITORY}/actions/runs/{run}"))
-    require(all(record.get(k) == v for k, v in {
+    require(action in ("PLAN", "APPLY") and re.fullmatch("[1-9][0-9]*", run)
+            and environ["GITHUB_RUN_ATTEMPT"] == "1", "invalid dispatch")
+    if action == "APPLY":
+        sender = strict_json(Path(environ["GITHUB_EVENT_PATH"]).read_bytes())["sender"]
+        require(type(sender["id"]) is int and sender["id"] > 0 and sender["id"] != 819418
+                and sender["type"] == "User" and str(sender["id"]) == environ["GITHUB_ACTOR_ID"],
+                "APPLY requires an independent planner")
+    if job in ("readiness", "plan"):
+        return run, None
+    digest = environ.get("REVIEW_DIGEST", "")
+    require(job == "apply" and action == "APPLY" and re.fullmatch(HASH, digest)
+            and environ.get("PRIVATE_BUCKET"), "missing reviewed plan binding")
+    verify_gate()
+    record = github(f"actions/runs/{run}")
+    require(all(record[k] == v for k, v in {
         "id": int(run), "event": "workflow_dispatch", "head_branch": "main",
         "head_sha": environ["GITHUB_SHA"], "path": ".github/workflows/terraform.yml",
-        "run_attempt": 1, "status": "completed", "conclusion": "success",
+        "run_attempt": 1, "status": "in_progress", "conclusion": None,
     }.items()) and record["repository"]["id"] == record["head_repository"]["id"] == 1464183820
-            and type(record["actor"]["id"]) is int and record["actor"]["id"] > 0
-            and record["actor"]["id"] != sender["id"], "plan must be successful and independently approved")
+            and type(record["run_attempt"]) is int and record["actor"]["id"] == sender["id"], "invalid current run")
+    history = github(f"actions/runs/{run}/approvals")
+    require(isinstance(history, list) and len(history) == 1, "missing or ambiguous native review")
+    review = history[0]
+    environments = review["environments"]
+    require(set(review) == {"state", "user", "environments", "comment"}
+            and review["state"] == "approved" and owner(review["user"])
+            and isinstance(environments, list) and len(environments) == 1
+            and environments[0]["name"] == GATE and type(environments[0]["id"]) is int
+            and environments[0]["id"] == VERIFIED_GATE_ID,
+            "independent native owner review required")
     return run, digest
 
 
@@ -518,12 +553,21 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             if installs is None:
                 print("No changes. No saved plan or APPLY required.")
                 return
+            if environ["OPERATION"] == "APPLY":
+                verify_gate()
             receipt = put_once(read, private, saved_key, plan)
             identity = plan_identity(read, private, saved_key, uploaded=receipt["VersionId"])
             binding["plan"] = identity
             digest = review_digest(plan_run, environ["GITHUB_SHA"], binding, inputs, plan)
-            print(f"Checked test stack plan; SHA-256: {sha256(plan)}")
-            print(f"Private review reference: test:stack:{plan_run}:{digest}")
+            actions = [item["change"]["actions"] for item in rendered["resource_changes"]]
+            with open(environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                print("### Terraform test / stack", f"Commit: `{environ['GITHUB_SHA']}` · Run: `{plan_run}`",
+                      f"Create: {actions.count(['create'])} · Update: {actions.count(['update'])} · Delete: 0",
+                      f"Expires (Unix seconds): {identity['expiry']}", f"Plan SHA-256: `{sha256(plan)}`",
+                      f"Review SHA-256: `{digest}`", sep="\n\n", file=summary)
+            if environ["OPERATION"] == "APPLY":
+                with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                    print(f"review_digest={digest}\napply_ready=true", file=output)
             return
         require(operation(environ) == (plan_run, digest), "approval changed")
         attempt = f"{prefix}/attempts/{plan_run}"
@@ -560,7 +604,7 @@ def main():
         require(all(inputs[field]["bucket"] == inputs["release_artifact_bucket_name"]
                     for field in RELEASE_FUNCTIONS.values()), "unexpected Lambda artifact bucket")
         if mode == "check":
-            operation(os.environ, local_only=True)
+            operation(os.environ)
             return 0
         verify_source(os.environ)
         plan_run, approval = operation(os.environ)

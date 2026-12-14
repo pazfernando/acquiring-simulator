@@ -290,6 +290,15 @@ class WorkflowTests(unittest.TestCase):
 
         self.assertTrue(valid(self.doc))
         for mutate in (
+            lambda doc: job(doc, "approval").update(permissions={"id-token": "write"}),
+            lambda doc: job(doc, "approval").update(env={"X": "${{ secrets.HISTORY_CURSOR }}"}),
+            lambda doc: job(doc, "approval").update(environment="test"),
+            lambda doc: job(doc, "approval").pop("if"),
+            lambda doc: job(doc, "apply").update(needs=["route", "plan"]),
+            lambda doc: job(doc, "apply").update({"if": "always()"}),
+            lambda doc: job(doc, "apply")["env"].update(REVIEW_DIGEST="${{ inputs.approval }}"),
+            lambda doc: job(doc, "apply").pop("concurrency"),
+            lambda doc: job(doc, "plan")["outputs"].update(apply_ready="true"),
             lambda doc: job(doc, "plan").update(environment="production"),
             lambda doc: job(doc, "plan").update(needs=["route", "readiness"]),
             lambda doc: job(doc, "plan").update({"if": "${{ always() }}"}),
@@ -318,6 +327,12 @@ class WorkflowTests(unittest.TestCase):
             self.assertFalse(valid(altered))
 
     def test_unguarded_mutation_paths_are_detected(self):
+        for label, name in (("fixture.yml", "approval"), ("terraform.yml", "other")):
+            doc = {"jobs": {name: {"environment": "test-apply-approval"}}}
+            with redirect_stdout(io.StringIO()):
+                report = delivery.Report("fixture")
+                delivery.check_environments({label: (doc, "")}, report)
+                self.assertFalse(report.emit())
         for command in ('terraform -chdir="$work/bootstrap-sse-s3" plan', "terraform apply",
                         "python3 -B scripts/provision_test.py  execute"):
             doc = {"jobs": {"unguarded": {"steps": [{"run": command}]}}}
