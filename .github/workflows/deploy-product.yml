@@ -68,6 +68,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE: ${{ needs.candidate.outputs.candidate }}
           RELEASE: ${{ needs.infrastructure.outputs.release }}
+          OUTSIDE_SCOPE: ${{ needs.infrastructure.outputs.outside_scope }}
           OUTSIDE_AWS_ACCOUNT_ID: ${{ needs.candidate.outputs.outside_account_id }}
           OUTSIDE_AWS_ROLE_ARN: ${{ needs.candidate.outputs.outside_role_arn }}
           AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}

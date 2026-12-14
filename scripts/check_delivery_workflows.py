@@ -822,7 +822,9 @@ def check_terraform(doc: dict, report: Report) -> None:
         and dispatch["workflow_call"] == {
             "inputs": {k: {"type": "string", "required": True} for k in ("target", "operation", "candidate")},
             "secrets": {"HISTORY_CURSOR": {"required": False}},
-            "outputs": {"release": {"description": "Validated public TEST resource IDs and run-bound receipt",
+            "outputs": {"outside_scope": {"description": "Non-environment fingerprints for product scope verification",
+                                          "value": "${{ jobs.route.outputs.outside_scope }}"},
+                        "release": {"description": "Validated public TEST resource IDs and run-bound receipt",
                                     "value": "${{ jobs.result.outputs.release }}"}},
         }
         and {name: {k: v for k, v in spec.items() if k != "description"}
@@ -1021,6 +1023,9 @@ def check_product(doc, terraform, report):
                  and steps[1]["run"] == "python3 -B scripts/deploy_product.py bind"
                  and steps[1]["env"] == steps[3]["env"]
                  and steps[1]["env"]["RELEASE"] == "${{ needs.infrastructure.outputs.release }}"
+                 and steps[1]["env"]["OUTSIDE_SCOPE"] == "${{ needs.infrastructure.outputs.outside_scope }}"
+                 and on_block(terraform)["workflow_call"]["outputs"]["outside_scope"]["value"]
+                 == "${{ jobs.route.outputs.outside_scope }}"
                  and steps[1]["env"]["CANDIDATE"] == "${{ needs.candidate.outputs.candidate }}"
                  and steps[2] == {"uses": writer["steps"][5]["uses"],
                                   "with": writer["steps"][5]["with"] | {"role-session-name": "test-release"}}

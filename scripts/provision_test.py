@@ -14,10 +14,10 @@ import subprocess
 import sys
 import time
 import test_preview
-from tempfile import mkdtemp
+from tempfile import mkdtemp, TemporaryDirectory
 from zipfile import BadZipFile
 
-from deploy_test_release import TEST_REPOSITORY, provenance_env, require_current_main
+from deploy_test_release import TEST_REPOSITORY, provenance_env, require_current_main, verify_acl_identity
 from terraform_test_plan import (
     BACKENDS, BUCKET, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, PlanError, REGION, SESSION, check_scope,
     aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, read_state, stack_inputs, strict_json,
@@ -26,7 +26,7 @@ from terraform_test_plan import (
 from test_terraform_root import guard_plan, materialize
 from verify_test_release import (
     CODE_FIELDS, CONSOLE_SWITCH, RELEASE_FUNCTIONS, ReleaseRefused, product_release, require,
-    history, sha256, state_version, validate_builds, verify_bundle,
+    history, plan_configuration, sha256, state_version, validate_builds, verify_bundle, verify_truststores,
 )
 
 HASH = r"[a-f0-9]{64}"
@@ -100,6 +100,13 @@ def candidate_run(commit):
     run = str(result["workflow_runs"][0]["id"])
     require(matches("[1-9][0-9]*", run), "invalid initial CI run")
     return run
+
+
+def verified_runtime(env, basic):
+    candidate = env["CANDIDATE"]
+    with TemporaryDirectory(dir=env["RUNNER_TEMP"]) as tmp:
+        candidate_zip(Path(tmp), env["GITHUB_SHA"], *candidate.split(":"))
+        return product_release(basic | {"candidate": candidate}, Path(tmp) / "bundle")
 
 
 def resolve_package(read, work, binding, inputs, commit):
@@ -596,6 +603,8 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         if product:
             from stage_initial_zip import stage
             require(not diagnostic and not preview, "full plan requires verified custody and history")
+            verify_acl_identity(inputs, account, read)
+            verify_truststores(read, inputs)
             check_attempts(read, private, f"first-test/{bucket}/product", plan_run)
             run, artifact_id, manifest = product.split(":")
             require(run == candidate_run(environ["GITHUB_SHA"]) and run != plan_run, "CI run changed")
@@ -758,9 +767,11 @@ def configure(environ, binding):
         basic = test_preview.basic_inputs(environ, binding)
         require(environ.get("PRIVATE_BUCKET") and environ.get("LEGACY_STATE_BUCKET_NAMES"),
                 "full PLAN requires verified private custody and exclusions")
-        runtime = product_release(basic | {"candidate": candidate})
-        inputs = stack_inputs(environ | runtime["settings"], binding, discover_package=True,
+        settings = plan_configuration(basic)
+        inputs = stack_inputs(environ | settings, binding, discover_package=True,
                               discover_network=True, product=True)
+        if environ.get("GITHUB_JOB") == "apply":
+            verified_runtime(environ, basic)
         binding.update(product=candidate, discover_network=True, custody=custody_bucket(environ, binding, inputs))
     binding.update(base_domain=inputs["base_domain"], dns_zone_id=inputs["dns_zone_id"])
     return inputs

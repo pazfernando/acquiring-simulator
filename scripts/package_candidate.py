@@ -29,6 +29,9 @@ LAMBDA_INPUTS = {
 }
 PROVENANCE = ("source_commit", "source_ref", "repository", "workflow_ref",
               "workflow_run_id", "workflow_run_attempt")
+# Only reviewed REST service adapters belong here. Neither the HTTP v2
+# processor nor a stack authorizer implements these service contracts.
+TEST_BACKEND_HANDLERS = {}
 
 
 def files(root):
@@ -104,7 +107,7 @@ def package(kind, output, provenance, repo=ROOT):
     else:
         entries = files(repo / "target/lambda")
         mapping = handlers(repo)
-        validate_lambda(entries, mapping)
+        validate_lambda(entries, mapping | TEST_BACKEND_HANDLERS)
 
     # New directory only: never reuse a manifest or fall back to stale bytes.
     output.mkdir(parents=True)
@@ -125,6 +128,8 @@ def package(kind, output, provenance, repo=ROOT):
     }
     if mapping:
         manifest["lambda_handlers_by_stack_artifact_input"] = mapping
+        if TEST_BACKEND_HANDLERS:
+            manifest["test_backend_handlers"] = TEST_BACKEND_HANDLERS
     else:
         manifest["static_files"] = sorted(entries)
     (output / "artifact-manifest.json").write_text(

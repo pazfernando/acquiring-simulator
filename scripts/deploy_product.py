@@ -13,12 +13,12 @@ import provision_test as stack
 from cutover_test_release import RunnerSmokeRequest, check_runner_cutover, check_staged_payloads
 from deploy_test_release import check_payloads, resolve_smoke_runner
 from stage_initial_zip import stage
-from stage_test_release import aws, stage_console
+from stage_test_release import aws, inspect_console, stage_console
 from terraform_test_plan import (
-    BACKENDS, REGION, PlanError, backend_binding, console_bucket, matches, release_bucket, strict_json,
+    BACKENDS, REGION, PlanError, backend_binding, check_scope, console_bucket, matches, release_bucket, strict_json,
 )
 from test_aws_binding import publish_outside_scope
-from verify_test_release import ReleaseRefused, product_release, require
+from verify_test_release import ReleaseRefused, require
 
 
 def context(env):
@@ -29,8 +29,9 @@ def context(env):
 
 
 def target(env):
+    check_scope(env)
     return stack.fingerprint([backend_binding(env), env["BASE_DOMAIN"], env["DNS_ZONE_ID"],
-                              env["PRIVATE_BUCKET"], env["LEGACY_STATE_BUCKET_NAMES"]])
+                              env["PRIVATE_BUCKET"], env["LEGACY_STATE_BUCKET_NAMES"], env["OUTSIDE_SCOPE"]])
 
 
 def receipt(env, current, outcome, review, package):
@@ -70,7 +71,7 @@ def result(env):
     return json.dumps(data, separators=(",", ":"))
 
 
-def install(call, account, api, backend, spec, package):
+def install(call, account, api, backend, spec, package, refresh):
     """Publish to the stable integration alias; never adopt an unknown function."""
     arn = f"arn:aws:lambda:{REGION}:{account}:function:acq-sim-test-{backend}"
     fn = ("--function-name", arn)
@@ -118,6 +119,7 @@ def install(call, account, api, backend, spec, package):
     require(actual["FunctionArn"] == arn + ":" + version and actual["State"] == "Active"
             and actual["CodeSha256"] == checksum and all(actual[k] == v for k, v in config.items()),
             "published backend mismatch")
+    refresh()
     if spec["new"]:
         call("lambda", "create-alias", *alias, "--function-version", version)
         call("lambda", "add-permission", *fn, "--qualifier", "test", "--statement-id", "AllowBackendInvoke",
@@ -138,16 +140,23 @@ def deploy(env, binding, data, runtime, smoke, work):
     prefix = f"first-test/{binding['state_bucket']}/product"
     attempt = f"{prefix}/attempts/{env['GITHUB_RUN_ID']}"
 
+    def fresh():
+        require(validate(env, env["RELEASE"]) == data, "release changed")
+
     def call(*args):
+        # Last boundary before every CLI invocation, including conditional
+        # markers, each Lambda write and permissions after alias creation.
+        fresh()
         raw = aws(*args)
         return strict_json(raw) if raw else {}
 
     def refresh():
         stack.require_current_main()
-        validate(env, env["RELEASE"])
+        fresh()
         current = stack.observe_backend(call, env, work, binding | {"release_outputs": True}, bucket)
         require(current and stack.fingerprint(current) == data["state_digest"]
                 and all(data[k] == v for k, v in current["resources"].items()), "deployed outputs changed")
+        fresh()
         return current
 
     caller = call("sts", "get-caller-identity")
@@ -167,22 +176,28 @@ def deploy(env, binding, data, runtime, smoke, work):
     require(distribution["Id"] == data["console_distribution_id"] and distribution["Status"] == "Deployed"
             and distribution["DistributionConfig"]["Aliases"]["Items"] == ["console." + env["BASE_DOMAIN"]],
             "unexpected console distribution")
+    bundle = work / "bundle"
+    existing = inspect_console(bundle, console, account, digest)
     state = refresh()
     marker = work / "product"
     marker.write_text(stack.fingerprint(data))
+    fresh()
     reservation = stack.put_once(call, private, attempt + "/start", marker)
     for backend in reversed(BACKENDS):
         refresh()
-        install(call, account, data[backend + "_api_id"], backend, runtime["backends"][backend], package)
+        install(call, account, data[backend + "_api_id"], backend, runtime["backends"][backend], package, refresh)
     refresh()
-    staged = stage_console(work / "bundle", console, account, digest, package)
+    staged = stage_console(bundle, console, account, digest, package, expected=existing, guard=fresh)
+    fresh()
     raw = json.dumps(staged, sort_keys=True).encode()
     request = RunnerSmokeRequest(stack.TEST_REPOSITORY, env["GITHUB_RUN_ID"], reservation["VersionId"],
                                  account, REGION, "test", bucket[1] + "/" + binding["state_key"],
                                  state["lineage"], state["serial"], env["GITHUB_SHA"], digest,
                                  hashlib.sha256(raw).hexdigest(), int(time()))
     check_staged_payloads(request, raw, check_payloads(staged, account))
+    refresh()
     evidence = smoke(request, raw)
+    fresh()
     check_runner_cutover(request, stage_receipt=raw, observed_payloads=check_payloads(staged, account),
                          smoke=evidence, now=int(time()))
     refresh()
@@ -213,8 +228,7 @@ def main(env, phase):
         history = stack.github(f"actions/runs/{env['GITHUB_RUN_ID']}/approvals")
         stack.reject_bypass(history)
         stack.require_job_attribution(env["GITHUB_RUN_ID"], history, jobs=jobs)
-        runtime = product_release(stack.test_preview.basic_inputs(env, binding)
-                                  | {"candidate": env["CANDIDATE"]})
+        runtime = stack.verified_runtime(env, stack.test_preview.basic_inputs(env, binding))
         smoke = resolve_smoke_runner()
         require(callable(smoke), "missing smoke transport")
         if phase == "bind":

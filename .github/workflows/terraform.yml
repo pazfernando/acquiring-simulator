@@ -9,6 +9,9 @@ on:
     secrets:
       HISTORY_CURSOR: {required: false}
     outputs:
+      outside_scope:
+        description: Non-environment fingerprints for product scope verification
+        value: ${{ jobs.route.outputs.outside_scope }}
       release:
         description: Validated public TEST resource IDs and run-bound receipt
         value: ${{ jobs.result.outputs.release }}

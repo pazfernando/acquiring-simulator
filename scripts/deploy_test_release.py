@@ -154,11 +154,12 @@ def load_request(bundle, inventory_path, policy_path):
     return digest, inventory, policy, inputs
 
 
-def verify_acl_identity(inputs, account):
+def verify_acl_identity(inputs, account, read=None):
     acl = inputs["test_acl_identity"]
     name, version = acl["parameter_name"], acl["parameter_version"]
-    metadata = parse(aws("ssm", "get-parameter", "--name", f"{name}:{version}", "--no-with-decryption",
-                         "--query", "Parameter.{ARN:ARN,Version:Version,Type:Type}"))
+    args = ("ssm", "get-parameter", "--name", f"{name}:{version}", "--no-with-decryption",
+            "--query", "Parameter.{ARN:ARN,Version:Version,Type:Type}")
+    metadata = read(*args) if read else parse(aws(*args))
     require(metadata == {"ARN": f"arn:aws:ssm:us-east-1:{account}:parameter{name}",
                          "Version": version, "Type": "SecureString"},
             "pinned test ACL identity parameter metadata differs")

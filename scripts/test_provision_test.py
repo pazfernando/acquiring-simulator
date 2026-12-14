@@ -344,6 +344,10 @@ class StackDispatch(unittest.TestCase):
                     + ":assumed-role/FixtureWriter/" + provision.SESSION}
         if service == "route53":
             return {"ResourceRecordSets": []}
+        if service == "ssm":
+            self.assertIn("--no-with-decryption", args)
+            return dict(ARN=f"arn:aws:ssm:us-east-1:{BACKEND['account']}:parameter/test/fixture-identity",
+                        Version=3, Type="SecureString")
         if service == "lambda":
             return {"FunctionArn": args[-1], "State": "Active", "CodeSha256": "A"*43 + "="}
         bucket = args[args.index("--bucket")+1]
@@ -361,6 +365,8 @@ class StackDispatch(unittest.TestCase):
         key = bucket, args[args.index("--key")+1]
         receipt = {"VersionId": self.version, "ServerSideEncryption": "AES256"}
         if action == "head-object":
+            if bucket == "fixture-test-truststores":
+                return {"VersionId": "truststore-v1", "ChecksumSHA256": "A"*43 + "="}
             return receipt | {"Expiration": self.expiration}
         if action in ("delete-object", "get-object"):
             self.assertEqual(args[args.index("--version-id")+1], self.version)
@@ -658,15 +664,14 @@ class StackDispatch(unittest.TestCase):
         self.assertIn("Run: `404`", (self.work / "summary").read_text())
 
     def product_route(self):
-        from test_deploy_product import IDS, environment
+        from test_deploy_product import IDS, environment, profile_fixture
         from terraform_test_plan import input_name, SUPPLIED, OPTIONAL, DERIVED
         for field in SUPPLIED | OPTIONAL | DERIVED:
             self.env.pop(input_name(field), None)
         self.env.update(environment())
-        settings = {k: v for k, v in enrolled().items() if "TRUSTSTORE" in k or k == "KEYCLOAK_IMAGE_DIGEST"}
+        profile_fixture(self)
         self.deployed_outputs = IDS | {"console_bucket_name": workload_fixture()["console_bucket_name"]}
         self.enterContext(patch.object(provision, "configure", self.configure_product))
-        self.enterContext(patch.object(provision, "product_release", return_value={"settings": settings}))
         self.enterContext(patch.object(provision, "candidate_run", return_value="101"))
         publication = self.enterContext(patch("stage_initial_zip.stage",
             return_value=ARTIFACT | dict(run="101", artifact_id="105")))
@@ -701,7 +706,7 @@ class StackDispatch(unittest.TestCase):
             apply(*args)
             self.state = "v2"
 
-        with patch.object(provision, "apply_saved", installed):
+        with patch.object(provision, "verified_runtime"), patch.object(provision, "apply_saved", installed):
             self.dispatch("execute")
         fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
         self.assertEqual(json.loads(fields["release"])["review"], self.env["REVIEW_DIGEST"])

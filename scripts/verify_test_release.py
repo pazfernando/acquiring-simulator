@@ -7,12 +7,14 @@ import os
 from pathlib import Path
 import re
 import sys
+from time import time
 from zipfile import ZipFile
 
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS, PROVENANCE, ROOT, files, handlers
-from terraform_test_plan import live_trace_validators, object_version, valid_state_key
+from package_candidate import TEST_BACKEND_HANDLERS
+from terraform_test_plan import BACKENDS, IDENTITY, REGION, input_name, live_trace_validators, object_version, valid_state_key
 from test_aws_binding import test_identity, valid_role
-from test_terraform_root import TEST_EXTENSION_ARN
+import test_terraform_root
 
 DEPENDENCIES = {
     "acl": "console.dispatch",
@@ -101,12 +103,80 @@ def require_live_trace_inputs(inputs, account):
         require(validate(inputs.get(key)), f"missing or invalid {key}")
 
 
-def product_release(inputs):
-    # Neither workflow variables nor observed AWS metadata are producer
-    # evidence. No reviewed image, layer, issuer, mTLS or backend build exists.
-    require(TEST_EXTENSION_ARN and (inputs.get("test_acl_identity") or {}).get("extension_arn") == TEST_EXTENSION_ARN,
-            "verified regional extension pin required")
-    raise ReleaseRefused("product release unavailable: verified image, issuer, trust and backend builds required")
+# Only reviewed public pins in the protected product revision are eligible.
+# No issuer registration or trust generation has been verified for TEST yet.
+TEST_PROFILE = {}
+# Reviewed execution settings and prior deployment identity, never workflow input.
+TEST_BACKENDS = {}
+
+
+def plan_configuration(inputs):
+    """Project the reviewed issuer and trust generation into full-stack settings."""
+    pin = test_terraform_root.TEST_EXTENSION_ARN
+    require(pin, "verified regional extension pin required")
+    profile = TEST_PROFILE
+    require(profile.keys() == {"account", "region", "issuer", "claims", "keycloak_image_digest",
+                               "test_service_subjects", "test_acl_identity", "trust", "valid_until"}
+            and profile["account"] == inputs["aws_account_id"]
+            and profile["region"] == inputs["aws_region"] == REGION
+            and profile["issuer"] == f"https://auth.{inputs['base_domain']}/realms/acq-test"
+            and profile["claims"] == IDENTITY and type(profile["valid_until"]) is int
+            and profile["valid_until"] > time() + 1200, "unverified TEST issuer or expired identity generation")
+    require_live_trace_inputs(profile, profile["account"])
+    require(profile["test_acl_identity"]["extension_arn"] == pin
+            and len(set(profile["test_service_subjects"].values()) | {IDENTITY["demo_subject"]}) == 3,
+            "unverified extension or overlapping TEST identities")
+    settings = {"KEYCLOAK_IMAGE_DIGEST": profile["keycloak_image_digest"]}
+    for field in ("test_service_subjects", "test_acl_identity"):
+        settings[input_name(field)] = json.dumps(profile[field], sort_keys=True)
+    require(profile["trust"].keys() == set(BACKENDS), "incomplete TEST trust generation")
+    for name, trust in profile["trust"].items():
+        require(trust.keys() == {"uri", "version", "sha256"}
+                and re.fullmatch("[0-9a-f]{64}", trust["sha256"])
+                and object_version(trust["version"]), "unverified TEST truststore")
+        settings[input_name(name + "_truststore_uri")] = trust["uri"]
+        settings[input_name(name + "_truststore_version")] = trust["version"]
+    return settings
+
+
+def verify_truststores(read, inputs):
+    for name in BACKENDS:
+        _, _, bucket, key = inputs[name + "_truststore_uri"].split("/", 3)
+        head = read("s3api", "head-object", "--bucket", bucket, "--key", key,
+                    "--expected-bucket-owner", inputs["aws_account_id"], "--checksum-mode", "ENABLED")
+        expected = bytes.fromhex(TEST_PROFILE["trust"][name]["sha256"])
+        require(head["VersionId"] == inputs[name + "_truststore_version"]
+                and head["ChecksumSHA256"] == base64.b64encode(expected).decode()
+                and not head.get("DeleteMarker"), "TEST truststore generation changed")
+
+
+def product_release(inputs, bundle=None):
+    plan_configuration(inputs)
+    require(bundle is not None and TEST_BACKEND_HANDLERS.keys() == TEST_BACKENDS.keys() == set(BACKENDS)
+            and len(set(TEST_BACKEND_HANDLERS.values())) == len(BACKENDS),
+            "verified synthetic backend builds required")
+    # candidate_zip authenticates the CI run, source and nested manifests.
+    nested = bundle / "lambda/artifact-manifest.json"
+    release = bundle / "release-manifest.json"
+    manifest = parse(nested.read_bytes())
+    path = bundle / "lambda/lambda.zip"
+    digest = sha256(path)
+    require(sha256(release) == inputs["candidate"].split(":")[2]
+            and sha256(nested) == parse(release.read_bytes())["packages"]["lambda"]["manifest_sha256"]
+            and manifest.get("test_backend_handlers") == TEST_BACKEND_HANDLERS
+            and digest == manifest["sha256"], "unverified backend package")
+    builds = {}
+    with ZipFile(path) as archive:
+        for name, handler in TEST_BACKEND_HANDLERS.items():
+            spec = TEST_BACKENDS[name]
+            config = spec["configuration"]
+            require(spec["scope"] == DEPENDENCIES[name] and config["Handler"] == handler
+                    and handler not in manifest["lambda_handlers_by_stack_artifact_input"].values()
+                    and handler.split("::")[0].replace(".", "/") + ".class" in archive.namelist()
+                    and valid_role(inputs["aws_account_id"], config["Role"])
+                    and type(spec["new"]) is bool, "unverified backend contract")
+            builds[name] = spec | {"sha256_b64": base64.b64encode(bytes.fromhex(digest)).decode()}
+    return {"backends": builds}
 
 
 def unique_fields(pairs):

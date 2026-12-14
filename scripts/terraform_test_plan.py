@@ -465,6 +465,16 @@ def read_state(env, binding, work):
 
 def release_outputs(snapshot, binding):
     """Validate non-sensitive outputs against the same version's managed instances."""
+    def managed(module, kind, name):
+        resources = [r for r in snapshot["resources"] if r["mode"] == "managed"
+                     and r.get("module") == "module." + module and r["type"] == kind and r["name"] == name]
+        if len(resources) != 1 or len(resources[0]["instances"]) != 1:
+            raise PlanError("missing or ambiguous TEST resource")
+        instance = resources[0]["instances"][0]
+        if {"deposed", "status", "index_key"} & instance.keys():
+            raise PlanError("unexpected TEST instance")
+        return instance["attributes"]
+
     result = {}
     for key, module, kind, name, pattern in (
         ("acl_api_id", "mtls_acl", "aws_api_gateway_rest_api", "this", "[a-z0-9]{10}"),
@@ -473,24 +483,35 @@ def release_outputs(snapshot, binding):
         ("console_bucket_name", "console", "aws_s3_bucket", "console", re.escape(console_bucket(binding))),
     ):
         output = snapshot["outputs"][key]
-        resource, = (r for r in snapshot["resources"] if r["mode"] == "managed"
-                     and r.get("module") == "module." + module and r["type"] == kind and r["name"] == name)
-        instance, = resource["instances"]
+        primary = managed(module, kind, name)
         value = output["value"]
         if (output.get("sensitive", False) is not False or output["type"] != "string"
-                or not matches(pattern, value) or instance["attributes"]["id"] != value
-                or "deposed" in instance or instance.get("status") or "index_key" in instance):
+                or not matches(pattern, value) or primary["id"] != value):
             raise PlanError("invalid TEST resource output")
         if kind == "aws_api_gateway_rest_api":
             backend = module.removeprefix("mtls_")
-            integration, = (r for r in snapshot["resources"] if r["mode"] == "managed"
-                            and r.get("module") == "module." + module
-                            and r["type"] == "aws_api_gateway_integration" and r["name"] == "proxy")
-            proxy, = integration["instances"]
-            attributes = proxy["attributes"]
-            if (instance["attributes"]["name"] != f"acq-sim-test-{backend}-mtls"
-                    or instance["attributes"]["disable_execute_api_endpoint"] is not True
-                    or attributes["rest_api_id"] != value or attributes["type"] != "AWS_PROXY"
+            proxy = managed(module, "aws_api_gateway_resource", "proxy")
+            method = managed(module, "aws_api_gateway_method", "proxy_any")
+            auth = managed(module, "aws_api_gateway_authorizer", "mtls")
+            attributes = managed(module, "aws_api_gateway_integration", "proxy")
+            authorizer = backend_uri(binding["account"], backend).replace(":test/invocations",
+                                                                          "-mtls-authorizer/invocations")
+            if (primary["name"] != f"acq-sim-test-{backend}-mtls"
+                    or primary["disable_execute_api_endpoint"] is not True
+                    or any(item["rest_api_id"] != value for item in (proxy, method, auth, attributes))
+                    or not all(matches("[a-z0-9]+", item) for item in (primary["root_resource_id"], proxy["id"], auth["id"]))
+                    or proxy["parent_id"] != primary["root_resource_id"] or proxy["id"] == proxy["parent_id"]
+                    or proxy["path_part"] != "{proxy+}" or method["resource_id"] != proxy["id"]
+                    or method["http_method"] != "ANY" or method["authorization"] != "CUSTOM"
+                    or method["authorizer_id"] != auth["id"] or auth["type"] != "REQUEST"
+                    or method["request_parameters"].keys() != {"method.request.header.Authorization"}
+                    or method["request_parameters"]["method.request.header.Authorization"] is not True
+                    or auth["identity_source"] != "method.request.header.Authorization"
+                    or auth["authorizer_uri"] != authorizer or auth["name"] != "mtls-oauth"
+                    or type(auth["authorizer_result_ttl_in_seconds"]) is not int
+                    or auth["authorizer_result_ttl_in_seconds"] != 0
+                    or attributes["resource_id"] != proxy["id"] or attributes["http_method"] != "ANY"
+                    or attributes["integration_http_method"] != "POST" or attributes["type"] != "AWS_PROXY"
                     or attributes["uri"] != backend_uri(binding["account"], backend)):
                 raise PlanError("unexpected TEST integration")
         # The derived bucket embeds the masked account. Bind it, never export it.

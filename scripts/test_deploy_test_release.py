@@ -84,6 +84,11 @@ class FakeAdapters:
         if action == "get-bucket-versioning":
             return '{"Status":"Enabled"}'
         if action == "list-object-versions":
+            if arg("--bucket") == POLICY["console_bucket"]:
+                return json.dumps({"Name": arg("--bucket"), "Prefix": arg("--prefix"), "IsTruncated": False,
+                                   "Versions": [{"Key": key, "IsLatest": True, "VersionId": obj["VersionId"]}
+                                                for (bucket, key), obj in self.objects.items()
+                                                if bucket == arg("--bucket") and key.startswith(arg("--prefix"))]})
             return json.dumps({"Name": BACKEND["bucket"], "Prefix": BACKEND["key"], "IsTruncated": False,
                                "Versions": [{"Key": BACKEND["key"], "IsLatest": True, "VersionId": "state-v1"}]})
         if action == "get-bucket-location":
@@ -129,6 +134,7 @@ class FakeAdapters:
             if location[1].endswith("/lambda.zip"):
                 self.checksum = digest
             self.objects[location] = {"VersionId": "version-1", "ContentLength": len(body),
+                                      "ServerSideEncryption": "AES256",
                                       "ContentType": arg("--content-type"), "ChecksumSHA256": digest}
             return json.dumps(self.objects[location])
         if action == "head-object":
