@@ -276,23 +276,45 @@ def reject_bypass(value):
             reject_bypass(child)
 
 
-def owner_reviews(run, expected):
-    """Only PLAN and its dependent APPLY can request test review in this run."""
+def review_baseline(run, *, baseline=None):
+    """Bind the PLAN count and stable protection identities, not review metadata."""
+    gate = github("environments/test")
+    reject_bypass(gate)
+    policy = gate["deployment_branch_policy"]
+    require(gate["name"] == "test" and type(gate["id"]) is int and gate["id"] > 0
+            and gate.get("can_admins_bypass") is False
+            and policy["protected_branches"] is True and policy["custom_branch_policies"] is False,
+            "unverified test Environment protection")
+    rules = {}
+    for rule in gate["protection_rules"]:
+        kind = rule["type"]
+        require(kind in ("required_reviewers", "branch_policy", "wait_timer") and kind not in rules
+                and type(rule["id"]) is int and rule["id"] > 0, "invalid protection rule")
+        rules[kind] = rule["id"]
+        if kind == "required_reviewers":
+            reviewers = rule["reviewers"]
+            require(rule["prevent_self_review"] is True and len(reviewers) == 1
+                    and reviewers[0]["type"] == "User"
+                    and human(reviewers[0]["reviewer"], 819418, "pazfernando"), "unsafe native review rules")
+        if kind == "wait_timer":
+            rules["minutes"] = rule["wait_timer"]
+            require(type(rules["minutes"]) is int and rules["minutes"] >= 0, "invalid wait timer")
+    require("required_reviewers" in rules, "missing native reviewer rule")
+    protection = f"{gate['id']}:{fingerprint(rules)}"
+    if baseline is not None:
+        require(baseline == f"1:{protection}", "PLAN review baseline changed")
     history = github(f"actions/runs/{run}/approvals")
-    require(isinstance(history, list) and len(history) == expected, "missing or ambiguous native review")
+    # Only the native dependent job gate can attribute the additional approval.
+    require(isinstance(history, list) and len(history) == (2 if baseline is not None else 1),
+            "missing or ambiguous native review")
     reject_bypass(history)
-    ids = set()
     for review in history:
         environments = review["environments"]
         require(review["state"] == "approved" and human(review["user"], 819418, "pazfernando")
                 and isinstance(environments, list) and len(environments) == 1
-                and environments[0]["name"] == "test" and type(environments[0]["id"]) is int
-                and environments[0]["id"] > 0, "independent native test owner review required")
-        ids.add(environments[0]["id"])
-    require(len(ids) == 1, "review environment changed")
-    reviews = {fingerprint(review) for review in history}
-    require(len(reviews) == expected, "indistinguishable native reviews")
-    return reviews
+                and environments[0]["name"] == "test" and matches_id(environments[0]["id"], gate["id"]),
+                "independent native test owner review required")
+    return f"{len(history)}:{protection}"
 
 
 def operation(environ):
@@ -320,7 +342,7 @@ def operation(environ):
     }.items()) and all(matches_id(record[key]["id"], 1464183820) for key in ("repository", "head_repository"))
             and type(record["run_attempt"]) is int
             and human(record["actor"], sender["id"], sender["login"]), "invalid current run")
-    require(environ["PLAN_REVIEW"] in owner_reviews(run, 2), "original PLAN review missing")
+    review_baseline(run, baseline=environ["PLAN_REVIEW"])
     return run, digest
 
 
@@ -569,7 +591,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                 print("No changes. No saved plan or APPLY required.")
                 return
             if environ["OPERATION"] == "APPLY":
-                binding["plan_review"], = owner_reviews(plan_run, 1)
+                binding["plan_review"] = review_baseline(plan_run)
             receipt = put_once(read, private, saved_key, plan)
             identity = plan_identity(read, private, saved_key, uploaded=receipt["VersionId"])
             binding["plan"] = identity

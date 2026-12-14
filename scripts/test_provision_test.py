@@ -225,6 +225,15 @@ class StackDispatch(unittest.TestCase):
                      avatar_url="https://example.invalid/avatar", site_admin=False,
                      user_view_type="public", gravatar_id="")
         gate = {"id": 42, "name": "test"}
+        self.gate = gate | {
+            "can_admins_bypass": False,
+            "deployment_branch_policy": {"protected_branches": True, "custom_branch_policies": False},
+            "protection_rules": [
+                {"type": "required_reviewers", "id": 76, "prevent_self_review": True,
+                 "reviewers": [{"type": "User", "reviewer": owner}]},
+                {"type": "branch_policy", "id": 77},
+            ],
+        }
         self.review = dict(state="approved", environments=[gate], user=owner.copy(), comment="Reviewed")
         self.history = [self.review]
         self.env = enrolled(dict.fromkeys(provision.RELEASE_FUNCTIONS.values(), ARTIFACT)) | dict(
@@ -323,6 +332,8 @@ class StackDispatch(unittest.TestCase):
                 return result(b"")
             if args[2].endswith("/artifacts"):
                 return result(b"105")
+            if args[2] == f"repos/{provision.TEST_REPOSITORY}/environments/test":
+                return result(self.gate)
             if args[2].endswith("/approvals"):
                 self.assertEqual(args[2], f"repos/{provision.TEST_REPOSITORY}/actions/runs/202/approvals")
                 return result(self.history)
@@ -421,8 +432,8 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(output["apply_ready"], "true")
         summary = (self.work / "summary").read_text()
         self.assertIn(output["review_digest"], summary)
-        self.assertEqual(output["plan_review"], provision.fingerprint(self.review))
-        self.history.append(self.review | {"comment": "Apply"})
+        self.assertTrue(output["plan_review"].startswith("1:42:"))
+        self.history.append(deepcopy(self.review))
         self.assertIn(hashlib.sha256(self.plan_bytes).hexdigest(), summary)
         self.assertNotIn("private", summary)
         self.assertEqual(self.objects["private-test", self.prefix+"plans/202.tfplan"], self.plan_bytes)
@@ -449,7 +460,8 @@ class StackDispatch(unittest.TestCase):
         self.dispatch("bind", 1, GITHUB_JOB="apply", OPERATION="APPLY", PRIVATE_BUCKET="")
 
     def test_changed_apply_needs_one_plan_review_before_saving(self):
-        for self.history in ([], [self.review]*2, [self.review | {"state": "rejected"}]):
+        avatar = self.review | {"user": self.review["user"] | {"avatar_url": "changed"}}
+        for self.history in ([], [self.review]*2, [self.review, avatar], [self.review | {"state": "rejected"}]):
             self.dispatch("execute", 1, OPERATION="APPLY")
         self.assertFalse(self.objects)
         with patch.object(provision, "github", side_effect=AssertionError):
@@ -465,20 +477,33 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(len(self.objects), 1)
         self.assertNotIn("apply", self.verbs)
 
-    def test_history_order_and_original_review_binding(self):
+    def test_metadata_cannot_create_or_invalidate_an_approval(self):
         self.plan()
+        second = self.history.pop()
+        self.history[0]["user"]["avatar_url"] = "changed"
+        self.dispatch("bind", 1)
+        self.history[0]["comment"] = "Different"
+        self.dispatch("bind", 1)
+        self.history.append(second)
         self.history.reverse()
         self.dispatch("bind")
         self.dispatch("bind", 1, PLAN_REVIEW="")
-        self.history[1] = self.review | {"comment": "Different"}
-        self.dispatch("bind", 1)
-        substituted = provision.fingerprint(self.history[1])
-        self.assertIn("reviewed inputs changed", self.dispatch("execute", 1, PLAN_REVIEW=substituted))
+        self.dispatch("bind", 1, PLAN_REVIEW="0" + self.env["PLAN_REVIEW"][1:])
+        self.dispatch("execute")
 
-    def test_duplicate_plan_record_is_not_an_additional_review(self):
+    def test_missing_or_changed_native_policy_blocks_apply(self):
         self.plan()
-        self.history = [self.review, deepcopy(self.review)]
-        self.assertIn("indistinguishable", self.dispatch("bind", 1))
+        rule = self.gate["protection_rules"][0]
+        for delta in ({"protection_rules": []}, {"can_admins_bypass": True}, {"id": 43},
+                      {"deployment_branch_policy": {"protected_branches": False}}):
+            with patch.dict(self.gate, delta):
+                self.dispatch("bind", 1)
+        for delta in ({"id": 78}, {"prevent_self_review": False}, {"reviewers": []}):
+            with patch.dict(rule, delta):
+                self.dispatch("bind", 1)
+        del self.gate["can_admins_bypass"]
+        self.dispatch("execute", 1)
+        self.assertNotIn("apply", self.verbs)
 
     def test_native_review_required_before_identity(self):
         self.plan()
