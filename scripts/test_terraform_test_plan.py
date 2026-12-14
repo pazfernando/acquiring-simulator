@@ -1,7 +1,6 @@
 """Offline workflow, input and backend fixtures. Never invoke AWS or Terraform."""
 
 import copy
-import hashlib
 import io
 import json
 import os
@@ -10,8 +9,8 @@ import re
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
-from unittest.mock import Mock, patch
+from contextlib import redirect_stdout
+from unittest.mock import patch
 
 import check_delivery_workflows as delivery
 import terraform_test_plan as plan
@@ -34,21 +33,6 @@ STATE_EVIDENCE = {
 BINDING = BACKEND | STATE_EVIDENCE
 
 
-def plan_process(args, **kwargs):
-    process = Mock()
-    process.wait.return_value = 2 if args[1] == "plan" else 0
-    if args[1] == "show":
-        kwargs["stdout"].write(b'{"resource_changes":[]}')
-    manager = Mock()
-    manager.__enter__ = Mock(return_value=process)
-    manager.__exit__ = Mock(return_value=False)
-    return manager
-
-
-POLICY = {"Version": "2012-10-17", "Statement": [{
-    "Effect": "Allow", "Action": "s3:GetObject",
-    "Resource": f"arn:aws:s3:::{BINDING['state_bucket']}/{BINDING['state_key']}",
-}]}
 STACK = delivery.REPO_ROOT / "infra/terraform/envs/stack"
 
 
@@ -97,6 +81,7 @@ def enrolled(overrides=None):
 
 
 OPTIONAL_FIXTURE = {
+    "legacy_state_bucket_names": ["fixture-historical-state"],
     "bootstrap_admin_secret_arn": f"arn:aws:secretsmanager:us-east-2:{ACCOUNT}:secret:fixture-admin",
     "alarm_topic_arn": f"arn:aws:sns:us-east-2:{ACCOUNT}:fixture-alarms",
     "test_service_subjects": {"console": "fixture-console", "acl": "fixture-acl"},
@@ -117,27 +102,24 @@ OPTIONAL_FIXTURE = {
 }
 
 
-def reviewed_fixture(**optional):
-    # Build the pin from the separate synthetic inventory, never from the
-    # environment passed to the helper or by calling its verifier.
-    values = workload_fixture()
-    del values["test_history_cursor"]
-    values.update(dict.fromkeys(OPTIONAL_FIXTURE))
-    values.update(optional)
-    declarations = {
-        name: hashlib.sha256((STACK / name).read_bytes()).hexdigest()
-        for name in ("variables.tf", "variables_inputs.tf")
-    }
-    payload = json.dumps({
-        "environment": "test", "backend": BACKEND, "inputs": values, "variable_files": declarations,
-    }, sort_keys=True, separators=(",", ":")).encode("ascii")
-    return STATE_EVIDENCE | {"workload_sha256": hashlib.sha256(payload).hexdigest()}
-
-
 class InputTests(unittest.TestCase):
+    def test_only_manual_diagnostic_can_omit_recovery_input(self):
+        env = enrolled()
+        del env["TF_TEST_LEGACY_STATE_BUCKET_NAMES"]
+        inputs = plan.stack_inputs(env, BACKEND)
+        self.assertNotIn("legacy_state_bucket_names", inputs)
+        self.assertFalse(plan.valid_bucket_separation(inputs, BACKEND["state_bucket"]))
+        for field in ("CONSOLE_BUCKET_NAME", "RELEASE_ARTIFACT_BUCKET_NAME", "ACL_TRUSTSTORE_URI"):
+            value = BACKEND["state_bucket"]
+            if field.endswith("_URI"):
+                value = f"s3://{value}/trust.pem"
+            with self.assertRaises(plan.PlanError):
+                plan.stack_inputs(env | {"TF_TEST_"+field: value}, BACKEND)
+
     def test_backend_accepts_custom_role_and_refuses_scope_fallback(self):
         self.assertEqual(plan.backend_binding(enrolled())["role"], BACKEND["role"])
         for override in (
+            {"AWS_ROLE_ARN": ""},
             {"AWS_ROLE_ARN": BACKEND["role"].replace(ACCOUNT, "999999999999")},
             {"OUTSIDE_AWS_ROLE_ARN": ""},
             {"OUTSIDE_AWS_ROLE_ARN": scope_digest(BACKEND["role"].upper())},
@@ -176,21 +158,6 @@ class InputTests(unittest.TestCase):
         self.assertEqual(inputs["state_bucket_arn"], "arn:aws:s3:::fixture-test-state")
         self.assertEqual(inputs["state_key"], BACKEND["state_key"])
 
-    def test_missing_bindings_report_fields_and_do_not_emit_action_outputs(self):
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "outputs"
-            env = enrolled() | {"GITHUB_OUTPUT": str(output)}
-            stderr = io.StringIO()
-            with (patch.dict(os.environ, env, clear=True), patch.object(plan.sys, "argv", ["helper", "bind"]),
-                  redirect_stderr(stderr), patch.object(plan.subprocess, "run") as command):
-                self.assertEqual(plan.main(), 1)
-            self.assertFalse(output.exists())
-            command.assert_not_called()
-            for field in reviewed_fixture():
-                self.assertIn(f"missing reviewed test binding: {field}", stderr.getvalue())
-            self.assertIn("missing reviewed inline test session policy", stderr.getvalue())
-            self.assertNotIn(env["TF_TEST_DEMO_SUBJECT"], stderr.getvalue())
-
     def test_each_required_input_is_checked_and_generic_values_do_not_fill_gaps(self):
         for field in plan.SUPPLIED:
             with self.subTest(field=field):
@@ -217,177 +184,6 @@ class InputTests(unittest.TestCase):
                     plan.stack_inputs(enrolled() | {plan.input_name(field): value}, BACKEND)
                 self.assertNotIn("LEAK-MARKER", str(error.exception))
 
-    def test_bind_rejects_well_formed_fallbacks_and_bad_policy_before_outputs(self):
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "outputs"
-            env = enrolled() | {"GITHUB_OUTPUT": str(output)}
-            cases = [
-                (env | {name: value}, POLICY)
-                for name, value in {
-                    "AWS_ACCOUNT_ID": "999999999999",
-                    "AWS_ROLE_ARN": f"arn:aws:iam::{ACCOUNT}:role/other-role",
-                    "AWS_REGION": "us-east-1",
-                    "TF_STATE_BUCKET": "other-state-bucket",
-                    "TF_STATE_KEY": "other/state",
-                    "TF_STATE_KMS_KEY_ARN": f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}",
-                }.items()
-            ]
-            cases.extend((env, policy) for policy in (None, {}, POLICY | {"Id": "x" * 2048}))
-            for inputs, policy in cases + [(env, POLICY)]:
-                stderr = io.StringIO()
-                with (patch.dict(os.environ, inputs, clear=True),
-                      patch.object(plan, "REVIEWED_EVIDENCE", reviewed_fixture()),
-                      patch.object(plan, "APPROVED_INLINE_POLICY", policy),
-                      patch.object(plan.sys, "argv", ["helper", "bind"]), redirect_stderr(stderr),
-                      patch.object(plan.subprocess, "run") as command):
-                    self.assertEqual(plan.main(), 0 if inputs == env and policy == POLICY else 1)
-                command.assert_not_called()
-                if not stderr.getvalue():
-                    lines = output.read_text().splitlines()
-                    self.assertEqual(lines[:3], [f"role={BACKEND['role']}", f"account={ACCOUNT}", "region=us-east-2"])
-                    self.assertEqual(json.loads(lines[3].removeprefix("policy=")), POLICY)
-                    self.assertEqual(len(lines), 4)
-                else:
-                    self.assertFalse(output.exists())
-                    self.assertNotIn("other-state-bucket", stderr.getvalue())
-
-    def invoke(self, mode, env, evidence, *, succeeds, diagnostic=None):
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "outputs"
-            env = env | {"GITHUB_OUTPUT": str(output)}
-            stderr = io.StringIO()
-            with (patch.dict(os.environ, env, clear=True), patch.object(plan, "REVIEWED_EVIDENCE", evidence),
-                  patch.object(plan, "APPROVED_INLINE_POLICY", POLICY),
-                  patch.object(plan.sys, "argv", ["helper", mode]), redirect_stderr(stderr),
-                  patch.object(plan, "run_plan") as run, patch.object(plan.subprocess, "run") as command):
-                self.assertEqual(plan.main(), 0 if succeeds else 1, stderr.getvalue())
-                command.assert_not_called()
-                if mode == "plan" and succeeds:
-                    run.assert_called_once()
-                    self.assertEqual(run.call_args.args[1], BINDING)
-                    self.assertEqual(run.call_args.args[2], plan.stack_inputs(env, BACKEND))
-                else:
-                    run.assert_not_called()
-            if succeeds:
-                self.assertEqual(stderr.getvalue(), "")
-            else:
-                self.assertIn(diagnostic, stderr.getvalue())
-            self.assertEqual(output.exists(), mode == "bind" and succeeds)
-            return stderr.getvalue()
-
-    def test_missing_or_malformed_direct_variables_stop_bind_and_plan(self):
-        malformed = {
-            "AWS_ACCOUNT_ID": "1234",
-            "AWS_ROLE_ARN": f"arn:aws:iam::{ACCOUNT}:user/wrong-type",
-            "AWS_REGION": "us-east-1",
-            "TF_STATE_BUCKET": "bad..bucket",
-            "TF_STATE_KEY": "path/../state",
-        }
-        original = enrolled()
-        evidence = reviewed_fixture()
-        for name, value in malformed.items():
-            for mode in ("check", "bind", "plan"):
-                with self.subTest(name=name, mode=mode):
-                    missing = original.copy()
-                    del missing[name]
-                    self.invoke(mode, missing, evidence, succeeds=False,
-                                diagnostic=f"missing test variable: {name}")
-                    self.invoke(mode, original | {name: value}, evidence, succeeds=False,
-                                diagnostic=f"invalid test variable: {name}")
-
-    def test_coherent_production_fallback_and_stale_backend_both_fail(self):
-        original = enrolled()
-        production = {
-            name: value.replace(ACCOUNT, "999999999999").replace("test", "production")
-            if name != "TF_TEST_TEST_HISTORY_CURSOR" else value
-            for name, value in original.items()
-        }
-        production["AWS_ROLE_ARN"] = BACKEND["role"].replace(ACCOUNT, "999999999999")
-        # Check a backend-only substitution in the same account as well.
-        # The workload values and defaults alone cannot detect this case.
-        other_backend = original | {
-            "TF_STATE_BUCKET": "fixture-production-state",
-            "TF_STATE_KEY": "other/test/stack.tfstate",
-        }
-        evidence = reviewed_fixture()
-        for mode in ("check", "bind", "plan"):
-            self.invoke(mode, production, evidence, succeeds=False, diagnostic="cannot prove test Environment scope")
-            diagnostic = self.invoke(mode, other_backend, evidence, succeeds=False,
-                                     diagnostic="do not match the reviewed test binding")
-            self.assertNotIn(other_backend["TF_STATE_BUCKET"], diagnostic)
-
-    def test_workload_substitutions_rejected_before_credentials(self):
-        artifact = workload_fixture()["console_api_artifact"] | {"bucket": "other-artifacts"}
-        replacements = {
-            "api_certificate_arn": f"arn:aws:acm:us-east-2:{ACCOUNT}:certificate/{KEY_ID[:-1]}9",
-            "api_fqdn": "other-api.test.example",
-            "console_api_artifact": artifact,
-            "acl_truststore_uri": "s3://other-truststores/acl.pem",
-            "dns_zone_id": "ZOTHER",
-        }
-        for field, value in replacements.items():
-            with self.subTest(field=field):
-                drifted = enrolled({field: value})
-                # Show the replacement passes the existing shape checks.
-                self.assertEqual(plan.stack_inputs(drifted, BACKEND)[field], value)
-                stderr = self.invoke("bind", drifted, reviewed_fixture(), succeeds=False,
-                                     diagnostic="do not match the reviewed test binding")
-                self.assertNotIn(str(value), stderr)
-
-    def test_all_phases_revalidate_independent_workload_pin(self):
-        binding = reviewed_fixture()
-        original = enrolled()
-        drifted = enrolled({"dns_zone_id": "ZOTHER"})
-        for mode in ("check", "bind", "plan"):
-            with self.subTest(mode=mode):
-                self.invoke(mode, original, binding, succeeds=True)
-                self.invoke(mode, drifted, binding, succeeds=False,
-                            diagnostic="do not match the reviewed test binding")
-        for missing in (None, "", "invalid"):
-            with self.subTest(pin=missing):
-                self.invoke("bind", original, binding | {"workload_sha256": missing}, succeeds=False,
-                            diagnostic="reviewed test binding: workload_sha256")
-        without_zone = original.copy()
-        del without_zone["TF_TEST_DNS_ZONE_ID"]
-        self.invoke("bind", without_zone, binding, succeeds=False, diagnostic="missing TF_TEST_DNS_ZONE_ID")
-
-    def test_every_optional_input_presence_is_bound_in_both_directions(self):
-        for field, value in OPTIONAL_FIXTURE.items():
-            with self.subTest(field=field):
-                opted_in = enrolled({field: value})
-                approved = reviewed_fixture(**{field: value})
-                self.invoke("bind", opted_in, approved, succeeds=True)
-                self.invoke("bind", opted_in, reviewed_fixture(), succeeds=False,
-                            diagnostic="do not match the reviewed test binding")
-                self.invoke("plan", enrolled(), approved, succeeds=False,
-                            diagnostic="do not match the reviewed test binding")
-
-    def test_reviewed_hcl_default_drift_stops_plan(self):
-        binding = reviewed_fixture()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            stack = root / STACK.relative_to(delivery.REPO_ROOT)
-            stack.mkdir(parents=True)
-            for name in plan.STACK_VARIABLE_FILES:
-                (stack / name).write_bytes((STACK / name).read_bytes())
-            declarations = stack / "variables_inputs.tf"
-            before = declarations.read_bytes()
-            after = re.sub(
-                rb'(variable "enable_test_live_trace" \{[^}]*default\s*=\s*)false',
-                rb"\g<1>true", before, count=1,
-            )
-            self.assertNotEqual(before, after)
-            declarations.write_bytes(after)
-            with patch.object(plan, "__file__", str(root / "scripts/terraform_test_plan.py")):
-                self.invoke("plan", enrolled(), binding, succeeds=False,
-                            diagnostic="do not match the reviewed test binding")
-
-    def test_structured_formatting_and_secret_rotation_do_not_change_workload_pin(self):
-        artifact = workload_fixture()["console_api_artifact"]
-        env = enrolled({"test_history_cursor": {"key_id": "rotated", "key_b64": "B" * 42 + "A="}})
-        env["TF_TEST_CONSOLE_API_ARTIFACT"] = json.dumps(dict(reversed(list(artifact.items()))), indent=2)
-        self.invoke("plan", env, reviewed_fixture(), succeeds=True)
-
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
@@ -398,14 +194,16 @@ class WorkflowTests(unittest.TestCase):
         good = {
             "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": "pazfernando/acquiring-simulator",
             "GITHUB_REPOSITORY_ID": "1464183820", "REPOSITORY_OWNER_ID": "819418",
-            "GITHUB_REF": "refs/heads/main", "REF_PROTECTED": "true", "TARGET": "test", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_REF": "refs/heads/main", "REF_PROTECTED": "true", "TARGET": "test", "GITHUB_RUN_ATTEMPT": "1", "OPERATION": "PLAN",
         }
-        self.assertEqual(subprocess.run(["bash", "-c", script], env=good, capture_output=True).returncode, 0)
+        for operation in ("PLAN", "APPLY"):
+            result = subprocess.run(["bash", "-c", script], env=good | {"OPERATION": operation}, capture_output=True)
+            self.assertEqual(result.returncode, 0)
         for key, value in (
             ("GITHUB_EVENT_NAME", "push"), ("GITHUB_REPOSITORY", "fork/acquiring-simulator"),
             ("GITHUB_REPOSITORY_ID", "1"), ("REPOSITORY_OWNER_ID", "1"), ("GITHUB_REF", "refs/heads/Main"),
             ("REF_PROTECTED", "false"), ("TARGET", "production"), ("TARGET", "TEST"),
-            ("GITHUB_RUN_ATTEMPT", "2"),
+            ("GITHUB_RUN_ATTEMPT", "2"), ("OPERATION", "BOOTSTRAP_PLAN"), ("OPERATION", "FIRST_PLAN"),
         ):
             with self.subTest(key=key, value=value):
                 result = subprocess.run(["bash", "-c", script], env=good | {key: value}, capture_output=True)
@@ -427,21 +225,21 @@ class WorkflowTests(unittest.TestCase):
             lambda doc: job(doc, "plan").update(needs=["route", "readiness"]),
             lambda doc: job(doc, "plan").update({"if": "${{ always() }}"}),
             lambda doc: job(doc, "readiness").update(permissions={"id-token": "write"}),
-            lambda doc: job(doc, "plan")["steps"][2]["env"].update(TF_TEST_DNS_ZONE_ID="${{ vars.DNS_ZONE_ID }}"),
-            lambda doc: job(doc, "plan")["steps"][2]["env"].update(
+            lambda doc: job(doc, "plan")["steps"].pop(0),
+            lambda doc: job(doc, "plan")["steps"][3]["env"].update(TF_TEST_DNS_ZONE_ID="${{ vars.DNS_ZONE_ID }}"),
+            lambda doc: job(doc, "plan")["steps"][3]["env"].update(
                 AWS_ROLE_ARN="${{ vars.AWS_ROLE_ARN || vars.PRODUCTION_ROLE }}"),
             lambda doc: job(doc, "plan")["steps"][5]["with"].update(
                 {"role-to-assume": "${{ vars.AWS_ROLE_ARN }}"}),
             lambda doc: job(doc, "plan")["steps"][5]["with"].update(
                 {"aws-region": "${{ vars.AWS_REGION }}"}),
-            lambda doc: job(doc, "plan")["steps"][5]["with"].pop("inline-session-policy"),
+            lambda doc: job(doc, "plan")["steps"][5]["with"].pop("allowed-account-ids"),
             lambda doc: job(doc, "plan")["steps"][5]["with"].update(
                 {"managed-session-policies": "${{ vars.MUTABLE_POLICY }}"}),
             lambda doc: job(doc, "plan")["steps"][5]["with"].update(
                 {"inline-session-policy": "${{ vars.UNREVIEWED_POLICY }}"}),
             lambda doc: job(doc, "plan")["steps"][6].update(run="terraform plan"),
-            lambda doc: job(doc, "plan")["steps"][7]["with"].update(
-                {"role-to-assume": "${{ vars.PRODUCTION_ROLE }}"}),
+            lambda doc: job(doc, "readiness")["steps"][2].update({"if": "false"}),
             lambda doc: job(doc, "route")["steps"][3].update(run="true"),
             lambda doc: job(doc, "plan")["steps"].append({"run": "terraform apply"}),
             lambda doc: job(doc, "plan")["steps"].reverse(),
@@ -450,10 +248,19 @@ class WorkflowTests(unittest.TestCase):
             mutate(altered)
             self.assertFalse(valid(altered))
 
+    def test_unguarded_mutation_paths_are_detected(self):
+        for command in ('terraform -chdir="$work/bootstrap-sse-s3" plan', "terraform apply",
+                        "python3 -B scripts/provision_test.py  execute"):
+            doc = {"jobs": {"unguarded": {"steps": [{"run": command}]}}}
+            with self.subTest(command=command), redirect_stdout(io.StringIO()):
+                report = delivery.Report("fixture")
+                delivery.check_environments({"fixture.yml": (doc, command)}, report)
+                self.assertFalse(report.emit())
+
 
 class BackendTests(unittest.TestCase):
     def setUp(self):
-        self.body = json.dumps({"lineage": BINDING["state_lineage"], "resources": [],
+        self.body = json.dumps({"version": 4, "serial": 3, "lineage": BINDING["state_lineage"], "resources": [],
                                 "payload": "PRIVATE-STATE"}).encode()
         self.head = {"VersionId": BINDING["state_version"], "ServerSideEncryption": "AES256",
                      "ContentLength": len(self.body)}
@@ -474,7 +281,7 @@ class BackendTests(unittest.TestCase):
         return self.head | {"ContentRange": f"bytes 0-{len(self.body) - 1}/{len(self.body)}"}
 
     def responses(self, *after_read):
-        replies = iter([*self.replies, self.get_object, *after_read])
+        replies = iter([self.head, self.get_object, *after_read])
 
         def respond(*args, **kwargs):
             reply = next(replies)
@@ -487,9 +294,10 @@ class BackendTests(unittest.TestCase):
     def test_expected_owner_version_encryption_and_exact_state_read(self):
         with (tempfile.TemporaryDirectory() as directory,
               patch.object(plan, "aws_json", side_effect=self.responses()) as aws):
-            plan.verify_backend({}, BINDING, directory)
+            self.assertEqual(plan.read_state({}, BINDING, directory),
+                             {"lineage": BINDING["state_lineage"], "version": "fixture-version", "serial": 3})
             self.assertEqual(list(Path(directory).iterdir()), [])
-        for call in aws.call_args_list[1:]:
+        for call in aws.call_args_list:
             self.assertIn("--expected-bucket-owner", call.args)
             self.assertIn(ACCOUNT, call.args)
         self.assertEqual(aws.call_args.args[-7:-1], (
@@ -497,32 +305,8 @@ class BackendTests(unittest.TestCase):
             "--range", f"bytes=0-{len(self.body) - 1}",
         ))
 
-    def test_main_plans_with_direct_variables_and_independent_evidence(self):
-        with tempfile.TemporaryDirectory() as directory:
-            env = enrolled() | self.session(directory)
-            stdout = io.StringIO()
-            with (patch.dict(os.environ, env, clear=True),
-                  patch.object(plan, "REVIEWED_EVIDENCE", reviewed_fixture()),
-                  patch.object(plan, "APPROVED_INLINE_POLICY", POLICY),
-                  patch.object(plan.sys, "argv", ["helper", "plan"]),
-                  patch.object(plan, "aws_json", side_effect=self.responses(*([self.head] * 3))),
-                  patch.object(plan.subprocess, "Popen", side_effect=plan_process) as terraform,
-                  redirect_stdout(stdout)):
-                self.assertEqual(plan.main(), 0)
-            self.assertEqual(stdout.getvalue(), "Test plan succeeded: changes proposed.\n")
-            init, planning, show = terraform.call_args_list
-            self.assertEqual(show.args[0][1:3], ["show", "-json"])
-            self.assertIn(f"-backend-config=bucket={BACKEND['state_bucket']}", init.args[0])
-            self.assertIn("-backend-config=use_lockfile=true", init.args[0])
-            self.assertIn("-backend-config=encrypt=true", init.args[0])
-            self.assertFalse(any("kms_key_id" in arg for arg in init.args[0]))
-            self.assertEqual(planning.args[0][1], "plan")
-            self.assertEqual(planning.kwargs["env"]["TF_VAR_environment"], "test")
-            self.assertEqual(list(Path(directory).iterdir()), [])
-
     def test_backend_mismatch_stops_before_terraform(self):
         for index, bad in (
-            (0, {"Account": ACCOUNT, "Arn": "unrelated-role"}),
             (1, {"LocationConstraint": "us-east-1"}),
             (2, {"Status": "Suspended"}), (3, {}),
             (3, {"ServerSideEncryptionConfiguration": {"Rules": [None]}}),
@@ -539,11 +323,11 @@ class BackendTests(unittest.TestCase):
             with self.subTest(index=index, bad=bad), tempfile.TemporaryDirectory() as directory:
                 replies = self.replies.copy()
                 replies[index] = bad
-                with (patch.object(plan, "aws_json", side_effect=replies) as aws,
-                      patch.object(plan.subprocess, "Popen") as terraform, self.assertRaises(plan.PlanError)):
-                    plan.run_plan(self.session(directory), BINDING, {})
-                self.assertEqual(aws.call_count, index + 1)
-                terraform.assert_not_called()
+                with patch.object(plan, "aws_json", side_effect=replies[index:]), self.assertRaises(plan.PlanError):
+                    if index == 4:
+                        plan.read_state({}, BINDING, directory)
+                    else:
+                        plan.verify_bucket(lambda *args: replies.pop(1), (), plan.REGION, plan.PlanError)
                 self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_versioned_get_must_also_report_sse_s3(self):
@@ -557,7 +341,7 @@ class BackendTests(unittest.TestCase):
               patch.object(plan, "aws_json", side_effect=wrong_encryption),
               patch.object(plan.subprocess, "Popen") as terraform):
             with self.assertRaisesRegex(plan.PlanError, "versioned test state read did not match"):
-                plan.run_plan(self.session(directory), BINDING, {})
+                plan.read_state({}, BINDING, directory)
             terraform.assert_not_called()
             self.assertEqual(list(Path(directory).iterdir()), [])
 
@@ -566,99 +350,18 @@ class BackendTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as directory,
               patch.object(plan, "aws_json", side_effect=self.responses()),
               patch.object(plan.subprocess, "Popen") as terraform):
-            with self.assertRaisesRegex(plan.PlanError, "^test state lineage does not match the reviewed lineage$"):
-                plan.run_plan(self.session(directory), BINDING, {})
+            with self.assertRaisesRegex(plan.PlanError, "invalid test state"):
+                plan.read_state({}, BINDING, directory)
             terraform.assert_not_called()
             self.assertEqual(list(Path(directory).iterdir()), [])
 
-    @staticmethod
-    def session(directory):
-        return {"PATH": "/usr/bin", "RUNNER_TEMP": directory, "AWS_ACCESS_KEY_ID": "fixture",
-                "AWS_SECRET_ACCESS_KEY": "fixture", "AWS_SESSION_TOKEN": "fixture",
-                "TF_CLI_ARGS": "-lock=false", "TF_WORKSPACE": "other", "AWS_ENDPOINT_URL": "https://example.invalid"}
-
-    def test_plan_exit_codes_suppression_and_cleanup(self):
-        for init, result in ((0, 0), (0, 2), (0, 1), (1, None)):
-            with self.subTest(init=init, result=result), tempfile.TemporaryDirectory() as directory:
-                # Snapshot the command env before subsequent operations mutate it.
-                invocations = []
-
-                def popen(args, **kwargs):
-                    invocations.append((args, kwargs))
-                    manager = plan_process(args, **kwargs)
-                    if args[1] != "show":
-                        manager.__enter__.return_value.wait.return_value = init if args[1] == "init" else result
-                    return manager
-
-                inputs = {"environment": "test", "test_service_subjects": {"acl": "${fixture}"}}
-                with (patch.object(plan, "aws_json", side_effect=self.responses(*([self.head] * 3))),
-                      patch.object(plan.subprocess, "Popen", side_effect=popen),
-                      redirect_stdout(io.StringIO()) as stdout):
-                    if result in (0, 2):
-                        plan.run_plan(self.session(directory), BINDING, inputs)
-                    else:
-                        with self.assertRaises(plan.PlanError):
-                            plan.run_plan(self.session(directory), BINDING, inputs)
-                self.assertEqual(stdout.getvalue(), {
-                    0: "Test plan succeeded: no changes.\n", 2: "Test plan succeeded: changes proposed.\n",
-                }.get(result, ""))
-                expected = ["init"] if init else ["init", "plan"]
-                if result in (0, 2):
-                    expected.append("show")
-                self.assertEqual([args[1] for args, _ in invocations], expected)
-                self.assertEqual(list(Path(directory).iterdir()), [])
-                for args, kwargs in invocations:
-                    if args[1] != "show":
-                        self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
-                    self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
-                    self.assertEqual(kwargs["env"]["TF_WORKSPACE"], "default")
-                    self.assertNotIn("TF_CLI_ARGS", kwargs["env"])
-                    self.assertNotIn("AWS_ENDPOINT_URL", kwargs["env"])
-                    self.assertFalse({"-out", "-migrate-state", "-reconfigure"} & set(args))
-                    if args[1] == "plan":
-                        self.assertIn("-detailed-exitcode", args)
-                        self.assertIn("-lock=true", args)
-                        self.assertEqual(kwargs["env"]["TF_VAR_test_service_subjects"], '{"acl":"$${fixture}"}')
-                    elif args[1] == "init":
-                        self.assertIn(f"-backend-config=key={BINDING['state_key']}", args)
-                        self.assertIn("-backend-config=use_lockfile=true", args)
-
-    def test_changed_version_or_failed_postcheck_suppresses_success(self):
-        changed = self.head | {"VersionId": "changed"}
-        for checks, commands in (
-            ([changed], []),
-            ([self.head, changed], ["init"]),
-            ([self.head, self.head, changed], ["init", "plan", "show"]),
-            ([self.head, self.head, plan.PlanError("Existing test state request failed")], ["init", "plan", "show"]),
-        ):
-            with (self.subTest(commands=commands), tempfile.TemporaryDirectory() as directory,
-                  patch.object(plan, "aws_json", side_effect=self.responses(*checks)),
-                  patch.object(plan.subprocess, "Popen", side_effect=plan_process) as terraform,
-                  redirect_stdout(io.StringIO()) as stdout):
-                with self.assertRaises(plan.PlanError):
-                    plan.run_plan(self.session(directory), BINDING, {})
-                self.assertEqual([call.args[0][1] for call in terraform.call_args_list], commands)
-                self.assertEqual(stdout.getvalue(), "")
-                self.assertEqual(list(Path(directory).iterdir()), [])
-
-    def test_timeout_interrupts_terraform_for_native_lock_cleanup(self):
-        with (tempfile.TemporaryDirectory() as directory,
-              patch.object(plan, "aws_json", side_effect=self.responses(self.head, self.head)),
-              patch.object(plan.subprocess, "Popen") as terraform,
-              redirect_stdout(io.StringIO()) as stdout):
-            process = terraform.return_value.__enter__.return_value
-            process.wait.side_effect = [0, subprocess.TimeoutExpired("terraform", plan.PLAN_TIMEOUT), 1]
-            with self.assertRaisesRegex(plan.PlanError, "test Terraform plan timed out"):
-                plan.run_plan(self.session(directory), BINDING, {})
-            process.send_signal.assert_called_once_with(plan.signal.SIGINT)
-            process.wait.assert_called_with(timeout=plan.LOCK_CLEANUP_TIMEOUT)
-            self.assertEqual(stdout.getvalue(), "")
-            self.assertEqual(list(Path(directory).iterdir()), [])
-
-    def test_session_and_job_leave_cleanup_budget(self):
-        total = 9 * plan.AWS_TIMEOUT + plan.INIT_TIMEOUT + plan.PLAN_TIMEOUT + 2 * plan.LOCK_CLEANUP_TIMEOUT
-        self.assertGreaterEqual(plan.SESSION_SECONDS - total, 120)
-        self.assertGreaterEqual(plan.JOB_MINUTES * 60 - plan.SESSION_SECONDS, 180)
+    def test_corrupt_state_is_never_absence(self):
+        for raw in (b"{", b"null", b"{}", b'{"version":4,"serial":0,"lineage":"bad","resources":[]}'):
+            self.body = raw
+            self.head["ContentLength"] = len(raw)
+            with (tempfile.TemporaryDirectory() as work, patch.object(plan, "aws_json", side_effect=self.responses()),
+                  self.assertRaises(plan.PlanError)):
+                plan.read_state({}, BINDING, work)
 
     def test_expired_aws_credentials_hide_raw_cli_response(self):
         expired = subprocess.CompletedProcess([], 255, stdout=b'{"private":"PRIVATE-STATE"}')
@@ -666,17 +369,3 @@ class BackendTests(unittest.TestCase):
             with self.assertRaisesRegex(plan.PlanError, "^Existing test state request failed$"):
                 plan.verify_current_state({}, BINDING)
         self.assertEqual(aws.call_args.kwargs["stderr"], subprocess.DEVNULL)
-
-    def test_hosted_update_requires_reviewed_manual_plan_version_renewal(self):
-        next_version = "fixture-version-after-hosted-update"
-        next_head = self.head | {"VersionId": next_version}
-        with patch.object(plan, "aws_json", side_effect=[self.head, next_head, next_head]):
-            self.assertEqual(plan.verify_current_state({}, BINDING), self.head["ContentLength"])
-            with self.assertRaisesRegex(plan.PlanError, "reviewed version"):
-                plan.verify_current_state({}, BINDING)
-            reviewed = BINDING | {"state_version": next_version}
-            self.assertEqual(plan.verify_current_state({}, reviewed), next_head["ContentLength"])
-
-
-if __name__ == "__main__":
-    unittest.main()

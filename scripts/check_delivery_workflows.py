@@ -67,7 +67,7 @@ REVIEWER_ENVIRONMENT = "production"
 
 # Commands that mutate infrastructure or a runtime target.
 MUTATION_PATTERNS = [
-    r"\bterraform\s+(apply|destroy|import)\b",
+    r"""\bterraform\s+(?:-chdir=(?:"[^"]+"|'[^']+'|\S+)\s+)?(plan|apply|destroy|import)\b""",
     r"\baws\s+deploy\b",
     r"\baws\s+cloudformation\s+(deploy|create-stack|update-stack)\b",
     r"\baws\s+lambda\s+update-function-code\b",
@@ -945,18 +945,17 @@ def check_terraform(doc: dict, report: Report) -> None:
     candidate_inputs = {
         "APPROVAL": "approval",
         "CANDIDATE_RUN": "candidate_run", "CANDIDATE_ARTIFACT": "candidate_artifact",
-        "CANDIDATE_MANIFEST": "candidate_manifest", "LAMBDA_OBJECT_VERSION": "lambda_object_version",
-        "ACL_CODE_SHA256": "acl_code_sha256", "PROCESSOR_CODE_SHA256": "processor_code_sha256",
+        "CANDIDATE_MANIFEST": "candidate_manifest",
     }
     report.check(
-        "Terraform is test-only manual dispatch with explicit planning phases and digest-bound APPLY",
+        "Terraform is test-only manual dispatch with one PLAN and digest-bound APPLY",
         set(dispatch or {}) == {"workflow_dispatch"}
         and set(inputs) == {"target", "operation", *candidate_inputs.values()}
         and all(
             {key: value for key, value in (inputs.get(name) or {}).items() if key != "description"}
             == {"type": "choice", "required": True, "options": options, "default": options[0]}
             for name, options in (("target", ["test"]),
-                                  ("operation", ["PLAN", "BOOTSTRAP_PLAN", "FIRST_PLAN", "APPLY"]))
+                                  ("operation", ["PLAN", "APPLY"]))
         )
         and all(inputs[name].get("type") == "string" for name in candidate_inputs.values()),
     )
@@ -968,7 +967,7 @@ def check_terraform(doc: dict, report: Report) -> None:
     report.check(
         "the unbound resolver rejects dispatch outside canonical protected main test",
         set(route) == {"name", "runs-on", "timeout-minutes", "permissions", "steps", "outputs"}
-        and len(route_steps) == 5
+        and len(route_steps) == 4
         and all(
             set(step) == {"shell", "env", "run"}
             and step["shell"] == "bash"
@@ -985,7 +984,7 @@ def check_terraform(doc: dict, report: Report) -> None:
             '"$GITHUB_REPOSITORY" != pazfernando/acquiring-simulator || '
             '"$GITHUB_REPOSITORY_ID" != 1464183820 || "$REPOSITORY_OWNER_ID" != 819418 || '
             '"$GITHUB_REF" != refs/heads/main || "$REF_PROTECTED" != true || '
-            '"$TARGET" != test || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then '
+            '"$TARGET" != test || ( "$OPERATION" != PLAN && "$OPERATION" != APPLY ) || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then '
             'echo "::error::Terraform requires manual test dispatch on protected main in the canonical repository." '
             'exit 1 fi'
         ),
@@ -1013,17 +1012,9 @@ def check_terraform(doc: dict, report: Report) -> None:
     }
     verify = {"run": 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'}
     report.check(
-        "manual operations require the matching lifecycle before entering test; APPLY fails closed",
+        "manual operations verify revision and outside scope without a lifecycle gate",
         list(map(action, route_steps[1:])) == [
             checkout, verify, {
-                "env": {"OPERATION": "${{ inputs.operation }}"},
-                "run": 'mode="$(python3 -I scripts/test_lifecycle.py)"\n'
-                       'case "$OPERATION:$mode" in\n'
-                       '  PLAN:ready|BOOTSTRAP_PLAN:pending-first-provisioning|FIRST_PLAN:pending-first-provisioning|APPLY:pending-first-provisioning) ;;\n'
-                       '  *) echo "::error::Invalid lifecycle or operation. APPLY requires verified private plan custody '
-                       'and prior approval."; exit 1 ;;\n'
-                       'esac\n',
-            }, {
                 "id": "scope", "env": scope_env, "run": "python3 -B scripts/test_aws_binding.py",
             },
         ] and route.get("outputs") == {
@@ -1045,19 +1036,16 @@ def check_terraform(doc: dict, report: Report) -> None:
         name = input_name(field)
         context = "secrets" if field in SENSITIVE_INPUTS else "vars"
         enrolled[name] = "${{ " + context + "." + name + " }}"
-    helper = "python3 -B scripts/terraform_test_plan.py "
-    first = "python3 -B scripts/provision_test.py "
-    update_if = "inputs.operation == 'PLAN'"
-    first_if = "inputs.operation == 'BOOTSTRAP_PLAN' || inputs.operation == 'FIRST_PLAN' || inputs.operation == 'APPLY'"
+    helper = "python3 -B scripts/provision_test.py "
     report.check(
-        "readiness checks direct test variables and workload inputs against independent evidence",
+        "readiness checks direct test variables and workload inputs for both operations",
         list(map(action, steps_of(readiness))) == [
-            checkout, verify, {"run": helper + "check", "env": enrolled, "if": update_if},
+            checkout, verify, {"run": helper + "check", "env": enrolled},
         ],
     )
-    def assume(binding, condition, **policy):
+
+    def assume(binding):
         return {
-            "if": condition,
             "uses": "aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd",
             "with": {
                 "role-to-assume": "${{ steps." + binding + ".outputs.role }}",
@@ -1070,25 +1058,22 @@ def check_terraform(doc: dict, report: Report) -> None:
                 "unset-current-credentials": True,
                 "translate-env-variables": False,
                 "action-timeout-s": 60,
-                **policy,
             },
         }
 
     report.check(
-        "each plan binds the same Environment role before OIDC; only the guarded helper handles first provisioning",
+        "both operations bind the same Environment role before OIDC and use only the guarded helper",
         list(map(action, steps_of(plan))) == [
+            {"run": 'echo "TEST_BUDGET_START=$(cut -d. -f1 /proc/uptime)" >> "$GITHUB_ENV"'},
             checkout,
             verify,
-            {"run": helper + "bind", "env": enrolled, "id": "binding", "if": update_if},
-            {"run": first + "bind", "env": enrolled, "id": "first", "if": first_if},
+            {"run": helper + "bind", "env": enrolled, "id": "binding"},
             {
                 "uses": "hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e",
                 "with": {"terraform_version": "1.17.2", "terraform_wrapper": False},
             },
-            assume("binding", update_if, **{"inline-session-policy": "${{ steps.binding.outputs.policy }}"}),
-            {"run": helper + "plan", "env": enrolled, "if": update_if},
-            assume("first", first_if),
-            {"run": first + "execute", "env": enrolled, "if": first_if},
+            assume("binding"),
+            {"run": helper + "execute", "env": enrolled},
         ],
     )
     report.check(
@@ -1142,7 +1127,8 @@ def check_environments(files: dict, report: Report) -> None:
             if not isinstance(job, dict):
                 continue
             text = run_text(job)
-            helper = "provision_test.py execute" in text or "deploy_test_release.py" in text
+            provisioning = "provision_test" in text.replace("python3 -B scripts/provision_test.py check", "")
+            helper = provisioning or "deploy_test_release.py" in text
             direct = any(re.search(pattern, text) for pattern in MUTATION_PATTERNS)
             if not helper and not direct:
                 continue
@@ -1194,7 +1180,7 @@ def main(argv: list[str]) -> int:
     static = static_jobs.get("static", {})
     static_run = run_text(static)
     terraform_report.check(
-        "reusable Terraform job is static, exact-revision and validates the fresh SSE-S3 root",
+        "reusable Terraform job is static, exact-revision and isolates historical validation from the test stack",
         on_block(static_doc) == {"workflow_call": None}
         and static_doc.get("permissions") == {"contents": "read"}
         and set(static_jobs) == {"static"}
@@ -1204,8 +1190,7 @@ def main(argv: list[str]) -> int:
         and 'python3 -B scripts/test_terraform_root.py "$work"' in static_run
         and 'terraform -chdir="$work/envs/stack" init -backend=false -lockfile=readonly' in static_run
         and 'terraform -chdir="$work/envs/stack" validate -no-color' in static_run
-        and 'terraform -chdir="$work/bootstrap-sse-s3" init -backend=false -lockfile=readonly' in static_run
-        and 'terraform -chdir="$work/bootstrap-sse-s3" validate -no-color' in static_run
+        and "$work/bootstrap" not in static_run
         and {step.get("working-directory") for step in steps_of(static)
              if "terraform validate" in step.get("run", "")}
         == {"infra/terraform/bootstrap-sse-s3", "infra/terraform/envs/stack"}

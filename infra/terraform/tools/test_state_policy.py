@@ -70,6 +70,22 @@ class BucketPolicyTests(unittest.TestCase):
 
 
 class RolePolicyTests(unittest.TestCase):
+    def test_generated_dns_overrides_and_inventory_free_diagnostics(self):
+        for diagnostic in (True, False):
+            with TemporaryDirectory() as directory:
+                work = Path(directory)
+                root = materialize(work, omit_recovery_input=diagnostic)
+                dns = hcl2.loads((root / "dns.tf").read_text())
+                overrides = hcl2.loads((root / "test_override.tf").read_text())
+                records = {name for kind, name, _ in checks.resources(dns) if kind == "aws_route53_record"}
+                self.assertEqual(len(records), 7)
+                self.assertEqual({name: body for kind, name, body in checks.resources(overrides)
+                                  if kind == "aws_route53_record"},
+                                 {name: {"allow_overwrite": False} for name in records})
+                for path in (root / "variables.tf", root / "main.tf", work / "modules/identity/variables.tf"):
+                    hcl2.loads(path.read_text())
+                    self.assertEqual("legacy_state_bucket_names" in path.read_text(), not diagnostic)
+
     def test_materialized_test_root_has_runtime_guardrail_only(self):
         with TemporaryDirectory() as directory:
             work = Path(directory)
@@ -83,9 +99,9 @@ class RolePolicyTests(unittest.TestCase):
             for path in work.rglob("*.tf"):
                 self.assertNotIn('resource "aws_iam_openid_connect_provider"', path.read_text())
                 self.assertNotIn('import {', path.read_text())
-            bootstrap = materialize(work, "bootstrap", remote_bootstrap=True)
-            self.assertEqual((bootstrap / "backend_override.tf").read_bytes(),
-                             (checks.ROOT / "envs/stack/backend.tf").read_bytes())
+            self.assertEqual(set(work.iterdir()), {work / "envs", work / "modules"})
+            self.assertEqual(list((work / "envs").iterdir()), [work / "envs/stack"])
+            self.assertFalse(list(work.rglob("backend_override.tf")))
 
     def test_existing_identity_attachment_and_replacement_guards(self):
         identity = load("modules/identity/main.tf")
