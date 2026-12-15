@@ -79,7 +79,7 @@ def enrolled(overrides=None):
     return ({plan.input_name(key): value if isinstance(value, str) else json.dumps(value)
              for key, value in values.items() if key in plan.SUPPLIED | plan.OPTIONAL | plan.DERIVED}
             | {name: BACKEND[field] for name, field in plan.BACKEND_VARIABLES.items()}
-            | {"OUTSIDE_SCOPE": json.dumps(plan.outside_scope(dict.fromkeys(plan.scoped_names(), ""))),
+            | {"OUTSIDE_SCOPE": json.dumps(plan.outside_scope(dict.fromkeys(plan.TEST_VARIABLES, ""))),
                "OUTSIDE_AWS_ACCOUNT_ID": scope_digest("999999999999"),
                "OUTSIDE_AWS_ROLE_ARN": scope_digest("arn:aws:iam::999999999999:role/OtherWriter")})
 
@@ -118,26 +118,28 @@ class InputTests(unittest.TestCase):
             with self.assertRaises(plan.PlanError):
                 plan.stack_inputs(env | {"BASE_DOMAIN": base}, BACKEND)
 
-    def test_route_blocks_outside_secret_without_exporting_cursor(self):
+    def test_retired_repository_settings_never_enter_scope_or_derived_hosts(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "proof"
-            env = dict.fromkeys(plan.scoped_names(), "") | {
-                "GITHUB_OUTPUT": str(output), "HISTORY_CURSOR": "synthetic-marker"}
-            for flag in ("true", "", "false"):
-                result = subprocess.run([sys.executable, "-B", plan.__file__, "scope"],
-                                        env=env | {"CURSOR_OUTSIDE": flag}, capture_output=True)
-                self.assertEqual(result.returncode == 0, flag == "false")
-                self.assertEqual(output.exists(), flag == "false")
-                self.assertNotIn(b"synthetic-marker", result.stdout + result.stderr)
+            retired = {"HISTORY_CURSOR": "synthetic-marker", "ACL_FQDN": "acl.production.example.org",
+                       "CURSOR_OUTSIDE": "true", "DEMO_SUBJECT": "foreign"}
+            names = {"AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "AWS_REGION", "TF_STATE_BUCKET",
+                     "TF_STATE_KEY", "BASE_DOMAIN", "DNS_ZONE_ID"}
+            env = dict.fromkeys(names, "") | retired | {"GITHUB_OUTPUT": str(output)}
+            result = subprocess.run([sys.executable, "-B", plan.__file__, "scope"],
+                                    env=env, capture_output=True, text=True, check=True)
             proof = output.read_text()
-            self.assertNotIn("synthetic-marker", proof)
-            self.assertNotIn(scope_digest("synthetic-marker"), proof)
-            plan.check_scope(enrolled() | {"OUTSIDE_SCOPE": proof.split("outside_scope=")[1]})
+            for name, value in retired.items():
+                for token in (name, value, scope_digest(value)):
+                    self.assertNotIn(token, proof + result.stdout + result.stderr)
+            effective = enrolled() | retired | {"OUTSIDE_SCOPE": proof.split("outside_scope=")[1]}
+            self.assertEqual(set(json.loads(effective["OUTSIDE_SCOPE"])), names)
+            plan.check_scope(effective)
+            self.assertEqual(plan.derived_inputs(effective, BACKEND), plan.derived_inputs(enrolled(), BACKEND))
 
     def test_all_scoped_inputs_refuse_repository_fallback(self):
         env = enrolled(OPTIONAL_FIXTURE)
-        other = dict.fromkeys(plan.scoped_names(), "other")
-        other["AWS_REGION"] = env["AWS_REGION"]
+        other = dict.fromkeys(plan.TEST_VARIABLES, "other")
         proof = plan.outside_scope(other)
         plan.check_scope(env | {"OUTSIDE_SCOPE": json.dumps(proof)})
         self.assertNotIn("HISTORY_CURSOR", proof)
@@ -172,7 +174,7 @@ class InputTests(unittest.TestCase):
         inputs = plan.stack_inputs(env, BACKEND)
         self.assertNotIn("legacy_state_bucket_names", inputs)
         self.assertFalse(plan.valid_bucket_separation(inputs, BACKEND["state_bucket"]))
-        for field in ("CONSOLE_BUCKET_NAME", "LAMBDA_PACKAGE", "ACL_TRUSTSTORE_URI"):
+        for field in ("LAMBDA_PACKAGE", "ACL_TRUSTSTORE_URI"):
             value = BACKEND["state_bucket"]
             if field == "LAMBDA_PACKAGE":
                 value = json.dumps(json.loads(env[field]) | {"bucket": value})
@@ -235,14 +237,18 @@ class InputTests(unittest.TestCase):
                 with self.assertRaisesRegex(plan.PlanError, f"missing {plan.input_name(field)}"):
                     plan.stack_inputs(env, BACKEND)
 
+    def test_retired_overrides_cannot_change_stack_inputs(self):
+        env = enrolled()
+        retired = dict(HISTORY_CURSOR="LEAK-MARKER", API_FQDN="execute-api.test.example",
+                       WS_AUDIENCE="test-console", CONNECTIONS_TTL_ATTRIBUTE="invalid ttl",
+                       CONSOLE_BUCKET_NAME=BACKEND["state_bucket"])
+        self.assertEqual(plan.stack_inputs(env | retired, BACKEND), plan.stack_inputs(env, BACKEND))
+
     def test_rejects_bad_sensitive_and_account_bound_data(self):
         cases = {
-            "test_history_cursor": '{"key_id":"LEAK-MARKER","key_b64":"not valid b64"}',
-            "lambda_package": '{"bucket":"first","bucket":"second"}',
+            "lambda_package": '{"bucket":"first","bucket":"LEAK-MARKER"}',
             "processor_truststore_version": "latest",
-            "api_fqdn": "execute-api.test.example",
-            "ws_audience": "test-console",
-            "connections_ttl_attribute": "invalid ttl",
+            "base_domain": "execute-api.test.example",
             "api_certificate_arn": f"arn:aws:acm:us-east-2:000000000001:certificate/{KEY_ID}",
             "processor_backend_lambda_invoke_arn": "unmatched",
             "enable_test_live_trace": "true",
@@ -265,9 +271,11 @@ class WorkflowTests(unittest.TestCase):
             "GITHUB_REPOSITORY_ID": "1464183820", "REPOSITORY_OWNER_ID": "819418",
             "GITHUB_REF": "refs/heads/main", "REF_PROTECTED": "true", "TARGET": "test", "GITHUB_RUN_ATTEMPT": "1", "OPERATION": "PLAN",
         }
-        for operation in ("PLAN", "APPLY"):
-            result = subprocess.run(["bash", "-c", script], env=good | {"OPERATION": operation}, capture_output=True)
-            self.assertEqual(result.returncode, 0)
+        for operation, candidate, status in (("PLAN", "", 0), ("APPLY", "101:105:" + "a"*64, 0),
+                                             ("PLAN", "unexpected", 1), ("APPLY", "", 1)):
+            result = subprocess.run(["bash", "-c", script], env=good | {"OPERATION": operation, "CANDIDATE": candidate},
+                                    capture_output=True)
+            self.assertEqual(result.returncode, status)
         for key, value in (
             ("GITHUB_EVENT_NAME", "push"), ("GITHUB_REPOSITORY", "fork/acquiring-simulator"),
             ("GITHUB_REPOSITORY_ID", "1"), ("REPOSITORY_OWNER_ID", "1"), ("GITHUB_REF", "refs/heads/Main"),
@@ -290,7 +298,9 @@ class WorkflowTests(unittest.TestCase):
 
         self.assertTrue(valid(self.doc))
         for mutate in (
-            lambda doc: delivery.on_block(doc)["workflow_dispatch"]["inputs"]["target"].update(type="string"),
+            lambda doc: delivery.on_block(doc).update(workflow_dispatch=None),
+            lambda doc: job(doc, "route")["steps"][-1]["env"].update(ACL_FQDN="${{ vars.ACL_FQDN }}"),
+            lambda doc: job(doc, "plan")["steps"][3]["env"].update(HISTORY_CURSOR="${{ secrets.HISTORY_CURSOR }}"),
             lambda doc: doc["jobs"].update(approval={"environment": "test"}),
             lambda doc: job(doc, "apply").update(environment="production"),
             lambda doc: job(doc, "apply").update(needs=["route"]),

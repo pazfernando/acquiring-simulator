@@ -31,7 +31,7 @@ BACKEND_VARIABLES = {
     "TF_STATE_BUCKET": "state_bucket",
     "TF_STATE_KEY": "state_key",
 }
-SENSITIVE_INPUTS = set()
+TEST_VARIABLES = frozenset(BACKEND_VARIABLES) | {"DNS_ZONE_ID", "BASE_DOMAIN"}
 
 DOMAINS = ("console", "auth", "ws", "api", "acl", "processor")
 AUDIENCES = ("console", "acl", "simulator", "ws")
@@ -85,29 +85,19 @@ def input_name(field):
     return field.removeprefix("test_").upper()
 
 
-STAGE_FIELDS = {"legacy_state_bucket_names", "console_bucket_name", "acl_truststore_uri",
-                "processor_truststore_uri"}
-
-
-AUTOMATIC = {"legacy_state_bucket_names", *(f"{name}_certificate_arn" for name in DOMAINS)}
 PLAN_PREFIX = "plans/test/"
 
 
-def scoped_names(staging=False):
-    selected = STAGE_FIELDS if staging else (SUPPLIED | OPTIONAL | DERIVED) - SENSITIVE_INPUTS
-    return {"TF_STATE_BUCKET", "TF_STATE_KEY", *map(input_name, selected - AUTOMATIC)}
+def outside_scope(environ):
+    return {name: scope_digest(environ[name]) for name in sorted(TEST_VARIABLES)}
 
 
-def outside_scope(environ, staging=False):
-    return {name: scope_digest(environ[name]) for name in sorted(scoped_names(staging))}
-
-
-def check_scope(environ, staging=False):
+def check_scope(environ):
     try:
         outside = strict_json(environ.get("OUTSIDE_SCOPE", ""))
     except ValueError:
         raise PlanError("missing outside Environment scope evidence") from None
-    if not isinstance(outside, dict) or outside.keys() != scoped_names(staging):
+    if not isinstance(outside, dict) or outside.keys() != TEST_VARIABLES:
         raise PlanError("incomplete outside Environment scope evidence")
     for name, digest in outside.items():
         value = environ.get(name, "")
@@ -186,8 +176,6 @@ def parse_input(field, raw, validator, inputs, failures, *, structured=False):
 
 
 def backend_binding(environ):
-    if environ.get("TF_STATE_KMS_KEY_ARN"):
-        raise PlanError("obsolete test variable: TF_STATE_KMS_KEY_ARN")
     binding = {field: environ.get(name, "") for name, field in BACKEND_VARIABLES.items()}
     try:
         test_identity(environ)
@@ -271,16 +259,10 @@ def derived_inputs(environ, binding):
     values = {f"{name}_fqdn": f"{name}.{base}" for name in DOMAINS}
     values.update(IDENTITY, console_bucket_name=console_bucket(binding),
                   connections_ttl_attribute="expiresAt")
-    for field, expected in values.items():
-        name = input_name(field)
-        if environ.get(name) and environ[name] != expected:
-            raise PlanError(f"conflicting derived test variable: {name}")
     return values
 
 
 def stack_inputs(environ, binding, *, discover_package=False, discover_network=False, product=False, history=None):
-    if environ.get("HISTORY_CURSOR"):
-        raise PlanError("manual cursor material is forbidden")
     failures = []
     account = re.escape(binding["account"])
     validators = {
@@ -318,7 +300,7 @@ def stack_inputs(environ, binding, *, discover_package=False, discover_network=F
     inputs = derived_inputs(environ, binding)
     required = SUPPLIED - {"base_domain"}
     if product:
-        if not isinstance(history, list) or environ.get("LEGACY_STATE_BUCKET_NAMES"):
+        if not isinstance(history, list):
             raise PlanError("reviewed historical inventory required")
         inputs["legacy_state_bucket_names"] = history
         for backend in BACKENDS:
@@ -335,6 +317,8 @@ def stack_inputs(environ, binding, *, discover_package=False, discover_network=F
         required.remove("lambda_package")
         inputs["release_artifact_bucket_name"] = release_bucket(binding)
     selected = required | OPTIONAL
+    if product:
+        selected.remove("legacy_state_bucket_names")  # Only the reviewed inventory above is authoritative.
     for field in sorted(selected):
         raw = environ.get(input_name(field), "")
         if raw:
@@ -553,9 +537,8 @@ if __name__ == "__main__":
     import sys
     from test_aws_binding import publish_outside_scope
 
-    staging = sys.argv[1:] == ["stage-scope"]
-    if not staging and os.environ.get("CURSOR_OUTSIDE") != "false":
-        sys.exit("remove obsolete HISTORY_CURSOR configuration")
+    if sys.argv[1:] != ["scope"]:
+        sys.exit("expected scope")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         publish_outside_scope(os.environ, output)
-        print("outside_scope=" + json.dumps(outside_scope(os.environ, staging)), file=output)
+        print("outside_scope=" + json.dumps(outside_scope(os.environ)), file=output)

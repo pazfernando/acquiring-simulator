@@ -6,21 +6,6 @@ on:
       target: {type: string, required: true}
       operation: {type: string, required: true}
       candidate: {type: string, required: true}
-    secrets:
-      HISTORY_CURSOR: {required: false}
-  workflow_dispatch:
-    inputs:
-      target:
-        description: Terraform environment
-        type: environment
-        required: true
-        default: test
-      operation:
-        description: Terraform operation
-        type: choice
-        required: true
-        default: PLAN
-        options: [PLAN]
 
 permissions:
   contents: read
@@ -44,6 +29,7 @@ jobs:
         env:
           TARGET: ${{ inputs.target }}
           OPERATION: ${{ inputs.operation }}
+          CANDIDATE: ${{ inputs.candidate }}
           REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
           REF_PROTECTED: ${{ github.ref_protected }}
         run: |
@@ -54,6 +40,10 @@ jobs:
                 "$GITHUB_REF" != refs/heads/main || "$REF_PROTECTED" != true ||
                 "$TARGET" != test || ( "$OPERATION" != PLAN && "$OPERATION" != APPLY ) || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
             echo "::error::Terraform requires manual test dispatch on protected main in the canonical repository."
+            exit 1
+          fi
+          if [[ ( "$OPERATION" == PLAN && -n "$CANDIDATE" ) || ( "$OPERATION" == APPLY && -z "$CANDIDATE" ) ]]; then
+            echo "::error::A CI candidate is required only for APPLY."
             exit 1
           fi
       - &checkout
@@ -69,40 +59,11 @@ jobs:
         env:
           AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
           AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
-          ACL_AUDIENCE: ${{ vars.ACL_AUDIENCE }}
-          ACL_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.ACL_BACKEND_LAMBDA_INVOKE_ARN }}
-          ACL_FQDN: ${{ vars.ACL_FQDN }}
-          ACL_IDENTITY: ${{ vars.ACL_IDENTITY }}
-          ACL_TRUSTSTORE_URI: ${{ vars.ACL_TRUSTSTORE_URI }}
-          ACL_TRUSTSTORE_VERSION: ${{ vars.ACL_TRUSTSTORE_VERSION }}
-          ALARM_TOPIC_ARN: ${{ vars.ALARM_TOPIC_ARN }}
-          API_FQDN: ${{ vars.API_FQDN }}
-          AUTH_FQDN: ${{ vars.AUTH_FQDN }}
-          AVAILABILITY_ZONES: ${{ vars.AVAILABILITY_ZONES }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
           BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
-          BOOTSTRAP_ADMIN_SECRET_ARN: ${{ vars.BOOTSTRAP_ADMIN_SECRET_ARN }}
-          CONNECTIONS_TTL_ATTRIBUTE: ${{ vars.CONNECTIONS_TTL_ATTRIBUTE }}
-          CONSOLE_AUDIENCE: ${{ vars.CONSOLE_AUDIENCE }}
-          CONSOLE_BUCKET_NAME: ${{ vars.CONSOLE_BUCKET_NAME }}
-          CONSOLE_FQDN: ${{ vars.CONSOLE_FQDN }}
-          CONSOLE_RELEASE_SHA256: ${{ vars.CONSOLE_RELEASE_SHA256 }}
-          DEMO_SUBJECT: ${{ vars.DEMO_SUBJECT }}
           DNS_ZONE_ID: ${{ vars.DNS_ZONE_ID }}
-          ENABLE_LIVE_TRACE: ${{ vars.ENABLE_LIVE_TRACE }}
-          KEYCLOAK_IMAGE_DIGEST: ${{ vars.KEYCLOAK_IMAGE_DIGEST }}
-          LAMBDA_PACKAGE: ${{ vars.LAMBDA_PACKAGE }}
-          LIVE_DEMO_CONTEXT: ${{ vars.LIVE_DEMO_CONTEXT }}
-          PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN }}
-          PROCESSOR_FQDN: ${{ vars.PROCESSOR_FQDN }}
-          PROCESSOR_TRUSTSTORE_URI: ${{ vars.PROCESSOR_TRUSTSTORE_URI }}
-          PROCESSOR_TRUSTSTORE_VERSION: ${{ vars.PROCESSOR_TRUSTSTORE_VERSION }}
-          SERVICE_SUBJECTS: ${{ vars.SERVICE_SUBJECTS }}
-          SIMULATOR_AUDIENCE: ${{ vars.SIMULATOR_AUDIENCE }}
           TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
           TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
-          WS_AUDIENCE: ${{ vars.WS_AUDIENCE }}
-          WS_FQDN: ${{ vars.WS_FQDN }}
-          CURSOR_OUTSIDE: ${{ secrets.HISTORY_CURSOR != '' }}
         run: python3 -B scripts/terraform_test_plan.py scope
 
   plan:
@@ -144,38 +105,8 @@ jobs:
           AWS_REGION: ${{ vars.AWS_REGION }}
           TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
           TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
-          ACL_AUDIENCE: ${{ vars.ACL_AUDIENCE }}
-          ACL_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.ACL_BACKEND_LAMBDA_INVOKE_ARN }}
-          ACL_FQDN: ${{ vars.ACL_FQDN }}
-          ACL_TRUSTSTORE_URI: ${{ vars.ACL_TRUSTSTORE_URI }}
-          ACL_TRUSTSTORE_VERSION: ${{ vars.ACL_TRUSTSTORE_VERSION }}
-          ALARM_TOPIC_ARN: ${{ vars.ALARM_TOPIC_ARN }}
-          API_FQDN: ${{ vars.API_FQDN }}
-          AUTH_FQDN: ${{ vars.AUTH_FQDN }}
-          AVAILABILITY_ZONES: ${{ vars.AVAILABILITY_ZONES }}
           BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
-          BOOTSTRAP_ADMIN_SECRET_ARN: ${{ vars.BOOTSTRAP_ADMIN_SECRET_ARN }}
-          CONNECTIONS_TTL_ATTRIBUTE: ${{ vars.CONNECTIONS_TTL_ATTRIBUTE }}
-          CONSOLE_AUDIENCE: ${{ vars.CONSOLE_AUDIENCE }}
-          CONSOLE_BUCKET_NAME: ${{ vars.CONSOLE_BUCKET_NAME }}
-          CONSOLE_FQDN: ${{ vars.CONSOLE_FQDN }}
-          DEMO_SUBJECT: ${{ vars.DEMO_SUBJECT }}
           DNS_ZONE_ID: ${{ vars.DNS_ZONE_ID }}
-          ENABLE_LIVE_TRACE: ${{ vars.ENABLE_LIVE_TRACE }}
-          KEYCLOAK_IMAGE_DIGEST: ${{ vars.KEYCLOAK_IMAGE_DIGEST }}
-          LAMBDA_PACKAGE: ${{ vars.LAMBDA_PACKAGE }}
-          PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN }}
-          PROCESSOR_FQDN: ${{ vars.PROCESSOR_FQDN }}
-          PROCESSOR_TRUSTSTORE_URI: ${{ vars.PROCESSOR_TRUSTSTORE_URI }}
-          PROCESSOR_TRUSTSTORE_VERSION: ${{ vars.PROCESSOR_TRUSTSTORE_VERSION }}
-          SIMULATOR_AUDIENCE: ${{ vars.SIMULATOR_AUDIENCE }}
-          ACL_IDENTITY: ${{ vars.ACL_IDENTITY }}
-          CONSOLE_RELEASE_SHA256: ${{ vars.CONSOLE_RELEASE_SHA256 }}
-          CURSOR_CONFIGURED: ${{ secrets.HISTORY_CURSOR != '' }}
-          LIVE_DEMO_CONTEXT: ${{ vars.LIVE_DEMO_CONTEXT }}
-          SERVICE_SUBJECTS: ${{ vars.SERVICE_SUBJECTS }}
-          WS_AUDIENCE: ${{ vars.WS_AUDIENCE }}
-          WS_FQDN: ${{ vars.WS_FQDN }}
         run: python3 -B scripts/provision_test.py bind
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:

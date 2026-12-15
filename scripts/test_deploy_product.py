@@ -175,7 +175,18 @@ class ProductGate(unittest.TestCase):
             return all(ok for _, ok, _ in report.rows)
 
         self.assertTrue(valid(caller, infra))
+        guard, checkout, resolve = caller["jobs"]["candidate"]["steps"]
+        for target, operation, status in (("test", "PLAN", 0), ("test", "APPLY", 0), ("production", "APPLY", 1),
+                                          ("TEST", "PLAN", 1), ("test", "apply", 1), ("test", "", 1)):
+            result = subprocess.run(["bash", "-c", guard["run"]], env={"TARGET": target, "OPERATION": operation},
+                                    capture_output=True)
+            self.assertEqual(result.returncode, status)
+        for step in (checkout, resolve):
+            self.assertEqual(step["if"], "inputs.operation == 'APPLY'")
+        self.assertNotIn("if", caller["jobs"]["infrastructure"])
         for job, delta in [
+            ("infrastructure", {"if": "needs.candidate.outputs.candidate != ''"}),
+            ("infrastructure", {"secrets": "inherit"}),
             ("infrastructure", {"uses": "other.yml"}), ("infrastructure", {"concurrency": caller["concurrency"]}),
             ("result", {"if": "always()"}), ("result", {"outputs": {"release": "ready"}}),
             ("apply", {"if": "success()"}), ("apply", {"continue-on-error": True}),
@@ -189,6 +200,24 @@ class ProductGate(unittest.TestCase):
             b = deepcopy(infra)
             b["jobs"]["plan"]["steps"][index].update(delta)
             self.assertFalse(valid(caller, b))
+
+    def test_candidate_pins_unique_push_run_and_bundle(self):
+        with TemporaryDirectory() as tmp, patch.object(stack, "verify_source"), \
+                patch.object(stack, "github") as lookup, patch.object(stack, "candidate_zip") as download:
+            output = Path(tmp) / "out"
+            env = environment() | {"RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)}
+            download.return_value = (None, "105", "b"*64)
+            for ids in ([], [101, 102]):
+                lookup.return_value = {"total_count": len(ids), "workflow_runs": [{"id": n} for n in ids]}
+                with self.assertRaises(ReleaseRefused):
+                    product.main(env, "candidate")
+                download.assert_not_called()
+                self.assertFalse(output.exists())
+            lookup.return_value = {"total_count": 1, "workflow_runs": [{"id": 101}]}
+            product.main(env, "candidate")
+            lookup.assert_called_with("actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=" + env["GITHUB_SHA"])
+            self.assertEqual(download.call_args.args[1:], (env["GITHUB_SHA"], "101", None, None))
+            self.assertEqual(output.read_text(), "candidate=" + env["CANDIDATE"] + "\n")
 
     def test_caller_requires_terminal_product_success(self):
         infra, _ = policy.load(policy.DEFAULT_TERRAFORM)
@@ -321,14 +350,19 @@ class ProductGate(unittest.TestCase):
         env = environment()
         with self.assertRaisesRegex(ReleaseRefused, "extension"):
             stack.configure(env, BACKEND.copy())
-        for delta in ({"CANDIDATE": ""}, {"PRIVATE_BUCKET": "manual"}, {"LEGACY_STATE_BUCKET_NAMES": "[]"},
-                      {"LAMBDA_PACKAGE": "{}"}, {"ACL_BACKEND_LAMBDA_INVOKE_ARN": "manual"},
-                      {"GITHUB_WORKFLOW_REF": "terraform.yml"}):
+        for delta in ({"CANDIDATE": ""}, {"CANDIDATE": "invalid"}, {"GITHUB_WORKFLOW_REF": "terraform.yml"}):
             with self.assertRaises((ReleaseRefused, tf.PlanError)):
                 stack.configure(env | delta, BACKEND.copy())
         profile = profile_fixture(self)
         binding = BACKEND.copy()
         inputs = stack.configure(env, binding)
+        retired = enrolled(OPTIONAL_FIXTURE) | {"PRIVATE_BUCKET": "manual", "LEGACY_STATE_BUCKET_NAMES": "[]",
+                                               "LAMBDA_PACKAGE": "invalid", "HISTORY_CURSOR": "ignored",
+                                               "ENABLE_LIVE_TRACE": "true", "KEYCLOAK_IMAGE_DIGEST": "foreign"}
+        retired.update({name.upper()+"_FQDN": name+".production.example.org" for name in tf.DOMAINS})
+        self.assertEqual(stack.configure(retired | env, BACKEND.copy()), inputs)
+        self.assertEqual({v for k, v in inputs.items() if k.endswith("_fqdn")},
+                         {name + ".test.example" for name in ("acl", "processor", "auth", "api", "ws", "console")})
         self.assertEqual(binding["product"], env["CANDIDATE"])
         self.assertNotIn("preview", binding)
         self.assertEqual(inputs["test_service_subjects"], profile["test_service_subjects"])

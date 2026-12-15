@@ -3,7 +3,7 @@ import time
 from datetime import datetime
 
 from terraform_test_plan import (
-    DOMAINS, OPTIONAL, REGION, SUPPLIED, UUID, PlanError, console_bucket, derived_inputs, input_name, matches, release_bucket, strict_json,
+    DOMAINS, REGION, UUID, PlanError, console_bucket, derived_inputs, matches, release_bucket, strict_json,
 )
 
 
@@ -19,13 +19,9 @@ def bind(env, binding):
 
 
 def basic_inputs(env, binding):
-    for field in sorted((SUPPLIED | OPTIONAL) - {"dns_zone_id", "base_domain"}):
-        if env.get(input_name(field)):
-            raise PlanError("unexpected manual test binding: " + input_name(field))
     zone = env.get("DNS_ZONE_ID", "")
     check(matches(r"Z[A-Z0-9]{1,32}", zone), "missing or invalid DNS_ZONE_ID")
     derived = derived_inputs(env, binding)
-    check(not env.get("PRIVATE_BUCKET"), "manual custody forbidden")
     check_exclusions(binding)
     return dict(aws_region=REGION, aws_account_id=binding["account"], dns_zone_id=zone,
                 base_domain=env["BASE_DOMAIN"], connections_ttl_attribute=derived["connections_ttl_attribute"])

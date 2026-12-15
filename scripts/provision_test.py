@@ -21,7 +21,7 @@ from deploy_test_release import TEST_REPOSITORY, provenance_env, require_current
 from terraform_test_plan import (
     BACKENDS, BUCKET, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, PlanError, REGION, SESSION, check_scope,
     aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, read_state, stack_inputs, strict_json,
-    PLAN_PREFIX, backend_args, verify_bucket, SESSION_SECONDS, AWS_TIMEOUT,
+    PLAN_PREFIX, TEST_VARIABLES, backend_args, verify_bucket, SESSION_SECONDS, AWS_TIMEOUT,
 )
 from test_terraform_root import guard_plan, materialize
 from verify_test_release import (
@@ -452,8 +452,7 @@ def operation(environ, *, terminal_plan=False):
     reject_bypass(record)
     require(matches_id(record["id"], int(run)) and all(record[k] == v for k, v in {
         "event": "workflow_dispatch", "head_branch": "main",
-        "head_sha": environ["GITHUB_SHA"], "path": (".github/workflows/deploy-product.yml"
-                                                  if action == "APPLY" else ".github/workflows/terraform.yml"),
+        "head_sha": environ["GITHUB_SHA"], "path": ".github/workflows/deploy-product.yml",
         "run_attempt": 1, "status": "in_progress", "conclusion": None,
     }.items()) and all(matches_id(record[key]["id"], 1464183820) for key in ("repository", "head_repository"))
             and type(record["run_attempt"]) is int
@@ -576,7 +575,6 @@ def check_reviewed_expiry(read, private, key, identity):
 
 
 def custody_bucket(environ, binding, inputs):
-    require(not environ.get("PRIVATE_BUCKET"), "manual custody forbidden")
     custody = binding["state_bucket"]
     excluded = set(inputs.get("legacy_state_bucket_names", ()))
     excluded.update((inputs["release_artifact_bucket_name"], inputs["console_bucket_name"]))
@@ -769,10 +767,10 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             validate_exit(status, rendered, installs)
         if installs:
             require(all(binding["candidate"]) and binding["candidate"][0] != plan_run,
-                    "code installation requires independent CI run and artifact_id in LAMBDA_PACKAGE")
+                    "code installation requires independent CI run and artifact ID")
         if approval:
             require(installs is not None, "no changes to apply")
-        if installs and environ.get("LAMBDA_PACKAGE"):
+        if installs and not product and environ.get("LAMBDA_PACKAGE"):
             verify_installs(environ, work, read, installs, plan_run, account)
         require_current_main()
         require(observe_backend(read, env, work, binding, bucket_args) == observed, "backend changed")
@@ -871,7 +869,9 @@ def validate_exit(status, rendered, installs):
 
 
 def configure(environ, binding):
-    """Dispatch is diagnostic only. The full route has no manual package/ARN fallback."""
+    """Only reviewed internal settings may supplement the seven TEST variables."""
+    require(environ.get("GITHUB_WORKFLOW_REF") == f"{TEST_REPOSITORY}/.github/workflows/deploy-product.yml@refs/heads/main",
+            "unexpected product caller")
     if environ["OPERATION"] == "PLAN":
         require(not environ.get("CANDIDATE"), "unexpected diagnostic candidate")
         inputs = test_preview.bind(environ, binding)
@@ -879,12 +879,11 @@ def configure(environ, binding):
     else:
         candidate = environ.get("CANDIDATE", "")
         require(environ["OPERATION"] == "APPLY" and matches(CANDIDATE, candidate), "missing CI candidate")
-        require(environ["GITHUB_WORKFLOW_REF"] == f"{TEST_REPOSITORY}/.github/workflows/deploy-product.yml@refs/heads/main",
-                "unexpected product caller")
         basic = test_preview.basic_inputs(environ, binding)
         settings = plan_configuration(basic)
         binding["storage_review"] = backend_review(binding)
-        inputs = stack_inputs(environ | settings, binding, discover_package=True,
+        external = {key: environ[key] for key in TEST_VARIABLES}
+        inputs = stack_inputs(external | settings, binding, discover_package=True,
                               discover_network=True, product=True, history=binding["storage_review"]["history"])
         if environ.get("GITHUB_JOB") == "apply":
             verified_runtime(environ, basic)
@@ -900,8 +899,6 @@ def main():
         os.umask(0o077)
         binding = backend_binding(os.environ)
         check_scope(os.environ)
-        require(os.environ.get("CURSOR_CONFIGURED", "false") == "false" and not os.environ.get("HISTORY_CURSOR"),
-                "manual cursor material is forbidden")
         inputs = configure(dict(os.environ), binding)
         verify_source(os.environ)
         plan_run, approval = operation(os.environ)

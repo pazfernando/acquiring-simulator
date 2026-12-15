@@ -57,7 +57,17 @@ The external state bucket's owner-checked location is discovered independently.
 Never migrate the stack or change bucket configuration to satisfy a check.
 The test release path is incomplete; see the [operational limits](../../docs/aws-operation-a.md#plan).
 
-The [TEST workflow](../../docs/aws-operation-a.md#manual-test-terraform)
+The only manual [TEST workflow](../../docs/aws-operation-a.md#manual-test-terraform)
+is `deploy-product.yml`. It validates `target: test` and `operation: PLAN` (defaults)
+or `APPLY` before Environment access. Both call the reusable-only `terraform.yml`.
+PLAN skips CI candidate resolution and needs no bundle; native locking is its only remote write.
+APPLY requires the exact successful push CI candidate and starts with a new full PLAN.
+
+Only `AWS_ACCOUNT_ID`, `AWS_ROLE_ARN`, `AWS_REGION`, `TF_STATE_BUCKET`,
+`TF_STATE_KEY`, `DNS_ZONE_ID` and `BASE_DOMAIN` enter both scope checks.
+Repository fallback blocks these inputs. Retired variables and secrets are ignored.
+The `console`, `auth`, `ws`, `api`, `acl` and `processor` hosts are derived
+from the validated base domain. The workflow
 materializes a private root using the pinned backend and providers from `envs/stack`.
 The seven-input diagnostic uses `test-diagnostic/` with the same network, data and cursor
 addresses, without hosted workloads or deployment trust. It is not an applyable bootstrap.
@@ -87,7 +97,7 @@ authorizes deleting a replacement version. See the [manual procedure](../../docs
 A missing state bucket, ambiguous history,
 active lock or changed state stops the run. `APPLY` consumes only a privately
 saved plan approved by the owner after PLAN. Both jobs use the selected
-`test` Environment directly. In `deploy-product` only, PLAN approval also
+`test` Environment directly. In the APPLY route only, PLAN approval also
 authorizes product steps after verified full no-change. With changes, only
 independent APPLY approval covers those steps, after successful exact APPLY.
 The terminal job must complete Terraform validation and cleanup first.
@@ -135,8 +145,8 @@ These are shared root inputs, not a list of GitHub variables. The isolated TEST 
 | Operations | optional `alarm_topic_arn`; sizing/proposal defaults are variables and are confirmed in the cost statement |
 
 Manual `TF_STATE_KEY` must fully match `(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate`
-and fit in 1024 bytes including the `.test-release` suffix. Use references only for the ACL identity. The manual stack workflow consumes
-direct test settings, not an inventory. No private stack JSON is accepted by deploy-product.
+and fit in 1024 bytes including the `.test-release` suffix. Use references only for the ACL identity.
+The table describes stack fields, not additional GitHub settings. No private stack JSON is accepted by deploy-product.
 
 Not authored here because the design is open: the Keycloak realm import
 artifact and client/key registration (blocked on D-5 / G0). No realm JSON is
