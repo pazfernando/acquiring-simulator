@@ -92,11 +92,6 @@ def outside_scope(environ):
     return {name: scope_digest(environ[name]) for name in sorted(TEST_VARIABLES)}
 
 
-def standalone_plan(environ):
-    return (environ.get("OPERATION") == "PLAN" and environ.get("GITHUB_JOB") == "plan"
-            and not environ.get("CANDIDATE"))
-
-
 def check_scope(environ):
     try:
         outside = strict_json(environ.get("OUTSIDE_SCOPE", ""))
@@ -106,7 +101,7 @@ def check_scope(environ):
         raise PlanError("incomplete outside Environment scope evidence")
     for name, digest in outside.items():
         value = environ.get(name, "")
-        shared_region = name == "AWS_REGION" and value == REGION and standalone_plan(environ)
+        shared_region = name == "AWS_REGION" and value == REGION
         if (not matches("[a-f0-9]{64}", digest)
                 or (not shared_region and value and digest == scope_digest(value))):
             raise PlanError(f"cannot prove test Environment scope for {name}; remove fallback or supply distinct value")

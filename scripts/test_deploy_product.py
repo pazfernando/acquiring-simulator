@@ -49,6 +49,8 @@ def profile_fixture(test):
 
 def environment():
     env = enrolled()
+    outside = dict.fromkeys(tf.TEST_VARIABLES, "") | {"AWS_REGION": "us-east-2"}
+    env["OUTSIDE_SCOPE"] = json.dumps(tf.outside_scope(outside))
     for field in tf.SUPPLIED | tf.DERIVED | tf.OPTIONAL:
         if field not in ("base_domain", "dns_zone_id"):
             env.pop(tf.input_name(field), None)
@@ -121,7 +123,10 @@ class ProductGate(unittest.TestCase):
 
     def test_scope_continuity(self):
         env = environment()
-        for name in ("BASE_DOMAIN", "DNS_ZONE_ID", "TF_STATE_BUCKET", "TF_STATE_KEY"):
+        product.target(env)
+        with self.assertRaisesRegex(tf.PlanError, "AWS_REGION"):
+            product.target(env | {"AWS_REGION": "us-east-1"})
+        for name in tf.TEST_VARIABLES - {"AWS_REGION"}:
             outside = json.loads(env["OUTSIDE_SCOPE"]) | {name: tf.scope_digest(env[name])}
             with self.assertRaises(tf.PlanError):
                 product.target(env | {"OUTSIDE_SCOPE": json.dumps(outside)})

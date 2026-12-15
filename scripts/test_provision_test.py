@@ -904,6 +904,8 @@ class StackDispatch(unittest.TestCase):
     def test_product_noop_uses_deployed_outputs_without_apply(self):
         self.product_route(full=True)
         self.state, self.noop = "v2", True
+        self.dispatch("bind")
+        (self.work / "output").unlink()
         self.dispatch("execute")
         output = dict(line.split("=", 1) for line in (self.work / "output").read_text().splitlines())
         self.assertEqual(set(output), {"outcome", "release"})
@@ -913,15 +915,14 @@ class StackDispatch(unittest.TestCase):
         self.deployed_outputs.pop("acl_api_id")
         self.dispatch("execute", 1)
 
-    def test_owner_full_plan_rejects_shared_ohio_before_identity(self):
-        import terraform_test_plan as config
+    def test_owner_full_route_rejects_wrong_effective_region_before_identity(self):
         self.legacy_fixtures.close()
         from test_deploy_product import environment
         self.env.update(environment())
-        outside = dict.fromkeys(config.TEST_VARIABLES, "") | {"AWS_REGION": "us-east-2"}
-        proof = json.dumps(config.outside_scope(outside))
         for job in ("plan", "apply"):
-            self.assertIn("scope for AWS_REGION", self.dispatch("bind", 1, GITHUB_JOB=job, OUTSIDE_SCOPE=proof))
+            for mode in ("bind", "execute"):
+                self.assertIn("invalid test variable: AWS_REGION",
+                              self.dispatch(mode, 1, GITHUB_JOB=job, AWS_REGION="us-east-1"))
         self.assertFalse(self.verbs or self.objects or (self.work / "output").exists())
 
     def candidate_fixture(self):

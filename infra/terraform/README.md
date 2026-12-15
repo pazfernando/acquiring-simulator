@@ -65,8 +65,8 @@ APPLY requires the exact successful push CI candidate and starts with a new full
 
 Only `AWS_ACCOUNT_ID`, `AWS_ROLE_ARN`, `AWS_REGION`, `TF_STATE_BUCKET`,
 `TF_STATE_KEY`, `DNS_ZONE_ID` and `BASE_DOMAIN` enter both scope checks.
-Standalone PLAN accepts shared `AWS_REGION=us-east-2` and rejects fallback for the
-other six inputs. APPLY checks all seven, including during its full PLAN.
+Standalone PLAN, full PLAN, APPLY and the product handoff require `AWS_REGION=us-east-2`.
+Only this pinned value may match a nonempty value outside the `test` Environment.
 GitHub Required reviewers on `test` alone governs approval and self-review for both routes. Retired variables and secrets are ignored.
 The `console`, `auth`, `ws`, `api`, `acl` and `processor` hosts are derived
 from the validated base domain. The workflow

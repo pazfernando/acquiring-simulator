@@ -137,7 +137,7 @@ class InputTests(unittest.TestCase):
             plan.check_scope(effective)
             self.assertEqual(plan.derived_inputs(effective, BACKEND), plan.derived_inputs(enrolled(), BACKEND))
 
-    def test_only_standalone_ohio_can_share_an_outside_value(self):
+    def test_only_pinned_ohio_can_share_an_outside_value(self):
         env = enrolled(OPTIONAL_FIXTURE)
         other = dict.fromkeys(plan.TEST_VARIABLES, "other")
         proof = plan.outside_scope(other)
@@ -150,12 +150,13 @@ class InputTests(unittest.TestCase):
                 effective = env | dict(GITHUB_JOB=job, OPERATION=operation, CANDIDATE=candidate,
                                        OUTSIDE_SCOPE=json.dumps(collision))
                 with self.subTest(job=job, operation=operation, candidate=candidate, field=field):
-                    if operation == "PLAN" and not candidate and field == "AWS_REGION":
+                    if field == "AWS_REGION":
                         plan.check_scope(effective)
                     else:
                         with self.assertRaisesRegex(plan.PlanError, field):
                             plan.check_scope(effective)
-        for malformed in ("", "{}", "null", json.dumps(proof | {"ACL_FQDN": "broken"})):
+        for malformed in ("", "{}", "null", json.dumps(proof | {"ACL_FQDN": "broken"}),
+                          json.dumps(proof | {"AWS_REGION": "broken"})):
             with self.assertRaises(plan.PlanError):
                 plan.check_scope(env | {"OUTSIDE_SCOPE": malformed})
 
