@@ -806,7 +806,7 @@ def check_release(doc: dict, report: Report) -> None:
 
 def check_terraform(doc: dict, report: Report) -> None:
     from terraform_test_plan import (
-        BACKEND_VARIABLES, DERIVED, JOB_MINUTES, OPTIONAL, SENSITIVE_INPUTS, SESSION_SECONDS, SUPPLIED, input_name, scoped_names,
+        AUTOMATIC, BACKEND_VARIABLES, DERIVED, JOB_MINUTES, OPTIONAL, SENSITIVE_INPUTS, SESSION_SECONDS, SUPPLIED, input_name, scoped_names,
     )
 
     job_map = jobs(doc)
@@ -884,14 +884,13 @@ def check_terraform(doc: dict, report: Report) -> None:
     )
     enrolled = {name: "${{ vars." + name + " }}" for name in BACKEND_VARIABLES}
     enrolled.update({
-        "PRIVATE_BUCKET": "${{ vars.PRIVATE_BUCKET }}",
         "OUTSIDE_SCOPE": "${{ needs.route.outputs.outside_scope }}",
         "OPERATION": "${{ inputs.operation }}", "GH_TOKEN": "${{ github.token }}",
         "GITHUB_REF_PROTECTED": "${{ github.ref_protected }}",
         "OUTSIDE_AWS_ACCOUNT_ID": "${{ needs.route.outputs.outside_account_id }}",
         "OUTSIDE_AWS_ROLE_ARN": "${{ needs.route.outputs.outside_role_arn }}",
     })
-    for field in SUPPLIED | OPTIONAL | DERIVED:
+    for field in (SUPPLIED | OPTIONAL | DERIVED) - AUTOMATIC:
         name = input_name(field)
         context = "secrets" if field in SENSITIVE_INPUTS else "vars"
         enrolled[name] = "${{ " + context + "." + name + " }}"
@@ -927,7 +926,7 @@ def check_terraform(doc: dict, report: Report) -> None:
     product_env = {k: enrolled[k] for k in (
         "OPERATION", "CANDIDATE", "GH_TOKEN", "GITHUB_REF_PROTECTED", "OUTSIDE_SCOPE",
         "OUTSIDE_AWS_ACCOUNT_ID", "OUTSIDE_AWS_ROLE_ARN", "AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "AWS_REGION",
-        "TF_STATE_BUCKET", "TF_STATE_KEY", "BASE_DOMAIN", "DNS_ZONE_ID", "PRIVATE_BUCKET", "LEGACY_STATE_BUCKET_NAMES")}
+        "TF_STATE_BUCKET", "TF_STATE_KEY", "BASE_DOMAIN", "DNS_ZONE_ID")}
     product_env["STACK"] = "${{ steps.stack.outcome }}"
     product_env.update({key: "${{ steps.stack.outputs." + value + " }}" for key, value in {
         "OUTCOME": "outcome", "RELEASE": "release", "READY": "apply_ready", "REVIEW": "review_digest",

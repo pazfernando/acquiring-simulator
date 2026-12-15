@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "environment": "test",
-  "region": "us-east-1",
+  "region": "us-east-2",
   "account_id": "<verified 12-digit test account>",
   "apply_role_arn": "<existing test deploy role ARN>",
   "backend": {

@@ -244,7 +244,29 @@ def check_state_role(files):
     ok("existing deploy attachment: exact SSE-S3 state and companion grants")
 
 
+def check_test_certificates(parsed):
+    resources_by_name = {(kind, name): body for kind, name, body in resources(parsed)}
+    expected = {("aws_route53_record", "validation")}
+    for name, provider in (("test", None), ("viewer", "${aws.us_east_1}")):
+        for kind in ("aws_acm_certificate", "aws_acm_certificate_validation"):
+            expected.add((kind, name))
+            body = resources_by_name.get((kind, name), {})
+            if not body or body.get("provider") != provider:
+                fail("test-acm", f"unexpected provider for {kind}.{name}")
+        cert = resources_by_name.get(("aws_acm_certificate", name), {})
+        if (cert.get("domain_name") != "*.${var.base_domain}" or cert.get("validation_method") != "DNS"
+                or cert.get("lifecycle") != [{"prevent_destroy": True}]):
+            fail("test-acm", f"unsafe wildcard {name}")
+    dns = resources_by_name.get(("aws_route53_record", "validation"), {})
+    if (resources_by_name.keys() != expected or dns.get("allow_overwrite") is not False
+            or dns.get("type") != "CNAME" or dns.get("zone_id") != "${var.dns_zone_id}"
+            or not any(rule.get("prevent_destroy") is True and rule.get("precondition")
+                       for rule in dns.get("lifecycle", []))):
+        fail("test-acm", "require one guarded non-overwriting validation record")
+
+
 def main() -> int:
+    check_test_certificates(hcl2.loads((ROOT / "test-diagnostic/certificate.tftpl").read_text()))
     files = load_all()
     if not files:
         print("FAIL: no Terraform files found")

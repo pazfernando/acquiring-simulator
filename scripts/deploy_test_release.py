@@ -18,7 +18,7 @@ from test_terraform_root import guard_plan, guard_state, materialize
 from test_preview import discover, existing
 from terraform_test_plan import (
     MAX_STATE_BYTES, RELEASE_MARKER_SUFFIX, is_sse_s3, object_version, strict_json, valid_bucket_separation,
-    verify_bucket,
+    bucket_region, verify_bucket,
 )
 from verify_test_release import (
     CONSOLE_SWITCH, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, check_lambda_release_plan, parse,
@@ -148,7 +148,7 @@ def load_request(bundle, inventory_path, policy_path):
         arn = dependency["function_arn"]
         require(inputs.get(f"{name}_backend_lambda_name") == arn.split(":")[-2]
                 and inputs.get(f"{name}_backend_lambda_invoke_arn") ==
-                "arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/" + arn + "/invocations",
+                "arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/" + arn + "/invocations",
                 "stack inputs point to a different synthetic dependency")
     require_current_main()
     return digest, inventory, policy, inputs
@@ -160,7 +160,7 @@ def verify_acl_identity(inputs, account, read=None):
     args = ("ssm", "get-parameter", "--name", f"{name}:{version}", "--no-with-decryption",
             "--query", "Parameter.{ARN:ARN,Version:Version,Type:Type}")
     metadata = read(*args) if read else parse(aws(*args))
-    require(metadata == {"ARN": f"arn:aws:ssm:us-east-1:{account}:parameter{name}",
+    require(metadata == {"ARN": f"arn:aws:ssm:us-east-2:{account}:parameter{name}",
                          "Version": version, "Type": "SecureString"},
             "pinned test ACL identity parameter metadata differs")
 
@@ -219,7 +219,7 @@ def check_lambda_readback(plan, receipt, account):
         if artifact is None:
             continue
         name = RELEASE_FUNCTION_NAMES[item["address"]]
-        arn = f"arn:aws:lambda:us-east-1:{account}:function:{name}"
+        arn = f"arn:aws:lambda:us-east-2:{account}:function:{name}"
         aws("lambda", "wait", "function-updated-v2", "--function-name", arn)
         actual = parse(aws("lambda", "get-function-configuration", "--function-name", arn))
         require(actual["FunctionArn"] == arn and actual["State"] == "Active"
@@ -236,7 +236,7 @@ def resolve_smoke_runner():
 
 
 def release_network(inputs, state):
-    require(not any(k.endswith("_certificate_arn") or k in ("existing_certificate", "availability_zones")
+    require(not any(k.endswith("_certificate_arn") or k in ("existing_certificate", "viewer_certificate", "external_validation", "availability_zones")
                     for k in inputs), "manual test network bindings forbidden")
     return discover(lambda *args: parse(aws(*args)), inputs, existing(state, inputs))
 
@@ -256,9 +256,13 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
     verify_dependencies(inventory)
     verify_acl_identity(inputs, account)
     backend_bucket = ("--bucket", backend["bucket"], "--expected-bucket-owner", account)
-    verify_bucket(lambda *args: parse(aws(*args)), backend_bucket, inventory["region"], ReleaseRefused)
+    region = bucket_region(lambda *args: parse(aws(*args)), backend_bucket, ReleaseRefused)
+    backend_bucket = (*backend_bucket, "--region", region)
+    verify_bucket(lambda *args: parse(aws(*args)), backend_bucket, region, ReleaseRefused)
 
     def current_state_version():
+        require(bucket_region(lambda *args: parse(aws(*args)), backend_bucket, ReleaseRefused) == region,
+                "backend region changed")
         obj = parse(aws("s3api", "head-object", *backend_bucket, "--key", backend["key"]))
         version = obj.get("VersionId")
         require(is_sse_s3(obj) and not obj.get("DeleteMarker") and object_version(version)
@@ -281,7 +285,7 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
             return command("terraform", f"-chdir={root}", *args, env=env, timeout=900)
 
         tf("init", "-input=false", "-lockfile=readonly", f"-backend-config=bucket={backend['bucket']}",
-           f"-backend-config=key={backend['key']}", f"-backend-config=region={inventory['region']}",
+           f"-backend-config=key={backend['key']}", f"-backend-config=region={region}",
            f'-backend-config=allowed_account_ids=["{account}"]',
            "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
         original, state = read_state(tf, backend)

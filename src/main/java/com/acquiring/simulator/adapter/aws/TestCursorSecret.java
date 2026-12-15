@@ -17,7 +17,7 @@ final class TestCursorSecret {
     private TestCursorSecret() {}
 
     static ConsoleHistoryCursorCodec load(Function<String, String> env, String arn, String version) {
-        if (!arn.matches("arn:aws:secretsmanager:us-east-1:[0-9]{12}:secret:/acq-sim/test/history-cursor-[A-Za-z0-9]{6}")
+        if (!arn.matches("arn:aws:secretsmanager:us-east-2:[0-9]{12}:secret:/acq-sim/test/history-cursor-[A-Za-z0-9]{6}")
                 || !version.matches("[A-Za-z0-9-]{32,64}")) {
             throw unavailable();
         }

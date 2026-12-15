@@ -30,7 +30,7 @@ def context(env):
 def target(env):
     check_scope(env)
     return stack.fingerprint([backend_binding(env), env["BASE_DOMAIN"], env["DNS_ZONE_ID"],
-                              env["PRIVATE_BUCKET"], env["LEGACY_STATE_BUCKET_NAMES"], env["OUTSIDE_SCOPE"]])
+                              stack.backend_review(backend_binding(env)), env["OUTSIDE_SCOPE"]])
 
 
 def receipt(env, current, outcome, review, package):
@@ -143,8 +143,6 @@ def install(call, account, api, backend, spec, package, refresh):
 def deploy(env, binding, data, runtime, smoke, work):
     account = binding["account"]
     run, artifact, digest = env["CANDIDATE"].split(":")
-    bucket = ("--bucket", binding["state_bucket"], "--expected-bucket-owner", account)
-    private = ("--bucket", env["PRIVATE_BUCKET"], "--expected-bucket-owner", account)
     prefix = f"first-test/{binding['state_bucket']}/product"
     attempt = f"{prefix}/attempts/{env['GITHUB_RUN_ID']}"
 
@@ -170,6 +168,10 @@ def deploy(env, binding, data, runtime, smoke, work):
     caller = call("sts", "get-caller-identity")
     require(caller["Account"] == account and caller["Arn"] ==
             f"arn:aws:sts::{account}:assumed-role/{binding['role'].split('/')[-1]}/test-release", "wrong writer")
+    binding = binding.copy()
+    private = bucket = stack.backend_args(call, binding)
+    require(stack.backend_review(binding)["region"] == binding["backend_region"]
+            and stack.plan_retention(call, private, binding["state_key"]), "backend protections changed")
     stack.verify_private_bucket(call, private)
     stack.check_attempts(call, private, prefix, env["GITHUB_RUN_ID"])
     require(stack.candidate_run(env["GITHUB_SHA"]) == run, "CI candidate changed")

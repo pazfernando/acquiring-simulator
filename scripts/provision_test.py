@@ -21,7 +21,7 @@ from deploy_test_release import TEST_REPOSITORY, provenance_env, require_current
 from terraform_test_plan import (
     BACKENDS, BUCKET, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, PlanError, REGION, SESSION, check_scope,
     aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, read_state, stack_inputs, strict_json,
-    verify_bucket, SESSION_SECONDS, AWS_TIMEOUT,
+    PLAN_PREFIX, backend_args, verify_bucket, SESSION_SECONDS, AWS_TIMEOUT,
 )
 from test_terraform_root import guard_plan, materialize
 from verify_test_release import (
@@ -33,7 +33,7 @@ HASH = r"[a-f0-9]{64}"
 CANDIDATE = rf"[1-9][0-9]*:[1-9][0-9]*:{HASH}"
 APPLY_TIMEOUT = 720
 APPLY_GRACE = 60
-RECOVERY_TIMEOUT = 180  # Two destinations, each five checks and one upload at 12s each.
+RECOVERY_TIMEOUT = 180  # Preserve the conservative recovery budget.
 
 
 def require_budget(environ, seconds):
@@ -134,7 +134,8 @@ def verify_absent_bucket(env, bucket_args):
 
 
 def verify_private_bucket(read, bucket_args):
-    verify_bucket(read, bucket_args, REGION, PlanError)
+    region = bucket_args[bucket_args.index("--region") + 1] if "--region" in bucket_args else REGION
+    verify_bucket(read, bucket_args, region, PlanError)
     public = read("s3api", "get-public-access-block", *bucket_args)["PublicAccessBlockConfiguration"]
     require(public == dict.fromkeys(("BlockPublicAcls", "IgnorePublicAcls",
                                     "BlockPublicPolicy", "RestrictPublicBuckets"), True)
@@ -229,11 +230,14 @@ def check_plan(plan, binding, inputs, fresh, read, env):
             if create and binding.get("discover_network") and address == "aws_route53_record.validation[0]":
                 # ACM selects the challenge name after issuance is requested.
                 # Only native CREATE is safe here: never UPSERT an unknown name.
-                require(inputs["existing_certificate"] is None and after.get("allow_overwrite") is False
+                require(None in (inputs["existing_certificate"], inputs["viewer_certificate"])
+                        and inputs["external_validation"] is None and after.get("allow_overwrite") is False
                         and after.get("type") == "CNAME" and after.get("zone_id") == inputs["dns_zone_id"]
                         and not any(unknown.get(k) for k in ("allow_overwrite", "zone_id", "type"))
                         and unknown.get("name") is True, "unsafe ACM challenge")
                 continue
+            if address == "aws_route53_record.validation[0]":
+                require(actions == ["no-op"], "validation record mutation forbidden")
             require(after.get("allow_overwrite") is False
                     and not any(unknown.get(k) for k in ("allow_overwrite", "zone_id", "type", "name"))
                     and isinstance(after.get("name"), str) and after["name"].rstrip(".")
@@ -390,8 +394,7 @@ def operation(environ, *, terminal_plan=False):
         review_baseline(run, terminal_plan=terminal_plan)
         return run, None
     digest = environ.get("REVIEW_DIGEST", "")
-    require(job == "apply" and action == "APPLY" and re.fullmatch(HASH, digest)
-            and environ.get("PRIVATE_BUCKET"), "missing reviewed plan binding")
+    require(job == "apply" and action == "APPLY" and re.fullmatch(HASH, digest), "missing reviewed plan binding")
     review_baseline(run, baseline=environ["PLAN_REVIEW"])
     return run, digest
 
@@ -410,44 +413,64 @@ def put_once(read, bucket, key, path):
     return result
 
 
-def plan_retention(read, private, prefix):
-    """Require plan expiry without expiring reservations, audit or recovery records."""
+# No reviewed deployment evidence is available in this checkout. Never derive
+# complete history or effective IAM permissions from bucket metadata or env vars.
+BACKEND_REVIEWS = {}
+
+
+def backend_review(binding, *, diagnostic=False):
+    key = tuple(binding[k] for k in ("account", "role", "state_bucket", "state_key"))
+    review = BACKEND_REVIEWS.get(key, {})
+    require(type(review.get("valid_until")) is int and review["valid_until"] > time.time() + SESSION_SECONDS
+            and review.get("recovery_denied") is True and review.get("transport_enforced") is True
+            and review.get("state_equivalent_access") is True and review.get("active_backend") is True,
+            "unverified active backend or recovery isolation")
+    history = review.get("history")
+    if not diagnostic or history is not None:
+        require(isinstance(history, list) and all(matches(BUCKET, b) for b in history)
+                and len(history) == len(set(history)) and binding["state_bucket"] not in history,
+                "unverified historical exclusions")
+    if not diagnostic:
+        require(all(review.get(k) is True for k in ("complete_history", "isolated_plan_permissions",
+                    "exclusive_prefix", "no_removal_barriers")), "unverified backend custody")
+    return review
+
+
+def plan_retention(read, private, state_key):
+    """Only unconditional expiry at the exact temporary prefix can authorize custody."""
     try:
         rules = read("s3api", "get-bucket-lifecycle-configuration", *private)["Rules"]
-        protected = (prefix + "/attempt", prefix + "/incidents/")
-        current = noncurrent = False
+        found = set()
         for rule in rules:
             if rule["Status"] == "Disabled":
                 continue
             if rule["Status"] != "Enabled" or ("Filter" in rule and "Prefix" in rule):
                 return False
-            if "Expiration" not in rule and "NoncurrentVersionExpiration" not in rule:
+            if not set(rule) & {"Expiration", "NoncurrentVersionExpiration", "Transitions", "NoncurrentVersionTransitions"}:
                 continue
             scope = rule.get("Filter", {"Prefix": rule.get("Prefix")})
-            # Only a disjoint key prefix proves safety. Tags and sizes cannot
-            # exclude future records; /attempt covers the legacy marker and /attempts/.
-            if "And" in scope and len(scope) != 1:
+            selector = scope.get("Prefix")
+            if not isinstance(selector, str) or not selector:
                 return False
-            selector = scope.get("And", scope).get("Prefix")
-            if not isinstance(selector, str) or any(
-                    key.startswith(selector) or selector.startswith(key) for key in protected):
+            if any(key.startswith(selector) or selector.startswith(key) for key in (state_key, "first-test/")):
                 return False
-            if scope != {"Prefix": prefix + "/plans/"}:
+            if not (selector.startswith(PLAN_PREFIX) or PLAN_PREFIX.startswith(selector)):
                 continue
-            days = rule.get("Expiration", {}).get("Days")
-            old = rule.get("NoncurrentVersionExpiration", {})
-            if type(days) is int and days > 0:
-                current = True
-            if (type(old.get("NoncurrentDays")) is int and old["NoncurrentDays"] > 0
-                    and "NewerNoncurrentVersions" not in old):
-                noncurrent = True
-        return current and noncurrent
+            if (scope != {"Prefix": PLAN_PREFIX} or "Transitions" in rule or "NoncurrentVersionTransitions" in rule):
+                return False
+            for field, days in (("Expiration", "Days"), ("NoncurrentVersionExpiration", "NoncurrentDays")):
+                if field in rule:
+                    if (field in found or set(rule[field]) != {days} or type(rule[field][days]) is not int
+                            or rule[field][days] <= 0):
+                        return False
+                    found.add(field)
+        return len(found) == 2
     except (PlanError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
         return False
 
 
 def remove_plan(read, private, key, version):
-    require(re.fullmatch(r"first-test/[^/]+/stack/plans/[1-9][0-9]*\.tfplan", key)
+    require(re.fullmatch(re.escape(PLAN_PREFIX) + r"[1-9][0-9]*\.tfplan", key)
             and object_version(version), "invalid plan cleanup target")
     result = read("s3api", "delete-object", *private, "--key", key, "--version-id", version)
     require(result.get("VersionId") == version and not result.get("DeleteMarker")
@@ -477,15 +500,14 @@ def plan_identity(read, private, key, *, uploaded=None):
 
 
 def custody_bucket(environ, binding, inputs):
-    custody = environ.get("PRIVATE_BUCKET", "")
-    if not custody:
-        return ""
+    require(not environ.get("PRIVATE_BUCKET"), "manual custody forbidden")
+    custody = binding["state_bucket"]
     excluded = set(inputs.get("legacy_state_bucket_names", ()))
     excluded.update((inputs["release_artifact_bucket_name"], inputs["console_bucket_name"]))
     for backend in BACKENDS:
         excluded.add(inputs[f"{backend}_truststore_uri"].split("/")[2])
     require(matches(BUCKET, custody)
-            and custody != binding["state_bucket"] and not excluded & {custody, binding["state_bucket"]},
+            and custody not in excluded,
             "invalid or overlapping private test custody or state bucket")
     if "legacy_state_bucket_names" not in inputs:
         require(environ["OPERATION"] == "PLAN", "unverified recovery isolation; APPLY unavailable")
@@ -531,7 +553,7 @@ def locked_process(operation, root, env, *options, output=subprocess.DEVNULL):
             raise
 
 
-def apply_saved(env, plan, root, read, private, stack, prefix, apply_run):
+def apply_saved(env, plan, root, read, stack, prefix, apply_run):
     require(matches(r"[1-9][0-9]*", apply_run), "invalid apply run")
     emergency = root / "errored.tfstate"
     previous = signal.signal(signal.SIGTERM, interrupted)
@@ -542,21 +564,20 @@ def apply_saved(env, plan, root, read, private, stack, prefix, apply_run):
     finally:
         signal.signal(signal.SIGTERM, previous)
         if emergency.exists() or emergency.is_symlink():
-            # Neither destination is the live backend key.
+            # Keep recovery outside both the live key and the temporary plan prefix.
             key = f"{prefix}/incidents/{apply_run}/errored.tfstate"
             location = "runner only; durable storage unconfirmed"
             if not emergency.is_symlink() and emergency.is_file():
                 emergency.chmod(0o600)
-                for label, bucket in (("private custody", private), ("test state bucket", stack)):
-                    try:
-                        verify_private_bucket(read, bucket)
-                        put_once(read, bucket, key, emergency)
-                    except (PlanError, ReleaseRefused, OSError, subprocess.SubprocessError,
-                            KeyError, TypeError, ValueError, AttributeError, KeyboardInterrupt):
-                        continue
-                    location = label
+                try:
+                    verify_private_bucket(read, stack)
+                    put_once(read, stack, key, emergency)
+                except (PlanError, ReleaseRefused, OSError, subprocess.SubprocessError,
+                        KeyError, TypeError, ValueError, AttributeError, KeyboardInterrupt):
+                    pass
+                else:
+                    location = "test state bucket"
                     emergency.unlink()
-                    break
             raise ReleaseRefused(f"Apply incident {apply_run}: emergency state ({location}); "
                                  "stop and reconcile privately") from None
 
@@ -587,15 +608,19 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                 f"arn:aws:sts::{account}:assumed-role/{role.rsplit('/', 1)[-1]}/{SESSION}",
                 "unexpected test OIDC session")
         bucket, key = binding["state_bucket"], binding["state_key"]
-        bucket_args = ("--bucket", bucket, "--expected-bucket-owner", account)
-        private = ("--bucket", custody, "--expected-bucket-owner", account)
+        bucket_args = backend_args(read, binding)
+        private = bucket_args
+        if custody:
+            require(custody == bucket, "foreign custody")
+        if preview or binding.get("product"):
+            review = backend_review(binding, diagnostic=preview)
+            require(review["region"] == binding["backend_region"], "unreviewed backend location")
         prefix = f"first-test/{bucket}/stack"
-        saved_key = f"{prefix}/plans/{plan_run}.tfplan"
+        saved_key = f"{PLAN_PREFIX}{plan_run}.tfplan"
         observed = observe_backend(read, env, work, binding, bucket_args)
         if custody:
-            verify_private_bucket(read, private)
             check_attempts(read, private, prefix, plan_run)
-        diagnostic = not custody or not plan_retention(read, private, prefix)
+        diagnostic = not custody or not plan_retention(read, private, key)
         require(not approval or not diagnostic, "unverified plan custody or retention; APPLY unavailable")
         require(observed is not None or not (inputs.get("enable_test_live_trace")
                                              or inputs.get("test_console_release_sha256")),
@@ -605,6 +630,9 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         if product:
             from stage_initial_zip import stage
             require(not diagnostic and not preview, "full plan requires verified custody and history")
+            versions, deletes = history(read, private, PLAN_PREFIX)
+            require(not deletes and all(item["Key"] == saved_key and item["IsLatest"] for item in versions)
+                    and len(versions) == int(bool(approval)), "unexpected temporary prefix history")
             verify_acl_identity(inputs, account, read)
             verify_truststores(read, inputs)
             check_attempts(read, private, f"first-test/{bucket}/product", plan_run)
@@ -625,7 +653,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                 binding = binding | {"candidate": candidate}
             binding = binding | {"state": observed, "dependencies": dependencies(read, inputs, binding["builds"])}
         backend = (f"-backend-config=bucket={bucket}", f"-backend-config=key={key}",
-                   f"-backend-config=region={REGION}", f'-backend-config=allowed_account_ids=["{account}"]',
+                   f"-backend-config=region={binding['backend_region']}", f'-backend-config=allowed_account_ids=["{account}"]',
                    "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
         tf("init", "-input=false", "-lockfile=readonly", *backend)
         path, plan = work / "inputs.tfvars.json", work / "review.tfplan"
@@ -670,6 +698,10 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             verify_installs(environ, work, read, installs, plan_run, account)
         require_current_main()
         require(observe_backend(read, env, work, binding, bucket_args) == observed, "backend changed")
+
+        if product:
+            require(plan_retention(read, private, key) and backend_review(binding) == binding["storage_review"],
+                    "backend protections changed")
 
         def publish(outcome):
             from deploy_product import receipt
@@ -736,7 +768,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                 "approved bytes changed")
         require_budget(environ, budget)
         require(time.time() + APPLY_TIMEOUT + APPLY_GRACE < identity["expiry"], "insufficient time before plan expiry")
-        apply_saved(env, plan, root, recover, private, bucket_args, prefix, environ["GITHUB_RUN_ID"])
+        apply_saved(env, plan, root, recover, bucket_args, prefix, environ["GITHUB_RUN_ID"])
         put_once(read, private, f"{attempt}/success", marker)
         if product:
             publish("applied")
@@ -761,6 +793,9 @@ def configure(environ, binding):
     if environ["OPERATION"] == "PLAN":
         require(not environ.get("CANDIDATE"), "unexpected diagnostic candidate")
         inputs = test_preview.bind(environ, binding)
+        review = backend_review(binding, diagnostic=True)
+        if review.get("history") is not None:
+            test_preview.check_exclusions(binding, review["history"])
         binding.update(preview=True, custody="")
     else:
         candidate = environ.get("CANDIDATE", "")
@@ -768,11 +803,10 @@ def configure(environ, binding):
         require(environ["GITHUB_WORKFLOW_REF"] == f"{TEST_REPOSITORY}/.github/workflows/deploy-product.yml@refs/heads/main",
                 "unexpected product caller")
         basic = test_preview.basic_inputs(environ, binding)
-        require(environ.get("PRIVATE_BUCKET") and environ.get("LEGACY_STATE_BUCKET_NAMES"),
-                "full PLAN requires verified private custody and exclusions")
         settings = plan_configuration(basic)
+        binding["storage_review"] = backend_review(binding)
         inputs = stack_inputs(environ | settings, binding, discover_package=True,
-                              discover_network=True, product=True)
+                              discover_network=True, product=True, history=binding["storage_review"]["history"])
         if environ.get("GITHUB_JOB") == "apply":
             verified_runtime(environ, basic)
         binding.update(product=candidate, discover_network=True, custody=custody_bucket(environ, binding, inputs))

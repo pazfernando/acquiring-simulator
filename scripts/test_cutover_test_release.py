@@ -19,7 +19,7 @@ class TestCutoverContract(unittest.TestCase):
                          "lambda_inputs": {name: location("lambda.zip") for name in LAMBDA_INPUTS},
                          "staged_console": {name: location(name) for name in CONSOLE_FILES}}
         self.receipt = json.dumps(self.payloads, sort_keys=True).encode()
-        binding = ReleaseBinding("000000000001", "us-east-1", "test", "synthetic/test.tfstate",
+        binding = ReleaseBinding("000000000001", "us-east-2", "test", "synthetic/test.tfstate",
                                  "test-lineage", 5, 9, "b" * 40, candidate, "c" * 64, "9" * 64, "d" * 64,
                                  sha256(self.receipt).hexdigest())
         self.plan = b"synthetic saved plan"

@@ -31,21 +31,9 @@ def materialize(destination, *, omit_recovery_input=False, diagnostic=False):
     if diagnostic:
         for path in (SOURCE / "test-diagnostic").glob("*.tftpl"):
             shutil.copyfile(path, root / path.with_suffix(".tf").name)
-        versions = root / "versions.tf"
-        primary, _, alias = versions.read_text().partition("# CloudFront viewer certificates")
-        if alias.count('provider "aws"') != 1 or 'alias  = "us_east_1"' not in alias:
-            raise ValueError("unexpected diagnostic providers")
-        versions.write_text(primary.rstrip() + "\n")
         return root
     shutil.copyfile(SOURCE / "modules/identity/test/outputs.tftpl",
                     modules / "identity/outputs.tf")
-    # Only the private test copy changes region. Never rewrite the bootstrap
-    # configuration or the external deployment policy.
-    path = root / "variables.tf"
-    text = path.read_text()
-    if "us-east-2" not in text:
-        raise ValueError("unexpected shared region constraints")
-    path.write_text(text.replace("us-east-2", "us-east-1"))
     # Never transpose another region's publisher. An empty allowlist denies
     # every extension until an independently verified regional pin is supplied.
     api = modules / "api/variables.tf"
@@ -78,7 +66,7 @@ def materialize(destination, *, omit_recovery_input=False, diagnostic=False):
         field = f"{label}_certificate_arn"
         if text.count("var." + field) != 1:
             raise ValueError("unexpected certificate wiring")
-        text = text.replace("var." + field, "local.test_certificate_arn")
+        text = text.replace("var." + field, "local.viewer_certificate_arn" if label == "console" else "local.test_certificate_arn")
         names, count = re.subn(rf'^variable "{field}" \{{.*?^\}}\n', "", names, flags=re.M | re.S)
         if count != 1:
             raise ValueError("unexpected certificate declaration")
@@ -183,7 +171,7 @@ def guard_cursor(resources, account, error):
     arn, key = metadata.get("arn"), current.get("version_id")
     marker = current.get("secret_string_wo_version")
     if (metadata.get("name") != name or not isinstance(arn, str)
-            or not re.fullmatch(rf"arn:aws:secretsmanager:us-east-1:{account}:secret:{name}-[A-Za-z0-9]{{6}}", arn)
+            or not re.fullmatch(rf"arn:aws:secretsmanager:us-east-2:{account}:secret:{name}-[A-Za-z0-9]{{6}}", arn)
             or metadata.get("id") != arn or current.get("secret_id") != arn or current.get("arn") != arn
             or not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9-]{32,64}", key)
             or current.get("id") != f"{arn}|{key}" or current.get("version_stages") != ["AWSCURRENT"]
@@ -205,14 +193,21 @@ def guard_state(state, role, error, bucket=None):
                 values = instance["attributes"]
                 guard_resource(resource, values, role, bucket, error)
                 arn = values.get("arn", "")
+                kind = resource["type"]
+                viewer = (not resource.get("module") and resource.get("name") == "viewer"
+                          and kind in ("aws_acm_certificate", "aws_acm_certificate_validation"))
+                edge = resource.get("module") == "module.console" and (
+                    kind.startswith(("aws_cloudfront_", "aws_wafv2_")) or
+                    (kind.startswith("aws_cloudwatch_log_") and resource.get("name") == "waf"))
+                region = "us-east-1" if viewer or edge else "us-east-2"
                 if (instance.get("deposed") or instance.get("status") == "tainted"
-                        or values.get("region") not in (None, "us-east-1")
-                        or (arn and not re.fullmatch(rf"arn:aws:[^:]+:(?:us-east-1)?:(?:{account})?:.+", arn))):
+                        or values.get("region") not in (None, region)
+                        or (arn and not re.fullmatch(rf"arn:aws:[^:]+:(?:{region})?:(?:{account})?:.+", arn))):
                     raise error("incompatible managed test state")
                 if (resource.get("module"), resource["type"], resource.get("name"),
                         instance.get("index_key")) == ("module.data", "aws_dynamodb_table", "this", "journal"):
                     journal.append(arn)
-    if journal != [f"arn:aws:dynamodb:us-east-1:{account}:table/acq-sim-test-journal"]:
+    if journal != [f"arn:aws:dynamodb:us-east-2:{account}:table/acq-sim-test-journal"]:
         raise error("missing or ambiguous test journal identity")
 
 

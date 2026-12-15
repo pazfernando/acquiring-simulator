@@ -23,7 +23,7 @@ class TestReleasePreflight(unittest.TestCase):
         inventory = {
             "schema_version": 1,
             "environment": "test",
-            "region": "us-east-1",
+            "region": "us-east-2",
             "account_id": account,
             "apply_role_arn": approved_role,
             "backend": {"bucket": "synthetic-fixture", "key": "test/stack.tfstate",
@@ -33,7 +33,7 @@ class TestReleasePreflight(unittest.TestCase):
         }
         for name, scope in [("acl", "console.dispatch"), ("processor", "sim.iso87a.authorize")]:
             inventory["dependencies"][name] = {
-                "function_arn": f"arn:aws:lambda:us-east-1:{account}:function:{name}-fixture:2",
+                "function_arn": f"arn:aws:lambda:us-east-2:{account}:function:{name}-fixture:2",
                 "code_sha256": "d" * 64,
                 "scope": scope,
                 "owner_ref": "synthetic-test-input",
@@ -73,7 +73,7 @@ class TestReleasePreflight(unittest.TestCase):
                 verify_target(path, sha256(path), account, approved_role)
             del inventory["backend"]["kms_key_arn"]
             inventory["dependencies"]["acl"]["function_arn"] = (
-                f"arn:aws:lambda:us-east-1:{account}:function:acl-fixture:live")
+                f"arn:aws:lambda:us-east-2:{account}:function:acl-fixture:live")
             path.write_text(json.dumps(inventory))
             with self.assertRaisesRegex(ValueError, "unapproved test inventory"):
                 verify_target(path, digest, account, approved_role)

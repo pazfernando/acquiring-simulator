@@ -70,6 +70,24 @@ class BucketPolicyTests(unittest.TestCase):
 
 
 class RolePolicyTests(unittest.TestCase):
+    def test_test_certificate_provider_and_dns_guards(self):
+        original = load("test-diagnostic/certificate.tftpl")
+        with patch.object(checks, "FAILURES", []):
+            checks.check_test_certificates(original)
+            self.assertFalse(checks.FAILURES)
+            for kind, name, field, value in (
+                ("aws_acm_certificate", "test", "provider", "${aws.us_east_1}"),
+                ("aws_acm_certificate_validation", "viewer", "provider", None),
+                ("aws_route53_record", "validation", "allow_overwrite", True),
+                ("aws_route53_record", "validation", "lifecycle", []),
+            ):
+                checks.FAILURES.clear()
+                mutated = deepcopy(original)
+                body = next(body for k, n, body in checks.resources(mutated) if (k, n) == (kind, name))
+                body[field] = value
+                checks.check_test_certificates(mutated)
+                self.assertTrue(checks.FAILURES)
+
     def test_generated_dns_overrides_and_inventory_free_diagnostics(self):
         for diagnostic in (True, False):
             with TemporaryDirectory() as directory:

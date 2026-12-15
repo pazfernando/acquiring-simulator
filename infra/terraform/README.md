@@ -52,16 +52,18 @@ is deliberate rather than duplicating application packaging.
 
 ## Existing test backend
 
-The December 14 local test override targets `us-east-1` only. The private
-test copy uses regional validation distinct from the shared root below.
-Never migrate a `us-east-2` stack or change its backend to satisfy this check.
+The December 14 correction keeps TEST workloads in Ohio (`us-east-2`).
+The external state bucket's owner-checked location is discovered independently.
+Never migrate the stack or change bucket configuration to satisfy a check.
 The test release path is incomplete; see the [operational limits](../../docs/aws-operation-a.md#plan).
 
 The [TEST workflow](../../docs/aws-operation-a.md#manual-test-terraform)
 materializes a private root using the pinned backend and providers from `envs/stack`.
 The seven-input diagnostic uses `test-diagnostic/` with the same network, data and cursor
 addresses, without hosted workloads or deployment trust. It is not an applyable bootstrap.
-Both test writers use the same wildcard binding for all six hosts. No test
+Both TEST roots use one wildcard name. They discover or request the CloudFront
+certificate in `us-east-1` and the regional certificate in `us-east-2`. Identical
+challenges share one CNAME; DNS overwrite is forbidden. No test
 extension ARN is trusted until the exact regional version is verified.
 Full provisioning and APPLY remain blocked; run-level review counts do
 not prove independent approval of the two jobs.
@@ -72,7 +74,12 @@ and exact key history. Only confirmed absence of state permits a new stack.
 Existing state is read by version and bound by lineage and serial. Under the
 [test demo ADR](../../docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md),
 new and existing stacks use native locking and require verified private custody
-and version expiry for saved plans. See the [manual procedure](../../docs/aws-operation-a.md#manual-test-terraform).
+and current and noncurrent version expiry for saved plans. Only the existing
+backend bucket and exclusive `plans/test/` prefix are eligible. State, locks,
+audit, attempts and recovery stay outside that prefix; release storage stays
+separate. Only exact temporary versions may be removed. No environment input
+can attest historical safety or effective permissions. The internal evidence
+is absent; even diagnostics require verified active backend isolation. See the [manual procedure](../../docs/aws-operation-a.md#manual-test-terraform).
 A missing state bucket, ambiguous history,
 active lock or changed state stops the run. `APPLY` consumes only a privately
 saved plan approved by the owner after PLAN. Both jobs use the selected
@@ -105,14 +112,14 @@ outside test workflow access.
 
 ## Required inputs (fail closed)
 
-These are shared root inputs, not a list of GitHub variables. The isolated TEST root uses us-east-1, a single wildcard and derived backend alias URIs. `terraform plan` fails rather than improvising.
+These are shared root inputs, not a list of GitHub variables. The isolated TEST root uses Ohio, two certificates for one wildcard and derived backend alias URIs. `terraform plan` fails rather than improvising.
 
 | Group | Inputs |
 | --- | --- |
 | Account/region/environment | `aws_account_id`, `environment`, `availability_zones` (region defaults to `us-east-2` and is validated) |
 | Domains/DNS | `console_fqdn`, `api_fqdn`, `auth_fqdn`, `ws_fqdn`, `acl_fqdn`, `processor_fqdn`, `dns_zone_id`, `console_bucket_name` |
 | Certificates | `console_certificate_arn` (us-east-1), `api_certificate_arn`, `auth_certificate_arn`, `ws_certificate_arn`, `acl_certificate_arn`, `processor_certificate_arn` (us-east-2) |
-| State and publication isolation | `state_bucket_arn`, `state_key`, `release_artifact_bucket_name`; `legacy_state_bucket_names` (reviewed set for custody and release enrollment; optional for manual diagnostic PLAN, empty only if none exist) |
+| State and publication isolation | `state_bucket_arn`, `state_key`, `release_artifact_bucket_name`; `legacy_state_bucket_names` (internally reviewed exclusions for TEST custody, never a TEST operator input; empty only with affirmative evidence) |
 | Connections and history | Test uses `expiresAt` and a version-pinned Secrets Manager reference. Never supply cursor key material through variables or GitHub secrets. |
 | Deployment identity | Test: the GitHub `test` Environment's existing `AWS_ROLE_ARN` and same-account `AWS_ACCOUNT_ID`. Base production root: `github_oidc_subject`, `create_oidc_provider`, `existing_oidc_provider_arn`. |
 | Audiences/identity | `console_audience`, `acl_audience`, `simulator_audience`, `ws_audience`, `demo_subject` |

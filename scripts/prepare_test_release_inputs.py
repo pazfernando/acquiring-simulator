@@ -65,7 +65,7 @@ def check_stack(inputs, inventory, policy):
         arn = dependency["function_arn"]
         require(inputs.get(f"{name}_backend_lambda_name") == arn.split(":")[-2]
                 and inputs.get(f"{name}_backend_lambda_invoke_arn") ==
-                "arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/" + arn + "/invocations",
+                "arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/" + arn + "/invocations",
                 "TEST_STACK_INPUTS points to a different synthetic dependency")
 
 

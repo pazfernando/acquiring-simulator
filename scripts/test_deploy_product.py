@@ -24,7 +24,18 @@ from verify_test_release import ReleaseRefused
 IDS = dict(acl_api_id="a123456789", processor_api_id="b123456789", console_distribution_id="E123456789")
 
 
+def reviewed_storage(test):
+    key = tuple(BACKEND[k] for k in ("account", "role", "state_bucket", "state_key"))
+    review = dict(history=["fixture-historical-state"], region="us-east-1", valid_until=4102444800,
+                  active_backend=True, complete_history=True, recovery_denied=True, transport_enforced=True,
+                  state_equivalent_access=True, isolated_plan_permissions=True, exclusive_prefix=True,
+                  no_removal_barriers=True)
+    test.enterContext(patch.dict(stack.BACKEND_REVIEWS, {key: review}))
+    return review
+
+
 def profile_fixture(test):
+    reviewed_storage(test)
     values = workload_fixture() | OPTIONAL_FIXTURE
     profile = deepcopy({k: values[k] for k in ("keycloak_image_digest", "test_acl_identity", "test_service_subjects")})
     profile.update(account=BACKEND["account"], region=tf.REGION, issuer="https://auth.test.example/realms/acq-test",
@@ -39,14 +50,31 @@ def profile_fixture(test):
 def environment():
     env = enrolled()
     for field in tf.SUPPLIED | tf.DERIVED | tf.OPTIONAL:
-        if field not in ("base_domain", "dns_zone_id", "legacy_state_bucket_names"):
+        if field not in ("base_domain", "dns_zone_id"):
             env.pop(tf.input_name(field), None)
     return env | dict(CANDIDATE="101:105:" + "b"*64, GITHUB_SHA="a"*40, OPERATION="APPLY",
-                      GITHUB_RUN_ID="202", GITHUB_RUN_ATTEMPT="1", PRIVATE_BUCKET="private-test",
+                      GITHUB_RUN_ID="202", GITHUB_RUN_ATTEMPT="1",
                       GITHUB_WORKFLOW_REF=stack.TEST_REPOSITORY + "/.github/workflows/deploy-product.yml@refs/heads/main")
 
 
 class ProductGate(unittest.TestCase):
+    def setUp(self):
+        reviewed_storage(self)
+
+    def test_incomplete_backend_review_blocks_full_plan(self):
+        profile_fixture(self)
+        review = reviewed_storage(self)
+        for delta in (dict(history=None), dict(history=[tf.release_bucket(BACKEND)]), dict(valid_until=0),
+                      dict(history=[BACKEND["state_bucket"]]), dict(complete_history=False),
+                      dict(recovery_denied=False), dict(transport_enforced=False), dict(no_removal_barriers=False),
+                      dict(exclusive_prefix=False), dict(state_equivalent_access=False), dict(isolated_plan_permissions=False)):
+            with patch.dict(review, delta), self.assertRaises((ReleaseRefused, tf.PlanError)):
+                stack.configure(environment(), BACKEND.copy())
+        with patch.dict(stack.BACKEND_REVIEWS, clear=True), self.assertRaises(ReleaseRefused):
+            stack.configure(environment(), BACKEND.copy())
+        with patch.dict(review, history=[]):
+            self.assertEqual(stack.configure(environment(), BACKEND.copy())["legacy_state_bucket_names"], [])
+
     def test_console_reuse_and_partial_or_ambiguous_history(self):
         store = FakeAdapters()
         store.locked = True
@@ -93,8 +121,7 @@ class ProductGate(unittest.TestCase):
 
     def test_scope_continuity(self):
         env = environment()
-        for name in ("PRIVATE_BUCKET", "BASE_DOMAIN", "DNS_ZONE_ID", "TF_STATE_BUCKET", "TF_STATE_KEY",
-                     "LEGACY_STATE_BUCKET_NAMES"):
+        for name in ("BASE_DOMAIN", "DNS_ZONE_ID", "TF_STATE_BUCKET", "TF_STATE_KEY"):
             outside = json.loads(env["OUTSIDE_SCOPE"]) | {name: tf.scope_digest(env[name])}
             with self.assertRaises(tf.PlanError):
                 product.target(env | {"OUTSIDE_SCOPE": json.dumps(outside)})
@@ -261,8 +288,8 @@ class ProductGate(unittest.TestCase):
                 add("method", "proxy_any", resource_id="proxy", http_method="ANY", authorization="CUSTOM",
                     authorizer_id="auth", request_parameters={"method.request.header.Authorization": True})
                 add("authorizer", "mtls", id="auth", type="REQUEST", name="mtls-oauth",
-                    authorizer_uri=f"arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/"
-                                   f"arn:aws:lambda:us-east-1:{BACKEND['account']}:function:"
+                    authorizer_uri=f"arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/"
+                                   f"arn:aws:lambda:us-east-2:{BACKEND['account']}:function:"
                                    f"acq-sim-test-{name}-mtls-authorizer/invocations",
                     identity_source="method.request.header.Authorization", authorizer_result_ttl_in_seconds=0)
         self.assertEqual(tf.release_outputs(snapshot, BACKEND), IDS)
@@ -294,7 +321,7 @@ class ProductGate(unittest.TestCase):
         env = environment()
         with self.assertRaisesRegex(ReleaseRefused, "extension"):
             stack.configure(env, BACKEND.copy())
-        for delta in ({"CANDIDATE": ""}, {"PRIVATE_BUCKET": ""}, {"LEGACY_STATE_BUCKET_NAMES": ""},
+        for delta in ({"CANDIDATE": ""}, {"PRIVATE_BUCKET": "manual"}, {"LEGACY_STATE_BUCKET_NAMES": "[]"},
                       {"LAMBDA_PACKAGE": "{}"}, {"ACL_BACKEND_LAMBDA_INVOKE_ARN": "manual"},
                       {"GITHUB_WORKFLOW_REF": "terraform.yml"}):
             with self.assertRaises((ReleaseRefused, tf.PlanError)):
@@ -308,7 +335,7 @@ class ProductGate(unittest.TestCase):
         for name in tf.BACKENDS:
             self.assertTrue(inputs[name + "_backend_lambda_invoke_arn"].endswith(f"{name}:test/invocations"))
         for delta in (dict(issuer="foreign"), dict(claims={}), dict(valid_until=0), dict(trust={}),
-                      dict(account="999999999999"), dict(region="us-east-2")):
+                      dict(account="999999999999"), dict(region="us-east-1")):
             with patch.dict(profile, delta), self.assertRaises(ReleaseRefused):
                 stack.configure(env, BACKEND.copy())
         with TemporaryDirectory() as tmp, patch.object(stack, "candidate_zip"), \
@@ -323,7 +350,7 @@ class ProductGate(unittest.TestCase):
 
     def test_backend_create_and_revision_guarded_update(self):
         account = BACKEND["account"]
-        arn = f"arn:aws:lambda:us-east-1:{account}:function:acq-sim-test-acl"
+        arn = f"arn:aws:lambda:us-east-2:{account}:function:acq-sim-test-acl"
         config = dict(Role=f"arn:aws:iam::{account}:role/test-acl", Handler="fixture", Runtime="java25")
         package = dict(bucket="artifacts", key="immutable", version="v1", sha256_b64="checksum")
         for new in (True, False):
@@ -343,7 +370,7 @@ class ProductGate(unittest.TestCase):
                     return dict(AliasArn=arn + ":test", RevisionId="alias",
                                 FunctionVersion="2" if new or "update-alias" in calls else "1")
                 if action == "get-policy":
-                    source = f"arn:aws:execute-api:us-east-1:{account}:{IDS['acl_api_id']}/*/*"
+                    source = f"arn:aws:execute-api:us-east-2:{account}:{IDS['acl_api_id']}/*/*"
                     return dict(Policy=json.dumps({"Statement": [dict(Sid="AllowBackendInvoke", Effect="Allow",
                         Principal={"Service": "apigateway.amazonaws.com"}, Action="lambda:InvokeFunction",
                         Resource=arn + ":test", Condition={"ArnLike": {"AWS:SourceArn": source}})]}))
@@ -365,7 +392,11 @@ class ProductGate(unittest.TestCase):
         data = product.validate(env, env["RELEASE"])
         runtime = {"backends": {"acl": {}, "processor": {}}}
 
+        self.enterContext(patch.object(stack, "plan_retention", return_value=True))
+
         def aws(service, action, *args):
+            if action == "get-bucket-location":
+                return json.dumps({"LocationConstraint": None})
             if service == "sts":
                 return json.dumps({"Account": BACKEND["account"], "Arn":
                     f"arn:aws:sts::{BACKEND['account']}:assumed-role/FixtureWriter/test-release"})
@@ -444,7 +475,11 @@ class ProductGate(unittest.TestCase):
             delay("state" if not writes else "after-start")
             return state
 
+        self.enterContext(patch.object(stack, "plan_retention", return_value=True))
+
         def aws(service, action, *args):
+            if action == "get-bucket-location":
+                return json.dumps({"LocationConstraint": None})
             if service == "sts":
                 return FakeAdapters().aws(service, action, *args)
             if service == "cloudfront":
@@ -497,10 +532,10 @@ class ProductGate(unittest.TestCase):
                         product.deploy(env, BACKEND, data, runtime, lambda *a: writes.append("smoke"), work)
                     self.assertEqual(writes, full if expiry == 2199 else full[:count])
         spec.update(new=False, version="1", previous_sha256_b64="previous")
-        arn = f"arn:aws:lambda:us-east-1:{ACCOUNT}:function:acq-sim-test-processor"
+        arn = f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:acq-sim-test-processor"
         grant = dict(Sid="AllowBackendInvoke", Effect="Allow", Principal={"Service": "apigateway.amazonaws.com"},
                      Action="lambda:InvokeFunction", Resource=arn+":test", Condition={"ArnLike": {
-                         "AWS:SourceArn": f"arn:aws:execute-api:us-east-1:{ACCOUNT}:{IDS['processor_api_id']}/*/*"}})
+                         "AWS:SourceArn": f"arn:aws:execute-api:us-east-2:{ACCOUNT}:{IDS['processor_api_id']}/*/*"}})
         for stop in ("before-update", "wait"):
             writes = []
             clock.return_value, expiry = 2199, 2200

@@ -12,7 +12,7 @@ from tempfile import TemporaryFile
 from test_aws_binding import BindingError, scope_digest, test_identity
 from test_terraform_root import guard_state
 
-REGION = "us-east-1"
+REGION = "us-east-2"
 SESSION = "terraform-test-plan"
 MAX_STATE_BYTES = 16 * 1024 * 1024
 STATE_LOCK_SUFFIX = ".tflock"
@@ -89,9 +89,13 @@ STAGE_FIELDS = {"legacy_state_bucket_names", "console_bucket_name", "acl_trustst
                 "processor_truststore_uri"}
 
 
+AUTOMATIC = {"legacy_state_bucket_names", *(f"{name}_certificate_arn" for name in DOMAINS)}
+PLAN_PREFIX = "plans/test/"
+
+
 def scoped_names(staging=False):
     selected = STAGE_FIELDS if staging else (SUPPLIED | OPTIONAL | DERIVED) - SENSITIVE_INPUTS
-    return {"TF_STATE_BUCKET", "TF_STATE_KEY", "PRIVATE_BUCKET", *map(input_name, selected)}
+    return {"TF_STATE_BUCKET", "TF_STATE_KEY", *map(input_name, selected - AUTOMATIC)}
 
 
 def outside_scope(environ, staging=False):
@@ -108,7 +112,6 @@ def check_scope(environ, staging=False):
     for name, digest in outside.items():
         value = environ.get(name, "")
         if (not matches("[a-f0-9]{64}", digest)
-                or (name == "PRIVATE_BUCKET" and digest != scope_digest(""))
                 or (value and digest == scope_digest(value))):
             raise PlanError(f"cannot prove test Environment scope for {name}; remove fallback or supply distinct value")
 
@@ -121,6 +124,7 @@ def valid_state_key(value):
     return (
         matches(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", value)
         and not {".", ".."} & set(value.split("/"))
+        and not any(value.startswith(p) or p.startswith(value) for p in (PLAN_PREFIX, "first-test/"))
         and not value.endswith((STATE_LOCK_SUFFIX, RELEASE_MARKER_SUFFIX))
         and all(len((value + suffix).encode("utf-8")) <= 1024
                 for suffix in (STATE_LOCK_SUFFIX, RELEASE_MARKER_SUFFIX))
@@ -274,7 +278,7 @@ def derived_inputs(environ, binding):
     return values
 
 
-def stack_inputs(environ, binding, *, discover_package=False, discover_network=False, product=False):
+def stack_inputs(environ, binding, *, discover_package=False, discover_network=False, product=False, history=None):
     if environ.get("HISTORY_CURSOR"):
         raise PlanError("manual cursor material is forbidden")
     failures = []
@@ -300,7 +304,8 @@ def stack_inputs(environ, binding, *, discover_package=False, discover_network=F
     for domain in DOMAINS:
         validators[f"{domain}_fqdn"] = lambda v: matches(FQDN, v)
         validators[f"{domain}_certificate_arn"] = (
-            lambda v: matches(rf"arn:aws:acm:{REGION}:{account}:certificate/{UUID}", v)
+            lambda v, region="us-east-1" if domain == "console" else REGION:
+            matches(rf"arn:aws:acm:{region}:{account}:certificate/{UUID}", v)
         )
     validators["api_fqdn"] = lambda v: matches(FQDN, v) and "execute-api" not in v
     for backend in BACKENDS:
@@ -313,6 +318,9 @@ def stack_inputs(environ, binding, *, discover_package=False, discover_network=F
     inputs = derived_inputs(environ, binding)
     required = SUPPLIED - {"base_domain"}
     if product:
+        if not isinstance(history, list) or environ.get("LEGACY_STATE_BUCKET_NAMES"):
+            raise PlanError("reviewed historical inventory required")
+        inputs["legacy_state_bucket_names"] = history
         for backend in BACKENDS:
             field = f"{backend}_backend_lambda_invoke_arn"
             required.remove(field)
@@ -343,8 +351,8 @@ def stack_inputs(environ, binding, *, discover_package=False, discover_network=F
         if arn := inputs.get(f"{backend}_backend_lambda_invoke_arn"):
             inputs[f"{backend}_backend_lambda_name"] = arn.split(":")[-2]
     domains = [inputs[f"{domain}_fqdn"] for domain in DOMAINS if f"{domain}_fqdn" in inputs]
-    if len({inputs.get(f"{domain}_certificate_arn") for domain in DOMAINS}) > 1:
-        failures.append("test requires a single wildcard certificate")
+    if len({inputs.get(f"{domain}_certificate_arn") for domain in DOMAINS if domain != "console"}) > 1:
+        failures.append("test requires one regional wildcard certificate")
     if len(set(domains)) != len(domains):
         failures.append("test FQDNs must be distinct")
     if (inputs.get("acl_backend_lambda_name")
@@ -371,7 +379,7 @@ def stack_inputs(environ, binding, *, discover_package=False, discover_network=F
 
 def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
     result = subprocess.run(
-        ["aws", "--region", REGION, "--output", "json", *args],
+        ["aws", *([] if "--region" in args else ["--region", REGION]), "--output", "json", *args],
         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=timeout, check=False, pass_fds=pass_fds,
     )
@@ -388,7 +396,7 @@ def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
 
 def state_object_args(binding):
     return ("--bucket", binding["state_bucket"], "--expected-bucket-owner", binding["account"],
-            "--key", binding["state_key"])
+            "--region", binding["backend_region"], "--key", binding["state_key"])
 
 
 def is_sse_s3(metadata):
@@ -397,13 +405,28 @@ def is_sse_s3(metadata):
             and not metadata.keys() & {"SSEKMSKeyId", "SSECustomerAlgorithm", "SSECustomerKeyMD5"})
 
 
-def verify_bucket(read, bucket_args, region, error):
-    """Fail closed on the shared owner, region, versioning and SSE-S3 contract."""
+def bucket_region(read, bucket_args, error):
     location = read("s3api", "get-bucket-location", *bucket_args)
-    if (region != REGION or not isinstance(location, dict)
-            or "LocationConstraint" not in location
-            or location["LocationConstraint"] not in (None, REGION)):
-        raise error("unexpected test bucket region; require us-east-1")
+    if not isinstance(location, dict) or "LocationConstraint" not in location:
+        raise error("missing bucket region")
+    value = location["LocationConstraint"]
+    region = "us-east-1" if value is None else "eu-west-1" if value == "EU" else value
+    if not matches(r"(?:us|eu|ap|ca|af|me|sa|il|mx)-(?:central|north|south|east|west|northeast|southeast|southwest)-[1-9]", region):
+        raise error("invalid bucket region")
+    return region
+
+
+def backend_args(read, binding):
+    args = ("--bucket", binding["state_bucket"], "--expected-bucket-owner", binding["account"])
+    region = bucket_region(read, args, PlanError)
+    if binding.setdefault("backend_region", region) != region:
+        raise PlanError("backend region changed")
+    return (*args, "--region", region)
+
+
+def verify_bucket(read, bucket_args, region, error):
+    if bucket_region(read, bucket_args, error) != region:
+        raise error("unexpected test bucket region")
     versioning = read("s3api", "get-bucket-versioning", *bucket_args)
     if versioning.get("Status") != "Enabled":
         raise error("test bucket requires enabled versioning")

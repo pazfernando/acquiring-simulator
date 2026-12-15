@@ -3,7 +3,7 @@ import time
 from datetime import datetime
 
 from terraform_test_plan import (
-    BUCKET, DOMAINS, OPTIONAL, REGION, SUPPLIED, UUID, PlanError, derived_inputs, input_name, matches, release_bucket, strict_json,
+    DOMAINS, OPTIONAL, REGION, SUPPLIED, UUID, PlanError, console_bucket, derived_inputs, input_name, matches, release_bucket, strict_json,
 )
 
 
@@ -19,26 +19,21 @@ def bind(env, binding):
 
 
 def basic_inputs(env, binding):
-    for field in sorted((SUPPLIED | OPTIONAL) - {"dns_zone_id", "base_domain", "legacy_state_bucket_names"}):
+    for field in sorted((SUPPLIED | OPTIONAL) - {"dns_zone_id", "base_domain"}):
         if env.get(input_name(field)):
             raise PlanError("unexpected manual test binding: " + input_name(field))
     zone = env.get("DNS_ZONE_ID", "")
     check(matches(r"Z[A-Z0-9]{1,32}", zone), "missing or invalid DNS_ZONE_ID")
     derived = derived_inputs(env, binding)
-    history = env.get("LEGACY_STATE_BUCKET_NAMES")
-    excluded = strict_json(history) if history else None
-    custody = env.get("PRIVATE_BUCKET")
-    buckets = [binding["state_bucket"], derived["console_bucket_name"], release_bucket(binding)]
-    if custody:
-        check(matches(BUCKET, custody), "invalid private custody binding")
-        buckets.append(custody)
-    check(len(set(buckets)) == len(buckets), "incompatible bucket bindings")
-    if history:
-        check(isinstance(excluded, list) and all(matches(BUCKET, v) and v not in buckets for v in excluded)
-              and len(set(excluded)) == len(excluded),
-              "invalid historical exclusions")
+    check(not env.get("PRIVATE_BUCKET"), "manual custody forbidden")
+    check_exclusions(binding)
     return dict(aws_region=REGION, aws_account_id=binding["account"], dns_zone_id=zone,
                 base_domain=env["BASE_DOMAIN"], connections_ttl_attribute=derived["connections_ttl_attribute"])
+
+
+def check_exclusions(binding, exclusions=()):
+    buckets = [binding["state_bucket"], console_bucket(binding), release_bucket(binding), *exclusions]
+    check(len(set(buckets)) == len(buckets), "incompatible bucket bindings")
 
 
 def existing(snapshot, binding):
@@ -74,21 +69,24 @@ def existing(snapshot, binding):
                       and subnets.setdefault(index, attrs["availability_zone"]) == attrs["availability_zone"],
                       "ambiguous test subnet placement")
             if kind == "aws_acm_certificate":
-                check(not module and resource["name"] == "test" and instance["index_key"] == 0
+                check(not module and resource["name"] in ("test", "viewer") and instance["index_key"] == 0
                       and attrs["domain_name"] == "*." + binding["base_domain"], "foreign certificate")
+                region = REGION if resource["name"] == "test" else "us-east-1"
+                check(matches(rf"arn:aws:acm:{region}:{binding['account']}:certificate/{UUID}", attrs["arn"]),
+                      "foreign managed certificate")
                 certs.append(attrs["arn"])
-    check(len(certs) <= 1 and len(subnets) == 2 and subnets[0] != subnets[1], "incomplete test foundation")
-    check(len(challenges) == len(certs), "incomplete wildcard validation ownership")
+    check(len(certs) <= 2 and len(subnets) == 2 and subnets[0] != subnets[1], "incomplete test foundation")
+    check(len(challenges) <= min(1, len(certs)), "incomplete wildcard validation ownership")
     return {"zones": [subnets[0], subnets[1]], "certs": certs, "records": sorted(records),
             "challenges": challenges}
 
 
-def certificate_summaries(read):
+def certificate_summaries(read, region):
     # Use CLI continuation tokens with the same page boundary on every read.
     continuation = ()
     tokens = set()
     while True:
-        page = read("acm", "list-certificates", "--certificate-statuses", "ISSUED",
+        page = read("acm", "list-certificates", "--region", region,
                     "--includes", "keyTypes=RSA_2048,EC_prime256v1", "--max-items", "100", *continuation)
         summaries = page["CertificateSummaryList"]
         check(isinstance(summaries, list), "invalid certificate listing")
@@ -136,10 +134,32 @@ def discover(read, inputs, state):
     chosen = state["zones"] if state else zones[:2]
     check(len(set(zones)) == len(zones) and len(set(chosen)) == 2 and set(chosen) <= set(zones),
           "two usable stable test zones required")
+    owned = state["certs"] if state else []
+    shared = []
+    selected = {}
+    for region, key in ((REGION, "existing_certificate"), ("us-east-1", "viewer_certificate")):
+        managed = [arn for arn in owned if arn.split(":")[3] == region]
+        selected[key] = select_certificate(read, inputs, region, managed, challenges, shared)
+    external = None
+    if None in selected.values() and not challenges:
+        for challenge in shared:
+            name, value = challenge
+            matches_dns = [rr for rr in records["ResourceRecordSets"] if rr["Name"].lower().rstrip(".") == name]
+            if matches_dns:
+                check(len(matches_dns) == 1 and matches_dns[0]["Type"] == "CNAME"
+                      and not matches_dns[0].get("SetIdentifier") and len(matches_dns[0]["ResourceRecords"]) == 1
+                      and matches_dns[0]["ResourceRecords"][0]["Value"].rstrip(".") == value,
+                      "conflicting shared validation record")
+                external = challenge
+        check(not owned or external, "missing validation ownership")
+    return inputs | selected | {"availability_zones": chosen, "external_validation": external}
+
+
+def select_certificate(read, inputs, region, owned, challenges, shared):
+    base = inputs["base_domain"]
     candidates = []
     wildcard = "*." + base
-    owned = state["certs"] if state else []
-    for summary in certificate_summaries(read):
+    for summary in certificate_summaries(read, region):
         primary = summary["DomainName"].lower()
         names = summary.get("SubjectAlternativeNameSummaries")
         check(names is None or isinstance(names, list), "invalid certificate SAN summary")
@@ -147,9 +167,9 @@ def discover(read, inputs, state):
         if not advertised and names and summary.get("HasAdditionalSubjectAlternativeNames") is False:
             continue
         arn = summary["CertificateArn"]
-        check(matches(rf"arn:aws:acm:{REGION}:{inputs['aws_account_id']}:certificate/{UUID}", arn),
+        check(matches(rf"arn:aws:acm:{region}:{inputs['aws_account_id']}:certificate/{UUID}", arn),
               "foreign certificate")
-        cert = read("acm", "describe-certificate", "--certificate-arn", arn)["Certificate"]
+        cert = read("acm", "describe-certificate", "--region", region, "--certificate-arn", arn)["Certificate"]
         sans = cert["SubjectAlternativeNames"]
         check(cert["CertificateArn"] == arn and cert["DomainName"].lower() == primary
               and isinstance(sans, list) and sans, "unverified certificate identity")
@@ -165,15 +185,18 @@ def discover(read, inputs, state):
         candidates.append(arn)
         if arn in owned:
             check(primary == wildcard, "unexpected managed wildcard identity")
-        if challenges and arn in owned:
-            validation = [v["ResourceRecord"] for v in cert["DomainValidationOptions"]
-                          if v["DomainName"] == wildcard and v["ValidationStatus"] == "SUCCESS"]
-            check(len(validation) == 1 and validation[0]["Type"] == "CNAME"
-                  and challenges == [[validation[0]["Name"].lower().rstrip("."),
-                                      validation[0]["Value"].rstrip(".")]], "unverified ACM challenge")
+        validation = [v["ResourceRecord"] for v in cert.get("DomainValidationOptions", [])
+                      if v["DomainName"].lower() == wildcard and v["ValidationStatus"] == "SUCCESS"
+                      and "ResourceRecord" in v]
+        if validation or arn in owned:
+            check(len(validation) == 1 and validation[0]["Type"] == "CNAME", "unverified ACM challenge")
+            challenge = [validation[0]["Name"].lower().rstrip("."), validation[0]["Value"].rstrip(".")]
+            check(challenge[0].startswith("_") and challenge[0].partition(".")[2] == base
+                  and (not challenges or challenges == [challenge]) and (not shared or challenge == shared[0]),
+                  "unverified ACM challenge")
+            shared.append(challenge)
     check(len(candidates) <= 1 and (not owned or owned == candidates), "ambiguous wildcard ownership")
-    return inputs | {"availability_zones": chosen,
-                     "existing_certificate": candidates[0] if candidates and not owned else None}
+    return candidates[0] if candidates and not owned else None
 
 
 def validate_events(raw, fresh, status):

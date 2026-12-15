@@ -4,7 +4,13 @@ variable "environment" {
   type    = string
   default = "test"
 }
-variable "aws_region" { type = string }
+variable "aws_region" {
+  type = string
+  validation {
+    condition     = var.aws_region == "us-east-2"
+    error_message = "TEST workloads require Ohio."
+  }
+}
 variable "availability_zones" { type = list(string) }
 variable "connections_ttl_attribute" { type = string }
 variable "dns_zone_id" { type = string }

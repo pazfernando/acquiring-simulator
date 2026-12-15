@@ -71,15 +71,12 @@ jobs:
           AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
           ACL_AUDIENCE: ${{ vars.ACL_AUDIENCE }}
           ACL_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.ACL_BACKEND_LAMBDA_INVOKE_ARN }}
-          ACL_CERTIFICATE_ARN: ${{ vars.ACL_CERTIFICATE_ARN }}
           ACL_FQDN: ${{ vars.ACL_FQDN }}
           ACL_IDENTITY: ${{ vars.ACL_IDENTITY }}
           ACL_TRUSTSTORE_URI: ${{ vars.ACL_TRUSTSTORE_URI }}
           ACL_TRUSTSTORE_VERSION: ${{ vars.ACL_TRUSTSTORE_VERSION }}
           ALARM_TOPIC_ARN: ${{ vars.ALARM_TOPIC_ARN }}
-          API_CERTIFICATE_ARN: ${{ vars.API_CERTIFICATE_ARN }}
           API_FQDN: ${{ vars.API_FQDN }}
-          AUTH_CERTIFICATE_ARN: ${{ vars.AUTH_CERTIFICATE_ARN }}
           AUTH_FQDN: ${{ vars.AUTH_FQDN }}
           AVAILABILITY_ZONES: ${{ vars.AVAILABILITY_ZONES }}
           BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
@@ -87,7 +84,6 @@ jobs:
           CONNECTIONS_TTL_ATTRIBUTE: ${{ vars.CONNECTIONS_TTL_ATTRIBUTE }}
           CONSOLE_AUDIENCE: ${{ vars.CONSOLE_AUDIENCE }}
           CONSOLE_BUCKET_NAME: ${{ vars.CONSOLE_BUCKET_NAME }}
-          CONSOLE_CERTIFICATE_ARN: ${{ vars.CONSOLE_CERTIFICATE_ARN }}
           CONSOLE_FQDN: ${{ vars.CONSOLE_FQDN }}
           CONSOLE_RELEASE_SHA256: ${{ vars.CONSOLE_RELEASE_SHA256 }}
           DEMO_SUBJECT: ${{ vars.DEMO_SUBJECT }}
@@ -95,11 +91,8 @@ jobs:
           ENABLE_LIVE_TRACE: ${{ vars.ENABLE_LIVE_TRACE }}
           KEYCLOAK_IMAGE_DIGEST: ${{ vars.KEYCLOAK_IMAGE_DIGEST }}
           LAMBDA_PACKAGE: ${{ vars.LAMBDA_PACKAGE }}
-          LEGACY_STATE_BUCKET_NAMES: ${{ vars.LEGACY_STATE_BUCKET_NAMES }}
           LIVE_DEMO_CONTEXT: ${{ vars.LIVE_DEMO_CONTEXT }}
-          PRIVATE_BUCKET: ${{ vars.PRIVATE_BUCKET }}
           PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN }}
-          PROCESSOR_CERTIFICATE_ARN: ${{ vars.PROCESSOR_CERTIFICATE_ARN }}
           PROCESSOR_FQDN: ${{ vars.PROCESSOR_FQDN }}
           PROCESSOR_TRUSTSTORE_URI: ${{ vars.PROCESSOR_TRUSTSTORE_URI }}
           PROCESSOR_TRUSTSTORE_VERSION: ${{ vars.PROCESSOR_TRUSTSTORE_VERSION }}
@@ -108,7 +101,6 @@ jobs:
           TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
           TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
           WS_AUDIENCE: ${{ vars.WS_AUDIENCE }}
-          WS_CERTIFICATE_ARN: ${{ vars.WS_CERTIFICATE_ARN }}
           WS_FQDN: ${{ vars.WS_FQDN }}
           CURSOR_OUTSIDE: ${{ secrets.HISTORY_CURSOR != '' }}
         run: python3 -B scripts/terraform_test_plan.py scope
@@ -143,7 +135,6 @@ jobs:
           OPERATION: ${{ inputs.operation }}
           CANDIDATE: ${{ inputs.candidate }}
           GH_TOKEN: ${{ github.token }}
-          PRIVATE_BUCKET: ${{ vars.PRIVATE_BUCKET }}
           OUTSIDE_SCOPE: ${{ needs.route.outputs.outside_scope }}
           GITHUB_REF_PROTECTED: ${{ github.ref_protected }}
           OUTSIDE_AWS_ACCOUNT_ID: ${{ needs.route.outputs.outside_account_id }}
@@ -155,14 +146,11 @@ jobs:
           TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
           ACL_AUDIENCE: ${{ vars.ACL_AUDIENCE }}
           ACL_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.ACL_BACKEND_LAMBDA_INVOKE_ARN }}
-          ACL_CERTIFICATE_ARN: ${{ vars.ACL_CERTIFICATE_ARN }}
           ACL_FQDN: ${{ vars.ACL_FQDN }}
           ACL_TRUSTSTORE_URI: ${{ vars.ACL_TRUSTSTORE_URI }}
           ACL_TRUSTSTORE_VERSION: ${{ vars.ACL_TRUSTSTORE_VERSION }}
           ALARM_TOPIC_ARN: ${{ vars.ALARM_TOPIC_ARN }}
-          API_CERTIFICATE_ARN: ${{ vars.API_CERTIFICATE_ARN }}
           API_FQDN: ${{ vars.API_FQDN }}
-          AUTH_CERTIFICATE_ARN: ${{ vars.AUTH_CERTIFICATE_ARN }}
           AUTH_FQDN: ${{ vars.AUTH_FQDN }}
           AVAILABILITY_ZONES: ${{ vars.AVAILABILITY_ZONES }}
           BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
@@ -170,16 +158,13 @@ jobs:
           CONNECTIONS_TTL_ATTRIBUTE: ${{ vars.CONNECTIONS_TTL_ATTRIBUTE }}
           CONSOLE_AUDIENCE: ${{ vars.CONSOLE_AUDIENCE }}
           CONSOLE_BUCKET_NAME: ${{ vars.CONSOLE_BUCKET_NAME }}
-          CONSOLE_CERTIFICATE_ARN: ${{ vars.CONSOLE_CERTIFICATE_ARN }}
           CONSOLE_FQDN: ${{ vars.CONSOLE_FQDN }}
           DEMO_SUBJECT: ${{ vars.DEMO_SUBJECT }}
           DNS_ZONE_ID: ${{ vars.DNS_ZONE_ID }}
           ENABLE_LIVE_TRACE: ${{ vars.ENABLE_LIVE_TRACE }}
           KEYCLOAK_IMAGE_DIGEST: ${{ vars.KEYCLOAK_IMAGE_DIGEST }}
           LAMBDA_PACKAGE: ${{ vars.LAMBDA_PACKAGE }}
-          LEGACY_STATE_BUCKET_NAMES: ${{ vars.LEGACY_STATE_BUCKET_NAMES }}
           PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN }}
-          PROCESSOR_CERTIFICATE_ARN: ${{ vars.PROCESSOR_CERTIFICATE_ARN }}
           PROCESSOR_FQDN: ${{ vars.PROCESSOR_FQDN }}
           PROCESSOR_TRUSTSTORE_URI: ${{ vars.PROCESSOR_TRUSTSTORE_URI }}
           PROCESSOR_TRUSTSTORE_VERSION: ${{ vars.PROCESSOR_TRUSTSTORE_VERSION }}
@@ -190,7 +175,6 @@ jobs:
           LIVE_DEMO_CONTEXT: ${{ vars.LIVE_DEMO_CONTEXT }}
           SERVICE_SUBJECTS: ${{ vars.SERVICE_SUBJECTS }}
           WS_AUDIENCE: ${{ vars.WS_AUDIENCE }}
-          WS_CERTIFICATE_ARN: ${{ vars.WS_CERTIFICATE_ARN }}
           WS_FQDN: ${{ vars.WS_FQDN }}
         run: python3 -B scripts/provision_test.py bind
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
@@ -235,8 +219,6 @@ jobs:
           TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
           BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
           DNS_ZONE_ID: ${{ vars.DNS_ZONE_ID }}
-          PRIVATE_BUCKET: ${{ vars.PRIVATE_BUCKET }}
-          LEGACY_STATE_BUCKET_NAMES: ${{ vars.LEGACY_STATE_BUCKET_NAMES }}
           STACK: ${{ steps.stack.outcome }}
           OUTCOME: ${{ steps.stack.outputs.outcome }}
           RELEASE: ${{ steps.stack.outputs.release }}
