@@ -73,7 +73,6 @@ jobs:
       product: ${{ steps.product.outcome }}
       apply_ready: ${{ steps.stack.outputs.apply_ready }}
       review_digest: ${{ steps.stack.outputs.review_digest }}
-      plan_review: ${{ steps.stack.outputs.plan_review }}
     needs: [route, static]
     environment: ${{ inputs.target }}
     runs-on: ubuntu-latest
@@ -155,7 +154,6 @@ jobs:
           RELEASE: ${{ steps.stack.outputs.release }}
           READY: ${{ steps.stack.outputs.apply_ready }}
           REVIEW: ${{ steps.stack.outputs.review_digest }}
-          BASELINE: ${{ steps.stack.outputs.plan_review }}
         run: python3 -B scripts/deploy_product.py bind
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
         if: steps.terminal.outputs.role != ''
@@ -179,11 +177,10 @@ jobs:
   apply:
     name: Apply the reviewed test stack
     needs: [route, plan]
-    if: inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' && needs.plan.outputs.outcome == 'changed' && needs.plan.outputs.product == 'skipped' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != '' && needs.plan.outputs.plan_review != ''
+    if: inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' && needs.plan.outputs.outcome == 'changed' && needs.plan.outputs.product == 'skipped' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != ''
     environment: ${{ inputs.target }}
     env:
       REVIEW_DIGEST: ${{ needs.plan.outputs.review_digest }}
-      PLAN_REVIEW: ${{ needs.plan.outputs.plan_review }}
     runs-on: ubuntu-latest
     timeout-minutes: 24
     concurrency: *writer

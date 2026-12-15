@@ -59,23 +59,23 @@ def terminal(env):
     """Only a changed PLAN may finish the full stack step without a receipt."""
     require(env["OPERATION"] == "APPLY" and env["STACK"] == "success", "incomplete stack")
     job = env["GITHUB_JOB"]
-    review, baseline = env.get("REVIEW_DIGEST", ""), env.get("PLAN_REVIEW", "")
+    review = env.get("REVIEW_DIGEST", "")
     if job == "plan":
-        require(not review and not baseline, "unexpected APPLY inputs")
+        require(not review, "unexpected APPLY inputs")
         if env["OUTCOME"] == "changed":
-            require(not env["RELEASE"] and env["READY"] == "true" and matches(stack.HASH, env["REVIEW"])
-                    and matches(r"1:[1-9][0-9]*:" + stack.HASH, env["BASELINE"]), "invalid saved PLAN")
+            require(not env["RELEASE"] and env["READY"] == "true" and matches(stack.HASH, env["REVIEW"]),
+                    "invalid saved PLAN")
             return None
         require(env["OUTCOME"] == "unchanged", "invalid PLAN outcome")
     else:
-        require(job == "apply" and env["OUTCOME"] == "applied" and matches(stack.HASH, review)
-                and matches(r"1:[1-9][0-9]*:" + stack.HASH, baseline), "missing reviewed APPLY")
-    require(not any(env[key] for key in ("REVIEW", "READY", "BASELINE")), "ambiguous terminal result")
+        require(job == "apply" and env["OUTCOME"] == "applied" and matches(stack.HASH, review),
+                "missing reviewed APPLY")
+    require(not any(env[key] for key in ("REVIEW", "READY")), "ambiguous terminal result")
     data = validate(env, env["RELEASE"])
     require(data["outcome"] == env["OUTCOME"] and data["review"] == review
             and data["target"] == target(env), "wrong stack receipt")
-    require(stack.operation(env, terminal_plan=job == "plan") == (env["GITHUB_RUN_ID"], review or None),
-            "authorization changed")
+    require(stack.operation(env) == (env["GITHUB_RUN_ID"], review or None),
+            "run or plan binding changed")
     return data
 
 
@@ -249,4 +249,4 @@ if __name__ == "__main__":
         main(dict(os.environ), sys.argv[1])
     except (PlanError, ReleaseRefused, OSError, KeyError, ValueError, TypeError, AttributeError,
             BadZipFile, subprocess.SubprocessError):
-        sys.exit("::error::TEST release unverified. Reconcile candidate, approvals, state and writer before retry.")
+        sys.exit("::error::TEST release unverified. Reconcile candidate, run, state and writer before retry.")

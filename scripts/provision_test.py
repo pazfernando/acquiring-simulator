@@ -21,7 +21,7 @@ from deploy_test_release import TEST_REPOSITORY, provenance_env, require_current
 from terraform_test_plan import (
     BACKENDS, BUCKET, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, PlanError, REGION, SESSION, check_scope,
     aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, read_state, stack_inputs, strict_json,
-    PLAN_PREFIX, TEST_VARIABLES, backend_args, verify_bucket, SESSION_SECONDS, AWS_TIMEOUT, standalone_plan,
+    PLAN_PREFIX, TEST_VARIABLES, backend_args, verify_bucket, SESSION_SECONDS, AWS_TIMEOUT,
 )
 from test_terraform_root import guard_plan, materialize
 from verify_test_release import (
@@ -359,113 +359,30 @@ def fingerprint(payload):
 
 
 def github(path):
-    # Read all pages. Multiple JSON documents fail strict parsing rather
-    # than silently treating the first page as complete approval history.
-    pages = ("--paginate",) if path.endswith("/approvals") else ()
-    return strict_json(command("gh", "api", f"repos/{TEST_REPOSITORY}/{path}", *pages))
+    return strict_json(command("gh", "api", f"repos/{TEST_REPOSITORY}/{path}"))
 
 
 def matches_id(value, expected):
     return type(value) is int and value > 0 and value == expected
 
 
-def human(user, expected_id, login):
-    return (user.get("type") == "User" and matches_id(user.get("id"), expected_id)
-            and user.get("login") == login)
-
-
-def reject_bypass(value):
-    """Check nested authorization evidence without restricting unrelated metadata."""
-    if isinstance(value, dict):
-        for key, child in value.items():
-            if "bypass" in key.lower():
-                require(child is False, "conflicting bypass evidence")
-            reject_bypass(child)
-    elif isinstance(value, list):
-        for child in value:
-            reject_bypass(child)
-
-
-def require_job_attribution(run, history, *, jobs=("plan", "apply")):
-    # The run-level list has no trusted link to each dependent job.
-    # Even different comments or distinct-looking rows cannot supply it.
-    phases = " and ".join(job.upper() for job in jobs)
-    raise ReleaseRefused(f"independent native {phases} job attribution unavailable")
-
-
-def review_baseline(run, *, baseline=None, terminal_plan=False):
-    """Bind the PLAN count and stable protection identities, not review metadata."""
-    gate = github("environments/test")
-    reject_bypass(gate)
-    policy = gate["deployment_branch_policy"]
-    require(gate["name"] == "test" and type(gate["id"]) is int and gate["id"] > 0
-            and gate.get("can_admins_bypass") is False
-            and policy["protected_branches"] is True and policy["custom_branch_policies"] is False,
-            "unverified test Environment protection")
-    rules = {}
-    for rule in gate["protection_rules"]:
-        kind = rule["type"]
-        require(kind in ("required_reviewers", "branch_policy", "wait_timer") and kind not in rules
-                and type(rule["id"]) is int and rule["id"] > 0, "invalid protection rule")
-        rules[kind] = rule["id"]
-        if kind == "required_reviewers":
-            reviewers = rule["reviewers"]
-            require(rule["prevent_self_review"] is True and len(reviewers) == 1
-                    and reviewers[0]["type"] == "User"
-                    and human(reviewers[0]["reviewer"], 819418, "pazfernando"), "unsafe native review rules")
-        if kind == "wait_timer":
-            rules["minutes"] = rule["wait_timer"]
-            require(type(rules["minutes"]) is int and rules["minutes"] >= 0, "invalid wait timer")
-    require("required_reviewers" in rules, "missing native reviewer rule")
-    protection = f"{gate['id']}:{fingerprint(rules)}"
-    if baseline is not None:
-        require(baseline == f"1:{protection}", "PLAN review baseline changed")
-    history = github(f"actions/runs/{run}/approvals")
-    # Only the native dependent job gate can attribute the additional approval.
-    require(isinstance(history, list) and len(history) == (2 if baseline is not None else 1),
-            "missing or ambiguous native review")
-    reject_bypass(history)
-    for review in history:
-        environments = review["environments"]
-        require(review["state"] == "approved" and human(review["user"], 819418, "pazfernando")
-                and isinstance(environments, list) and len(environments) == 1
-                and environments[0]["name"] == "test" and matches_id(environments[0]["id"], gate["id"]),
-                "independent native test owner review required")
-    if baseline is not None:
-        require_job_attribution(run, history)
-    elif terminal_plan:
-        require_job_attribution(run, history, jobs=("plan",))
-    return f"{len(history)}:{protection}"
-
-
-def operation(environ, *, terminal_plan=False):
+def operation(environ):
+    """Verify the active dispatch; GitHub gates each job through its Environment."""
     run, job = environ["GITHUB_RUN_ID"], environ["GITHUB_JOB"]
     action = environ["OPERATION"]
     require(action in ("PLAN", "APPLY") and re.fullmatch("[1-9][0-9]*", run)
             and environ["GITHUB_RUN_ATTEMPT"] == "1", "invalid dispatch")
-    sender = strict_json(Path(environ["GITHUB_EVENT_PATH"]).read_bytes())["sender"]
-    reject_bypass(sender)
-    diagnostic = not terminal_plan and standalone_plan(environ)
-    require(human(sender, int(environ["GITHUB_ACTOR_ID"]), environ["GITHUB_ACTOR"])
-            and str(sender["id"]) == environ["GITHUB_ACTOR_ID"], "verified human sender required")
-    require(diagnostic or sender["id"] != 819418, "independent planner required")
     record = github(f"actions/runs/{run}")
-    reject_bypass(record)
     require(matches_id(record["id"], int(run)) and all(record[k] == v for k, v in {
         "event": "workflow_dispatch", "head_branch": "main",
         "head_sha": environ["GITHUB_SHA"], "path": ".github/workflows/deploy-product.yml",
         "run_attempt": 1, "status": "in_progress", "conclusion": None,
     }.items()) and all(matches_id(record[key]["id"], 1464183820) for key in ("repository", "head_repository"))
-            and type(record["run_attempt"]) is int
-            and human(record["actor"], sender["id"], sender["login"]), "invalid current run")
+            and type(record["run_attempt"]) is int, "invalid current run")
     if job == "plan":
-        # GitHub gates the unsaved diagnostic with the configured test Environment.
-        if not diagnostic:
-            review_baseline(run, terminal_plan=terminal_plan)
         return run, None
     digest = environ.get("REVIEW_DIGEST", "")
     require(job == "apply" and action == "APPLY" and re.fullmatch(HASH, digest), "missing reviewed plan binding")
-    review_baseline(run, baseline=environ["PLAN_REVIEW"])
     return run, digest
 
 
@@ -803,7 +720,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             else:
                 require(all(current[k] == observed[k] for k in ("version", "serial", "lineage")),
                         "state changed after no-op")
-            require(operation(environ) == (plan_run, approval), "approval changed before handoff")
+            require(operation(environ) == (plan_run, approval), "run or plan binding changed before handoff")
             require_current_main()
             require(state_version(read, bucket_args, key) == current["version"], "state changed during handoff")
             data = receipt(environ, current, outcome, approval or "", package)
@@ -816,8 +733,6 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                     publish("unchanged")
                 print("No changes. No saved plan or APPLY required.")
                 return
-            if environ["OPERATION"] == "APPLY":
-                binding["plan_review"] = review_baseline(plan_run)
             receipt = put_once(read, private, saved_key, plan)
             identity = plan_identity(read, private, saved_key, uploaded=receipt["VersionId"])
             binding["plan"] = identity
@@ -828,14 +743,14 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                       f"Create: {actions.count(['create'])} · Update: {actions.count(['update'])} · Delete: 0",
                       f"Expires (Unix seconds): {identity['expiry']}", f"Plan SHA-256: `{sha256(plan)}`",
                       f"Review SHA-256: `{digest}`", sep="\n\n", file=summary)
-                if "plan_review" in binding:
+                if environ["OPERATION"] == "APPLY":
                     print("\nA separate test approval is required for this exact plan.", file=summary)
             if environ["OPERATION"] == "APPLY":
                 with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                     print("outcome=changed", file=output)
-                    print(f"review_digest={digest}\nplan_review={binding['plan_review']}\napply_ready=true", file=output)
+                    print(f"review_digest={digest}\napply_ready=true", file=output)
             return
-        require(operation(environ) == (plan_run, digest), "approval changed")
+        require(operation(environ) == (plan_run, digest), "run or plan binding changed")
         attempt = f"{prefix}/attempts/{plan_run}"
         marker = work / "attempt"
         marker.write_text(f"{environ['GITHUB_RUN_ID']}:{digest}")
@@ -910,8 +825,6 @@ def main():
         inputs = configure(dict(os.environ), binding)
         verify_source(os.environ)
         plan_run, approval = operation(os.environ)
-        if approval:
-            binding["plan_review"] = os.environ["PLAN_REVIEW"]
         if mode == "bind":
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 for name in ("role", "account", "region"):

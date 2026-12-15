@@ -251,25 +251,29 @@ class ProductGate(unittest.TestCase):
         state = {"resources": IDS, "serial": 1234, "lineage": "private", "version": "hidden"}
         noop = product.receipt(env, state, "unchanged", "", {"version": "v1"})
         applied = product.receipt(env, state, "applied", review, {"version": "v1"})
-        fields = dict(STACK="success", READY="", REVIEW="", BASELINE="")
-        baseline = "1:42:" + "d"*64
+        fields = dict(STACK="success", READY="", REVIEW="")
         saved = env | dict(STACK="success", GITHUB_JOB="plan", OUTCOME="changed", RELEASE="",
-                           READY="true", REVIEW=review, BASELINE=baseline)
+                           READY="true", REVIEW=review)
         self.assertIsNone(product.terminal(saved))
-        for delta in ({"READY": ""}, {"BASELINE": ""}, {"REVIEW": ""}, {"RELEASE": noop}):
+        for delta in ({"READY": ""}, {"REVIEW": ""}, {"RELEASE": noop}):
             with self.assertRaises(ReleaseRefused):
                 product.terminal(saved | delta)
         for raw, branch in [
             (noop, dict(GITHUB_JOB="plan", OUTCOME="unchanged", RELEASE=noop)),
             (applied, dict(GITHUB_JOB="apply", OUTCOME="applied", RELEASE=applied,
-                           REVIEW_DIGEST=review, PLAN_REVIEW=baseline)),
+                           REVIEW_DIGEST=review)),
         ]:
             case = env | fields | branch
-            with patch.object(stack, "operation", return_value=("202", review if raw == applied else None)) as op:
+            repo = {"id": 1464183820}
+            run = dict(id=202, event="workflow_dispatch", head_branch="main", head_sha=env["GITHUB_SHA"],
+                       path=".github/workflows/deploy-product.yml", run_attempt=1, status="in_progress",
+                       conclusion=None, repository=repo, head_repository=repo,
+                       actor=dict(type="User", id=819418, login="fixture-owner"))
+            with patch.object(stack, "github", return_value=run) as lookup:
                 self.assertEqual(product.terminal(case), json.loads(raw))
-                op.assert_called_once_with(case, terminal_plan=raw == noop)
-            with patch.object(stack, "operation", side_effect=ReleaseRefused("attribution unavailable")):
-                with self.assertRaisesRegex(ReleaseRefused, "attribution"):
+                lookup.assert_called_once_with("actions/runs/202")
+                run.update(status="completed", conclusion="cancelled")
+                with self.assertRaisesRegex(ReleaseRefused, "invalid current run"):
                     product.terminal(case)
             self.assertNotIn("private", raw)
             for k, v in (fields | branch).items():

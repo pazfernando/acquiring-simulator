@@ -55,9 +55,9 @@ is the single TEST operator workflow. Its full Terraform PLAN approval covers
 product execution only on verified no-change. Changes require independent
 APPLY approval and successful application of the exact reviewed plan. The
 terminal job verifies deployed outputs, installs product Lambdas, stages the
-console and runs smoke without a third review. Standalone **terraform** is an unsaved
+console and runs smoke without a third review. Standalone **PLAN** is an unsaved
 foundation diagnostic only. Both use the existing `test` Environment.
 
 **Hosted delivery remains blocked.** See [TEST operation and limits](docs/aws-operation-a.md#manual-test-terraform)
-for configuration, approval attribution, runtime gaps and recovery. The state
+for configuration, native GitHub reviews, runtime gaps and recovery. The state
 bucket is external. No cloud execution or production promotion is authorized.

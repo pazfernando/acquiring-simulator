@@ -7,14 +7,17 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, patch
+from zipfile import ZipFile
 
 import check_delivery_workflows as delivery
 import provision_test as provision
+import stage_initial_zip
 from test_lifecycle import PENDING, READY, read_mode
 from test_terraform_test_plan import BACKEND, enrolled, workload_fixture
 from test_terraform_root import guard_state, guard_plan
@@ -251,31 +254,16 @@ class StackDispatch(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.work = Path(temp.name)
         event = self.work / "event"
-        self.actor = dict(type="User", id=17, login="planner", node_id="planner-node",
+        self.actor = dict(type="User", id=819418, login="fixture-owner", node_id="owner-node",
                           site_admin=False, user_view_type="public")
         event.write_text(json.dumps({"sender": self.actor}))
-        owner = dict(type="User", id=819418, login="pazfernando", node_id="owner-node",
-                     avatar_url="https://example.invalid/avatar", site_admin=False,
-                     user_view_type="public", gravatar_id="")
-        gate = {"id": 42, "name": "test"}
-        self.gate = gate | {
-            "can_admins_bypass": False,
-            "deployment_branch_policy": {"protected_branches": True, "custom_branch_policies": False},
-            "protection_rules": [
-                {"type": "required_reviewers", "id": 76, "prevent_self_review": True,
-                 "reviewers": [{"type": "User", "reviewer": owner}]},
-                {"type": "branch_policy", "id": 77},
-            ],
-        }
-        self.review = dict(state="approved", environments=[gate], user=owner.copy(), comment="Reviewed")
-        self.history = [self.review]
         self.env = enrolled(dict.fromkeys(provision.RELEASE_FUNCTIONS.values(), ARTIFACT)) | dict(
             RUNNER_TEMP=temp.name, GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(self.work / "output"),
             PATH="/offline", HOME=temp.name, GH_TOKEN="fixture", GITHUB_ACTIONS="true",
             GITHUB_REF_PROTECTED="true", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ATTEMPT="1",
             GITHUB_REPOSITORY=provision.TEST_REPOSITORY, GITHUB_REF="refs/heads/main", GITHUB_SHA="a"*40,
             GITHUB_WORKFLOW_REF=provision.TEST_REPOSITORY + "/.github/workflows/deploy-product.yml@refs/heads/main",
-            GITHUB_RUN_ID="202", GITHUB_ACTOR="planner", GITHUB_ACTOR_ID="17", OPERATION="PLAN",
+            GITHUB_RUN_ID="202", GITHUB_ACTOR=self.actor["login"], GITHUB_ACTOR_ID=str(self.actor["id"]), OPERATION="PLAN",
             GITHUB_JOB="plan", GITHUB_STEP_SUMMARY=str(self.work / "summary"),
             TEST_BUDGET_START=str(int(provision.time.clock_gettime(provision.time.CLOCK_BOOTTIME))),
             AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture", AWS_SESSION_TOKEN="fixture",
@@ -311,8 +299,6 @@ class StackDispatch(unittest.TestCase):
 
         self.legacy_fixtures = self.enterContext(ExitStack())
         self.legacy_fixtures.enter_context(patch.object(provision, "configure", fixture_inputs))
-        self.attribution = provision.require_job_attribution
-        self.legacy_fixtures.enter_context(patch.object(provision, "require_job_attribution"))
         discover = provision.test_preview.discover
         self.legacy_fixtures.enter_context(patch.object(provision.test_preview, "discover", side_effect=lambda read, inputs, state:
             discover(read, inputs, state) if "environment" not in inputs else inputs | {
@@ -327,7 +313,6 @@ class StackDispatch(unittest.TestCase):
         self.dns = {"allow_overwrite": False}
         self.unknown = {}
         self.noop = False
-        self.planner = 17
         self.failure = None
         self.denied = set()
         self.local_process = subprocess.Popen
@@ -346,8 +331,17 @@ class StackDispatch(unittest.TestCase):
         if service == "sts":
             return {"Account": BACKEND["account"], "Arn": "arn:aws:sts::" + BACKEND["account"]
                     + ":assumed-role/FixtureWriter/" + provision.SESSION}
+        if action == "get-hosted-zone":
+            return {"HostedZone": {"Id": "/hostedzone/ZFIXTURE", "Name": "test.example.",
+                                   "Config": {"PrivateZone": False}}}
         if service == "route53":
-            return {"ResourceRecordSets": []}
+            return {"ResourceRecordSets": [], "IsTruncated": False}
+        if action == "describe-availability-zones":
+            return {"AvailabilityZones": [dict(ZoneName=z, RegionName="us-east-2", ZoneType="availability-zone",
+                                               State="available", OptInStatus="opt-in-not-required")
+                                          for z in workload_fixture()["availability_zones"]]}
+        if action == "list-certificates":
+            return {"CertificateSummaryList": []}
         if service == "ssm":
             self.assertIn("--no-with-decryption", args)
             return dict(ARN=f"arn:aws:ssm:us-east-2:{BACKEND['account']}:parameter/test/fixture-identity",
@@ -357,7 +351,17 @@ class StackDispatch(unittest.TestCase):
         bucket = args[args.index("--bucket")+1]
         if action == "get-bucket-location":
             self.assertEqual(args[args.index("--expected-bucket-owner")+1], BACKEND["account"])
-            return {"LocationConstraint": None}
+            return {"LocationConstraint": None if bucket == BACKEND["state_bucket"] else "us-east-2"}
+        if action == "get-bucket-versioning":
+            return {"Status": "Enabled"}
+        if action == "get-bucket-encryption":
+            return {"ServerSideEncryptionConfiguration": {"Rules": [
+                {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]}}
+        if action == "get-public-access-block":
+            return {"PublicAccessBlockConfiguration": dict.fromkeys(
+                ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"), True)}
+        if action == "get-bucket-policy-status":
+            return {"PolicyStatus": {"IsPublic": False}}
         if bucket == BACKEND["state_bucket"]:
             self.assertEqual(args[args.index("--region")+1], "us-east-1")
         if action == "get-bucket-lifecycle-configuration":
@@ -374,6 +378,10 @@ class StackDispatch(unittest.TestCase):
         key = bucket, args[args.index("--key")+1]
         receipt = {"VersionId": self.version, "ServerSideEncryption": "AES256"}
         if action == "head-object":
+            if hasattr(self, "artifact") and bucket == self.artifact["bucket"]:
+                data = self.objects[key]
+                return receipt | dict(ContentLength=len(data),
+                                      ChecksumSHA256=base64.b64encode(hashlib.sha256(data).digest()).decode())
             if bucket == "fixture-test-truststores":
                 return {"VersionId": "truststore-v1", "ChecksumSHA256": "A"*43 + "="}
             return receipt | {"Expiration": self.expiration}
@@ -400,6 +408,10 @@ class StackDispatch(unittest.TestCase):
             data = value if isinstance(value, bytes) else json.dumps(value).encode()
             return subprocess.CompletedProcess(args, 0, stdout=data)
 
+        if args[0] == "aws":
+            self.assertIn("get-bucket-location", args)
+            return subprocess.CompletedProcess(args, 254, stderr=(
+                b"An error occurred (NoSuchBucket) when calling the GetBucketLocation operation: missing"))
         if args[0] in ("git", "gh"):
             keys = {"PATH", "HOME", "GH_TOKEN"} if args[0] == "gh" else {"PATH", "HOME"}
             self.assertEqual(env, {k: self.env[k] for k in keys})
@@ -410,14 +422,13 @@ class StackDispatch(unittest.TestCase):
                 return result({"protected": True, "commit": {"sha": self.env["GITHUB_SHA"]}})
             if args[1] == "run":
                 self.downloads.append(args[3])
+                if hasattr(self, "bundle"):
+                    shutil.copytree(self.bundle, args[-1])
                 return result(b"")
+            if "actions/workflows/ci.yml/runs?" in args[2]:
+                return result({"total_count": 1, "workflow_runs": [{"id": 101}]})
             if args[2].endswith("/artifacts"):
                 return result(b"105")
-            if args[2] == f"repos/{provision.TEST_REPOSITORY}/environments/test":
-                return result(self.gate)
-            if args[2].endswith("/approvals"):
-                self.assertEqual(args[2], f"repos/{provision.TEST_REPOSITORY}/actions/runs/{os.environ['GITHUB_RUN_ID']}/approvals")
-                return result(self.history)
             run = int(args[2].split("/")[-1])
             repo = {"id": 1464183820}
             return result(dict(id=run, event="push" if run == 101 else "workflow_dispatch",
@@ -425,7 +436,7 @@ class StackDispatch(unittest.TestCase):
                                head_sha=self.env["GITHUB_SHA"], head_branch="main", run_attempt=1,
                                status="completed" if run == 101 else "in_progress",
                                conclusion="success" if run == 101 else None, repository=repo,
-                               head_repository=repo, actor=self.actor | {"id": self.planner}))
+                               head_repository=repo, actor=self.actor))
         self.assertEqual(args[0], "terraform")
         self.assertTrue(args[1].endswith("/envs/stack"))
         if args[2] == "init":
@@ -437,8 +448,9 @@ class StackDispatch(unittest.TestCase):
             return result({k: dict(type="string", sensitive=False, value=v)
                            for k, v in self.deployed_outputs.items()})
         if args[2] == "show":
-            code = dict(s3_bucket=ARTIFACT["bucket"], s3_key=ARTIFACT["key"],
-                        s3_object_version=ARTIFACT["version"], source_code_hash=ARTIFACT["sha256_b64"])
+            artifact = getattr(self, "artifact", ARTIFACT)
+            code = dict(s3_bucket=artifact["bucket"], s3_key=artifact["key"],
+                        s3_object_version=artifact["version"], source_code_hash=artifact["sha256_b64"])
             changes = [change(a, code, "aws_lambda_function") for a in provision.RELEASE_FUNCTIONS]
             changes.append(change(provision.CONSOLE_SWITCH, {"code": "inactive"}, "aws_cloudfront_function"))
             changes.append(change("module.console.aws_s3_bucket.console",
@@ -491,6 +503,8 @@ class StackDispatch(unittest.TestCase):
 
         def wait(timeout):
             if not self.failure:
+                if hasattr(self, "deployed_outputs"):
+                    self.state = "v2"
                 return 0
             if isinstance(self.failure, (KeyboardInterrupt, subprocess.TimeoutExpired)):
                 if timeout == provision.APPLY_TIMEOUT:
@@ -555,12 +569,6 @@ class StackDispatch(unittest.TestCase):
             self.assertEqual(steps[step]["run"], "python3 -B scripts/provision_test.py " + mode)
         self.assertEqual(steps["binding"]["env"], steps["stack"]["env"])
         self.env.update(resolve(steps["binding"]["env"], context))
-        self.actor = self.review["user"]
-        self.planner = self.actor["id"]
-        self.env.update(GITHUB_ACTOR=self.actor["login"], GITHUB_ACTOR_ID=str(self.planner))
-        Path(self.env["GITHUB_EVENT_PATH"]).write_text(json.dumps({"sender": self.actor}))
-        self.gate["protection_rules"] = []
-        self.history = []
 
     def test_seven_input_unsaved_plan_and_update(self):
         import terraform_test_plan as config
@@ -588,16 +596,6 @@ class StackDispatch(unittest.TestCase):
                 self.assertEqual(args[args.index("--expected-bucket-owner")+1], BACKEND["account"])
                 if "--region" in args:
                     self.assertEqual(args[args.index("--region")+1], "us-east-1")
-            if action == "get-bucket-versioning":
-                return {"Status": "Enabled"}
-            if action == "get-bucket-encryption":
-                return {"ServerSideEncryptionConfiguration": {"Rules": [
-                    {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]}}
-            if action == "get-public-access-block":
-                return {"PublicAccessBlockConfiguration": dict.fromkeys(
-                    ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"), True)}
-            if action == "get-bucket-policy-status":
-                return {"PolicyStatus": {"IsPublic": False}}
             if action == "get-bucket-policy":
                 return {"Policy": json.dumps({"Statement": policy})}
             if action == "list-object-versions":
@@ -612,18 +610,14 @@ class StackDispatch(unittest.TestCase):
                                                      LastModified=f"2026-12-14T10:{i:02}:0{i % 2}.000Z",
                                                      IsLatest=i == len(placements)) for i in ids]
                     return listing
-            if action == "get-hosted-zone":
-                return {"HostedZone": {"Id": "/hostedzone/ZFIXTURE", "Name": "test.example.",
-                                       "Config": {"PrivateZone": False}}}
-            if action == "list-resource-record-sets":
-                return {"ResourceRecordSets": [], "IsTruncated": False}
-            if action == "list-certificates":
-                return {"CertificateSummaryList": []}
             if action == "describe-availability-zones":
                 return {"AvailabilityZones": [
                     dict(RegionName="us-east-2", ZoneName="us-east-2"+suffix, State="available",
                          ZoneType="availability-zone", OptInStatus="opted-in") for suffix in "cba"]}
-            self.assertIn(action, ("get-caller-identity", "get-bucket-location", "list-object-versions"))
+            self.assertIn(action, ("get-caller-identity", "get-bucket-location", "list-object-versions",
+                                   "get-bucket-versioning", "get-bucket-encryption", "get-public-access-block",
+                                   "get-bucket-policy-status", "get-hosted-zone", "list-resource-record-sets",
+                                   "list-certificates"))
             return read(env, stage, service, action, *args, **kwargs)
 
         def plan(args, **kwargs):
@@ -847,12 +841,10 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(output["apply_ready"], "true")
         summary = (self.work / "summary").read_text()
         self.assertIn(output["review_digest"], summary)
-        self.assertTrue(output["plan_review"].startswith("1:42:"))
-        self.history.append(deepcopy(self.review))
         self.assertIn(hashlib.sha256(self.plan_bytes).hexdigest(), summary)
         self.assertNotIn("private", summary)
         self.assertEqual(self.objects["fixture-test-state", "plans/test/202.tfplan"], self.plan_bytes)
-        self.env.update(GITHUB_JOB="apply", REVIEW_DIGEST=output["review_digest"], PLAN_REVIEW=output["plan_review"])
+        self.env.update(GITHUB_JOB="apply", REVIEW_DIGEST=output["review_digest"])
 
     def test_stack_exact_plan_same_run_and_provenance_environments(self):
         self.assertEqual(read_mode(), PENDING)
@@ -864,11 +856,10 @@ class StackDispatch(unittest.TestCase):
         self.assertIn("previous apply", self.dispatch("execute", 1))
         self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply"])
         self.assertEqual(len(self.objects), 2)
-        self.history.pop()
         self.dispatch("execute", OPERATION="PLAN", GITHUB_JOB="plan", GITHUB_RUN_ID="404")
         self.assertIn("Run: `404`", (self.work / "summary").read_text())
 
-    def product_route(self):
+    def product_route(self, *, full=False):
         from test_deploy_product import IDS, environment, profile_fixture
         from terraform_test_plan import input_name, SUPPLIED, OPTIONAL, DERIVED
         for field in SUPPLIED | OPTIONAL | DERIVED:
@@ -876,17 +867,19 @@ class StackDispatch(unittest.TestCase):
         self.env.update(environment())
         profile_fixture(self)
         self.deployed_outputs = IDS | {"console_bucket_name": workload_fixture()["console_bucket_name"]}
-        self.enterContext(patch.object(provision, "configure", self.configure_product))
-        self.enterContext(patch.object(provision, "candidate_run", return_value="101"))
-        publication = self.enterContext(patch("stage_initial_zip.stage",
-            return_value=ARTIFACT | dict(run="101", artifact_id="105")))
 
         def state(env, binding, work):
-            return dict(version=self.state, lineage="fixture", serial=2) | (
+            return dict(version=self.state, lineage="fixture", serial=2,
+                        zones=workload_fixture()["availability_zones"], certs=[]) | (
                 {"resources": IDS} if binding.get("release_outputs") else {})
 
         self.enterContext(patch.object(provision, "read_state", state))
-        return publication
+        if full:
+            self.legacy_fixtures.close()
+            return self.candidate_fixture()
+        self.enterContext(patch.object(provision, "configure", self.configure_product))
+        return self.enterContext(patch.object(stage_initial_zip, "stage",
+            return_value=ARTIFACT | dict(run="101", artifact_id="105")))
 
     def test_foreign_plan_prefix_content_blocks_publication_without_cleanup(self):
         publication = self.product_route()
@@ -909,34 +902,95 @@ class StackDispatch(unittest.TestCase):
         self.assertFalse(self.verbs or self.objects)
 
     def test_product_noop_uses_deployed_outputs_without_apply(self):
-        self.product_route()
+        self.product_route(full=True)
         self.state, self.noop = "v2", True
         self.dispatch("execute")
         output = dict(line.split("=", 1) for line in (self.work / "output").read_text().splitlines())
         self.assertEqual(set(output), {"outcome", "release"})
         self.assertEqual(json.loads(output["release"])["outcome"], "unchanged")
+        self.check_terminal(output)
         self.assertEqual(self.verbs, ["init", "plan", "show", "output"])
         self.deployed_outputs.pop("acl_api_id")
         self.dispatch("execute", 1)
 
+    def test_owner_full_plan_rejects_shared_ohio_before_identity(self):
+        import terraform_test_plan as config
+        self.legacy_fixtures.close()
+        from test_deploy_product import environment
+        self.env.update(environment())
+        outside = dict.fromkeys(config.TEST_VARIABLES, "") | {"AWS_REGION": "us-east-2"}
+        proof = json.dumps(config.outside_scope(outside))
+        for job in ("plan", "apply"):
+            self.assertIn("scope for AWS_REGION", self.dispatch("bind", 1, GITHUB_JOB=job, OUTSIDE_SCOPE=proof))
+        self.assertFalse(self.verbs or self.objects or (self.work / "output").exists())
+
+    def candidate_fixture(self):
+        import package_candidate as ci
+        import verify_test_release as verify
+        from terraform_test_plan import release_bucket
+        handlers = {name: f"fixture.{name}::handleRequest" for name in provision.BACKENDS}
+        self.enterContext(patch.dict(verify.TEST_BACKEND_HANDLERS, handlers))
+        self.bundle = self.work / "candidate"
+        packages = {}
+        provenance = dict(source_commit=self.env["GITHUB_SHA"], source_ref="refs/heads/main",
+                          repository=provision.TEST_REPOSITORY, workflow_run_id="101", workflow_run_attempt="1",
+                          workflow_ref=provision.TEST_REPOSITORY + "/.github/workflows/ci.yml@refs/heads/main")
+        mapping = ci.handlers(ci.ROOT)
+        classes = [h.split("::")[0].replace(".", "/") + ".class" for h in (mapping | handlers).values()]
+        for kind, members in (("console", ci.CONSOLE_FILES), ("lambda", classes)):
+            directory = self.bundle / kind
+            directory.mkdir(parents=True)
+            archive = directory / f"{kind}.zip"
+            with ZipFile(archive, "w") as output:
+                for member in members:
+                    output.writestr(member, "synthetic")
+            metadata = dict(sha256=verify.sha256(archive), size_bytes=archive.stat().st_size)
+            checksum = base64.b64encode(bytes.fromhex(metadata["sha256"])).decode()
+            extra = (dict(static_files=sorted(members)) if kind == "console" else
+                     dict(test_backend_handlers=handlers, lambda_handlers_by_stack_artifact_input=mapping))
+            nested = directory / "artifact-manifest.json"
+            nested.write_text(json.dumps(dict(**provenance, **metadata, **extra, schema_version=1, kind=kind,
+                                             product="acquiring-simulator", artifact=archive.name, sha256_b64=checksum)))
+            packages[kind] = dict(**metadata, path=f"{kind}/{archive.name}", manifest_path=f"{kind}/{nested.name}",
+                                  manifest_sha256=verify.sha256(nested))
+        manifest = self.bundle / "release-manifest.json"
+        manifest.write_text(json.dumps(dict(**provenance, schema_version=1, packages=packages)))
+        digest = verify.sha256(manifest)
+        self.env["CANDIDATE"] = "101:105:" + digest
+        self.artifact = dict(bucket=release_bucket(BACKEND), version=self.version,
+                             key=f"releases/test/{digest}/lambda.zip",
+                             sha256_b64=base64.b64encode(bytes.fromhex(packages["lambda"]["sha256"])).decode())
+        specs = {name: dict(new=True, scope=DEPENDENCIES[name], configuration=dict(
+            Role=f"arn:aws:iam::{BACKEND['account']}:role/test-{name}", Runtime="java25", Handler=handler))
+                 for name, handler in handlers.items()}
+        self.enterContext(patch.dict(verify.TEST_BACKENDS, specs))
+
+    def check_terminal(self, fields):
+        import deploy_product as product
+        env = self.env | dict(STACK="success", OUTCOME=fields["outcome"], RELEASE=fields["release"],
+                              REVIEW="", READY="", AWS_ACCESS_KEY_ID="", AWS_SECRET_ACCESS_KEY="", AWS_SESSION_TOKEN="")
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(product.terminal(env), json.loads(fields["release"]))
+            with self.assertRaisesRegex(ReleaseRefused, "missing isolated preview binding"):
+                product.main(env, "bind")
+
     def test_product_changed_requires_apply_then_post_state(self):
-        publication = self.product_route()
+        import verify_test_release as verify
+        self.product_route(full=True)
         self.plan()
         output = self.work / "output"
         self.assertNotIn("release=", output.read_text())
-        publication.return_value = ARTIFACT | dict(run="101", artifact_id="105")
-        apply = provision.apply_saved
-
-        def installed(*args):
-            apply(*args)
-            self.state = "v2"
-
-        with patch.object(provision, "verified_runtime"), patch.object(provision, "apply_saved", installed):
-            self.dispatch("execute")
+        with patch.dict(verify.TEST_BACKENDS, clear=True):
+            self.assertIn("verified synthetic backend builds required", self.dispatch("bind", 1))
+        output.unlink()
+        self.dispatch("bind")
+        self.dispatch("execute")
         fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
         self.assertEqual(json.loads(fields["release"])["review"], self.env["REVIEW_DIGEST"])
+        self.check_terminal(fields)
         self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply", "output"])
-        self.assertEqual([c.kwargs["publish"] for c in publication.call_args_list], [True, False])
+        self.assertEqual(self.objects[self.artifact["bucket"], self.artifact["key"]],
+                         (self.bundle / "lambda/lambda.zip").read_bytes())
 
     def test_diagnostic_cannot_apply(self):
         self.rule = {}
@@ -946,21 +1000,11 @@ class StackDispatch(unittest.TestCase):
         self.assertFalse((self.work / "output").exists())
         self.dispatch("bind", 1, GITHUB_JOB="apply", OPERATION="APPLY", PRIVATE_BUCKET="")
 
-    def test_apply_planning_requires_independent_protection(self):
-        self.env.update(OPERATION="APPLY")
-        for self.history in ([], [self.review]*2, [self.review | {"bypassed": True}]):
-            self.dispatch("bind", 1)
-            self.dispatch("execute", 1)
-        self.assertFalse(self.verbs)
-        self.history = [self.review]
-        self.gate["protection_rules"] = []
-        self.assertIn("missing native reviewer", self.dispatch("bind", 1))
-
     def test_diagnostic_rejects_cancelled_or_foreign_run(self):
         self.legacy_fixtures.close()
         github = provision.github
         for delta in ({"status": "completed", "conclusion": "cancelled"}, {"path": "other.yml"},
-                      {"actor": self.actor | {"id": 18}}, {"head_sha": "b"*40}):
+                      {"head_branch": "foreign"}, {"head_sha": "b"*40}):
             def read(path):
                 return github(path) | delta
 
@@ -969,110 +1013,15 @@ class StackDispatch(unittest.TestCase):
                     self.assertIn("invalid current run", self.dispatch(mode, 1))
         self.assertFalse(self.verbs or self.objects)
 
-    def test_both_routes_require_human_and_apply_requires_independence(self):
-        for action in ("PLAN", "APPLY"):
-            for actor in (self.review["user"], self.actor | {"type": "Bot"}):
-                if action == "PLAN" and actor["type"] == "User":
-                    continue
-                Path(self.env["GITHUB_EVENT_PATH"]).write_text(json.dumps({"sender": actor}))
-                env = self.env | dict(OPERATION=action, GITHUB_ACTOR=actor["login"], GITHUB_ACTOR_ID=str(actor["id"]))
-                with patch.object(provision, "github") as lookup, \
-                        self.assertRaisesRegex(ReleaseRefused, "independent planner|human sender"):
-                    provision.operation(env)
-                lookup.assert_not_called()
-
-    def test_terminal_no_change_needs_attributed_plan_not_just_one_review(self):
-        with patch.dict(os.environ, self.env | {"OPERATION": "APPLY"}, clear=True):
-            with patch.object(provision, "require_job_attribution", self.attribution):
-                with self.assertRaisesRegex(ReleaseRefused, "native PLAN job attribution unavailable"):
-                    provision.operation(os.environ, terminal_plan=True)
-            self.assertEqual(provision.operation(os.environ, terminal_plan=True), ("202", None))
-            provision.require_job_attribution.assert_called_once_with("202", self.history, jobs=("plan",))
-            self.history.append(deepcopy(self.review))
-            with self.assertRaisesRegex(ReleaseRefused, "ambiguous"):
-                provision.operation(os.environ, terminal_plan=True)
-
-    def test_no_job_attribution_even_if_rows_look_different(self):
+    def test_apply_rejects_retry_or_unavailable_run(self):
         self.plan()
-        with patch.object(provision, "require_job_attribution", self.attribution):
-            for comment in ("Reviewed", "Apply"):
-                self.history[1]["comment"] = comment
-                self.assertIn("attribution unavailable", self.dispatch("bind", 1))
-                self.dispatch("execute", 1)
-        self.assertNotIn("apply", self.verbs)
-
-    def test_changed_apply_needs_one_plan_review_before_saving(self):
-        avatar = self.review | {"user": self.review["user"] | {"avatar_url": "changed"}}
-        for self.history in ([], [self.review]*2, [self.review, avatar], [self.review | {"state": "rejected"}]):
-            self.dispatch("execute", 1, OPERATION="APPLY")
-        self.assertFalse(self.objects)
-        self.history = [self.review]
-        self.dispatch("execute")
-        self.assertTrue(self.objects)
-        self.assertFalse((self.work / "output").exists())
-
-    def test_plan_review_alone_never_authorizes_apply(self):
-        self.plan()
-        self.history.pop()
-        self.dispatch("bind", 1)
-        self.dispatch("execute", 1)
-        self.assertEqual(len(self.objects), 1)
-        self.assertNotIn("apply", self.verbs)
-
-    def test_metadata_cannot_create_or_invalidate_an_approval(self):
-        self.plan()
-        second = self.history.pop()
-        self.history[0]["user"]["avatar_url"] = "changed"
-        self.dispatch("bind", 1)
-        self.history[0]["comment"] = "Different"
-        self.dispatch("bind", 1)
-        self.history.append(second)
-        self.history.reverse()
-        self.dispatch("bind")
-        self.dispatch("bind", 1, PLAN_REVIEW="")
-        self.dispatch("bind", 1, PLAN_REVIEW="0" + self.env["PLAN_REVIEW"][1:])
-        self.dispatch("execute")
-
-    def test_missing_or_changed_native_policy_blocks_apply(self):
-        self.plan()
-        rule = self.gate["protection_rules"][0]
-        for delta in ({"protection_rules": []}, {"can_admins_bypass": True}, {"id": 43},
-                      {"deployment_branch_policy": {"protected_branches": False}}):
-            with patch.dict(self.gate, delta):
-                self.dispatch("bind", 1)
-        for delta in ({"id": 78}, {"prevent_self_review": False}, {"reviewers": []}):
-            with patch.dict(rule, delta):
-                self.dispatch("bind", 1)
-        del self.gate["can_admins_bypass"]
-        self.dispatch("execute", 1)
-        self.assertNotIn("apply", self.verbs)
-
-    def test_native_review_required_before_identity(self):
-        self.plan()
-        invalid = (
-            {"state": "pending"}, {"state": "rejected"}, {"state": "bypassed"}, {"bypassed": True},
-            {"user": self.review["user"] | {"id": 17}}, {"user": self.review["user"] | {"type": "Bot"}},
-            {"environments": [{"id": 42, "name": "production"}]}, {"environments": []},
-            {"environments": [{"id": 43, "name": "test"}]},
-        )
-        for history in [[], [self.review]*3, {}, b"invalid"] + [[self.review, self.review | delta] for delta in invalid]:
-            self.history = history
-            self.dispatch("bind", 1)
-        self.history = [self.review, self.review | {"comment": "Apply"}]
         self.dispatch("bind", 1, GITHUB_RUN_ATTEMPT="2")
         with patch.object(provision, "github", side_effect=subprocess.TimeoutExpired("gh", 90)):
             self.dispatch("bind", 1)
         with patch.object(provision, "github", side_effect=PermissionError):
             self.dispatch("bind", 1)
-        Path(self.env["GITHUB_EVENT_PATH"]).write_text(json.dumps({"sender": self.review["user"]}))
-        self.dispatch("bind", 1, GITHUB_JOB="plan", GITHUB_ACTOR_ID="819418")
 
-    def test_nested_bypass_blocks_native_review(self):
-        self.plan()
-        self.history[1]["user"] = self.review["user"] | {"bypassed": True}
-        self.dispatch("bind", 1)
-
-    def test_review_cannot_transfer_between_runs_or_attempts(self):
+    def test_digest_cannot_transfer_between_runs_or_attempts(self):
         self.plan()
         github = provision.github
         for delta in ({"id": 201}, {"event": "push"}, {"head_sha": "b"*40}, {"run_attempt": 2},
@@ -1080,8 +1029,7 @@ class StackDispatch(unittest.TestCase):
                       {"status": "completed"}, {"head_repository": {"id": 123}},
                       {"id": 202.0}, {"repository": {"id": 1464183820.0}},
                       {"head_repository": {"id": 1464183820.0}},
-                      {"actor": self.actor | {"type": "Bot"}}, {"actor": self.actor | {"id": 17.0}},
-                      {"actor": self.actor | {"login": "another-user"}}):
+                      {"head_branch": "foreign"}):
             def read(path):
                 record = github(path)
                 return record | delta if path == "actions/runs/202" else record
@@ -1089,16 +1037,17 @@ class StackDispatch(unittest.TestCase):
             with self.subTest(delta=delta), patch.object(provision, "github", read):
                 self.assertIn("invalid current run", self.dispatch("bind", 1))
 
-    def test_review_lost_before_reservation(self):
+    def test_run_cancelled_before_reservation(self):
         self.plan()
         github = provision.github
-        reviews = iter([self.history, []])
+        statuses = iter(["in_progress", "completed"])
 
         def read(path):
-            return next(reviews) if path.endswith("/approvals") else github(path)
+            record = github(path)
+            return record | {"status": next(statuses)} if path == "actions/runs/202" else record
 
         with patch.object(provision, "github", read):
-            self.assertIn("ambiguous native review", self.dispatch("execute", 1))
+            self.assertIn("invalid current run", self.dispatch("execute", 1))
         self.assertEqual(len(self.objects), 1)
         self.assertNotIn("apply", self.verbs)
 
@@ -1372,12 +1321,9 @@ class StackDispatch(unittest.TestCase):
             self.assertEqual(len(self.objects), 1)
             self.assertNotIn("apply", self.verbs)
 
-    def test_approval_tampering_fails_before_reservation(self):
+    def test_digest_tampering_fails_before_reservation(self):
         self.plan()
         self.dispatch("bind", 1, REVIEW_DIGEST="")
-        self.planner = 819418
-        self.dispatch("bind", 1)
-        self.planner = 17
         for delta in (dict(LAMBDA_PACKAGE=json.dumps(ARTIFACT)), dict(BASE_DOMAIN="different.example"),
                       dict(TF_STATE_KEY="test/other.tfstate"), dict(GITHUB_SHA="c"*40),
                       dict(REVIEW_DIGEST="0"*64)):
@@ -1404,12 +1350,10 @@ class StackDispatch(unittest.TestCase):
         self.plan()
         self.failure = provision.ReleaseRefused("private diagnostic")
         self.assertIn("incident 202", self.dispatch("execute", 1))
-        self.history.pop()
         self.assertIn("previous apply incident", self.dispatch(
             "execute", 1, GITHUB_RUN_ID="404", OPERATION="PLAN", GITHUB_JOB="plan"))
         self.assertEqual(self.objects["fixture-test-state", self.prefix+"incidents/202/errored.tfstate"],
                          b"private emergency state")
-        self.history.append(deepcopy(self.review))
         self.assertIn("previous apply", self.dispatch("execute", 1))
         self.assertEqual(self.verbs.count("apply"), 1)
 
