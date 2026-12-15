@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, patch
 
+import check_delivery_workflows as delivery
 import provision_test as provision
 from test_lifecycle import PENDING, READY, read_mode
 from test_terraform_test_plan import BACKEND, enrolled, workload_fixture
@@ -311,7 +312,7 @@ class StackDispatch(unittest.TestCase):
         self.legacy_fixtures = self.enterContext(ExitStack())
         self.legacy_fixtures.enter_context(patch.object(provision, "configure", fixture_inputs))
         self.attribution = provision.require_job_attribution
-        self.enterContext(patch.object(provision, "require_job_attribution"))
+        self.legacy_fixtures.enter_context(patch.object(provision, "require_job_attribution"))
         discover = provision.test_preview.discover
         self.legacy_fixtures.enter_context(patch.object(provision.test_preview, "discover", side_effect=lambda read, inputs, state:
             discover(read, inputs, state) if "environment" not in inputs else inputs | {
@@ -329,13 +330,14 @@ class StackDispatch(unittest.TestCase):
         self.planner = 17
         self.failure = None
         self.denied = set()
+        self.local_process = subprocess.Popen
         self.enterContext(patch.object(provision.subprocess, "run", self.tool))
         self.enterContext(patch.object(provision.subprocess, "Popen", self.locked))
         self.enterContext(patch.object(provision, "aws_json", self.aws))
         for name in ("verify_absent_bucket", "verify_private_bucket"):
             self.legacy_fixtures.enter_context(patch.object(provision, name))
-        self.enterContext(patch.object(provision, "verify_bundle", return_value="b"*64))
-        self.enterContext(patch.object(provision, "verify_artifact", return_value=ARTIFACT))
+        self.legacy_fixtures.enter_context(patch.object(provision, "verify_bundle", return_value="b"*64))
+        self.legacy_fixtures.enter_context(patch.object(provision, "verify_artifact", return_value=ARTIFACT))
         self.addCleanup(os.umask, os.umask(0o077))
 
     def aws(self, env, stage, service, action, *args, **kwargs):
@@ -515,9 +517,55 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(status, expected, out.getvalue())
         return out.getvalue()
 
+    def diagnostic_workflow(self, config):
+        caller, _ = delivery.load(delivery.DEFAULT_TERRAFORM.with_name("deploy-product.yml"))
+        workflow, _ = delivery.load(delivery.DEFAULT_TERRAFORM)
+        route, job = (workflow["jobs"][name] for name in ("route", "plan"))
+        self.assertNotIn("environment", route)
+        self.assertEqual(job["needs"], ["route", "static"])
+        self.assertNotIn("if", job)
+        steps = {s["id"]: s for s in job["steps"] if "id" in s}
+        scope = next(s for s in route["steps"] if s.get("id") == "scope")
+
+        def resolve(mapping, values):
+            return {key: values[expression] for key, expression in mapping.items()}
+
+        def variables(values):
+            return {"${{ vars." + name + " }}": values[name] for name in config.TEST_VARIABLES}
+
+        outside = dict.fromkeys(config.TEST_VARIABLES, "other") | {"AWS_REGION": "us-east-2", "BASE_DOMAIN": ""}
+        proof = self.work / "outside"
+        self.assertEqual(scope["run"], "python3 -B scripts/terraform_test_plan.py scope")
+        with self.local_process([sys.executable, *scope["run"].split()[1:]],
+                                env=resolve(scope["env"], variables(outside)) | {"GITHUB_OUTPUT": str(proof)}) as proc:
+            self.assertEqual(proc.wait(), 0)
+        outputs = {"${{ steps.scope.outputs." + key + " }}": value for key, value in
+                   (line.split("=", 1) for line in proof.read_text().splitlines())}
+        context = {"${{ needs.route.outputs." + key + " }}": value
+                   for key, value in resolve(route["outputs"], outputs).items()}
+        defaults = {"${{ inputs." + key + " }}": item["default"]
+                    for key, item in delivery.dispatch_inputs(caller).items()}
+        defaults["${{ needs.candidate.outputs.candidate }}"] = ""
+        inputs = resolve(caller["jobs"]["infrastructure"]["with"], defaults)
+        context.update({"${{ inputs." + key + " }}": value for key, value in inputs.items()})
+        self.assertEqual(context[job["environment"]], "test")
+        context.update({"${{ github.token }}": "fixture", "${{ github.ref_protected }}": "true"})
+        context.update(variables(self.env))
+        for step, mode in (("binding", "bind"), ("stack", "execute")):
+            self.assertEqual(steps[step]["run"], "python3 -B scripts/provision_test.py " + mode)
+        self.assertEqual(steps["binding"]["env"], steps["stack"]["env"])
+        self.env.update(resolve(steps["binding"]["env"], context))
+        self.actor = self.review["user"]
+        self.planner = self.actor["id"]
+        self.env.update(GITHUB_ACTOR=self.actor["login"], GITHUB_ACTOR_ID=str(self.planner))
+        Path(self.env["GITHUB_EVENT_PATH"]).write_text(json.dumps({"sender": self.actor}))
+        self.gate["protection_rules"] = []
+        self.history = []
+
     def test_seven_input_unsaved_plan_and_update(self):
         import terraform_test_plan as config
         self.legacy_fixtures.close()
+        self.diagnostic_workflow(config)
         del self.env["TEST_STACK_INPUTS"]
         for field in config.SUPPLIED | config.OPTIONAL | config.DERIVED:
             if field not in {"base_domain", "dns_zone_id"}:
@@ -554,11 +602,14 @@ class StackDispatch(unittest.TestCase):
                 return {"Policy": json.dumps({"Statement": policy})}
             if action == "list-object-versions":
                 self.assertIn(args[args.index("--prefix")+1], (BACKEND["state_key"], self.audit_prefix))
-                if not self.state and placements and BACKEND["state_key"] in args:
+                if placements and BACKEND["state_key"] in args:
                     lock = BACKEND["state_key"] + ".tflock"
-                    return read(env, stage, service, action, *args) | {
-                        "Versions": [dict(Key=lock, VersionId="held", IsLatest=False)],
-                        "DeleteMarkers": [dict(Key=lock, VersionId="released", IsLatest=True)]}
+                    listing = read(env, stage, service, action, *args)
+                    ids = range(len(placements), 0, -1)
+                    listing["Versions"].extend(dict(Key=lock, VersionId=f"held{i}", IsLatest=False) for i in ids)
+                    listing["DeleteMarkers"] = [dict(Key=lock, VersionId=f"released{i}",
+                                                     IsLatest=i == len(placements)) for i in ids]
+                    return listing
             if action == "get-hosted-zone":
                 return {"HostedZone": {"Id": "/hostedzone/ZFIXTURE", "Name": "test.example.",
                                        "Config": {"PrivateZone": False}}}
@@ -598,17 +649,41 @@ class StackDispatch(unittest.TestCase):
             return manager
 
         with patch.object(provision, "aws_json", lookup), patch.object(provision.subprocess, "Popen", plan):
-            self.dispatch("bind")
             self.check_diagnostic_refusals(lookup, policy)
-            self.assertIn("Diagnostic only", self.dispatch("execute"))
+            with patch.object(provision.subprocess, "Popen") as cancelled:
+                process = cancelled.return_value.__enter__.return_value
+                process.wait.side_effect = [KeyboardInterrupt, 1]
+                with self.assertRaises(KeyboardInterrupt):
+                    self.dispatch("execute")
+                process.send_signal.assert_called_once_with(provision.signal.SIGINT)
+                self.assertFalse(self.objects)
+            for run in ("203", "204"):
+                self.env["GITHUB_RUN_ID"] = run
+                self.dispatch("bind")
+                self.assertIn("Diagnostic only", self.dispatch("execute"))
+
+            def lost_history(env, stage, service, action, *args, **kwargs):
+                listing = lookup(env, stage, service, action, *args, **kwargs)
+                if action == "list-object-versions" and BACKEND["state_key"] in args and len(placements) == 3:
+                    listing["Versions"].pop()
+                    listing["DeleteMarkers"].pop()
+                return listing
+
+            with patch.object(provision, "aws_json", lost_history):
+                self.assertIn("unexpected native lock history", self.dispatch("execute", 1, GITHUB_RUN_ID="205"))
             self.state = "v1"
+            self.env["GITHUB_RUN_ID"] = "206"
+            self.dispatch("bind")
             self.check_cursor_admission(config)
-        self.assertNotIn("release=", (self.work / "output").read_text())
+        self.assertEqual({line.split("=")[0] for line in (self.work / "output").read_text().splitlines()},
+                         {"role", "account", "region"})
+        self.assertFalse(self.downloads)
         self.assertFalse((self.work / "summary").exists())
-        self.assertEqual(placements, [["us-east-2a", "us-east-2b"]] + [["us-east-2c", "us-east-2a"]] * 3)
+        self.assertEqual(placements, [["us-east-2a", "us-east-2b"]] * 3 + [["us-east-2c", "us-east-2a"]] * 3)
         self.assertEqual(self.objects, {})
         for invalid in ({"OPERATION": "APPLY"}, {"CANDIDATE": "unexpected"}, {"GITHUB_WORKFLOW_REF": "terraform.yml"},
-                        {"DNS_ZONE_ID": ""}, {"BASE_DOMAIN": ""}, {"AWS_REGION": "us-east-1"}):
+                        {"DNS_ZONE_ID": ""}, {"BASE_DOMAIN": ""}, {"AWS_REGION": "us-east-1"}, {"AWS_REGION": ""},
+                        {"GITHUB_REF_PROTECTED": "false"}, {"GITHUB_RUN_ATTEMPT": "2"}, {"GITHUB_JOB": "apply"}):
             self.dispatch("bind", expected=1, **invalid)
 
     def check_diagnostic_refusals(self, lookup, policy):
@@ -629,8 +704,12 @@ class StackDispatch(unittest.TestCase):
             ("list-object-versions", {"KeyMarker": key}),
             ("list-object-versions", {"DeleteMarkers": [dict(lock, Key=key)]}),
             ("list-object-versions", {"Versions": [lock]}),
-            ("list-object-versions", {"Versions": [dict(lock, IsLatest=False)],
+            ("list-object-versions", {"Versions": [dict(lock, IsLatest=False)]}),
+            ("list-object-versions", {"Versions": [dict(lock, IsLatest=False)], "DeleteMarkers": [lock]}),
+            ("list-object-versions", {"Versions": [dict(lock, IsLatest=False), dict(lock, IsLatest=False, VersionId="old")],
                                       "DeleteMarkers": [dict(lock, VersionId="retired")]}),
+            ("list-object-versions", {"Versions": [dict(lock, Key=key+".test-release", IsLatest=False)],
+                                      "DeleteMarkers": [dict(lock, Key=key+".test-release", VersionId="retired")]}),
             ("list-object-versions", {"Versions": [dict(lock, Key=key+".test-release")]}),
             ("list-object-versions", {"Versions": [incident]}),
         ):
@@ -828,19 +907,38 @@ class StackDispatch(unittest.TestCase):
         self.assertFalse((self.work / "output").exists())
         self.dispatch("bind", 1, GITHUB_JOB="apply", OPERATION="APPLY", PRIVATE_BUCKET="")
 
-    def test_standalone_plan_requires_independent_protection(self):
+    def test_apply_planning_requires_independent_protection(self):
+        self.env.update(OPERATION="APPLY")
         for self.history in ([], [self.review]*2, [self.review | {"bypassed": True}]):
             self.dispatch("bind", 1)
             self.dispatch("execute", 1)
         self.assertFalse(self.verbs)
+        self.history = [self.review]
+        self.gate["protection_rules"] = []
+        self.assertIn("missing native reviewer", self.dispatch("bind", 1))
 
-    def test_both_routes_require_independent_human_dispatch(self):
+    def test_diagnostic_rejects_cancelled_or_foreign_run(self):
+        self.legacy_fixtures.close()
+        github = provision.github
+        for delta in ({"status": "completed", "conclusion": "cancelled"}, {"path": "other.yml"},
+                      {"actor": self.actor | {"id": 18}}, {"head_sha": "b"*40}):
+            def read(path):
+                return github(path) | delta
+
+            with self.subTest(delta=delta), patch.object(provision, "github", read):
+                for mode in ("bind", "execute"):
+                    self.assertIn("invalid current run", self.dispatch(mode, 1))
+        self.assertFalse(self.verbs or self.objects)
+
+    def test_both_routes_require_human_and_apply_requires_independence(self):
         for action in ("PLAN", "APPLY"):
             for actor in (self.review["user"], self.actor | {"type": "Bot"}):
+                if action == "PLAN" and actor["type"] == "User":
+                    continue
                 Path(self.env["GITHUB_EVENT_PATH"]).write_text(json.dumps({"sender": actor}))
                 env = self.env | dict(OPERATION=action, GITHUB_ACTOR=actor["login"], GITHUB_ACTOR_ID=str(actor["id"]))
                 with patch.object(provision, "github") as lookup, \
-                        self.assertRaisesRegex(ReleaseRefused, "independent planner"):
+                        self.assertRaisesRegex(ReleaseRefused, "independent planner|human sender"):
                     provision.operation(env)
                 lookup.assert_not_called()
 

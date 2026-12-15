@@ -137,15 +137,24 @@ class InputTests(unittest.TestCase):
             plan.check_scope(effective)
             self.assertEqual(plan.derived_inputs(effective, BACKEND), plan.derived_inputs(enrolled(), BACKEND))
 
-    def test_all_scoped_inputs_refuse_repository_fallback(self):
+    def test_only_standalone_ohio_can_share_an_outside_value(self):
         env = enrolled(OPTIONAL_FIXTURE)
         other = dict.fromkeys(plan.TEST_VARIABLES, "other")
         proof = plan.outside_scope(other)
         plan.check_scope(env | {"OUTSIDE_SCOPE": json.dumps(proof)})
         self.assertNotIn("HISTORY_CURSOR", proof)
-        for field in proof:
-            with self.subTest(field=field), self.assertRaisesRegex(plan.PlanError, field):
-                plan.check_scope(env | {"OUTSIDE_SCOPE": json.dumps(proof | {field: scope_digest(env[field])})})
+        for job, operation, candidate in (("plan", "PLAN", ""), ("plan", "APPLY", "ci"),
+                                          ("apply", "APPLY", "ci"), ("plan", "PLAN", "ci")):
+            for field in proof:
+                collision = proof | {field: scope_digest(env[field])}
+                effective = env | dict(GITHUB_JOB=job, OPERATION=operation, CANDIDATE=candidate,
+                                       OUTSIDE_SCOPE=json.dumps(collision))
+                with self.subTest(job=job, operation=operation, candidate=candidate, field=field):
+                    if operation == "PLAN" and not candidate and field == "AWS_REGION":
+                        plan.check_scope(effective)
+                    else:
+                        with self.assertRaisesRegex(plan.PlanError, field):
+                            plan.check_scope(effective)
         for malformed in ("", "{}", "null", json.dumps(proof | {"ACL_FQDN": "broken"})):
             with self.assertRaises(plan.PlanError):
                 plan.check_scope(env | {"OUTSIDE_SCOPE": malformed})
@@ -311,6 +320,9 @@ class WorkflowTests(unittest.TestCase):
             lambda doc: job(doc, "apply").pop("concurrency"),
             lambda doc: job(doc, "plan")["outputs"].update(apply_ready="true"),
             lambda doc: job(doc, "plan").update(environment="production"),
+            lambda doc: job(doc, "plan").pop("environment"),
+            lambda doc: job(doc, "plan")["steps"][3]["env"].update(OPERATION="PLAN"),
+            lambda doc: job(doc, "plan")["steps"][8].update({"if": "always()"}),
             lambda doc: job(doc, "plan").update(needs=["static"]),
             lambda doc: job(doc, "plan").update({"if": "${{ always() }}"}),
             lambda doc: job(doc, "plan")["steps"].pop(0),

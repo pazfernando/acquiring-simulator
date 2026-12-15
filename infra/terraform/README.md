@@ -65,7 +65,10 @@ APPLY requires the exact successful push CI candidate and starts with a new full
 
 Only `AWS_ACCOUNT_ID`, `AWS_ROLE_ARN`, `AWS_REGION`, `TF_STATE_BUCKET`,
 `TF_STATE_KEY`, `DNS_ZONE_ID` and `BASE_DOMAIN` enter both scope checks.
-Repository fallback blocks these inputs. Retired variables and secrets are ignored.
+Standalone PLAN accepts shared `AWS_REGION=us-east-2` and rejects fallback for the
+other six inputs. APPLY checks all seven, including during its full PLAN.
+The owner may dispatch a diagnostic under the configured native `test` protections;
+independent review remains mandatory for full execution. Retired variables and secrets are ignored.
 The `console`, `auth`, `ws`, `api`, `acl` and `processor` hosts are derived
 from the validated base domain. The workflow
 materializes a private root using the pinned backend and providers from `envs/stack`.
@@ -92,6 +95,8 @@ can attest historical safety or effective permissions. Full custody evidence
 is absent. Standalone PLAN independently checks the owner-bound location,
 private versioned storage, transport and recovery denies, exact state and
 writer history, and compatible TEST identity before init and after planning.
+Without state history, earlier released native lock pairs are allowed; the
+diagnostic must add one released pair without losing any earlier pair.
 It cannot establish historical exclusions or publish a plan. Expiry never
 authorizes deleting a replacement version. See the [manual procedure](../../docs/aws-operation-a.md#manual-test-terraform).
 A missing state bucket, ambiguous history,

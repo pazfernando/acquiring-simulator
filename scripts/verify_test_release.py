@@ -74,7 +74,7 @@ def history(read, bucket, prefix):
     return versions, deletes
 
 
-def state_version(read, bucket, key, *, diagnostic=False, after_plan=False):
+def state_version(read, bucket, key, *, diagnostic=False, native_locks=None):
     versions, deletes = history(read, bucket, key)
     require(all(item["Key"] in {key, key + ".tflock", key + ".test-release"} for item in versions + deletes)
             and not any(item["Key"] == key for item in deletes), "incompatible state history")
@@ -85,13 +85,13 @@ def state_version(read, bucket, key, *, diagnostic=False, after_plan=False):
             latest = [item for item in entries if item["IsLatest"]]
             require(len(latest) == 1 and latest[0] not in versions, "active or ambiguous test writer lock")
             if diagnostic:
-                locks = sum(item["Key"] == key + suffix for item in versions)
-                require(len({item["VersionId"] for item in entries}) == len(entries) == 2 * locks,
+                locks = [item["VersionId"] for item in versions if item["Key"] == key + suffix]
+                markers = [item for item in deletes if item["Key"] == key + suffix]
+                require(len({item["VersionId"] for item in entries}) == len(entries) == 2 * len(locks)
+                        and markers[0]["IsLatest"],
                         "incomplete writer lock history")
-                # Before init an unexplained retired lock can hide prior use.
-                # After a fresh locked PLAN only its single lock pair is expected.
-                require(states or (after_plan and suffix == ".tflock" and locks == 1),
-                        "writer history without test state; reconcile privately")
+                if suffix == ".tflock" and native_locks is not None:
+                    native_locks.extend(zip(locks, (item["VersionId"] for item in markers)))
     if not states:
         require(not any(item["Key"] == key + ".test-release" for item in versions + deletes),
                 "release history without test state; reconcile privately")

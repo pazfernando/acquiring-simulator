@@ -21,7 +21,7 @@ from deploy_test_release import TEST_REPOSITORY, provenance_env, require_current
 from terraform_test_plan import (
     BACKENDS, BUCKET, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, PlanError, REGION, SESSION, check_scope,
     aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, read_state, stack_inputs, strict_json,
-    PLAN_PREFIX, TEST_VARIABLES, backend_args, verify_bucket, SESSION_SECONDS, AWS_TIMEOUT,
+    PLAN_PREFIX, TEST_VARIABLES, backend_args, verify_bucket, SESSION_SECONDS, AWS_TIMEOUT, standalone_plan,
 )
 from test_terraform_root import guard_plan, materialize
 from verify_test_release import (
@@ -202,10 +202,10 @@ def diagnostic_isolation(read, binding, bucket, version):
             "unknown recovery records; reconcile privately")
 
 
-def observe_backend(read, env, work, binding, bucket, *, after_plan=False):
+def observe_backend(read, env, work, binding, bucket, *, native_locks=None):
     verify_private_bucket(read, bucket)
     preview = binding.get("preview", False)
-    version = state_version(read, bucket, binding["state_key"], diagnostic=preview, after_plan=after_plan)
+    version = state_version(read, bucket, binding["state_key"], diagnostic=preview, native_locks=native_locks)
     if preview:
         diagnostic_isolation(read, binding, bucket, version)
     if version is None:
@@ -445,9 +445,10 @@ def operation(environ, *, terminal_plan=False):
             and environ["GITHUB_RUN_ATTEMPT"] == "1", "invalid dispatch")
     sender = strict_json(Path(environ["GITHUB_EVENT_PATH"]).read_bytes())["sender"]
     reject_bypass(sender)
+    diagnostic = not terminal_plan and standalone_plan(environ)
     require(human(sender, int(environ["GITHUB_ACTOR_ID"]), environ["GITHUB_ACTOR"])
-            and sender["id"] != 819418 and str(sender["id"]) == environ["GITHUB_ACTOR_ID"],
-            "independent planner required")
+            and str(sender["id"]) == environ["GITHUB_ACTOR_ID"], "verified human sender required")
+    require(diagnostic or sender["id"] != 819418, "independent planner required")
     record = github(f"actions/runs/{run}")
     reject_bypass(record)
     require(matches_id(record["id"], int(run)) and all(record[k] == v for k, v in {
@@ -458,7 +459,9 @@ def operation(environ, *, terminal_plan=False):
             and type(record["run_attempt"]) is int
             and human(record["actor"], sender["id"], sender["login"]), "invalid current run")
     if job == "plan":
-        review_baseline(run, terminal_plan=terminal_plan)
+        # GitHub gates the unsaved diagnostic with the configured test Environment.
+        if not diagnostic:
+            review_baseline(run, terminal_plan=terminal_plan)
         return run, None
     digest = environ.get("REVIEW_DIGEST", "")
     require(job == "apply" and action == "APPLY" and re.fullmatch(HASH, digest), "missing reviewed plan binding")
@@ -691,7 +694,8 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             require(review["region"] == binding["backend_region"], "unreviewed backend location")
         prefix = f"first-test/{bucket}/stack"
         saved_key = f"{PLAN_PREFIX}{plan_run}.tfplan"
-        observed = observe_backend(read, env, work, binding, bucket_args)
+        before_locks = []
+        observed = observe_backend(read, env, work, binding, bucket_args, native_locks=before_locks)
         if custody:
             check_attempts(read, private, prefix, plan_run)
         diagnostic = not custody or not plan_retention(read, private, key)
@@ -753,8 +757,11 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                     events.seek(0)
                     counts = test_preview.validate_events(events.read(), observed is None, status)
                 require_current_main()
-                require(observe_backend(read, env, work, binding, bucket_args, after_plan=True) == observed,
+                after_locks = []
+                require(observe_backend(read, env, work, binding, bucket_args, native_locks=after_locks) == observed,
                         "backend changed")
+                if preview and observed is None:
+                    require(after_locks and after_locks[1:] == before_locks, "unexpected native lock history")
                 print("Diagnostic:", counts["add"], "creates,", counts["change"], "updates.")
                 print("Diagnostic only: no saved plan; APPLY unavailable.",
                       "Changes detected." if status == 2 else "No changes.")
