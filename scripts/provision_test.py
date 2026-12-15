@@ -760,8 +760,9 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                 after_locks = []
                 require(observe_backend(read, env, work, binding, bucket_args, native_locks=after_locks) == observed,
                         "backend changed")
-                if preview and observed is None:
-                    require(after_locks and after_locks[1:] == before_locks, "unexpected native lock history")
+                if preview:
+                    require(after_locks and after_locks[0][0] == ".tflock" and after_locks[1:] == before_locks,
+                            "unexpected native lock history")
                 print("Diagnostic:", counts["add"], "creates,", counts["change"], "updates.")
                 print("Diagnostic only: no saved plan; APPLY unavailable.",
                       "Changes detected." if status == 2 else "No changes.")

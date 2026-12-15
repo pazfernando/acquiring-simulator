@@ -536,7 +536,7 @@ class StackDispatch(unittest.TestCase):
         outside = dict.fromkeys(config.TEST_VARIABLES, "other") | {"AWS_REGION": "us-east-2", "BASE_DOMAIN": ""}
         proof = self.work / "outside"
         self.assertEqual(scope["run"], "python3 -B scripts/terraform_test_plan.py scope")
-        with self.local_process([sys.executable, *scope["run"].split()[1:]],
+        with self.local_process([sys.executable, *scope["run"].split()[1:]], cwd=Path(__file__).resolve().parents[1],
                                 env=resolve(scope["env"], variables(outside)) | {"GITHUB_OUTPUT": str(proof)}) as proc:
             self.assertEqual(proc.wait(), 0)
         outputs = {"${{ steps.scope.outputs." + key + " }}": value for key, value in
@@ -606,8 +606,10 @@ class StackDispatch(unittest.TestCase):
                     lock = BACKEND["state_key"] + ".tflock"
                     listing = read(env, stage, service, action, *args)
                     ids = range(len(placements), 0, -1)
-                    listing["Versions"].extend(dict(Key=lock, VersionId=f"held{i}", IsLatest=False) for i in ids)
+                    listing["Versions"].extend(dict(Key=lock, VersionId=f"held{i}", IsLatest=False,
+                                                    LastModified=f"2026-12-14T10:{i:02}:00+00:00") for i in ids)
                     listing["DeleteMarkers"] = [dict(Key=lock, VersionId=f"released{i}",
+                                                     LastModified=f"2026-12-14T10:{i:02}:0{i % 2}.000Z",
                                                      IsLatest=i == len(placements)) for i in ids]
                     return listing
             if action == "get-hosted-zone":
@@ -662,24 +664,33 @@ class StackDispatch(unittest.TestCase):
                 self.dispatch("bind")
                 self.assertIn("Diagnostic only", self.dispatch("execute"))
 
-            def lost_history(env, stage, service, action, *args, **kwargs):
+            def changed_history(env, stage, service, action, *args, **kwargs):
+                nonlocal corrupt_at
                 listing = lookup(env, stage, service, action, *args, **kwargs)
-                if action == "list-object-versions" and BACKEND["state_key"] in args and len(placements) == 3:
-                    listing["Versions"].pop()
-                    listing["DeleteMarkers"].pop()
+                if action == "list-object-versions" and BACKEND["state_key"] in args and len(placements) == corrupt_at:
+                    corrupt_at = None
+                    if lose_pair:
+                        listing["Versions"].pop()
+                        listing["DeleteMarkers"].pop()
+                    else:
+                        listing["Versions"][-1]["LastModified"] = "2026-12-14T10:01:00.500Z"
                 return listing
 
-            with patch.object(provision, "aws_json", lost_history):
-                self.assertIn("unexpected native lock history", self.dispatch("execute", 1, GITHUB_RUN_ID="205"))
-            self.state = "v1"
-            self.env["GITHUB_RUN_ID"] = "206"
-            self.dispatch("bind")
-            self.check_cursor_admission(config)
+            with patch.object(provision, "aws_json", changed_history):
+                for run, lose_pair in (("205", True), ("207", False)):
+                    corrupt_at = len(placements) + 1
+                    self.assertIn("unexpected native lock history", self.dispatch("execute", 1, GITHUB_RUN_ID=run))
+                self.state = "v1"
+                self.env["GITHUB_RUN_ID"] = "206"
+                self.dispatch("bind")
+                corrupt_at = len(placements) + 1
+                lose_pair = True
+                self.check_cursor_admission(config)
         self.assertEqual({line.split("=")[0] for line in (self.work / "output").read_text().splitlines()},
                          {"role", "account", "region"})
         self.assertFalse(self.downloads)
         self.assertFalse((self.work / "summary").exists())
-        self.assertEqual(placements, [["us-east-2a", "us-east-2b"]] * 3 + [["us-east-2c", "us-east-2a"]] * 3)
+        self.assertEqual(placements, [["us-east-2a", "us-east-2b"]] * 4 + [["us-east-2c", "us-east-2a"]] * 4)
         self.assertEqual(self.objects, {})
         for invalid in ({"OPERATION": "APPLY"}, {"CANDIDATE": "unexpected"}, {"GITHUB_WORKFLOW_REF": "terraform.yml"},
                         {"DNS_ZONE_ID": ""}, {"BASE_DOMAIN": ""}, {"AWS_REGION": "us-east-1"}, {"AWS_REGION": ""},
@@ -688,9 +699,33 @@ class StackDispatch(unittest.TestCase):
 
     def check_diagnostic_refusals(self, lookup, policy):
         key = BACKEND["state_key"]
-        lock = dict(Key=key+".tflock", VersionId="lock", IsLatest=True)
+        lock = dict(Key=key+".tflock", VersionId="lock", IsLatest=True, LastModified="2026-12-14T10:00:00Z")
         incident = dict(lock, Key=self.prefix+"incidents/9/errored.tfstate")
+
+        def history_delta(first, release, second, latest):
+            def entry(version, stamp):
+                item = dict(lock, VersionId=version, IsLatest=version == "end")
+                if stamp is None:
+                    del item["LastModified"]
+                else:
+                    item["LastModified"] = "2026-12-14T10:00:" + stamp
+                return item
+            return {"Versions": [entry("a", second), entry("z", first)],
+                    "DeleteMarkers": [entry("end", latest), entry("start", release)]}
+
+        invalid = [
+            ("00Z", "02Z", "01Z", "03Z"),  # overlapping acquisitions
+            ("01Z", "00Z", "02Z", "03Z"),
+            ("02Z", "01Z", "00Z", "03Z"),
+            ("00Z", "03Z", "02Z", "01Z"),
+            ("00Z", "01Z", "01.000+00:00", "02Z"),
+            ("00Z", "00Z", "00Z", "00Z"),
+            ("00Z", "01Z", "02.900Z", "02.100Z"),
+        ]
+        invalid.extend(("00Z", stamp, "02Z", "03Z") for stamp in
+                       (None, "01", "01.1234567Z", "01+00:60", "01-00:00", "60Z"))
         for operation, delta in (
+            *(("list-object-versions", history_delta(*times)) for times in invalid),
             ("get-caller-identity", {"Account": "999999999999"}),
             ("get-bucket-location", {"LocationConstraint": "us-west-2"}),
             ("get-bucket-versioning", {"Status": "Suspended"}),
@@ -721,6 +756,8 @@ class StackDispatch(unittest.TestCase):
                     raise provision.PlanError("denied")
                 if delta == {"Versions": [incident]} and key in args:
                     return result
+                if operation == "list-object-versions" and key not in args and delta != {"Versions": [incident]}:
+                    return result
                 return result | delta
 
             with self.subTest(operation=operation, delta=delta), patch.object(provision, "aws_json", conflict):
@@ -748,7 +785,7 @@ class StackDispatch(unittest.TestCase):
         meta = resource("aws_secretsmanager_secret", secret)
         current = resource("aws_secretsmanager_secret_version", version)
 
-        def attempt(pair, valid=False, *, drift=False):
+        def attempt(pair, valid=False, *, drift=False, lost=False):
             body = json.dumps(dict(version=4, serial=7, lineage="12345678-1234-1234-1234-123456789012",
                                    resources=[journal, *subnets, *pair])).encode()
             head = dict(ContentLength=len(body), VersionId=self.state, ServerSideEncryption="AES256")
@@ -767,9 +804,10 @@ class StackDispatch(unittest.TestCase):
 
             self.verbs.clear()
             with patch.object(config, "aws_json", state_read):
-                result = self.dispatch("execute", expected=0 if valid and not drift else 1)
+                result = self.dispatch("execute", expected=0 if valid and not drift and not lost else 1)
             self.assertEqual(self.verbs, ["init"] if valid else [])
-            self.assertIn("backend changed" if drift else "Diagnostic only" if valid else "cursor state", result)
+            self.assertIn("unexpected native lock history" if lost else
+                          "backend changed" if drift else "Diagnostic only" if valid else "cursor state", result)
             self.assertNotIn(arn, result)
             self.assertNotIn(key, result)
 
@@ -777,6 +815,7 @@ class StackDispatch(unittest.TestCase):
             variables = dict(HISTORY_CURSOR_SECRET_ARN=cursor_arn, HISTORY_CURSOR_KEY_ID=cursor_key)
             return resource("aws_lambda_function", dict(environment=[dict(variables=variables)]), name="console")
 
+        attempt([], True, lost=True)
         attempt([], True)
         attempt([], True, drift=True)
         attempt([meta, current, consumer(arn, key)], True)
