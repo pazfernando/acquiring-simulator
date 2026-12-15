@@ -63,7 +63,8 @@ def history(read, bucket, prefix):
     listing = read("s3api", "list-object-versions", *bucket, "--prefix", prefix, "--no-paginate")
     require(listing.get("Name") == bucket[1] and listing.get("Prefix") == prefix
             and listing.get("IsTruncated") is False and not any(listing.get(field) for field in (
-        "NextToken", "NextKeyMarker", "NextVersionIdMarker", "CommonPrefixes",
+        "NextToken", "NextKeyMarker", "NextVersionIdMarker", "CommonPrefixes", "KeyMarker", "VersionIdMarker",
+        "Delimiter",
     )), "incomplete object history")
     versions, deletes = listing.get("Versions", []), listing.get("DeleteMarkers", [])
     require(isinstance(versions, list) and isinstance(deletes, list)
@@ -73,16 +74,24 @@ def history(read, bucket, prefix):
     return versions, deletes
 
 
-def state_version(read, bucket, key):
+def state_version(read, bucket, key, *, diagnostic=False, after_plan=False):
     versions, deletes = history(read, bucket, key)
     require(all(item["Key"] in {key, key + ".tflock", key + ".test-release"} for item in versions + deletes)
             and not any(item["Key"] == key for item in deletes), "incompatible state history")
+    states = [item for item in versions if item["Key"] == key]
     for suffix in (".tflock", ".test-release"):
         entries = [item for item in versions + deletes if item["Key"] == key + suffix]
         if entries:
             latest = [item for item in entries if item["IsLatest"]]
             require(len(latest) == 1 and latest[0] not in versions, "active or ambiguous test writer lock")
-    states = [item for item in versions if item["Key"] == key]
+            if diagnostic:
+                locks = sum(item["Key"] == key + suffix for item in versions)
+                require(len({item["VersionId"] for item in entries}) == len(entries) == 2 * locks,
+                        "incomplete writer lock history")
+                # Before init an unexplained retired lock can hide prior use.
+                # After a fresh locked PLAN only its single lock pair is expected.
+                require(states or (after_plan and suffix == ".tflock" and locks == 1),
+                        "writer history without test state; reconcile privately")
     if not states:
         require(not any(item["Key"] == key + ".test-release" for item in versions + deletes),
                 "release history without test state; reconcile privately")

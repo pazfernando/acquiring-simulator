@@ -143,9 +143,71 @@ def verify_private_bucket(read, bucket_args):
             "test bucket privacy could not be verified; check public blocks and bucket policy")
 
 
-def observe_backend(read, env, work, binding, bucket):
+def reject_known_conflicts(binding):
+    # Known conflicts can veto inspection, but no review can authorize it.
+    for (account, role, name, key), evidence in BACKEND_REVIEWS.items():
+        if account != binding["account"]:
+            continue
+        if evidence.get("history") is not None:
+            require(isinstance(evidence["history"], list) and all(matches(BUCKET, name)
+                    for name in evidence["history"]), "ambiguous historical exclusions")
+            test_preview.check_exclusions(binding, evidence["history"])
+        if name == binding["state_bucket"]:
+            require(evidence.get("region", binding["backend_region"]) == binding["backend_region"],
+                    "conflicting backend location")
+            if role == binding["role"] and key == binding["state_key"]:
+                require(all(k not in evidence or evidence[k] is True for k in (
+                    "active_backend", "transport_enforced", "recovery_denied", "state_equivalent_access")),
+                    "conflicting diagnostic isolation evidence")
+
+
+def diagnostic_isolation(read, binding, bucket, version):
+    """Recognize explicit denies only, never infer isolation from a non-public bucket."""
+    reject_known_conflicts(binding)
+    policy = strict_json(read("s3api", "get-bucket-policy", *bucket)["Policy"])
+    arn = "arn:aws:s3:::" + binding["state_bucket"]
+    prefix = f"first-test/{binding['state_bucket']}/"
+    tls = recovery = False
+    for statement in policy["Statement"]:
+        if statement.get("Effect") != "Deny" or set(statement) - {
+                "Sid", "Effect", "Principal", "Action", "Resource", "Condition"}:
+            continue
+        principal = statement["Principal"]
+        actions = statement["Action"]
+        resources = statement["Resource"]
+        require(isinstance(actions, (str, list)) and isinstance(resources, (str, list)),
+                "ambiguous diagnostic policy")
+        actions = {actions} if isinstance(actions, str) else set(actions)
+        resources = {resources} if isinstance(resources, str) else set(resources)
+        everyone = principal in ("*", {"AWS": "*"})
+        if (everyone and "s3:*" in actions and {arn, arn + "/*"} <= resources
+                and statement.get("Condition") == {"Bool": {"aws:SecureTransport": "false"}}):
+            tls = True
+        if ((everyone or principal == {"AWS": binding["role"]}) and "Condition" not in statement
+                and (actions & {"s3:*", "s3:GetObject*"} or {"s3:GetObject", "s3:GetObjectVersion"} <= actions)
+                and resources & {arn + "/first-test/*", arn + "/" + prefix + "*",
+                                 arn + "/" + prefix + "stack/incidents/*"}):
+            recovery = True
+    require(tls and recovery, "unverified diagnostic transport or recovery isolation")
+
+    # Inspect metadata only. A lost state with surviving writer/incident
+    # records is not a new stack, even when the state listing is empty.
+    versions, markers = history(read, bucket, prefix)
+    require(not markers and (version is not None or not versions),
+            "ambiguous recovery history; reconcile privately")
+    for phase in ("stack", "product"):
+        scope = prefix + phase + "/"
+        validate_attempts([v for v in versions if v["Key"].startswith(scope)], scope + "attempts/")
+    require(all(v["Key"].startswith((prefix + "stack/", prefix + "product/")) for v in versions),
+            "unknown recovery records; reconcile privately")
+
+
+def observe_backend(read, env, work, binding, bucket, *, after_plan=False):
     verify_private_bucket(read, bucket)
-    version = state_version(read, bucket, binding["state_key"])
+    preview = binding.get("preview", False)
+    version = state_version(read, bucket, binding["state_key"], diagnostic=preview, after_plan=after_plan)
+    if preview:
+        diagnostic_isolation(read, binding, bucket, version)
     if version is None:
         return None
     return read_state(env, binding | {"state_version": version}, work)
@@ -155,15 +217,21 @@ def check_attempts(read, private, prefix, plan_run):
     # Retain the old one-shot marker as a stop signal. New attempts are
     # immutable pairs; missing completion (including cancellation) blocks all writers.
     versions, deletes = history(read, private, prefix + "/attempt")
-    keys = {item["Key"] for item in versions}
     attempts = prefix + "/attempts/"
-    require(not deletes and len(keys) == len(versions)
+    require(not deletes, "previous apply incident; reconcile privately")
+    keys = validate_attempts(versions, attempts)
+    require(f"{attempts}{plan_run}/start" not in keys, "previous apply consumed this plan")
+
+
+def validate_attempts(versions, attempts):
+    keys = {item["Key"] for item in versions}
+    require(len(keys) == len(versions)
             and all(item["IsLatest"] and re.fullmatch(re.escape(attempts) + r"[1-9][0-9]*/(start|success)",
                                                       item["Key"]) for item in versions)
             and {key.rsplit("/", 1)[0] for key in keys if key.endswith("/start")}
             == {key.rsplit("/", 1)[0] for key in keys if key.endswith("/success")},
             "previous apply incident; reconcile privately")
-    require(f"{attempts}{plan_run}/start" not in keys, "previous apply consumed this plan")
+    return keys
 
 
 def dependencies(read, inputs, expected=None):
@@ -418,7 +486,7 @@ def put_once(read, bucket, key, path):
 BACKEND_REVIEWS = {}
 
 
-def backend_review(binding, *, diagnostic=False):
+def backend_review(binding):
     key = tuple(binding[k] for k in ("account", "role", "state_bucket", "state_key"))
     review = BACKEND_REVIEWS.get(key, {})
     require(type(review.get("valid_until")) is int and review["valid_until"] > time.time() + SESSION_SECONDS
@@ -426,13 +494,11 @@ def backend_review(binding, *, diagnostic=False):
             and review.get("state_equivalent_access") is True and review.get("active_backend") is True,
             "unverified active backend or recovery isolation")
     history = review.get("history")
-    if not diagnostic or history is not None:
-        require(isinstance(history, list) and all(matches(BUCKET, b) for b in history)
-                and len(history) == len(set(history)) and binding["state_bucket"] not in history,
-                "unverified historical exclusions")
-    if not diagnostic:
-        require(all(review.get(k) is True for k in ("complete_history", "isolated_plan_permissions",
-                    "exclusive_prefix", "no_removal_barriers")), "unverified backend custody")
+    require(isinstance(history, list) and all(matches(BUCKET, b) for b in history)
+            and len(history) == len(set(history)) and binding["state_bucket"] not in history,
+            "unverified historical exclusions")
+    require(all(review.get(k) is True for k in ("complete_history", "isolated_plan_permissions",
+                "exclusive_prefix", "no_removal_barriers")), "unverified backend custody")
     return review
 
 
@@ -481,22 +547,32 @@ def remove_plan(read, private, key, version):
 def plan_identity(read, private, key, *, uploaded=None):
     versions, markers = history(read, private, key)
     require(not markers and len(versions) == 1 and versions[0]["Key"] == key and versions[0]["IsLatest"],
-            "missing or ambiguous saved plan")
+            "missing or ambiguous saved plan; reconcile privately")
     version = versions[0]["VersionId"]
     require(uploaded is None or version == uploaded, "private plan version changed")
+    head = read("s3api", "head-object", *private, "--key", key)
+    require(head["VersionId"] == version and not head.get("DeleteMarker") and is_sse_s3(head),
+            "unverified plan storage; reconcile privately")
     try:
-        head = read("s3api", "head-object", *private, "--key", key)
         match = re.fullmatch(r'expiry-date="([^"]+ GMT)", rule-id="[^"]+"', head.get("Expiration", ""))
-        require(head["VersionId"] == version and is_sse_s3(head) and match, "unverified plan storage or expiry")
+        require(match, "unverified plan expiry")
         expiry = int(parsedate_to_datetime(match[1]).timestamp())
-    except (ReleaseRefused, PlanError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+    except (ReleaseRefused, TypeError, ValueError):
         if uploaded is not None:
             remove_plan(read, private, key, uploaded)
         raise
-    if time.time() >= expiry:
-        remove_plan(read, private, key, version)
+    if uploaded is not None and time.time() >= expiry:
+        remove_plan(read, private, key, uploaded)
         raise ReleaseRefused("saved plan expired")
     return {"version": version, "expiry": expiry}
+
+
+def check_reviewed_expiry(read, private, key, identity):
+    # Only called after the approval digest authenticates bytes, version and expiry.
+    if time.time() >= identity["expiry"]:
+        require(plan_identity(read, private, key) == identity, "saved plan changed; reconcile privately")
+        remove_plan(read, private, key, identity["version"])
+        raise ReleaseRefused("saved plan expired")
 
 
 def custody_bucket(environ, binding, inputs):
@@ -612,8 +688,8 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         private = bucket_args
         if custody:
             require(custody == bucket, "foreign custody")
-        if preview or binding.get("product"):
-            review = backend_review(binding, diagnostic=preview)
+        if binding.get("product"):
+            review = backend_review(binding)
             require(review["region"] == binding["backend_region"], "unreviewed backend location")
         prefix = f"first-test/{bucket}/stack"
         saved_key = f"{PLAN_PREFIX}{plan_run}.tfplan"
@@ -662,11 +738,12 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             binding["plan"] = identity
             receipt = read("s3api", "get-object", *private, "--key", saved_key,
                            "--version-id", identity["version"], "--checksum-mode", "ENABLED", str(plan))
-            require(is_sse_s3(receipt) and receipt["VersionId"] == identity["version"]
+            require(is_sse_s3(receipt) and not receipt.get("DeleteMarker") and receipt["VersionId"] == identity["version"]
                     and receipt["ChecksumSHA256"] == base64.b64encode(bytes.fromhex(sha256(plan))).decode(),
                     "invalid private plan storage")
             digest = review_digest(plan_run, environ["GITHUB_SHA"], binding, inputs, plan)
-            require(digest == approval, "saved plan or reviewed inputs changed")
+            require(digest == approval, "saved plan or reviewed inputs changed; reconcile privately")
+            check_reviewed_expiry(read, private, saved_key, identity)
         else:
             path.write_text(json.dumps(inputs, allow_nan=False).replace("${", "$${").replace("%{", "%%{"))
             require_budget(environ, PLAN_TIMEOUT + LOCK_CLEANUP_TIMEOUT + 8 * AWS_TIMEOUT)
@@ -677,9 +754,10 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                                             "-json", output=events)
                     events.seek(0)
                     counts = test_preview.validate_events(events.read(), observed is None, status)
-                print("Diagnostic:", counts["add"], "creates,", counts["change"], "updates.")
                 require_current_main()
-                require(observe_backend(read, env, work, binding, bucket_args) == observed, "backend changed")
+                require(observe_backend(read, env, work, binding, bucket_args, after_plan=True) == observed,
+                        "backend changed")
+                print("Diagnostic:", counts["add"], "creates,", counts["change"], "updates.")
                 print("Diagnostic only: no saved plan; APPLY unavailable.",
                       "Changes detected." if status == 2 else "No changes.")
                 return
@@ -756,13 +834,17 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         marker = work / "attempt"
         marker.write_text(f"{environ['GITHUB_RUN_ID']}:{digest}")
         budget = APPLY_TIMEOUT + APPLY_GRACE + RECOVERY_TIMEOUT
-        require(plan_identity(read, private, saved_key) == identity, "saved plan changed")
-        require(time.time() + APPLY_TIMEOUT + APPLY_GRACE + 3 * AWS_TIMEOUT < identity["expiry"],
+        require(plan_identity(read, private, saved_key) == identity, "saved plan changed; reconcile privately")
+        check_reviewed_expiry(read, private, saved_key, identity)
+        # Reserve, list/head the reviewed identity again, remove and confirm history.
+        cleanup_budget = 5 * AWS_TIMEOUT
+        require(time.time() + APPLY_TIMEOUT + APPLY_GRACE + cleanup_budget < identity["expiry"],
                 "insufficient time before plan expiry")
-        require_budget(environ, budget + 3 * AWS_TIMEOUT)
+        require_budget(environ, budget + cleanup_budget)
         put_once(read, private, f"{attempt}/start", marker)
         # Consume the remote version before mutation. Even an interrupted
         # apply then leaves only the private runner copy and the audit trail.
+        require(plan_identity(read, private, saved_key) == identity, "saved plan changed; reconcile privately")
         remove_plan(read, private, saved_key, identity["version"])
         require(review_digest(plan_run, environ["GITHUB_SHA"], binding, inputs, plan) == approval,
                 "approved bytes changed")
@@ -793,9 +875,6 @@ def configure(environ, binding):
     if environ["OPERATION"] == "PLAN":
         require(not environ.get("CANDIDATE"), "unexpected diagnostic candidate")
         inputs = test_preview.bind(environ, binding)
-        review = backend_review(binding, diagnostic=True)
-        if review.get("history") is not None:
-            test_preview.check_exclusions(binding, review["history"])
         binding.update(preview=True, custody="")
     else:
         candidate = environ.get("CANDIDATE", "")

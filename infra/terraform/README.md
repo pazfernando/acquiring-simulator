@@ -78,8 +78,12 @@ and current and noncurrent version expiry for saved plans. Only the existing
 backend bucket and exclusive `plans/test/` prefix are eligible. State, locks,
 audit, attempts and recovery stay outside that prefix; release storage stays
 separate. Only exact temporary versions may be removed. No environment input
-can attest historical safety or effective permissions. The internal evidence
-is absent; even diagnostics require verified active backend isolation. See the [manual procedure](../../docs/aws-operation-a.md#manual-test-terraform).
+can attest historical safety or effective permissions. Full custody evidence
+is absent. Standalone PLAN independently checks the owner-bound location,
+private versioned storage, transport and recovery denies, exact state and
+writer history, and compatible TEST identity before init and after planning.
+It cannot establish historical exclusions or publish a plan. Expiry never
+authorizes deleting a replacement version. See the [manual procedure](../../docs/aws-operation-a.md#manual-test-terraform).
 A missing state bucket, ambiguous history,
 active lock or changed state stops the run. `APPLY` consumes only a privately
 saved plan approved by the owner after PLAN. Both jobs use the selected
