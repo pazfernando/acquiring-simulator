@@ -101,8 +101,9 @@ def check_scope(environ):
         raise PlanError("incomplete outside Environment scope evidence")
     for name, digest in outside.items():
         value = environ.get(name, "")
+        shared_region = name == "AWS_REGION" and value == REGION
         if (not matches("[a-f0-9]{64}", digest)
-                or (value and digest == scope_digest(value))):
+                or (not shared_region and value and digest == scope_digest(value))):
             raise PlanError(f"cannot prove test Environment scope for {name}; remove fallback or supply distinct value")
 
 

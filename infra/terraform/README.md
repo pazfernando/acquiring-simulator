@@ -65,7 +65,9 @@ APPLY requires the exact successful push CI candidate and starts with a new full
 
 Only `AWS_ACCOUNT_ID`, `AWS_ROLE_ARN`, `AWS_REGION`, `TF_STATE_BUCKET`,
 `TF_STATE_KEY`, `DNS_ZONE_ID` and `BASE_DOMAIN` enter both scope checks.
-Repository fallback blocks these inputs. Retired variables and secrets are ignored.
+Standalone PLAN, full PLAN, APPLY and the product handoff require `AWS_REGION=us-east-2`.
+Only this pinned value may match a nonempty value outside the `test` Environment.
+GitHub Required reviewers on `test` alone governs approval and self-review for both routes. Retired variables and secrets are ignored.
 The `console`, `auth`, `ws`, `api`, `acl` and `processor` hosts are derived
 from the validated base domain. The workflow
 materializes a private root using the pinned backend and providers from `envs/stack`.
@@ -75,8 +77,8 @@ Both TEST roots use one wildcard name. They discover or request the CloudFront
 certificate in `us-east-1` and the regional certificate in `us-east-2`. Identical
 challenges share one CNAME; DNS overwrite is forbidden. No test
 extension ARN is trusted until the exact regional version is verified.
-Full provisioning and APPLY remain blocked; run-level review counts do
-not prove independent approval of the two jobs.
+Full provisioning and APPLY remain blocked. Job ordering alone does not prove
+that GitHub requests a separate decision after PLAN in the same run.
 The test state bucket and its settings are externally
 managed. Both initial and subsequent `PLAN` runs check ownership, region,
 versioning, privacy, [SSE-S3](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/state-encryption-sse-s3.md)
@@ -92,11 +94,13 @@ can attest historical safety or effective permissions. Full custody evidence
 is absent. Standalone PLAN independently checks the owner-bound location,
 private versioned storage, transport and recovery denies, exact state and
 writer history, and compatible TEST identity before init and after planning.
+Without state history, earlier released native lock pairs are allowed; the
+diagnostic must add one released pair without losing any earlier pair.
 It cannot establish historical exclusions or publish a plan. Expiry never
 authorizes deleting a replacement version. See the [manual procedure](../../docs/aws-operation-a.md#manual-test-terraform).
 A missing state bucket, ambiguous history,
 active lock or changed state stops the run. `APPLY` consumes only a privately
-saved plan approved by the owner after PLAN. Both jobs use the selected
+saved plan approved separately after PLAN. Both jobs use the selected
 `test` Environment directly. In the APPLY route only, PLAN approval also
 authorizes product steps after verified full no-change. With changes, only
 independent APPLY approval covers those steps, after successful exact APPLY.
