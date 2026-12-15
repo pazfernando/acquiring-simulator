@@ -15,11 +15,11 @@ class PreviewChecks(unittest.TestCase):
         env = {key: value for key, value in enrolled().items() if key in {"BASE_DOMAIN", "DNS_ZONE_ID"}}
         env.update(OPERATION="PLAN", GITHUB_JOB="plan")
         bucket = "acq-sim-test-releases-123456789012-us-east-2"
-        for delta, binding in (({}, BACKEND | {"state_bucket": bucket}),
-                               ({"PRIVATE_BUCKET": bucket}, BACKEND),
-                               ({"LEGACY_STATE_BUCKET_NAMES": json.dumps([bucket])}, BACKEND)):
-            with self.assertRaises(preview.PlanError):
-                preview.bind(env | delta, binding)
+        retired = {"PRIVATE_BUCKET": bucket, "LEGACY_STATE_BUCKET_NAMES": json.dumps([bucket]),
+                   "ACL_FQDN": "acl.production.example.org", "HISTORY_CURSOR": "ignored"}
+        self.assertEqual(preview.bind(env | retired, BACKEND), preview.bind(env, BACKEND))
+        with self.assertRaises(preview.PlanError):
+            preview.bind(env | retired, BACKEND | {"state_bucket": bucket})
 
     def test_manual_cursor_alias_and_mixed_certificates_are_refused(self):
         env = enrolled()

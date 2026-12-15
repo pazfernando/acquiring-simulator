@@ -805,33 +805,20 @@ def check_release(doc: dict, report: Report) -> None:
 
 
 def check_terraform(doc: dict, report: Report) -> None:
-    from terraform_test_plan import (
-        AUTOMATIC, BACKEND_VARIABLES, DERIVED, JOB_MINUTES, OPTIONAL, SENSITIVE_INPUTS, SESSION_SECONDS, SUPPLIED, input_name, scoped_names,
-    )
+    from terraform_test_plan import JOB_MINUTES, SESSION_SECONDS, TEST_VARIABLES
 
     job_map = jobs(doc)
     dispatch = on_block(doc)
-    inputs = ((dispatch or {}).get("workflow_dispatch") or {}).get("inputs") or {}
-    expected = {
-        "target": {"type": "environment", "required": True, "default": "test"},
-        "operation": {"type": "choice", "required": True, "options": ["PLAN"], "default": "PLAN"},
-    }
     report.check(
-        "Only the approved trigger and inputs",
-        set(dispatch or {}) == {"workflow_dispatch", "workflow_call"}
-        and dispatch["workflow_call"] == {
+        "Terraform is reusable only, with no forwarded secrets",
+        dispatch == {"workflow_call": {
             "inputs": {k: {"type": "string", "required": True} for k in ("target", "operation", "candidate")},
-            "secrets": {"HISTORY_CURSOR": {"required": False}},
-        }
-        and {name: {k: v for k, v in spec.items() if k != "description"}
-             for name, spec in inputs.items()} == expected,
+        }},
     )
 
     route = job_map.get("route") or {}
     route_steps = steps_of(route)
-    scope_env = {name: "${{ vars." + name + " }}" for name in (
-        "AWS_ACCOUNT_ID", "AWS_ROLE_ARN", *scoped_names())}
-    scope_env["CURSOR_OUTSIDE"] = "${{ secrets.HISTORY_CURSOR != '' }}"
+    scope_env = {name: "${{ vars." + name + " }}" for name in TEST_VARIABLES}
     operation_guard = '( "$OPERATION" != PLAN && "$OPERATION" != APPLY )'
     report.check(
         "the unbound resolver rejects dispatch outside canonical protected main test",
@@ -844,6 +831,7 @@ def check_terraform(doc: dict, report: Report) -> None:
             and step["env"] == {
                 "TARGET": "${{ inputs.target }}",
                 "OPERATION": "${{ inputs.operation }}",
+                "CANDIDATE": "${{ inputs.candidate }}",
                 "REPOSITORY_OWNER_ID": "${{ github.repository_owner_id }}",
                 "REF_PROTECTED": "${{ github.ref_protected }}",
             }
@@ -856,7 +844,9 @@ def check_terraform(doc: dict, report: Report) -> None:
             '"$GITHUB_REF" != refs/heads/main || "$REF_PROTECTED" != true || '
             f'"$TARGET" != test || {operation_guard} || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then '
             f'echo "::error::Terraform requires manual test dispatch on protected main in the canonical repository." '
-            'exit 1 fi'
+            'exit 1 fi '
+            'if [[ ( "$OPERATION" == PLAN && -n "$CANDIDATE" ) || ( "$OPERATION" == APPLY && -z "$CANDIDATE" ) ]]; then '
+            'echo "::error::A CI candidate is required only for APPLY." exit 1 fi'
         ),
     )
 
@@ -882,20 +872,14 @@ def check_terraform(doc: dict, report: Report) -> None:
                 "outside_account_id", "outside_role_arn", "outside_scope")
         },
     )
-    enrolled = {name: "${{ vars." + name + " }}" for name in BACKEND_VARIABLES}
-    enrolled.update({
+    enrolled = scope_env | {
+        "CANDIDATE": "${{ inputs.candidate }}",
         "OUTSIDE_SCOPE": "${{ needs.route.outputs.outside_scope }}",
         "OPERATION": "${{ inputs.operation }}", "GH_TOKEN": "${{ github.token }}",
         "GITHUB_REF_PROTECTED": "${{ github.ref_protected }}",
         "OUTSIDE_AWS_ACCOUNT_ID": "${{ needs.route.outputs.outside_account_id }}",
         "OUTSIDE_AWS_ROLE_ARN": "${{ needs.route.outputs.outside_role_arn }}",
-    })
-    for field in (SUPPLIED | OPTIONAL | DERIVED) - AUTOMATIC:
-        name = input_name(field)
-        context = "secrets" if field in SENSITIVE_INPUTS else "vars"
-        enrolled[name] = "${{ " + context + "." + name + " }}"
-    enrolled["CURSOR_CONFIGURED"] = "${{ secrets.HISTORY_CURSOR != '' }}"
-    enrolled["CANDIDATE"] = "${{ inputs.candidate }}"
+    }
     helper = "python3 -B scripts/provision_test.py "
 
     def assume(binding):
@@ -923,10 +907,7 @@ def check_terraform(doc: dict, report: Report) -> None:
         and plan.get("runs-on") == "ubuntu-latest"
         and plan.get("timeout-minutes") == JOB_MINUTES,
     )
-    product_env = {k: enrolled[k] for k in (
-        "OPERATION", "CANDIDATE", "GH_TOKEN", "GITHUB_REF_PROTECTED", "OUTSIDE_SCOPE",
-        "OUTSIDE_AWS_ACCOUNT_ID", "OUTSIDE_AWS_ROLE_ARN", "AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "AWS_REGION",
-        "TF_STATE_BUCKET", "TF_STATE_KEY", "BASE_DOMAIN", "DNS_ZONE_ID")}
+    product_env = enrolled.copy()
     product_env["STACK"] = "${{ steps.stack.outcome }}"
     product_env.update({key: "${{ steps.stack.outputs." + value + " }}" for key, value in {
         "OUTCOME": "outcome", "RELEASE": "release", "READY": "apply_ready", "REVIEW": "review_digest",
@@ -993,23 +974,38 @@ def check_product(doc, terraform, report):
     writer = jobs(terraform)["plan"]
     gate = jobs(terraform).get("result", {})
     report.check("one serialized manual TEST entry; no cloud identity in candidate",
-                 on_block(doc) == {"workflow_dispatch": None}
+                 on_block(doc) == {"workflow_dispatch": {"inputs": {
+                     "target": {"type": "environment", "required": True, "default": "test"},
+                     "operation": {"type": "choice", "required": True, "default": "PLAN", "options": ["PLAN", "APPLY"]},
+                 }}}
+                 and set(doc) in ({"name", "on", "permissions", "jobs", "concurrency"},
+                                  {"name", True, "permissions", "jobs", "concurrency"})
                  and set(flow) == {"candidate", "infrastructure"}
                  and doc.get("permissions") == {"contents": "read"}
                  and doc.get("concurrency") == {"group": "acquiring-simulator-test-product",
                                                 "cancel-in-progress": False}
-                 and candidate.get("permissions") == {"contents": "read", "actions": "read"}
-                 and not candidate.get("environment")
-                 and steps_of(candidate)[0] == writer["steps"][1]
-                 and run_text(candidate).strip() == "python3 -B scripts/deploy_product.py candidate"
-                 and candidate["outputs"]["candidate"] == "${{ steps.ci.outputs.candidate }}")
-    report.check("the local workflow call receives only the tested candidate and fixed TEST operation",
+                 and candidate == {
+                     "if": "github.repository_id == '1464183820' && github.repository_owner_id == '819418' && "
+                           "github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1'",
+                     "runs-on": "ubuntu-latest", "timeout-minutes": 10,
+                     "permissions": {"contents": "read", "actions": "read"},
+                     "outputs": {"candidate": "${{ steps.ci.outputs.candidate }}"},
+                     "steps": [
+                         {"name": "Validate TEST dispatch",
+                          "env": {"TARGET": "${{ inputs.target }}", "OPERATION": "${{ inputs.operation }}"},
+                          "run": 'if [[ "$TARGET" != test || ( "$OPERATION" != PLAN && "$OPERATION" != APPLY ) ]]; then\n'
+                                 '  echo "::error::Expected target test and operation PLAN or APPLY."\n  exit 1\nfi\n'},
+                         writer["steps"][1] | {"if": "inputs.operation == 'APPLY'"},
+                         {"id": "ci", "if": "inputs.operation == 'APPLY'", "env": {"GH_TOKEN": "${{ github.token }}"},
+                          "run": "python3 -B scripts/deploy_product.py candidate"},
+                     ],
+                 })
+    report.check("both operations call Terraform after successful validation, including PLAN without a bundle",
                  flow.get("infrastructure") == {
                      "uses": "./.github/workflows/terraform.yml", "needs": "candidate",
-                     "if": "needs.candidate.result == 'success' && needs.candidate.outputs.candidate != ''",
                      "permissions": writer["permissions"],
-                     "with": {"target": "test", "operation": "APPLY", "candidate": "${{ needs.candidate.outputs.candidate }}"},
-                     "secrets": {"HISTORY_CURSOR": "${{ secrets.HISTORY_CURSOR }}"},
+                     "with": {"target": "${{ inputs.target }}", "operation": "${{ inputs.operation }}",
+                              "candidate": "${{ needs.candidate.outputs.candidate }}"},
                  })
     report.check("status only: require product success on exactly the terminal branch",
                  gate == {"needs": ["plan", "apply"], "permissions": {}, "runs-on": "ubuntu-latest",

@@ -273,6 +273,7 @@ class StackDispatch(unittest.TestCase):
             PATH="/offline", HOME=temp.name, GH_TOKEN="fixture", GITHUB_ACTIONS="true",
             GITHUB_REF_PROTECTED="true", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ATTEMPT="1",
             GITHUB_REPOSITORY=provision.TEST_REPOSITORY, GITHUB_REF="refs/heads/main", GITHUB_SHA="a"*40,
+            GITHUB_WORKFLOW_REF=provision.TEST_REPOSITORY + "/.github/workflows/deploy-product.yml@refs/heads/main",
             GITHUB_RUN_ID="202", GITHUB_ACTOR="planner", GITHUB_ACTOR_ID="17", OPERATION="PLAN",
             GITHUB_JOB="plan", GITHUB_STEP_SUMMARY=str(self.work / "summary"),
             TEST_BUDGET_START=str(int(provision.time.clock_gettime(provision.time.CLOCK_BOOTTIME))),
@@ -418,8 +419,7 @@ class StackDispatch(unittest.TestCase):
             run = int(args[2].split("/")[-1])
             repo = {"id": 1464183820}
             return result(dict(id=run, event="push" if run == 101 else "workflow_dispatch",
-                               path=".github/workflows/" + ("ci.yml" if run == 101 else (
-                                   "deploy-product.yml" if os.environ["OPERATION"] == "APPLY" else "terraform.yml")),
+                               path=".github/workflows/" + ("ci.yml" if run == 101 else "deploy-product.yml"),
                                head_sha=self.env["GITHUB_SHA"], head_branch="main", run_attempt=1,
                                status="completed" if run == 101 else "in_progress",
                                conclusion="success" if run == 101 else None, repository=repo,
@@ -523,6 +523,8 @@ class StackDispatch(unittest.TestCase):
             if field not in {"base_domain", "dns_zone_id"}:
                 self.env.pop(config.input_name(field), None)
         self.assertFalse(provision.BACKEND_REVIEWS)
+        self.env.update(ACL_FQDN="acl.production.example.org", ENABLE_LIVE_TRACE="true",
+                        HISTORY_CURSOR="ignored", CURSOR_CONFIGURED="true", LAMBDA_PACKAGE="ignored")
         read = self.aws
         placements = []
         arn = "arn:aws:s3:::" + BACKEND["state_bucket"]
@@ -605,9 +607,8 @@ class StackDispatch(unittest.TestCase):
         self.assertFalse((self.work / "summary").exists())
         self.assertEqual(placements, [["us-east-2a", "us-east-2b"]] + [["us-east-2c", "us-east-2a"]] * 3)
         self.assertEqual(self.objects, {})
-        for invalid in ({"OPERATION": "APPLY"}, {"CURSOR_CONFIGURED": "true"},
-                        {"ENABLE_LIVE_TRACE": "true"}, {"DNS_ZONE_ID": ""}, {"BASE_DOMAIN": ""},
-                        {"AWS_REGION": "us-east-1"}, {"ACL_FQDN": "processor.test.example"}):
+        for invalid in ({"OPERATION": "APPLY"}, {"CANDIDATE": "unexpected"}, {"GITHUB_WORKFLOW_REF": "terraform.yml"},
+                        {"DNS_ZONE_ID": ""}, {"BASE_DOMAIN": ""}, {"AWS_REGION": "us-east-1"}):
             self.dispatch("bind", expected=1, **invalid)
 
     def check_diagnostic_refusals(self, lookup, policy):
@@ -833,6 +834,16 @@ class StackDispatch(unittest.TestCase):
             self.dispatch("execute", 1)
         self.assertFalse(self.verbs)
 
+    def test_both_routes_require_independent_human_dispatch(self):
+        for action in ("PLAN", "APPLY"):
+            for actor in (self.review["user"], self.actor | {"type": "Bot"}):
+                Path(self.env["GITHUB_EVENT_PATH"]).write_text(json.dumps({"sender": actor}))
+                env = self.env | dict(OPERATION=action, GITHUB_ACTOR=actor["login"], GITHUB_ACTOR_ID=str(actor["id"]))
+                with patch.object(provision, "github") as lookup, \
+                        self.assertRaisesRegex(ReleaseRefused, "independent planner"):
+                    provision.operation(env)
+                lookup.assert_not_called()
+
     def test_terminal_no_change_needs_attributed_plan_not_just_one_review(self):
         with patch.dict(os.environ, self.env | {"OPERATION": "APPLY"}, clear=True):
             with patch.object(provision, "require_job_attribution", self.attribution):
@@ -928,6 +939,7 @@ class StackDispatch(unittest.TestCase):
         self.plan()
         github = provision.github
         for delta in ({"id": 201}, {"event": "push"}, {"head_sha": "b"*40}, {"run_attempt": 2},
+                      {"path": ".github/workflows/terraform.yml"},
                       {"status": "completed"}, {"head_repository": {"id": 123}},
                       {"id": 202.0}, {"repository": {"id": 1464183820.0}},
                       {"head_repository": {"id": 1464183820.0}},
@@ -1212,7 +1224,7 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(self.verbs, ["init", "plan"]*2)
         self.assertFalse(self.objects)
         self.dispatch("bind", 1, OPERATION="APPLY")
-        self.dispatch("bind", 1, PRIVATE_BUCKET=BACKEND["state_bucket"])
+        self.dispatch("bind", PRIVATE_BUCKET=BACKEND["state_bucket"])
 
     def test_slow_preflight_and_slow_reservation(self):
         self.plan()
@@ -1229,7 +1241,7 @@ class StackDispatch(unittest.TestCase):
         self.planner = 819418
         self.dispatch("bind", 1)
         self.planner = 17
-        for delta in (dict(LAMBDA_PACKAGE=json.dumps(ARTIFACT)), dict(DEMO_SUBJECT="different"),
+        for delta in (dict(LAMBDA_PACKAGE=json.dumps(ARTIFACT)), dict(BASE_DOMAIN="different.example"),
                       dict(TF_STATE_KEY="test/other.tfstate"), dict(GITHUB_SHA="c"*40),
                       dict(REVIEW_DIGEST="0"*64)):
             self.dispatch("execute", 1, **delta)
@@ -1245,7 +1257,6 @@ class StackDispatch(unittest.TestCase):
                                      ("LEGACY_STATE_BUCKET_NAMES", "null"), ("LEGACY_STATE_BUCKET_NAMES", "{}"),
                                      ("ACL_TRUSTSTORE_URI", "s3://fixture-test-state/acl.pem"),
                                      ("PROCESSOR_TRUSTSTORE_URI", "s3://fixture-test-state/processor.pem"),
-                                     ("CONSOLE_BUCKET_NAME", "fixture-test-state"),
                                      ("LAMBDA_PACKAGE", json.dumps(ARTIFACT | {"bucket": "fixture-test-state"}))):
                     self.dispatch(mode, 1, OPERATION=phase, **{field: value})
         self.assertFalse((self.work / "output").exists())
