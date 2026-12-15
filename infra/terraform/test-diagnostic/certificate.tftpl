@@ -1,0 +1,83 @@
+# Shared by the diagnostic and both delivery paths.
+variable "base_domain" { type = string }
+variable "existing_certificate" { type = string }
+variable "viewer_certificate" { type = string }
+variable "external_validation" { type = tuple([string, string]) }
+
+resource "aws_acm_certificate" "test" {
+  count             = var.existing_certificate == null ? 1 : 0
+  domain_name       = "*.${var.base_domain}"
+  validation_method = "DNS"
+  lifecycle { prevent_destroy = true }
+}
+
+resource "aws_acm_certificate" "viewer" {
+  provider          = aws.us_east_1
+  count             = var.viewer_certificate == null ? 1 : 0
+  domain_name       = "*.${var.base_domain}"
+  validation_method = "DNS"
+  lifecycle { prevent_destroy = true }
+}
+
+locals {
+  challenges = [for cert in concat(aws_acm_certificate.test, aws_acm_certificate.viewer) : [
+    lower(trimsuffix(one(cert.domain_validation_options).resource_record_name, ".")),
+    trimsuffix(one(cert.domain_validation_options).resource_record_value, ".")
+  ]]
+  validation_names = var.external_validation == null ? aws_route53_record.validation[*].fqdn : [var.external_validation[0]]
+}
+
+resource "aws_route53_record" "validation" {
+  count           = var.external_validation == null && length(local.challenges) > 0 ? 1 : 0
+  zone_id         = var.dns_zone_id
+  name            = local.challenges[0][0]
+  type            = "CNAME"
+  records         = [local.challenges[0][1]]
+  ttl             = 60
+  allow_overwrite = false
+  lifecycle {
+    prevent_destroy = true
+    precondition {
+      condition     = length(distinct(local.challenges)) == 1
+      error_message = "Regional wildcard challenges disagree."
+    }
+  }
+}
+
+resource "aws_acm_certificate_validation" "test" {
+  count                   = length(aws_acm_certificate.test)
+  certificate_arn         = aws_acm_certificate.test[0].arn
+  validation_record_fqdns = local.validation_names
+  lifecycle {
+    precondition {
+      condition     = var.external_validation == null || alltrue([for challenge in local.challenges : challenge == var.external_validation])
+      error_message = "External validation must match the exact ACM challenge."
+    }
+  }
+}
+
+resource "aws_acm_certificate_validation" "viewer" {
+  provider                = aws.us_east_1
+  count                   = length(aws_acm_certificate.viewer)
+  certificate_arn         = aws_acm_certificate.viewer[0].arn
+  validation_record_fqdns = local.validation_names
+  lifecycle {
+    precondition {
+      condition     = var.external_validation == null || alltrue([for challenge in local.challenges : challenge == var.external_validation])
+      error_message = "External validation must match the exact ACM challenge."
+    }
+  }
+}
+
+locals {
+  viewer_certificate_arn = var.viewer_certificate != null ? var.viewer_certificate : aws_acm_certificate_validation.viewer[0].certificate_arn
+  test_certificate_arn   = var.existing_certificate != null ? var.existing_certificate : aws_acm_certificate_validation.test[0].certificate_arn
+}
+
+output "test_certificate_arn" {
+  value = local.test_certificate_arn
+}
+
+output "viewer_certificate_arn" {
+  value = local.viewer_certificate_arn
+}

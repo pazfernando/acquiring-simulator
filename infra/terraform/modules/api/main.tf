@@ -133,6 +133,20 @@ resource "aws_iam_role_policy_attachment" "test_acl_identity" {
   policy_arn = aws_iam_policy.test_acl_identity[0].arn
 }
 
+resource "aws_iam_role_policy" "cursor" {
+  count = var.environment == "test" ? 1 : 0
+  name  = "read-history-cursor"
+  role  = aws_iam_role.console.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "secretsmanager:GetSecretValue"
+      Resource = var.test_history.cursor_secret_arn
+    }]
+  })
+}
+
 resource "aws_lambda_function" "console" {
   function_name     = "${var.name_prefix}-console-api"
   description       = "Console HTTP API for the synthetic acquiring simulator"
@@ -163,7 +177,8 @@ resource "aws_lambda_function" "console" {
       CONNECTIONS_TTL_ATTRIBUTE = var.test_history.ttl_attribute
       WS_API_AUDIENCE           = var.test_history.ws_audience
       HISTORY_CURSOR_KEY_ID     = var.test_history.cursor_key_id
-      HISTORY_CURSOR_KEY_B64    = var.test_history.cursor_key_b64
+      HISTORY_CURSOR_SECRET_ARN = var.test_history.cursor_secret_arn
+      SECRETS_MANAGER_TTL       = "0"
       } : {}, {
       ENVIRONMENT                = var.environment
       JOURNAL_TABLE              = var.journal_table_name
@@ -187,7 +202,8 @@ resource "aws_lambda_function" "console" {
       condition = var.environment != "test" || try(
         can(regex("^[A-Za-z][A-Za-z0-9_]{0,63}$", var.test_history.ttl_attribute)) &&
         length(trimspace(var.test_history.cursor_key_id)) > 0 &&
-        can(regex("^[A-Za-z0-9+/]{43,}={0,2}$", var.test_history.cursor_key_b64)) &&
+        var.test_acl_identity != null &&
+        startswith(var.test_history.cursor_secret_arn, "arn:aws:secretsmanager:${var.test_acl_identity.region}:${var.test_acl_identity.account_id}:") &&
         var.test_history.ws_audience != var.api_audience,
         false
       )
@@ -197,7 +213,7 @@ resource "aws_lambda_function" "console" {
 
   tags = var.tags
 
-  depends_on = [aws_cloudwatch_log_group.console, aws_iam_role_policy_attachment.test_acl_identity]
+  depends_on = [aws_cloudwatch_log_group.console, aws_iam_role_policy_attachment.test_acl_identity, aws_iam_role_policy.cursor]
 }
 
 resource "aws_apigatewayv2_api" "console" {

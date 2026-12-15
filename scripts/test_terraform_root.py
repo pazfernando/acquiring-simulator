@@ -7,23 +7,42 @@ import sys
 SOURCE = Path(__file__).resolve().parents[1] / "infra/terraform"
 DEPLOY_TYPES = {"aws_iam_role", "aws_iam_policy", "aws_iam_role_policy_attachment"}
 OIDC_TYPE = "aws_iam_openid_connect_provider"
+# Empty until publisher, region, architecture and exact version are verified.
+TEST_EXTENSION_ARN = None
 
 
-def materialize(destination, *, omit_recovery_input=False):
+def materialize(destination, *, omit_recovery_input=False, diagnostic=False):
     root = destination / "envs/stack"
     root.mkdir(parents=True)
     source = SOURCE / root.relative_to(destination)
     for path in (*source.glob("*.tf"), source / ".terraform.lock.hcl"):
+        if diagnostic and path.name not in {"backend.tf", "versions.tf", "cursor.tf", ".terraform.lock.hcl"}:
+            continue
         shutil.copyfile(path, root / path.name)
     modules = destination / "modules"
     for path in (SOURCE / "modules").glob("*/*.tf"):
+        if diagnostic and path.parent.name not in {"network", "data"}:
+            continue
         if path.parent.name == "identity" and path.name not in {"runtime.tf", "variables.tf"}:
             continue
         target = modules / path.relative_to(SOURCE / "modules")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, target)
+    if diagnostic:
+        for path in (SOURCE / "test-diagnostic").glob("*.tftpl"):
+            shutil.copyfile(path, root / path.with_suffix(".tf").name)
+        return root
     shutil.copyfile(SOURCE / "modules/identity/test/outputs.tftpl",
                     modules / "identity/outputs.tf")
+    # Never transpose another region's publisher. An empty allowlist denies
+    # every extension until an independently verified regional pin is supplied.
+    api = modules / "api/variables.tf"
+    text, count = re.subn(r'^      can\(regex\("\^arn:aws:lambda:us-east-2:.*extension_arn\)\) &&$',
+                          f'      var.test_acl_identity.extension_arn == "{TEST_EXTENSION_ARN or ""}" &&\n'
+                          '      length(var.test_acl_identity.extension_arn) > 0 &&', api.read_text(), flags=re.M)
+    if count != 1:
+        raise ValueError("unexpected extension validation")
+    api.write_text(text)
     if omit_recovery_input:
         # The deployment policy that consumes this set is absent in test.
         # Remove its unused wiring rather than asserting an empty inventory.
@@ -39,6 +58,39 @@ def materialize(destination, *, omit_recovery_input=False):
     records = re.findall(r'^resource "aws_route53_record" "(\w+)" \{$', (root / "dns.tf").read_text(), re.M)
     if len(set(records)) != 7:
         raise ValueError("unexpected test DNS records")
+    shutil.copyfile(SOURCE / "test-diagnostic/certificate.tftpl", root / "certificate.tf")
+    main = root / "main.tf"
+    variables = root / "variables.tf"
+    text, names = main.read_text(), variables.read_text()
+    for label in ("api", "auth", "console", "ws", "acl", "processor"):
+        field = f"{label}_certificate_arn"
+        if text.count("var." + field) != 1:
+            raise ValueError("unexpected certificate wiring")
+        text = text.replace("var." + field, "local.viewer_certificate_arn" if label == "console" else "local.test_certificate_arn")
+        names, count = re.subn(rf'^variable "{field}" \{{.*?^\}}\n', "", names, flags=re.M | re.S)
+        if count != 1:
+            raise ValueError("unexpected certificate declaration")
+    text, count = re.subn(r'^  test_backend_version = .*?^  \) : null\n', "\n", text, flags=re.M | re.S)
+    if count != 2:
+        raise ValueError("unexpected numeric backend bindings")
+    text, count = re.subn(r'^  versioned_test_backends = .*?^  \} : null\n', "", text, flags=re.M | re.S)
+    if count != 1:
+        raise ValueError("unexpected versioned backend block")
+    main.write_text(text)
+    variables.write_text(names)
+    # Only the isolated TEST root points at product-managed aliases. The
+    # writer grants invocation after publishing an immutable version. An
+    # existing managed permission would plan a delete and must be refused.
+    mtls = modules / "mtls/main.tf"
+    body, count = re.subn(r'^resource "aws_lambda_permission" "backend" \{.*?^\}\n',
+                          "", mtls.read_text(), flags=re.M | re.S)
+    if count != 1:
+        raise ValueError("unexpected backend permission ownership")
+    mtls.write_text(body)
+    (root / "product.tf").write_text(
+        'output "acl_api_id" { value = module.mtls_acl.api_id }\n'
+        'output "processor_api_id" { value = module.mtls_processor.api_id }\n'
+    )
     (root / "test_override.tf").write_text(
         '# The private test module never constructs deployment trust.\n'
         'variable "github_oidc_subject" {\n'
@@ -67,6 +119,10 @@ def deployment_identity(resource, role, values):
 
 
 def guard_resource(resource, values, role, bucket, error):
+    if resource["type"] == "aws_lambda_function":
+        for environment in values.get("environment") or []:
+            if "HISTORY_CURSOR_KEY_B64" in (environment.get("variables") or {}):
+                raise error("legacy cursor material requires private reconciliation")
     if deployment_identity(resource, role, values):
         raise error("test cannot manage a deployment identity")
     if bucket and resource["type"].startswith("aws_s3"):
@@ -77,7 +133,56 @@ def guard_resource(resource, values, role, bucket, error):
                 raise error("test cannot manage its state backend")
 
 
+def guard_cursor(resources, account, error):
+    """Only the root count[0] pair in cursor.tf may supply runtime references."""
+    secret = "aws_secretsmanager_secret"
+    version = secret + "_version"
+    pair = {}
+    references = []
+    message = "incompatible cursor state requires private reconciliation"
+    for resource in resources:
+        kind = resource["type"]
+        if kind == "random_password" and resource.get("name") == "cursor":
+            raise error(message)
+        if kind == "aws_lambda_function":
+            for instance in resource["instances"]:
+                for environment in instance["attributes"].get("environment") or []:
+                    variables = environment.get("variables") or {}
+                    if "HISTORY_CURSOR_SECRET_ARN" in variables or "HISTORY_CURSOR_KEY_ID" in variables:
+                        references.append((variables.get("HISTORY_CURSOR_SECRET_ARN"),
+                                           variables.get("HISTORY_CURSOR_KEY_ID")))
+        if kind not in (secret, version) and resource.get("name") != "history_cursor":
+            continue
+        instances = resource.get("instances")
+        if (kind not in (secret, version) or kind in pair or resource.get("module") is not None
+                or resource.get("name") != "history_cursor" or resource["mode"] != "managed"
+                or not isinstance(instances, list) or len(instances) != 1):
+            raise error(message)
+        index = instances[0].get("index_key")
+        attrs = instances[0].get("attributes")
+        if (type(index) is not int or index != 0 or not isinstance(attrs, dict)
+                or any(attrs.get(k) is not None for k in ("secret_string", "secret_binary", "secret_string_wo"))):
+            raise error(message)
+        pair[kind] = attrs
+    if not pair and not references:
+        return
+    metadata, current = pair.get(secret, {}), pair.get(version, {})
+    name = "/acq-sim/test/history-cursor"
+    arn, key = metadata.get("arn"), current.get("version_id")
+    marker = current.get("secret_string_wo_version")
+    if (metadata.get("name") != name or not isinstance(arn, str)
+            or not re.fullmatch(rf"arn:aws:secretsmanager:us-east-2:{account}:secret:{name}-[A-Za-z0-9]{{6}}", arn)
+            or metadata.get("id") != arn or current.get("secret_id") != arn or current.get("arn") != arn
+            or not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9-]{32,64}", key)
+            or current.get("id") != f"{arn}|{key}" or current.get("version_stages") != ["AWSCURRENT"]
+            or type(marker) is not int or marker != 1 or any(ref != (arn, key) for ref in references)):
+        raise error(message)
+
+
 def guard_state(state, role, error, bucket=None):
+    journal = []
+    account = role.split(":")[4]
+    guard_cursor(state["resources"], account, error)
     for resource in state["resources"]:
         if bucket and (resource["mode"] not in ("managed", "data")
                        or not isinstance(resource.get("instances"), list)):
@@ -85,7 +190,25 @@ def guard_state(state, role, error, bucket=None):
         if resource["mode"] == "managed":
             guard_resource(resource, {}, role, bucket, error)
             for instance in resource["instances"]:
-                guard_resource(resource, instance["attributes"], role, bucket, error)
+                values = instance["attributes"]
+                guard_resource(resource, values, role, bucket, error)
+                arn = values.get("arn", "")
+                kind = resource["type"]
+                viewer = (not resource.get("module") and resource.get("name") == "viewer"
+                          and kind in ("aws_acm_certificate", "aws_acm_certificate_validation"))
+                edge = resource.get("module") == "module.console" and (
+                    kind.startswith(("aws_cloudfront_", "aws_wafv2_")) or
+                    (kind.startswith("aws_cloudwatch_log_") and resource.get("name") == "waf"))
+                region = "us-east-1" if viewer or edge else "us-east-2"
+                if (instance.get("deposed") or instance.get("status") == "tainted"
+                        or values.get("region") not in (None, region)
+                        or (arn and not re.fullmatch(rf"arn:aws:[^:]+:(?:{region})?:(?:{account})?:.+", arn))):
+                    raise error("incompatible managed test state")
+                if (resource.get("module"), resource["type"], resource.get("name"),
+                        instance.get("index_key")) == ("module.data", "aws_dynamodb_table", "this", "journal"):
+                    journal.append(arn)
+    if journal != [f"arn:aws:dynamodb:us-east-2:{account}:table/acq-sim-test-journal"]:
+        raise error("missing or ambiguous test journal identity")
 
 
 def guard_plan(plan, role, error, bucket=None):
@@ -109,4 +232,5 @@ def guard_plan(plan, role, error, bucket=None):
 
 if __name__ == "__main__":
     destination = Path(sys.argv[1])
-    materialize(destination)
+    materialize(destination, diagnostic=sys.argv[2:] == ["--diagnostic"],
+                omit_recovery_input=sys.argv[2:] == ["--omit-recovery-input"])

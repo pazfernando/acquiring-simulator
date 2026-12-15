@@ -1,6 +1,13 @@
 name: terraform
 
 on:
+  workflow_call:
+    inputs:
+      target: {type: string, required: true}
+      operation: {type: string, required: true}
+      candidate: {type: string, required: true}
+    secrets:
+      HISTORY_CURSOR: {required: false}
   workflow_dispatch:
     inputs:
       target:
@@ -13,7 +20,7 @@ on:
         type: choice
         required: true
         default: PLAN
-        options: [PLAN, APPLY]
+        options: [PLAN]
 
 permissions:
   contents: read
@@ -64,22 +71,19 @@ jobs:
           AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
           ACL_AUDIENCE: ${{ vars.ACL_AUDIENCE }}
           ACL_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.ACL_BACKEND_LAMBDA_INVOKE_ARN }}
-          ACL_CERTIFICATE_ARN: ${{ vars.ACL_CERTIFICATE_ARN }}
           ACL_FQDN: ${{ vars.ACL_FQDN }}
           ACL_IDENTITY: ${{ vars.ACL_IDENTITY }}
           ACL_TRUSTSTORE_URI: ${{ vars.ACL_TRUSTSTORE_URI }}
           ACL_TRUSTSTORE_VERSION: ${{ vars.ACL_TRUSTSTORE_VERSION }}
           ALARM_TOPIC_ARN: ${{ vars.ALARM_TOPIC_ARN }}
-          API_CERTIFICATE_ARN: ${{ vars.API_CERTIFICATE_ARN }}
           API_FQDN: ${{ vars.API_FQDN }}
-          AUTH_CERTIFICATE_ARN: ${{ vars.AUTH_CERTIFICATE_ARN }}
           AUTH_FQDN: ${{ vars.AUTH_FQDN }}
           AVAILABILITY_ZONES: ${{ vars.AVAILABILITY_ZONES }}
+          BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
           BOOTSTRAP_ADMIN_SECRET_ARN: ${{ vars.BOOTSTRAP_ADMIN_SECRET_ARN }}
           CONNECTIONS_TTL_ATTRIBUTE: ${{ vars.CONNECTIONS_TTL_ATTRIBUTE }}
           CONSOLE_AUDIENCE: ${{ vars.CONSOLE_AUDIENCE }}
           CONSOLE_BUCKET_NAME: ${{ vars.CONSOLE_BUCKET_NAME }}
-          CONSOLE_CERTIFICATE_ARN: ${{ vars.CONSOLE_CERTIFICATE_ARN }}
           CONSOLE_FQDN: ${{ vars.CONSOLE_FQDN }}
           CONSOLE_RELEASE_SHA256: ${{ vars.CONSOLE_RELEASE_SHA256 }}
           DEMO_SUBJECT: ${{ vars.DEMO_SUBJECT }}
@@ -87,11 +91,8 @@ jobs:
           ENABLE_LIVE_TRACE: ${{ vars.ENABLE_LIVE_TRACE }}
           KEYCLOAK_IMAGE_DIGEST: ${{ vars.KEYCLOAK_IMAGE_DIGEST }}
           LAMBDA_PACKAGE: ${{ vars.LAMBDA_PACKAGE }}
-          LEGACY_STATE_BUCKET_NAMES: ${{ vars.LEGACY_STATE_BUCKET_NAMES }}
           LIVE_DEMO_CONTEXT: ${{ vars.LIVE_DEMO_CONTEXT }}
-          PRIVATE_BUCKET: ${{ vars.PRIVATE_BUCKET }}
           PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN }}
-          PROCESSOR_CERTIFICATE_ARN: ${{ vars.PROCESSOR_CERTIFICATE_ARN }}
           PROCESSOR_FQDN: ${{ vars.PROCESSOR_FQDN }}
           PROCESSOR_TRUSTSTORE_URI: ${{ vars.PROCESSOR_TRUSTSTORE_URI }}
           PROCESSOR_TRUSTSTORE_VERSION: ${{ vars.PROCESSOR_TRUSTSTORE_VERSION }}
@@ -100,7 +101,6 @@ jobs:
           TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
           TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
           WS_AUDIENCE: ${{ vars.WS_AUDIENCE }}
-          WS_CERTIFICATE_ARN: ${{ vars.WS_CERTIFICATE_ARN }}
           WS_FQDN: ${{ vars.WS_FQDN }}
           CURSOR_OUTSIDE: ${{ secrets.HISTORY_CURSOR != '' }}
         run: python3 -B scripts/terraform_test_plan.py scope
@@ -108,6 +108,8 @@ jobs:
   plan:
     name: Plan the test stack
     outputs:
+      outcome: ${{ steps.stack.outputs.outcome }}
+      product: ${{ steps.product.outcome }}
       apply_ready: ${{ steps.stack.outputs.apply_ready }}
       review_digest: ${{ steps.stack.outputs.review_digest }}
       plan_review: ${{ steps.stack.outputs.plan_review }}
@@ -131,8 +133,8 @@ jobs:
         id: binding
         env: &test_inputs
           OPERATION: ${{ inputs.operation }}
+          CANDIDATE: ${{ inputs.candidate }}
           GH_TOKEN: ${{ github.token }}
-          PRIVATE_BUCKET: ${{ vars.PRIVATE_BUCKET }}
           OUTSIDE_SCOPE: ${{ needs.route.outputs.outside_scope }}
           GITHUB_REF_PROTECTED: ${{ github.ref_protected }}
           OUTSIDE_AWS_ACCOUNT_ID: ${{ needs.route.outputs.outside_account_id }}
@@ -144,41 +146,35 @@ jobs:
           TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
           ACL_AUDIENCE: ${{ vars.ACL_AUDIENCE }}
           ACL_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.ACL_BACKEND_LAMBDA_INVOKE_ARN }}
-          ACL_CERTIFICATE_ARN: ${{ vars.ACL_CERTIFICATE_ARN }}
           ACL_FQDN: ${{ vars.ACL_FQDN }}
           ACL_TRUSTSTORE_URI: ${{ vars.ACL_TRUSTSTORE_URI }}
           ACL_TRUSTSTORE_VERSION: ${{ vars.ACL_TRUSTSTORE_VERSION }}
           ALARM_TOPIC_ARN: ${{ vars.ALARM_TOPIC_ARN }}
-          API_CERTIFICATE_ARN: ${{ vars.API_CERTIFICATE_ARN }}
           API_FQDN: ${{ vars.API_FQDN }}
-          AUTH_CERTIFICATE_ARN: ${{ vars.AUTH_CERTIFICATE_ARN }}
           AUTH_FQDN: ${{ vars.AUTH_FQDN }}
           AVAILABILITY_ZONES: ${{ vars.AVAILABILITY_ZONES }}
+          BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
           BOOTSTRAP_ADMIN_SECRET_ARN: ${{ vars.BOOTSTRAP_ADMIN_SECRET_ARN }}
           CONNECTIONS_TTL_ATTRIBUTE: ${{ vars.CONNECTIONS_TTL_ATTRIBUTE }}
           CONSOLE_AUDIENCE: ${{ vars.CONSOLE_AUDIENCE }}
           CONSOLE_BUCKET_NAME: ${{ vars.CONSOLE_BUCKET_NAME }}
-          CONSOLE_CERTIFICATE_ARN: ${{ vars.CONSOLE_CERTIFICATE_ARN }}
           CONSOLE_FQDN: ${{ vars.CONSOLE_FQDN }}
           DEMO_SUBJECT: ${{ vars.DEMO_SUBJECT }}
           DNS_ZONE_ID: ${{ vars.DNS_ZONE_ID }}
           ENABLE_LIVE_TRACE: ${{ vars.ENABLE_LIVE_TRACE }}
           KEYCLOAK_IMAGE_DIGEST: ${{ vars.KEYCLOAK_IMAGE_DIGEST }}
           LAMBDA_PACKAGE: ${{ vars.LAMBDA_PACKAGE }}
-          LEGACY_STATE_BUCKET_NAMES: ${{ vars.LEGACY_STATE_BUCKET_NAMES }}
           PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN: ${{ vars.PROCESSOR_BACKEND_LAMBDA_INVOKE_ARN }}
-          PROCESSOR_CERTIFICATE_ARN: ${{ vars.PROCESSOR_CERTIFICATE_ARN }}
           PROCESSOR_FQDN: ${{ vars.PROCESSOR_FQDN }}
           PROCESSOR_TRUSTSTORE_URI: ${{ vars.PROCESSOR_TRUSTSTORE_URI }}
           PROCESSOR_TRUSTSTORE_VERSION: ${{ vars.PROCESSOR_TRUSTSTORE_VERSION }}
           SIMULATOR_AUDIENCE: ${{ vars.SIMULATOR_AUDIENCE }}
           ACL_IDENTITY: ${{ vars.ACL_IDENTITY }}
           CONSOLE_RELEASE_SHA256: ${{ vars.CONSOLE_RELEASE_SHA256 }}
-          HISTORY_CURSOR: ${{ secrets.HISTORY_CURSOR }}
+          CURSOR_CONFIGURED: ${{ secrets.HISTORY_CURSOR != '' }}
           LIVE_DEMO_CONTEXT: ${{ vars.LIVE_DEMO_CONTEXT }}
           SERVICE_SUBJECTS: ${{ vars.SERVICE_SUBJECTS }}
           WS_AUDIENCE: ${{ vars.WS_AUDIENCE }}
-          WS_CERTIFICATE_ARN: ${{ vars.WS_CERTIFICATE_ARN }}
           WS_FQDN: ${{ vars.WS_FQDN }}
         run: python3 -B scripts/provision_test.py bind
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
@@ -202,11 +198,57 @@ jobs:
         id: stack
         env: *test_inputs
         run: python3 -B scripts/provision_test.py execute
+      - name: Clear Terraform session before product binding
+        if: always()
+        run: printf '%s\n' AWS_ACCESS_KEY_ID= AWS_SECRET_ACCESS_KEY= AWS_SESSION_TOKEN= >> "$GITHUB_ENV"
+      - name: Verify stack handoff and terminal authorization
+        id: terminal
+        if: inputs.operation == 'APPLY'
+        env: &product_inputs
+          OPERATION: ${{ inputs.operation }}
+          CANDIDATE: ${{ inputs.candidate }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REF_PROTECTED: ${{ github.ref_protected }}
+          OUTSIDE_SCOPE: ${{ needs.route.outputs.outside_scope }}
+          OUTSIDE_AWS_ACCOUNT_ID: ${{ needs.route.outputs.outside_account_id }}
+          OUTSIDE_AWS_ROLE_ARN: ${{ needs.route.outputs.outside_role_arn }}
+          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+          BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
+          DNS_ZONE_ID: ${{ vars.DNS_ZONE_ID }}
+          STACK: ${{ steps.stack.outcome }}
+          OUTCOME: ${{ steps.stack.outputs.outcome }}
+          RELEASE: ${{ steps.stack.outputs.release }}
+          READY: ${{ steps.stack.outputs.apply_ready }}
+          REVIEW: ${{ steps.stack.outputs.review_digest }}
+          BASELINE: ${{ steps.stack.outputs.plan_review }}
+        run: python3 -B scripts/deploy_product.py bind
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        if: steps.terminal.outputs.role != ''
+        with:
+          role-to-assume: ${{ steps.terminal.outputs.role }}
+          allowed-account-ids: ${{ steps.terminal.outputs.account }}
+          aws-region: ${{ steps.terminal.outputs.region }}
+          audience: sts.amazonaws.com
+          role-session-name: test-release
+          role-duration-seconds: 1200
+          mask-aws-account-id: true
+          unset-current-credentials: true
+          translate-env-variables: false
+          action-timeout-s: 60
+      - name: Install synthetic backends, stage console and verify smoke
+        id: product
+        if: steps.terminal.outputs.role != ''
+        env: *product_inputs
+        run: python3 -B scripts/deploy_product.py deploy
 
   apply:
     name: Apply the reviewed test stack
     needs: [route, plan]
-    if: inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != '' && needs.plan.outputs.plan_review != ''
+    if: inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' && needs.plan.outputs.outcome == 'changed' && needs.plan.outputs.product == 'skipped' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != '' && needs.plan.outputs.plan_review != ''
     environment: ${{ inputs.target }}
     env:
       REVIEW_DIGEST: ${{ needs.plan.outputs.review_digest }}
@@ -215,4 +257,26 @@ jobs:
     timeout-minutes: 24
     concurrency: *writer
     permissions: *writer_permissions
+    outputs:
+      product: ${{ steps.product.outcome }}
     steps: *writer_steps
+
+  result:
+    needs: [plan, apply]
+    if: ${{ !cancelled() && inputs.operation == 'APPLY' }}
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require successful product completion on the correct branch
+        env:
+          PLAN: ${{ needs.plan.result }}
+          OUTCOME: ${{ needs.plan.outputs.outcome }}
+          PLAN_PRODUCT: ${{ needs.plan.outputs.product }}
+          APPLY: ${{ needs.apply.result }}
+          APPLY_PRODUCT: ${{ needs.apply.outputs.product }}
+        run: |
+          case "$PLAN:$OUTCOME:$PLAN_PRODUCT:$APPLY:$APPLY_PRODUCT" in
+            success:unchanged:success:skipped:|success:changed:skipped:success:success) exit 0 ;;
+            *) exit 1 ;;
+          esac

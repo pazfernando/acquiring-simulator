@@ -52,21 +52,46 @@ is deliberate rather than duplicating application packaging.
 
 ## Existing test backend
 
-The [manual test workflow](../../docs/aws-operation-a.md#manual-test-terraform)
-uses only `envs/stack`. The test state bucket and its settings are externally
+The December 14 correction keeps TEST workloads in Ohio (`us-east-2`).
+The external state bucket's owner-checked location is discovered independently.
+Never migrate the stack or change bucket configuration to satisfy a check.
+The test release path is incomplete; see the [operational limits](../../docs/aws-operation-a.md#plan).
+
+The [TEST workflow](../../docs/aws-operation-a.md#manual-test-terraform)
+materializes a private root using the pinned backend and providers from `envs/stack`.
+The seven-input diagnostic uses `test-diagnostic/` with the same network, data and cursor
+addresses, without hosted workloads or deployment trust. It is not an applyable bootstrap.
+Both TEST roots use one wildcard name. They discover or request the CloudFront
+certificate in `us-east-1` and the regional certificate in `us-east-2`. Identical
+challenges share one CNAME; DNS overwrite is forbidden. No test
+extension ARN is trusted until the exact regional version is verified.
+Full provisioning and APPLY remain blocked; run-level review counts do
+not prove independent approval of the two jobs.
+The test state bucket and its settings are externally
 managed. Both initial and subsequent `PLAN` runs check ownership, region,
 versioning, privacy, [SSE-S3](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/state-encryption-sse-s3.md)
 and exact key history. Only confirmed absence of state permits a new stack.
 Existing state is read by version and bound by lineage and serial. Under the
 [test demo ADR](../../docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md),
 new and existing stacks use native locking and require verified private custody
-and version expiry for saved plans. See the [manual procedure](../../docs/aws-operation-a.md#manual-test-terraform).
+and current and noncurrent version expiry for saved plans. Only the existing
+backend bucket and exclusive `plans/test/` prefix are eligible. State, locks,
+audit, attempts and recovery stay outside that prefix; release storage stays
+separate. Only exact temporary versions may be removed. No environment input
+can attest historical safety or effective permissions. Full custody evidence
+is absent. Standalone PLAN independently checks the owner-bound location,
+private versioned storage, transport and recovery denies, exact state and
+writer history, and compatible TEST identity before init and after planning.
+It cannot establish historical exclusions or publish a plan. Expiry never
+authorizes deleting a replacement version. See the [manual procedure](../../docs/aws-operation-a.md#manual-test-terraform).
 A missing state bucket, ambiguous history,
 active lock or changed state stops the run. `APPLY` consumes only a privately
 saved plan approved by the owner after PLAN. Both jobs use the selected
-`test` Environment directly. The first approval permits planning only.
-Enablement requires verified provider enforcement. Manual runs neither
-require nor change automatic release readiness.
+`test` Environment directly. In `deploy-product` only, PLAN approval also
+authorizes product steps after verified full no-change. With changes, only
+independent APPLY approval covers those steps, after successful exact APPLY.
+The terminal job must complete Terraform validation and cleanup first.
+Enablement requires verified provider enforcement. Standalone runs are unsaved diagnostics only.
 
 State is environment-separated by key and locked with S3-native `use_lockfile`.
 State, `.tflock` and `.test-release` writes must explicitly request `AES256`.
@@ -91,29 +116,27 @@ outside test workflow access.
 
 ## Required inputs (fail closed)
 
-Every value below is a required variable or a documented deployment input. None
-has a fabricated default. `terraform plan` fails rather than improvising.
+These are shared root inputs, not a list of GitHub variables. The isolated TEST root uses Ohio, two certificates for one wildcard and derived backend alias URIs. `terraform plan` fails rather than improvising.
 
 | Group | Inputs |
 | --- | --- |
 | Account/region/environment | `aws_account_id`, `environment`, `availability_zones` (region defaults to `us-east-2` and is validated) |
 | Domains/DNS | `console_fqdn`, `api_fqdn`, `auth_fqdn`, `ws_fqdn`, `acl_fqdn`, `processor_fqdn`, `dns_zone_id`, `console_bucket_name` |
 | Certificates | `console_certificate_arn` (us-east-1), `api_certificate_arn`, `auth_certificate_arn`, `ws_certificate_arn`, `acl_certificate_arn`, `processor_certificate_arn` (us-east-2) |
-| State and publication isolation | `state_bucket_arn`, `state_key`, `release_artifact_bucket_name`; `legacy_state_bucket_names` (reviewed set for custody and release enrollment; optional for manual diagnostic PLAN, empty only if none exist) |
-| Connections and history | `connections_ttl_attribute` (`CONNECTIONS_TTL_ATTRIBUTE`, `[A-Za-z][A-Za-z0-9_]{0,63}`); `test_history_cursor` (Environment secret `HISTORY_CURSOR`, JSON object with exactly `key_id` and `key_b64`, nonempty identifier and base64 encoding of at least 32 bytes) |
+| State and publication isolation | `state_bucket_arn`, `state_key`, `release_artifact_bucket_name`; `legacy_state_bucket_names` (internally reviewed exclusions for TEST custody, never a TEST operator input; empty only with affirmative evidence) |
+| Connections and history | Test uses `expiresAt` and a version-pinned Secrets Manager reference. Never supply cursor key material through variables or GitHub secrets. |
 | Deployment identity | Test: the GitHub `test` Environment's existing `AWS_ROLE_ARN` and same-account `AWS_ACCOUNT_ID`. Base production root: `github_oidc_subject`, `create_oidc_provider`, `existing_oidc_provider_arn`. |
 | Audiences/identity | `console_audience`, `acl_audience`, `simulator_audience`, `ws_audience`, `demo_subject` |
-| Test live trace (reviewed normal updates) | `enable_test_live_trace`: JSON `true`; `test_live_demo_context`: `acquirerRef`, `merchantRef`, `terminalRef`, `currency` from the approved synthetic demo context; `test_service_subjects`: `console`, `acl` with exact approved service subjects; `test_acl_identity`: `parameter_name` (under `/test/`), `parameter_version` (positive integer), `kms_key_arn` (test-account key in `us-east-2`), `extension_arn` (versioned ARM64 Parameters and Secrets Lambda extension), `assertion_key_id` (approved key identifier). First provisioning leaves LIVE disabled. |
+| Test live trace | `enable_test_live_trace` defaults to `false`. Only an approved opt-in requires `test_live_demo_context`. Both modes require `test_service_subjects` and `test_acl_identity`, including the pinned regional ARM64 extension and versioned service identity. |
 | Artifacts (built by CI, recorded by digest) | `console_api_artifact`, `mtls_authorizer_artifact`, `ws_authorizer_artifact`, `ws_notifier_artifact` (bucket, key, S3 version, base64 SHA-256) |
 | Backends | `acl_backend_lambda_invoke_arn`, `acl_backend_lambda_name`, `processor_backend_lambda_invoke_arn`, `processor_backend_lambda_name` |
 | mTLS custody | `acl_truststore_uri`, `acl_truststore_version`, `processor_truststore_uri`, `processor_truststore_version` (exact S3 version, never `latest`) |
-| Keycloak | `keycloak_image_digest` (`@sha256:` required), optional `bootstrap_admin_secret_arn` |
+| Keycloak | `keycloak_image_digest` (`@sha256:` required); `bootstrap_admin_secret_arn` is forbidden for test |
 | Operations | optional `alarm_topic_arn`; sizing/proposal defaults are variables and are confirmed in the cost statement |
 
 Manual `TF_STATE_KEY` must fully match `(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate`
 and fit in 1024 bytes including the `.test-release` suffix. Use references only for the ACL identity. The manual stack workflow consumes
-direct test settings, not an inventory. Prepare the private stack JSON only
-for release enrollment after independent readback of actual state.
+direct test settings, not an inventory. No private stack JSON is accepted by deploy-product.
 
 Not authored here because the design is open: the Keycloak realm import
 artifact and client/key registration (blocked on D-5 / G0). No realm JSON is
@@ -297,40 +320,11 @@ protection).
 5. No alarm notification contact exists until `alarm_topic_arn` is supplied.
 6. `aurora_engine_version` defaults to the major version `17`; a minor pin is a
    deployment input for reproducibility.
-# Automatic test release
+## TEST product delivery
 
-With the checked-in test lifecycle set to `ready`, `.github/workflows/ci.yml`
-consumes the verified ZIP bundle from the initial protected-main push. The
-`test-stage` job uses the GitHub `test` Environment's `AWS_ROLE_ARN`.
-It compares the `apply_role_arn` in the digest-pinned
-`test-release-inventory.json` with that role, and verifies the account,
-region, backend and `TEST_STACK_INPUTS`.
-`test-stage-policy.json` binds `artifact_bucket` and `console_bucket`; neither
-may be the state bucket. The existing protected `APPROVED_TEST_INVENTORY_SHA256`
-and `APPROVED_TEST_STAGE_SHA256` bind the exact JSON bytes. These are test
-deployment inputs; this repository supplies no target values.
+Only `deploy-product.yml` invokes the full TEST route. See the [operator guide](../../docs/aws-operation-a.md#manual-test-terraform) for exact PLAN/APPLY gates, outputs and current blockers. CI and the unsaved diagnostic cannot deploy. The external backend, deployment trust and production root remain outside the private TEST configuration.
 
-The consumer reserves `<test state key>.test-release` in the existing encrypted,
-versioned state bucket before staging. It applies the private, shape-checked
-Lambda plan, verifies the five code digests, then generates and applies a separate
-static-only plan. It checks LIVE CloudFront function bytes and the current S3
-static versions before releasing the reservation. Terraform retains its own S3
-state lock for both applies. A retained marker means the attempt needs state and
-serving readback before any separately authorized recovery; the job never clears
-an orphan or rolls back automatically. The provider environment and bucket must
-enforce the single writer and prevent out-of-band overwrites to a served prefix.
-
-For initial wiring on an existing stack, the stage policy can additionally bind
-`runtime_plan_sha256`. This is SHA-256 of UTF-8 JSON with sorted keys and compact
-separators: `{"creates": [...], "console_api": {...}}`. `creates` contains the
-exact reviewed plan resource-change records for the named idle-sweep and console
-identity resources, sorted by address. `console_api` contains changed `layers`
-and `environment` values as `[before, after]` pairs. Review this projection
-privately; the console environment can contain sensitive configuration. Routine
-same-configuration delivery has no wiring diff and needs no per-release pin.
-The writer refuses first provisioning, destructive changes, drift, and changes
-to its own role. The existing pipeline role needs its reviewed test permissions
-in effect before attempting runtime wiring.
+Terraform owns the five infrastructure functions, API integrations and console infrastructure. Full PLAN can conditionally stage their verified CI ZIP in the existing release bucket. The private root targets stable `acq-sim-test-{acl,processor}:test` aliases and exposes the actual API IDs. Product code owns those two functions, published versions, aliases and invoke grants. A prior Terraform-owned grant would require deletion: stop for reconciliation, never migrate it automatically. Product execution checks the deployed resource IDs and exact state version again before writing, stages console bytes and runs smoke without invoking Terraform. Public activation remains blocked.
 
 The test console sends purchases through the pinned S2 ACL only after retrieving
 the exact configured version of the test `SecureString`. Its value is a JSON

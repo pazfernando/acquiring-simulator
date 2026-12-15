@@ -148,7 +148,7 @@ variable "test_history" {
     ttl_attribute          = string
     ws_audience            = string
     cursor_key_id          = string
-    cursor_key_b64         = string
+    cursor_secret_arn      = string
   })
   sensitive = true
   default   = null

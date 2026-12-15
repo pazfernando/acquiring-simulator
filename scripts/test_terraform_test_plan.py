@@ -31,7 +31,7 @@ STATE_EVIDENCE = {
     "state_version": "fixture-version",
     "state_lineage": "12345678-0000-0000-0000-000000000002",
 }
-BINDING = BACKEND | STATE_EVIDENCE
+BINDING = BACKEND | STATE_EVIDENCE | {"backend_region": "us-east-1"}
 
 
 STACK = delivery.REPO_ROOT / "infra/terraform/envs/stack"
@@ -42,19 +42,18 @@ def workload_fixture():
         "availability_zones": ["us-east-2a", "us-east-2b"],
         "connections_ttl_attribute": "expiresAt",
         "dns_zone_id": "ZFIXTURE",
-        "console_bucket_name": "fixture-test-console",
+        "console_bucket_name": f"acq-sim-test-console-{ACCOUNT}-us-east-2",
         "release_artifact_bucket_name": "fixture-artifacts",
         "legacy_state_bucket_names": ["fixture-historical-state"],
-        "demo_subject": "synthetic-test-subject",
+        "demo_subject": "acq-test-console-demo",
         "keycloak_image_digest": f"fixture.invalid/keycloak@sha256:{'a' * 64}",
-        "test_history_cursor": {"key_id": "fixture", "key_b64": "A" * 43 + "="},
     }
     for domain in plan.DOMAINS:
         region = "us-east-1" if domain == "console" else "us-east-2"
         values[f"{domain}_fqdn"] = f"{domain}.test.example"
         values[f"{domain}_certificate_arn"] = f"arn:aws:acm:{region}:{ACCOUNT}:certificate/{KEY_ID}"
     for audience in plan.AUDIENCES:
-        values[f"{audience}_audience"] = f"test-{audience}"
+        values[f"{audience}_audience"] = "acq-test-" + ("observation" if audience == "ws" else audience)
     for artifact in plan.ARTIFACTS:
         values[f"{artifact}_artifact"] = {
             "bucket": "fixture-artifacts", "key": f"{artifact}.zip",
@@ -74,10 +73,11 @@ def workload_fixture():
 
 def enrolled(overrides=None):
     values = workload_fixture() | (overrides or {})
+    values["base_domain"] = "test.example"
     values["lambda_package"] = values["console_api_artifact"] | {
         "key": "releases/test/" + "b"*64 + "/lambda.zip", "run": "101", "artifact_id": "105"}
     return ({plan.input_name(key): value if isinstance(value, str) else json.dumps(value)
-             for key, value in values.items() if key in plan.SUPPLIED | plan.OPTIONAL}
+             for key, value in values.items() if key in plan.SUPPLIED | plan.OPTIONAL | plan.DERIVED}
             | {name: BACKEND[field] for name, field in plan.BACKEND_VARIABLES.items()}
             | {"OUTSIDE_SCOPE": json.dumps(plan.outside_scope(dict.fromkeys(plan.scoped_names(), ""))),
                "OUTSIDE_AWS_ACCOUNT_ID": scope_digest("999999999999"),
@@ -107,6 +107,17 @@ OPTIONAL_FIXTURE = {
 
 
 class InputTests(unittest.TestCase):
+    def test_derived_bindings_without_legacy_overrides(self):
+        env = enrolled()
+        for key in plan.DERIVED:
+            del env[plan.input_name(key)]
+        inputs = plan.stack_inputs(env, BACKEND)
+        self.assertEqual({key: inputs[key] for key in plan.DERIVED},
+                         {key: workload_fixture()[key] for key in plan.DERIVED})
+        for base in ("*.example.org", "127.0.0.1", "bad..example", "a"*64 + ".test", "a.test."):
+            with self.assertRaises(plan.PlanError):
+                plan.stack_inputs(env | {"BASE_DOMAIN": base}, BACKEND)
+
     def test_route_blocks_outside_secret_without_exporting_cursor(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "proof"
@@ -124,9 +135,8 @@ class InputTests(unittest.TestCase):
             plan.check_scope(enrolled() | {"OUTSIDE_SCOPE": proof.split("outside_scope=")[1]})
 
     def test_all_scoped_inputs_refuse_repository_fallback(self):
-        env = enrolled(OPTIONAL_FIXTURE) | {"PRIVATE_BUCKET": "fixture-private"}
+        env = enrolled(OPTIONAL_FIXTURE)
         other = dict.fromkeys(plan.scoped_names(), "other")
-        other["PRIVATE_BUCKET"] = ""
         other["AWS_REGION"] = env["AWS_REGION"]
         proof = plan.outside_scope(other)
         plan.check_scope(env | {"OUTSIDE_SCOPE": json.dumps(proof)})
@@ -186,6 +196,10 @@ class InputTests(unittest.TestCase):
         for overrides in (
             {"TF_STATE_KEY": "test/" + "a" * 999 + ".tfstate"},
             {"TF_STATE_KEY": "é" * 511},
+            {"TF_STATE_KEY": "plans/test/live.tfstate"},
+            {"TF_STATE_KEY": "first-test/test/live.tfstate"},
+            {"TF_STATE_KEY": "plans/test"},
+            {"TF_STATE_KEY": "first-test/fixture-test-state/product/attempts/202/start"},
         ):
             with self.subTest(fields=list(overrides)), self.assertRaises(plan.PlanError):
                 plan.backend_binding(enrolled() | overrides)
@@ -193,7 +207,7 @@ class InputTests(unittest.TestCase):
         self.assertEqual(plan.backend_binding(enrolled() | {"TF_STATE_KEY": key})["state_key"], key)
 
     def test_historical_buckets_cannot_overlap_state_or_application_buckets(self):
-        for bucket in ("fixture-test-state", "fixture-test-console", "fixture-artifacts",
+        for bucket in ("fixture-test-state", workload_fixture()["console_bucket_name"], "fixture-artifacts",
                        "fixture-test-truststores"):
             with self.subTest(bucket=bucket), self.assertRaisesRegex(plan.PlanError, "must be separate"):
                 plan.stack_inputs(enrolled({"legacy_state_bucket_names": [bucket]}), BACKEND)
@@ -243,20 +257,6 @@ class InputTests(unittest.TestCase):
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.doc, _ = delivery.load(delivery.DEFAULT_TERRAFORM)
-
-    def test_staging_is_separate_and_owner_bound(self):
-        doc, _ = delivery.load(delivery.DEFAULT_TERRAFORM.with_name("stage-initial-zip.yml"))
-        for mutate in (lambda d: delivery.on_block(d).update(push={}),
-                       lambda d: d["jobs"]["stage"].pop("concurrency"),
-                       lambda d: d["jobs"]["stage"]["steps"][2]["env"].pop("AUTHORIZATION"),
-                       lambda d: d["jobs"]["stage"]["steps"][-1].update(run="terraform apply"),
-                       lambda d: d["jobs"]["route"]["steps"][-1]["env"].pop("TF_STATE_BUCKET")):
-            altered = copy.deepcopy(doc)
-            mutate(altered)
-            with redirect_stdout(io.StringIO()):
-                report = delivery.Report("fixture")
-                delivery.check_terraform(altered, report, staging=True)
-                self.assertFalse(report.emit())
 
     def test_route_accepts_only_exact_context(self):
         script = self.doc["jobs"]["route"]["steps"][0]["run"]
@@ -344,13 +344,16 @@ class WorkflowTests(unittest.TestCase):
 
 class BackendTests(unittest.TestCase):
     def setUp(self):
-        self.body = json.dumps({"version": 4, "serial": 3, "lineage": BINDING["state_lineage"], "resources": [],
+        self.body = json.dumps({"version": 4, "serial": 3, "lineage": BINDING["state_lineage"], "resources": [{
+            "module": "module.data", "mode": "managed", "type": "aws_dynamodb_table", "name": "this",
+            "instances": [{"index_key": "journal", "attributes": {
+                "arn": f"arn:aws:dynamodb:us-east-2:{ACCOUNT}:table/acq-sim-test-journal"}}]}],
                                 "payload": "PRIVATE-STATE"}).encode()
         self.head = {"VersionId": BINDING["state_version"], "ServerSideEncryption": "AES256",
                      "ContentLength": len(self.body)}
         self.replies = [
             {"Account": ACCOUNT, "Arn": f"arn:aws:sts::{ACCOUNT}:assumed-role/FixtureWriter/{plan.SESSION}"},
-            {"LocationConstraint": "us-east-2"}, {"Status": "Enabled"},
+            {"LocationConstraint": plan.REGION}, {"Status": "Enabled"},
             {"ServerSideEncryptionConfiguration": {"Rules": [{"ApplyServerSideEncryptionByDefault": {
                 "SSEAlgorithm": "AES256",
             }}]}},
@@ -383,15 +386,55 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(list(Path(directory).iterdir()), [])
         for call in aws.call_args_list:
             self.assertIn("--expected-bucket-owner", call.args)
+            self.assertEqual(call.args[call.args.index("--region") + 1], BINDING["backend_region"])
             self.assertIn(ACCOUNT, call.args)
         self.assertEqual(aws.call_args.args[-7:-1], (
             "--key", BINDING["state_key"], "--version-id", BINDING["state_version"],
             "--range", f"bytes=0-{len(self.body) - 1}",
         ))
 
+    def test_backend_region_independent_and_pinned(self):
+        binding = BACKEND.copy()
+        for value, expected in ((None, "us-east-1"), ("us-west-2", "us-west-2"), ("EU", "eu-west-1")):
+            def read(*args):
+                self.assertEqual(args[2:], ("--bucket", BACKEND["state_bucket"], "--expected-bucket-owner", ACCOUNT))
+                return {"LocationConstraint": value}
+            self.assertEqual(plan.backend_args(read, BACKEND.copy())[-1], expected)
+            if value is None:
+                plan.backend_args(read, binding)
+            else:
+                with self.assertRaises(plan.PlanError):
+                    plan.backend_args(read, binding)
+        self.assertEqual(binding["region"], "us-east-2")
+
+    def test_bucket_region_requires_positive_evidence(self):
+        for value in (None, "us-east-1"):
+            replies = iter([{"LocationConstraint": value}, *self.replies[2:4]])
+            plan.verify_bucket(lambda *args: next(replies), (), "us-east-1", plan.PlanError)
+        with self.assertRaises(plan.PlanError):
+            plan.verify_bucket(lambda *args: {"LocationConstraint": None}, (), "us-east-2", plan.PlanError)
+
+    def test_existing_state_requires_unambiguous_test_identity(self):
+        state = json.loads(self.body)
+        for resources in ([], state["resources"] * 2,
+                          json.loads(self.body.replace(b"us-east-2", b"us-east-1"))["resources"],
+                          json.loads(self.body.replace(b"sim-test", b"sim-prod"))["resources"]):
+            with self.assertRaises(plan.PlanError):
+                plan.guard_state({"resources": resources}, BACKEND["role"], plan.PlanError)
+
+    def test_state_region_exception_is_limited_to_edge_resources(self):
+        resources = json.loads(self.body)["resources"]
+        viewer = dict(mode="managed", type="aws_acm_certificate", name="viewer", instances=[{"attributes": {
+            "region": "us-east-1", "arn": f"arn:aws:acm:us-east-1:{ACCOUNT}:certificate/{KEY_ID}"}}])
+        plan.guard_state({"resources": resources + [viewer]}, BACKEND["role"], plan.PlanError)
+        for delta in (dict(name="test"), dict(type="aws_lambda_function"), dict(module="module.api")):
+            with self.assertRaises(plan.PlanError):
+                plan.guard_state({"resources": resources + [viewer | delta]}, BACKEND["role"], plan.PlanError)
+
     def test_backend_mismatch_stops_before_terraform(self):
         for index, bad in (
-            (1, {"LocationConstraint": "us-east-1"}),
+            (1, {"LocationConstraint": None}), (1, {}), (1, None),
+            (1, {"LocationConstraint": ""}), (1, {"LocationConstraint": "null"}),
             (2, {"Status": "Suspended"}), (3, {}),
             (3, {"ServerSideEncryptionConfiguration": {"Rules": [None]}}),
             (3, {"ServerSideEncryptionConfiguration": {"Rules": [{"ApplyServerSideEncryptionByDefault": {

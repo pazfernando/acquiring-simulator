@@ -15,13 +15,14 @@ from cutover_test_release import RunnerSmokeRequest, check_runner_cutover, check
 from stage_test_release import aws, MIME, read_stage_policy, stage, verify_dependencies
 from test_aws_binding import BindingError, test_identity
 from test_terraform_root import guard_plan, guard_state, materialize
+from test_preview import discover, existing
 from terraform_test_plan import (
     MAX_STATE_BYTES, RELEASE_MARKER_SUFFIX, is_sse_s3, object_version, strict_json, valid_bucket_separation,
-    verify_bucket,
+    bucket_region, verify_bucket,
 )
 from verify_test_release import (
     CONSOLE_SWITCH, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, check_lambda_release_plan, parse,
-    require, require_live_trace_inputs, sha256, verify_run_bundle, verify_target,
+    product_release, require, require_live_trace_inputs, sha256, state_version, verify_run_bundle, verify_target,
 )
 
 APPROVAL_VARIABLES = ("APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256")
@@ -127,6 +128,7 @@ def load_request(bundle, inventory_path, policy_path):
     except (ValueError, RecursionError):
         raise ReleaseRefused("invalid TEST_STACK_INPUTS JSON") from None
     require(isinstance(inputs, dict), "TEST_STACK_INPUTS must be a JSON object")
+    require("test_history_cursor" not in inputs, "manual cursor material is forbidden")
     require(not inputs.keys() & {"github_oidc_subject", "create_oidc_provider", "existing_oidc_provider_arn"},
             "omit deployment identity inputs from the test stack")
     require(all(inputs.get(key) == value for key, value in {
@@ -152,11 +154,12 @@ def load_request(bundle, inventory_path, policy_path):
     return digest, inventory, policy, inputs
 
 
-def verify_acl_identity(inputs, account):
+def verify_acl_identity(inputs, account, read=None):
     acl = inputs["test_acl_identity"]
     name, version = acl["parameter_name"], acl["parameter_version"]
-    metadata = parse(aws("ssm", "get-parameter", "--name", f"{name}:{version}", "--no-with-decryption",
-                         "--query", "Parameter.{ARN:ARN,Version:Version,Type:Type}"))
+    args = ("ssm", "get-parameter", "--name", f"{name}:{version}", "--no-with-decryption",
+            "--query", "Parameter.{ARN:ARN,Version:Version,Type:Type}")
+    metadata = read(*args) if read else parse(aws(*args))
     require(metadata == {"ARN": f"arn:aws:ssm:us-east-2:{account}:parameter{name}",
                          "Version": version, "Type": "SecureString"},
             "pinned test ACL identity parameter metadata differs")
@@ -232,8 +235,15 @@ def resolve_smoke_runner():
                          "missing isolated preview binding and authoritative claim/send reader")
 
 
+def release_network(inputs, state):
+    require(not any(k.endswith("_certificate_arn") or k in ("existing_certificate", "viewer_certificate", "external_validation", "availability_zones")
+                    for k in inputs), "manual test network bindings forbidden")
+    return discover(lambda *args: parse(aws(*args)), inputs, existing(state, inputs))
+
+
 def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
     require(callable(smoke_runner), "missing staged test smoke runner")
+    require(product_release(inputs) == inventory["dependencies"], "unverified product dependencies")
     account, backend = inventory["account_id"], inventory["backend"]
     bound_account, bound_role = test_identity(os.environ)
     require((account, inventory["apply_role_arn"]) == (bound_account, bound_role),
@@ -246,9 +256,13 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
     verify_dependencies(inventory)
     verify_acl_identity(inputs, account)
     backend_bucket = ("--bucket", backend["bucket"], "--expected-bucket-owner", account)
-    verify_bucket(lambda *args: parse(aws(*args)), backend_bucket, inventory["region"], ReleaseRefused)
+    region = bucket_region(lambda *args: parse(aws(*args)), backend_bucket, ReleaseRefused)
+    backend_bucket = (*backend_bucket, "--region", region)
+    verify_bucket(lambda *args: parse(aws(*args)), backend_bucket, region, ReleaseRefused)
 
     def current_state_version():
+        require(bucket_region(lambda *args: parse(aws(*args)), backend_bucket, ReleaseRefused) == region,
+                "backend region changed")
         obj = parse(aws("s3api", "head-object", *backend_bucket, "--key", backend["key"]))
         version = obj.get("VersionId")
         require(is_sse_s3(obj) and not obj.get("DeleteMarker") and object_version(version)
@@ -257,6 +271,8 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
         return version
 
     version = current_state_version()
+    require(state_version(lambda *args: parse(aws(*args)), backend_bucket, backend["key"]) == version,
+            "ambiguous test state history")
     with TemporaryDirectory(prefix="test-release-") as directory:
         work = Path(directory)
         root = materialize(work)
@@ -269,11 +285,12 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
             return command("terraform", f"-chdir={root}", *args, env=env, timeout=900)
 
         tf("init", "-input=false", "-lockfile=readonly", f"-backend-config=bucket={backend['bucket']}",
-           f"-backend-config=key={backend['key']}", f"-backend-config=region={inventory['region']}",
+           f"-backend-config=key={backend['key']}", f"-backend-config=region={region}",
            f'-backend-config=allowed_account_ids=["{account}"]',
            "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
         original, state = read_state(tf, backend)
-        guard_state(state, bound_role, ReleaseRefused)
+        guard_state(state, bound_role, ReleaseRefused, backend["bucket"])
+        network = release_network(inputs, state)
         require(current_state_version() == version, "test state changed during initialization")
         code = serving_code(state)
         check_live_code(work / "live.js", code)
@@ -299,7 +316,7 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
 
         require_reservation()
         receipt = stage(bundle, inventory, policy, digest)
-        config = inputs | receipt["lambda_inputs"]
+        config = network | receipt["lambda_inputs"]
         varfile = work / "inputs.tfvars.json"
 
         def apply_phase(phase, expected_state, prefix, *, authorize_cutover=None):
@@ -312,7 +329,7 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
                f"-var-file={varfile}", f"-out={saved}")
             plan_hash = sha256(saved)
             plan = parse(tf("show", "-json", str(saved)))
-            guard_plan(plan, bound_role, ReleaseRefused)
+            guard_plan(plan, bound_role, ReleaseRefused, backend["bucket"])
             check_lambda_release_plan(plan, receipt["lambda_inputs"], prefix if activation_only else None,
                                       activation_only=activation_only,
                                       runtime_plan_sha256=policy.get("runtime_plan_sha256"))
@@ -328,6 +345,7 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
             observed_payloads = check_payloads(receipt, account)
             verify_dependencies(inventory)
             verify_acl_identity(inputs, account)
+            require(release_network(inputs, state) == network, "test network changed")
             check_live_code(work / "live.js", code)
             require(read_state(tf, backend)[0] == expected_state, "test state changed after planning")
             require_reservation()
@@ -409,4 +427,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit("Retired release entry point. Use the protected deploy-product workflow.")

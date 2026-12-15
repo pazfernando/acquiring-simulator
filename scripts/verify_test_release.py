@@ -7,11 +7,14 @@ import os
 from pathlib import Path
 import re
 import sys
+from time import time
 from zipfile import ZipFile
 
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS, PROVENANCE, ROOT, files, handlers
-from terraform_test_plan import live_trace_validators, valid_state_key
+from package_candidate import TEST_BACKEND_HANDLERS
+from terraform_test_plan import BACKENDS, IDENTITY, REGION, input_name, live_trace_validators, object_version, valid_state_key
 from test_aws_binding import test_identity, valid_role
+import test_terraform_root
 
 DEPENDENCIES = {
     "acl": "console.dispatch",
@@ -56,10 +59,133 @@ def require(condition, label):
         raise ReleaseRefused(label)
 
 
+def history(read, bucket, prefix):
+    listing = read("s3api", "list-object-versions", *bucket, "--prefix", prefix, "--no-paginate")
+    require(listing.get("Name") == bucket[1] and listing.get("Prefix") == prefix
+            and listing.get("IsTruncated") is False and not any(listing.get(field) for field in (
+        "NextToken", "NextKeyMarker", "NextVersionIdMarker", "CommonPrefixes", "KeyMarker", "VersionIdMarker",
+        "Delimiter",
+    )), "incomplete object history")
+    versions, deletes = listing.get("Versions", []), listing.get("DeleteMarkers", [])
+    require(isinstance(versions, list) and isinstance(deletes, list)
+            and all(item["Key"].startswith(prefix) and type(item["IsLatest"]) is bool
+                    and object_version(item["VersionId"]) for item in versions + deletes),
+            "ambiguous object history")
+    return versions, deletes
+
+
+def state_version(read, bucket, key, *, diagnostic=False, after_plan=False):
+    versions, deletes = history(read, bucket, key)
+    require(all(item["Key"] in {key, key + ".tflock", key + ".test-release"} for item in versions + deletes)
+            and not any(item["Key"] == key for item in deletes), "incompatible state history")
+    states = [item for item in versions if item["Key"] == key]
+    for suffix in (".tflock", ".test-release"):
+        entries = [item for item in versions + deletes if item["Key"] == key + suffix]
+        if entries:
+            latest = [item for item in entries if item["IsLatest"]]
+            require(len(latest) == 1 and latest[0] not in versions, "active or ambiguous test writer lock")
+            if diagnostic:
+                locks = sum(item["Key"] == key + suffix for item in versions)
+                require(len({item["VersionId"] for item in entries}) == len(entries) == 2 * locks,
+                        "incomplete writer lock history")
+                # Before init an unexplained retired lock can hide prior use.
+                # After a fresh locked PLAN only its single lock pair is expected.
+                require(states or (after_plan and suffix == ".tflock" and locks == 1),
+                        "writer history without test state; reconcile privately")
+    if not states:
+        require(not any(item["Key"] == key + ".test-release" for item in versions + deletes),
+                "release history without test state; reconcile privately")
+        return None
+    require(len({item["VersionId"] for item in states}) == len(states), "duplicate state version")
+    current = [item["VersionId"] for item in states if item["IsLatest"]]
+    require(len(current) == 1, "ambiguous current state version")
+    return current[0]
+
+
 def require_live_trace_inputs(inputs, account):
-    require(inputs.get("enable_test_live_trace") is True, "enable_test_live_trace must be true")
+    require("bootstrap_admin_secret_arn" not in inputs, "omit bootstrap_admin_secret_arn")
+    enabled = inputs.get("enable_test_live_trace", False)
+    require(type(enabled) is bool, "invalid enable_test_live_trace")
     for key, validate in live_trace_validators(account).items():
+        if key == "test_live_demo_context" and not enabled:
+            continue
         require(validate(inputs.get(key)), f"missing or invalid {key}")
+
+
+# Only reviewed public pins in the protected product revision are eligible.
+# No issuer registration or trust generation has been verified for TEST yet.
+TEST_PROFILE = {}
+# Reviewed execution settings and prior deployment identity, never workflow input.
+TEST_BACKENDS = {}
+
+
+def plan_configuration(inputs):
+    """Project the reviewed issuer and trust generation into full-stack settings."""
+    pin = test_terraform_root.TEST_EXTENSION_ARN
+    require(pin, "verified regional extension pin required")
+    profile = TEST_PROFILE
+    require(profile.keys() == {"account", "region", "issuer", "claims", "keycloak_image_digest",
+                               "test_service_subjects", "test_acl_identity", "trust", "valid_until"}
+            and profile["account"] == inputs["aws_account_id"]
+            and profile["region"] == inputs["aws_region"] == REGION
+            and profile["issuer"] == f"https://auth.{inputs['base_domain']}/realms/acq-test"
+            and profile["claims"] == IDENTITY and type(profile["valid_until"]) is int
+            and profile["valid_until"] > time() + 1200, "unverified TEST issuer or expired identity generation")
+    require_live_trace_inputs(profile, profile["account"])
+    require(profile["test_acl_identity"]["extension_arn"] == pin
+            and len(set(profile["test_service_subjects"].values()) | {IDENTITY["demo_subject"]}) == 3,
+            "unverified extension or overlapping TEST identities")
+    settings = {"KEYCLOAK_IMAGE_DIGEST": profile["keycloak_image_digest"]}
+    for field in ("test_service_subjects", "test_acl_identity"):
+        settings[input_name(field)] = json.dumps(profile[field], sort_keys=True)
+    require(profile["trust"].keys() == set(BACKENDS), "incomplete TEST trust generation")
+    for name, trust in profile["trust"].items():
+        require(trust.keys() == {"uri", "version", "sha256"}
+                and re.fullmatch("[0-9a-f]{64}", trust["sha256"])
+                and object_version(trust["version"]), "unverified TEST truststore")
+        settings[input_name(name + "_truststore_uri")] = trust["uri"]
+        settings[input_name(name + "_truststore_version")] = trust["version"]
+    return settings
+
+
+def verify_truststores(read, inputs):
+    for name in BACKENDS:
+        _, _, bucket, key = inputs[name + "_truststore_uri"].split("/", 3)
+        head = read("s3api", "head-object", "--bucket", bucket, "--key", key,
+                    "--expected-bucket-owner", inputs["aws_account_id"], "--checksum-mode", "ENABLED")
+        expected = bytes.fromhex(TEST_PROFILE["trust"][name]["sha256"])
+        require(head["VersionId"] == inputs[name + "_truststore_version"]
+                and head["ChecksumSHA256"] == base64.b64encode(expected).decode()
+                and not head.get("DeleteMarker"), "TEST truststore generation changed")
+
+
+def product_release(inputs, bundle=None):
+    plan_configuration(inputs)
+    require(bundle is not None and TEST_BACKEND_HANDLERS.keys() == TEST_BACKENDS.keys() == set(BACKENDS)
+            and len(set(TEST_BACKEND_HANDLERS.values())) == len(BACKENDS),
+            "verified synthetic backend builds required")
+    # candidate_zip authenticates the CI run, source and nested manifests.
+    nested = bundle / "lambda/artifact-manifest.json"
+    release = bundle / "release-manifest.json"
+    manifest = parse(nested.read_bytes())
+    path = bundle / "lambda/lambda.zip"
+    digest = sha256(path)
+    require(sha256(release) == inputs["candidate"].split(":")[2]
+            and sha256(nested) == parse(release.read_bytes())["packages"]["lambda"]["manifest_sha256"]
+            and manifest.get("test_backend_handlers") == TEST_BACKEND_HANDLERS
+            and digest == manifest["sha256"], "unverified backend package")
+    builds = {}
+    with ZipFile(path) as archive:
+        for name, handler in TEST_BACKEND_HANDLERS.items():
+            spec = TEST_BACKENDS[name]
+            config = spec["configuration"]
+            require(spec["scope"] == DEPENDENCIES[name] and config["Handler"] == handler
+                    and handler not in manifest["lambda_handlers_by_stack_artifact_input"].values()
+                    and handler.split("::")[0].replace(".", "/") + ".class" in archive.namelist()
+                    and valid_role(inputs["aws_account_id"], config["Role"])
+                    and type(spec["new"]) is bool, "unverified backend contract")
+            builds[name] = spec | {"sha256_b64": base64.b64encode(bytes.fromhex(digest)).decode()}
+    return {"backends": builds}
 
 
 def unique_fields(pairs):
@@ -158,9 +284,13 @@ def validate_target(config, account):
     require(valid_role(account, config["apply_role_arn"])
             and re.fullmatch(r"[0-9a-f]{64}", config["stack_inputs_sha256"]),
             "missing test role or exact configuration binding")
-    require(config["dependencies"].keys() == DEPENDENCIES.keys(), "incomplete synthetic dependency inventory")
+    validate_builds(config["dependencies"], account)
+
+
+def validate_builds(builds, account):
+    require(isinstance(builds, dict) and builds.keys() == DEPENDENCIES.keys(), "incomplete synthetic dependency inventory")
     for name, scope in DEPENDENCIES.items():
-        record = config["dependencies"][name]
+        record = builds[name]
         require(record.keys() == {"function_arn", "code_sha256", "scope", "owner_ref"}
                 and re.fullmatch(
                     rf"arn:aws:lambda:us-east-2:{account}:function:[A-Za-z0-9_-]+:[1-9][0-9]*",
@@ -172,7 +302,7 @@ def validate_target(config, account):
         require(isinstance(owner_ref, str) and 1 <= len(owner_ref) <= 32
                 and re.fullmatch(r"[A-Za-z]+(?:-[A-Za-z0-9]+)*", owner_ref),
                 "dependency owner_ref must be a short public ID")
-    require(len({r["function_arn"] for r in config["dependencies"].values()}) == len(DEPENDENCIES),
+    require(len({r["function_arn"].rsplit(":", 1)[0] for r in builds.values()}) == len(DEPENDENCIES),
             "synthetic integrations must have distinct versions")
 
 
@@ -180,7 +310,8 @@ def check_saved_plan(plan, approved_addresses, reviewed_additions=frozenset()):
     """A test reconcile may update provisioned, explicitly reviewed resources only."""
     require(plan.get("format_version") == "1.2"
             and plan.get("errored") is False and plan.get("complete") is True
-            and not plan.get("deferred_changes") and not plan.get("resource_drift"),
+            and not plan.get("deferred_changes") and not plan.get("resource_drift")
+            and not plan.get("action_invocations"),
             "incomplete plan, unknown format, or detected drift")
     require(plan.get("resource_changes") is not None, "resource changes absent")
     seen = set()
@@ -189,7 +320,7 @@ def check_saved_plan(plan, approved_addresses, reviewed_additions=frozenset()):
         operation = change["change"]
         actions = operation["actions"]
         require(address not in seen and not change.get("previous_address") and not change.get("deposed")
-                and not operation.get("importing"), "cannot move or import during automatic test delivery")
+                and operation.get("importing") is None, "cannot move or import during automatic test delivery")
         seen.add(address)
         if actions == ["no-op"] or (change["mode"] == "data" and actions == ["read"]):
             continue

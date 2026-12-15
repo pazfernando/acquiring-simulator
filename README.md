@@ -50,20 +50,14 @@ Defaults are local-development placeholders only; no credentials are committed.
 
 ## Delivery configuration
 
-The delivery model has `test` and `production`. The checked-in lifecycle is
-`pending-first-provisioning`: CI builds the immutable candidate but automatic
-deployment stays disabled. On protected `main`, use `PLAN` for both a new
-test stack and updates. Both support private saved plans under the
-[test demo ADR](docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md).
-The state bucket already exists outside the pipeline.
-Select the existing `test` Environment. Its Required reviewers gate PLAN.
-`APPLY` plans first, then requires another owner approval of the exact
-private plan in the same run. [Provider verification](docs/aws-operation-a.md#private-review-and-apply)
-is required before enablement. It does not change the lifecycle.
+CI tests and publishes one immutable protected-main candidate. **deploy-product**
+is the single TEST operator workflow. Its full Terraform PLAN approval covers
+product execution only on verified no-change. Changes require independent
+APPLY approval and successful application of the exact reviewed plan. The
+terminal job verifies deployed outputs, installs product Lambdas, stages the
+console and runs smoke without a third review. Standalone **terraform** is an unsaved
+foundation diagnostic only. Both use the existing `test` Environment.
 
-All test cloud jobs use the existing GitHub `test` Environment's `AWS_ROLE_ARN`
-and `AWS_ACCOUNT_ID` through OIDC. Repository-scope fallback and unproven scope
-fail preflight. See [manual Terraform](docs/aws-operation-a.md#manual-test-terraform)
-for dispatch inputs and approval prerequisites, and
-[automatic release prerequisites](docs/aws-operation-a.md#automatic-test-release-prerequisites)
-for post-apply evidence and secret inputs.
+**Hosted delivery remains blocked.** See [TEST operation and limits](docs/aws-operation-a.md#manual-test-terraform)
+for configuration, approval attribution, runtime gaps and recovery. The state
+bucket is external. No cloud execution or production promotion is authorized.

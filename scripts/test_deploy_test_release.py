@@ -83,9 +83,17 @@ class FakeAdapters:
                                "CodeSha256": self.checksum if self.fault != "Lambda readback" else "wrong"})
         if action == "get-bucket-versioning":
             return '{"Status":"Enabled"}'
+        if action == "list-object-versions":
+            if arg("--bucket") == POLICY["console_bucket"]:
+                return json.dumps({"Name": arg("--bucket"), "Prefix": arg("--prefix"), "IsTruncated": False,
+                                   "Versions": [{"Key": key, "IsLatest": True, "VersionId": obj["VersionId"]}
+                                                for (bucket, key), obj in self.objects.items()
+                                                if bucket == arg("--bucket") and key.startswith(arg("--prefix"))]})
+            return json.dumps({"Name": BACKEND["bucket"], "Prefix": BACKEND["key"], "IsTruncated": False,
+                               "Versions": [{"Key": BACKEND["key"], "IsLatest": True, "VersionId": "state-v1"}]})
         if action == "get-bucket-location":
             assert arg("--expected-bucket-owner") == ACCOUNT and arg("--bucket") == BACKEND["bucket"]
-            return json.dumps({"LocationConstraint": "us-east-1" if self.fault == "backend region" else "us-east-2"})
+            return json.dumps({"LocationConstraint": "invalid" if self.fault == "backend region" else None})
         if action == "get-bucket-encryption":
             assert arg("--expected-bucket-owner") == ACCOUNT
             algorithm = "aws:kms" if self.fault == "bucket KMS" else "AES256"
@@ -126,6 +134,7 @@ class FakeAdapters:
             if location[1].endswith("/lambda.zip"):
                 self.checksum = digest
             self.objects[location] = {"VersionId": "version-1", "ContentLength": len(body),
+                                      "ServerSideEncryption": "AES256",
                                       "ContentType": arg("--content-type"), "ChecksumSHA256": digest}
             return json.dumps(self.objects[location])
         if action == "head-object":
@@ -149,6 +158,10 @@ class FakeAdapters:
         if operation == "state":
             assert options == ["pull"]
             return json.dumps({"lineage": BACKEND["lineage"], "serial": self.serial, "resources": [{
+                "module": "module.data", "mode": "managed", "type": "aws_dynamodb_table", "name": "this",
+                "instances": [{"index_key": "journal", "attributes": {
+                    "arn": f"arn:aws:dynamodb:us-east-2:{ACCOUNT}:table/acq-sim-test-journal"}}],
+            }, {
                 "module": "module.console", "mode": "managed", "type": "aws_cloudfront_function",
                 "name": "spa_fallback", "instances": [{"attributes": {
                     "name": "acq-sim-test-spa-fallback", "publish": True, "code": self.code}}],
@@ -447,7 +460,6 @@ class TestReleaseInputs(unittest.TestCase):
         good = json.loads(self.env["TEST_STACK_INPUTS"])
         inventory = json.loads(self.inventory.read_bytes())
         invalid = (
-            ("enable_test_live_trace", False),
             ("enable_test_live_trace", "true"),
             ("test_live_demo_context", {"acquirerRef": "fixture-acquirer"}),
             ("test_service_subjects", good["test_service_subjects"] | {"acl": ""}),
@@ -455,9 +467,11 @@ class TestReleaseInputs(unittest.TestCase):
             ("test_acl_identity", good["test_acl_identity"] | {"parameter_name": ["/test/fixture"]}),
             ("test_acl_identity", good["test_acl_identity"] | {"kms_key_arn": ACL_KEY.replace(ACCOUNT, "000000000000")}),
         )
-        cases = [(None, good)]
+        off = {k: v for k, v in good.items() if k not in ("enable_test_live_trace", "test_live_demo_context")}
+        cases = [(None, good), (None, off), (None, off | {"enable_test_live_trace": False}),
+                 ("test_acl_identity", {k: v for k, v in off.items() if k != "test_acl_identity"})]
         cases.extend((key, {k: v for k, v in good.items() if k != key}) for key in (
-            "enable_test_live_trace", "test_live_demo_context", "test_service_subjects", "test_acl_identity",
+            "test_live_demo_context", "test_service_subjects", "test_acl_identity",
         ))
         cases.extend((key, good | {key: value}) for key, value in invalid)
         for key, inputs in cases:
@@ -736,6 +750,8 @@ class TestDeployRelease(unittest.TestCase):
             with patch.dict(os.environ, {"GITHUB_SHA": COMMIT, "GITHUB_RUN_ID": "1",
                                          "GITHUB_REPOSITORY": "synthetic/repository", **IDENTITY}, clear=True), \
                     patch.object(release, "aws", adapter.aws), \
+                    patch.object(release, "product_release", return_value=inventory["dependencies"]), \
+                    patch.object(release, "release_network", return_value=inputs), \
                     patch("stage_test_release.aws", adapter.aws), \
                     patch.object(release, "command", adapter.command), \
                     patch.object(release, "require_current_main", adapter.main), \

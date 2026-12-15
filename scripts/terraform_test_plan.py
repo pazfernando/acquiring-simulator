@@ -31,19 +31,25 @@ BACKEND_VARIABLES = {
     "TF_STATE_BUCKET": "state_bucket",
     "TF_STATE_KEY": "state_key",
 }
-SENSITIVE_INPUTS = {"test_history_cursor"}
+SENSITIVE_INPUTS = set()
 
 DOMAINS = ("console", "auth", "ws", "api", "acl", "processor")
 AUDIENCES = ("console", "acl", "simulator", "ws")
 ARTIFACTS = ("console_api", "mtls_authorizer", "ws_authorizer", "ws_notifier")
 BACKENDS = ("acl", "processor")
+IDENTITY = {
+    "console_audience": "acq-test-console",
+    "ws_audience": "acq-test-observation",
+    "acl_audience": "acq-test-acl",
+    "simulator_audience": "acq-test-simulator",
+    "demo_subject": "acq-test-console-demo",
+}
+DERIVED = {"console_bucket_name", "connections_ttl_attribute", *IDENTITY, *(f"{name}_fqdn" for name in DOMAINS)}
 SUPPLIED = {
-    "availability_zones", "dns_zone_id", "console_bucket_name", "demo_subject",
+    "availability_zones", "dns_zone_id", "base_domain",
     "lambda_package",
-    "keycloak_image_digest", "test_history_cursor", "connections_ttl_attribute",
-    *(f"{name}_fqdn" for name in DOMAINS),
+    "keycloak_image_digest",
     *(f"{name}_certificate_arn" for name in DOMAINS),
-    *(f"{name}_audience" for name in AUDIENCES),
     *(f"{name}_{suffix}" for name in BACKENDS for suffix in (
         "backend_lambda_invoke_arn", "truststore_uri", "truststore_version",
     )),
@@ -83,9 +89,13 @@ STAGE_FIELDS = {"legacy_state_bucket_names", "console_bucket_name", "acl_trustst
                 "processor_truststore_uri"}
 
 
+AUTOMATIC = {"legacy_state_bucket_names", *(f"{name}_certificate_arn" for name in DOMAINS)}
+PLAN_PREFIX = "plans/test/"
+
+
 def scoped_names(staging=False):
-    selected = STAGE_FIELDS if staging else (SUPPLIED | OPTIONAL) - SENSITIVE_INPUTS
-    return {"TF_STATE_BUCKET", "TF_STATE_KEY", "PRIVATE_BUCKET", *map(input_name, selected)}
+    selected = STAGE_FIELDS if staging else (SUPPLIED | OPTIONAL | DERIVED) - SENSITIVE_INPUTS
+    return {"TF_STATE_BUCKET", "TF_STATE_KEY", *map(input_name, selected - AUTOMATIC)}
 
 
 def outside_scope(environ, staging=False):
@@ -102,7 +112,6 @@ def check_scope(environ, staging=False):
     for name, digest in outside.items():
         value = environ.get(name, "")
         if (not matches("[a-f0-9]{64}", digest)
-                or (name == "PRIVATE_BUCKET" and digest != scope_digest(""))
                 or (value and digest == scope_digest(value))):
             raise PlanError(f"cannot prove test Environment scope for {name}; remove fallback or supply distinct value")
 
@@ -115,6 +124,7 @@ def valid_state_key(value):
     return (
         matches(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", value)
         and not {".", ".."} & set(value.split("/"))
+        and not any(value.startswith(p) or p.startswith(value) for p in (PLAN_PREFIX, "first-test/"))
         and not value.endswith((STATE_LOCK_SUFFIX, RELEASE_MARKER_SUFFIX))
         and all(len((value + suffix).encode("utf-8")) <= 1024
                 for suffix in (STATE_LOCK_SUFFIX, RELEASE_MARKER_SUFFIX))
@@ -214,9 +224,9 @@ def live_trace_validators(account):
             "parameter_name": lambda name: matches(r"/test(?:/[A-Za-z0-9_.-]+)+", name),
             "parameter_version": lambda version: type(version) is int and version > 0,
             "kms_key_arn": lambda arn: matches(rf"arn:aws:kms:{REGION}:{account}:key/{UUID}", arn),
-            # This is the AWS-owned extension already pinned by the API module.
+            # Syntax only. The product release check owns publisher and version.
             "extension_arn": lambda arn: matches(
-                rf"arn:aws:lambda:{REGION}:590474943231:"
+                rf"arn:aws:lambda:{REGION}:[0-9]{{12}}:"
                 r"layer:AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:[1-9][0-9]*", arn),
             "assertion_key_id": lambda key: matches(r"[A-Za-z0-9_.-]{1,128}", key),
         }),
@@ -238,15 +248,46 @@ def package_valid(value):
     return fields(value, coordinate) or fields(value, coordinate | ids)
 
 
-def stack_inputs(environ, binding, *, stage_bucket=None):
+def release_bucket(binding):
+    return f"acq-sim-test-releases-{binding['account']}-{REGION}"
+
+
+def backend_uri(account, name):
+    return (f"arn:aws:apigateway:{REGION}:lambda:path/2015-03-31/functions/"
+            f"arn:aws:lambda:{REGION}:{account}:function:acq-sim-test-{name}:test/invocations")
+
+
+def console_bucket(binding):
+    return f"acq-sim-test-console-{binding['account']}-{REGION}"
+
+
+def derived_inputs(environ, binding):
+    base = environ.get("BASE_DOMAIN", "")
+    if not base:
+        raise PlanError("missing BASE_DOMAIN")
+    if (not matches(FQDN, base) or len(base) + len("processor.") > 253
+            or base.split(".")[-1].isdigit() or "execute-api" in base):
+        raise PlanError("invalid BASE_DOMAIN")
+    values = {f"{name}_fqdn": f"{name}.{base}" for name in DOMAINS}
+    values.update(IDENTITY, console_bucket_name=console_bucket(binding),
+                  connections_ttl_attribute="expiresAt")
+    for field, expected in values.items():
+        name = input_name(field)
+        if environ.get(name) and environ[name] != expected:
+            raise PlanError(f"conflicting derived test variable: {name}")
+    return values
+
+
+def stack_inputs(environ, binding, *, discover_package=False, discover_network=False, product=False, history=None):
+    if environ.get("HISTORY_CURSOR"):
+        raise PlanError("manual cursor material is forbidden")
     failures = []
     account = re.escape(binding["account"])
     validators = {
         "dns_zone_id": lambda v: matches(r"Z[A-Z0-9]{1,32}", v),
         "console_bucket_name": lambda v: matches(BUCKET, v) and v != binding["state_bucket"],
         "keycloak_image_digest": lambda v: matches(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}", v),
-        "bootstrap_admin_secret_arn": lambda v: matches(
-            rf"arn:aws:secretsmanager:{REGION}:{account}:secret:[A-Za-z0-9/_+=.@-]+", v),
+        "bootstrap_admin_secret_arn": lambda v: False,
         "alarm_topic_arn": lambda v: matches(rf"arn:aws:sns:{REGION}:{account}:[A-Za-z0-9_.-]+", v),
         "test_console_release_sha256": lambda v: matches(r"[a-f0-9]{64}", v),
         "connections_ttl_attribute": lambda v: matches(r"[A-Za-z][A-Za-z0-9_]{0,63}", v),
@@ -258,17 +299,13 @@ def stack_inputs(environ, binding, *, stage_bucket=None):
                                          and all(matches(rf"{REGION}[a-z]", az) for az in v)
                                          and v[0] != v[1]),
         "enable_test_live_trace": lambda v: isinstance(v, bool),
-        "test_history_cursor": lambda v: fields(v, {
-            "key_id": text,
-            "key_b64": lambda key: text(key) and len(base64.b64decode(key, validate=True)) >= 32,
-        }),
         **live_trace_validators(binding["account"]),
     }
     for domain in DOMAINS:
-        region = "us-east-1" if domain == "console" else REGION
         validators[f"{domain}_fqdn"] = lambda v: matches(FQDN, v)
         validators[f"{domain}_certificate_arn"] = (
-            lambda v, region=region: matches(rf"arn:aws:acm:{region}:{account}:certificate/{UUID}", v)
+            lambda v, region="us-east-1" if domain == "console" else REGION:
+            matches(rf"arn:aws:acm:{region}:{account}:certificate/{UUID}", v)
         )
     validators["api_fqdn"] = lambda v: matches(FQDN, v) and "execute-api" not in v
     for backend in BACKENDS:
@@ -278,9 +315,26 @@ def stack_inputs(environ, binding, *, stage_bucket=None):
             rf"arn:aws:apigateway:{REGION}:lambda:path/2015-03-31/functions/"
             rf"arn:aws:lambda:{REGION}:{account}:function:[A-Za-z0-9_-]{{1,64}}:[1-9][0-9]*/invocations", v)
 
-    inputs = {}
-    required = SUPPLIED if stage_bucket is None else STAGE_FIELDS
-    selected = required | OPTIONAL if stage_bucket is None else required
+    inputs = derived_inputs(environ, binding)
+    required = SUPPLIED - {"base_domain"}
+    if product:
+        if not isinstance(history, list) or environ.get("LEGACY_STATE_BUCKET_NAMES"):
+            raise PlanError("reviewed historical inventory required")
+        inputs["legacy_state_bucket_names"] = history
+        for backend in BACKENDS:
+            field = f"{backend}_backend_lambda_invoke_arn"
+            required.remove(field)
+            inputs[field] = backend_uri(account, backend)
+    if discover_network:
+        network = {"availability_zones", *(f"{domain}_certificate_arn" for domain in DOMAINS)}
+        if any(environ.get(input_name(field)) for field in network):
+            raise PlanError("manual test network bindings forbidden")
+        required -= network
+        inputs["base_domain"] = environ["BASE_DOMAIN"]
+    if discover_package:
+        required.remove("lambda_package")
+        inputs["release_artifact_bucket_name"] = release_bucket(binding)
+    selected = required | OPTIONAL
     for field in sorted(selected):
         raw = environ.get(input_name(field), "")
         if raw:
@@ -289,9 +343,7 @@ def stack_inputs(environ, binding, *, stage_bucket=None):
         elif field in required:
             failures.append(f"missing {input_name(field)}")
 
-    if stage_bucket is not None:
-        inputs["release_artifact_bucket_name"] = stage_bucket
-    elif package := inputs.pop("lambda_package", None):
+    if package := inputs.pop("lambda_package", None):
         inputs["release_artifact_bucket_name"] = package["bucket"]
         for name in ARTIFACTS:
             inputs[f"{name}_artifact"] = {k: package[k] for k in ("bucket", "key", "version", "sha256_b64")}
@@ -299,6 +351,8 @@ def stack_inputs(environ, binding, *, stage_bucket=None):
         if arn := inputs.get(f"{backend}_backend_lambda_invoke_arn"):
             inputs[f"{backend}_backend_lambda_name"] = arn.split(":")[-2]
     domains = [inputs[f"{domain}_fqdn"] for domain in DOMAINS if f"{domain}_fqdn" in inputs]
+    if len({inputs.get(f"{domain}_certificate_arn") for domain in DOMAINS if domain != "console"}) > 1:
+        failures.append("test requires one regional wildcard certificate")
     if len(set(domains)) != len(domains):
         failures.append("test FQDNs must be distinct")
     if (inputs.get("acl_backend_lambda_name")
@@ -325,7 +379,7 @@ def stack_inputs(environ, binding, *, stage_bucket=None):
 
 def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
     result = subprocess.run(
-        ["aws", "--region", REGION, "--output", "json", *args],
+        ["aws", *([] if "--region" in args else ["--region", REGION]), "--output", "json", *args],
         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=timeout, check=False, pass_fds=pass_fds,
     )
@@ -342,7 +396,7 @@ def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
 
 def state_object_args(binding):
     return ("--bucket", binding["state_bucket"], "--expected-bucket-owner", binding["account"],
-            "--key", binding["state_key"])
+            "--region", binding["backend_region"], "--key", binding["state_key"])
 
 
 def is_sse_s3(metadata):
@@ -351,11 +405,28 @@ def is_sse_s3(metadata):
             and not metadata.keys() & {"SSEKMSKeyId", "SSECustomerAlgorithm", "SSECustomerKeyMD5"})
 
 
-def verify_bucket(read, bucket_args, region, error):
-    """Fail closed on the shared owner, region, versioning and SSE-S3 contract."""
+def bucket_region(read, bucket_args, error):
     location = read("s3api", "get-bucket-location", *bucket_args)
-    if location.get("LocationConstraint") != region:
-        raise error("unexpected test bucket region; require us-east-2")
+    if not isinstance(location, dict) or "LocationConstraint" not in location:
+        raise error("missing bucket region")
+    value = location["LocationConstraint"]
+    region = "us-east-1" if value is None else "eu-west-1" if value == "EU" else value
+    if not matches(r"(?:us|eu|ap|ca|af|me|sa|il|mx)-(?:central|north|south|east|west|northeast|southeast|southwest)-[1-9]", region):
+        raise error("invalid bucket region")
+    return region
+
+
+def backend_args(read, binding):
+    args = ("--bucket", binding["state_bucket"], "--expected-bucket-owner", binding["account"])
+    region = bucket_region(read, args, PlanError)
+    if binding.setdefault("backend_region", region) != region:
+        raise PlanError("backend region changed")
+    return (*args, "--region", region)
+
+
+def verify_bucket(read, bucket_args, region, error):
+    if bucket_region(read, bucket_args, error) != region:
+        raise error("unexpected test bucket region")
     versioning = read("s3api", "get-bucket-versioning", *bucket_args)
     if versioning.get("Status") != "Enabled":
         raise error("test bucket requires enabled versioning")
@@ -405,7 +476,73 @@ def read_state(env, binding, work):
                 or not isinstance(snapshot.get("resources"), list)):
             raise PlanError("invalid test state structure or lineage")
         guard_state(snapshot, binding["role"], PlanError, binding["state_bucket"])
+        if binding.get("release_outputs"):
+            return {"version": binding["state_version"], "lineage": snapshot["lineage"],
+                    "serial": snapshot["serial"], "resources": release_outputs(snapshot, binding)}
+        if binding.get("preview") or binding.get("discover_network"):
+            from test_preview import existing
+            return {"version": binding["state_version"], "lineage": snapshot["lineage"],
+                    "serial": snapshot["serial"], **existing(snapshot, binding)}
         return {"version": binding["state_version"], "lineage": snapshot["lineage"], "serial": snapshot["serial"]}
+
+
+def release_outputs(snapshot, binding):
+    """Validate non-sensitive outputs against the same version's managed instances."""
+    def managed(module, kind, name):
+        resources = [r for r in snapshot["resources"] if r["mode"] == "managed"
+                     and r.get("module") == "module." + module and r["type"] == kind and r["name"] == name]
+        if len(resources) != 1 or len(resources[0]["instances"]) != 1:
+            raise PlanError("missing or ambiguous TEST resource")
+        instance = resources[0]["instances"][0]
+        if {"deposed", "status", "index_key"} & instance.keys():
+            raise PlanError("unexpected TEST instance")
+        return instance["attributes"]
+
+    result = {}
+    for key, module, kind, name, pattern in (
+        ("acl_api_id", "mtls_acl", "aws_api_gateway_rest_api", "this", "[a-z0-9]{10}"),
+        ("processor_api_id", "mtls_processor", "aws_api_gateway_rest_api", "this", "[a-z0-9]{10}"),
+        ("console_distribution_id", "console", "aws_cloudfront_distribution", "console", "E[A-Z0-9]{8,19}"),
+        ("console_bucket_name", "console", "aws_s3_bucket", "console", re.escape(console_bucket(binding))),
+    ):
+        output = snapshot["outputs"][key]
+        primary = managed(module, kind, name)
+        value = output["value"]
+        if (output.get("sensitive", False) is not False or output["type"] != "string"
+                or not matches(pattern, value) or primary["id"] != value):
+            raise PlanError("invalid TEST resource output")
+        if kind == "aws_api_gateway_rest_api":
+            backend = module.removeprefix("mtls_")
+            proxy = managed(module, "aws_api_gateway_resource", "proxy")
+            method = managed(module, "aws_api_gateway_method", "proxy_any")
+            auth = managed(module, "aws_api_gateway_authorizer", "mtls")
+            attributes = managed(module, "aws_api_gateway_integration", "proxy")
+            authorizer = backend_uri(binding["account"], backend).replace(":test/invocations",
+                                                                          "-mtls-authorizer/invocations")
+            if (primary["name"] != f"acq-sim-test-{backend}-mtls"
+                    or primary["disable_execute_api_endpoint"] is not True
+                    or any(item["rest_api_id"] != value for item in (proxy, method, auth, attributes))
+                    or not all(matches("[a-z0-9]+", item) for item in (primary["root_resource_id"], proxy["id"], auth["id"]))
+                    or proxy["parent_id"] != primary["root_resource_id"] or proxy["id"] == proxy["parent_id"]
+                    or proxy["path_part"] != "{proxy+}" or method["resource_id"] != proxy["id"]
+                    or method["http_method"] != "ANY" or method["authorization"] != "CUSTOM"
+                    or method["authorizer_id"] != auth["id"] or auth["type"] != "REQUEST"
+                    or method["request_parameters"].keys() != {"method.request.header.Authorization"}
+                    or method["request_parameters"]["method.request.header.Authorization"] is not True
+                    or auth["identity_source"] != "method.request.header.Authorization"
+                    or auth["authorizer_uri"] != authorizer or auth["name"] != "mtls-oauth"
+                    or type(auth["authorizer_result_ttl_in_seconds"]) is not int
+                    or auth["authorizer_result_ttl_in_seconds"] != 0
+                    or attributes["resource_id"] != proxy["id"] or attributes["http_method"] != "ANY"
+                    or attributes["integration_http_method"] != "POST" or attributes["type"] != "AWS_PROXY"
+                    or attributes["uri"] != backend_uri(binding["account"], backend)):
+                raise PlanError("unexpected TEST integration")
+        # The derived bucket embeds the masked account. Bind it, never export it.
+        if key != "console_bucket_name":
+            result[key] = value
+    if result["acl_api_id"] == result["processor_api_id"]:
+        raise PlanError("ambiguous TEST API outputs")
+    return result
 
 
 def interrupted(signum, frame):
@@ -418,7 +555,7 @@ if __name__ == "__main__":
 
     staging = sys.argv[1:] == ["stage-scope"]
     if not staging and os.environ.get("CURSOR_OUTSIDE") != "false":
-        sys.exit("HISTORY_CURSOR must exist only in the test Environment; remove outside fallback")
+        sys.exit("remove obsolete HISTORY_CURSOR configuration")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         publish_outside_scope(os.environ, output)
         print("outside_scope=" + json.dumps(outside_scope(os.environ, staging)), file=output)

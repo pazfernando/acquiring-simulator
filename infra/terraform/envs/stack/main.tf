@@ -105,13 +105,13 @@ module "api" {
   event_table_arn     = module.data.table_arns["events"]
   registry_table_name = module.data.registry_table
   registry_table_arn  = module.data.table_arns["registry"]
-  test_history = var.environment == "test" && var.test_history_cursor != null ? {
+  test_history = var.environment == "test" ? {
     connections_table_name = module.data.connections_table
     connections_table_arn  = module.data.table_arns["connections"]
     ttl_attribute          = var.connections_ttl_attribute
     ws_audience            = var.ws_audience
-    cursor_key_id          = var.test_history_cursor.key_id
-    cursor_key_b64         = var.test_history_cursor.key_b64
+    cursor_key_id          = aws_secretsmanager_secret_version.history_cursor[0].version_id
+    cursor_secret_arn      = aws_secretsmanager_secret.history_cursor[0].arn
   } : null
   test_acl_identity = var.environment == "test" && var.test_acl_identity != null ? merge(var.test_acl_identity, {
     fqdn          = var.acl_fqdn
@@ -208,7 +208,7 @@ module "keycloak" {
   aurora_engine_version      = var.aurora_engine_version
   db_min_acu                 = var.db_min_acu
   db_max_acu                 = var.db_max_acu
-  bootstrap_admin_secret_arn = var.bootstrap_admin_secret_arn
+  bootstrap_admin_secret_arn = var.environment == "test" ? null : var.bootstrap_admin_secret_arn
   enable_container_insights  = var.enable_container_insights
   waf_rate_limit             = var.waf_login_rate_limit
   create_waf                 = var.create_keycloak_waf
