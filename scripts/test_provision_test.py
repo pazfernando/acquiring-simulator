@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 from zipfile import ZipFile
 
 import check_delivery_workflows as delivery
+import deploy_product
 import provision_test as provision
 import stage_initial_zip
 from test_lifecycle import PENDING, READY, read_mode
@@ -35,6 +36,126 @@ def change(address, after, kind="aws_s3_bucket"):
 def saved_plan(changes):
     return {"format_version": "1.2", "terraform_version": "1.17.2",
             "applyable": True, "complete": True, "errored": False, "resource_changes": changes}
+
+
+class PolicyStatusChecks(unittest.TestCase):
+    absent = ("An error occurred (NoSuchBucketPolicy) when calling the "
+              "GetBucketPolicyStatus operation: The bucket policy does not exist")
+    private = '{"PolicyStatus":{"IsPublic":false}}'
+
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.cli = root / "aws"
+        self.env = {"PATH": str(root)}
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        self.blocks = dict.fromkeys(("BlockPublicAcls", "IgnorePublicAcls",
+                                     "BlockPublicPolicy", "RestrictPublicBuckets"), True)
+
+    def policy_reader(self, reader, code, out, err):
+        # Real process, isolated PATH. Only the policy call reaches the executable.
+        self.cli.write_text(f"""#!{sys.executable}
+import sys
+assert 's3api' in sys.argv and 'get-bucket-policy-status' in sys.argv
+sys.stdout.write({out!r})
+sys.stderr.write({err!r})
+sys.exit({code})
+""")
+        self.cli.chmod(0o700)
+        self.calls = []
+
+        def read(service, action, *args):
+            self.calls.append(action)
+            if action == "get-bucket-policy-status":
+                if reader == "product":
+                    raw = deploy_product.aws(service, action, *args)
+                    return provision.strict_json(raw) if raw.strip() else {}
+                return provision.aws_json(self.env, reader, service, action, *args,
+                                          timeout=12 if reader == "Test state recovery" else 30)
+            return {
+                "get-bucket-location": {"LocationConstraint": provision.REGION},
+                "get-bucket-versioning": {"Status": "Enabled"},
+                "get-bucket-encryption": {"ServerSideEncryptionConfiguration": {"Rules": [
+                    {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]}},
+                "get-public-access-block": {"PublicAccessBlockConfiguration": self.blocks},
+            }[action]
+
+        return provision.custody_reader(read, "fixture", "current")
+
+    def verify(self, reader, code, out, err, *, backend=True):
+        checked = self.policy_reader(reader, code, out, err)
+        provision.verify_private_bucket(checked, ("--bucket", "fixture"), backend=backend)
+
+    def test_policy_readers(self):
+        denied = self.absent.replace("NoSuchBucketPolicy", "AccessDenied") + " private-detail"
+        for reader in ("Test provisioning readback", "Test state recovery", "product"):
+            with self.subTest(reader=reader):
+                self.verify(reader, 0, self.private, "")
+                self.verify(reader, 254, "", self.absent)
+                self.verify(reader, 254, "", "\naws: [ERROR]: " + self.absent + "\n")
+                self.verify(reader, 254, "", "\r\n" + self.absent + "\r\n")
+                with self.assertRaises(provision.NoBucketPolicy):
+                    self.verify(reader, 254, "", self.absent, backend=False)
+                with self.assertRaisesRegex(provision.PlanError, "AccessDenied") as exc:
+                    self.verify(reader, 254, "", denied)
+                self.assertNotIn("private-detail", str(exc.exception))
+                for code, out, err in (
+                    (0, self.private.replace("false", "true"), ""), (0, "", ""), (0, "{", ""),
+                    (0, '{"PolicyStatus":{"IsPublic":true,"IsPublic":false}}', ""),
+                    (0, self.private, self.absent), (255, "", self.absent),
+                    (254, self.private, self.absent), (254, "", "404"),
+                    (254, "", self.absent.replace("NoSuchBucketPolicy", "NoSuchBucket")),
+                    (254, "", self.absent.replace("GetBucketPolicyStatus", "GetBucketPolicy")),
+                    (254, "", self.absent + "\n" + denied), (254, "", self.absent + " " + denied),
+                    (254, "", self.absent.split(":")[0] + ": Access Denied"),
+                    (254, "", self.absent.split(":")[0] + ": Not found."),
+                    (254, "", self.absent + " "), (254, "", "\n\n" + self.absent),
+                    (254, "", self.absent + "\n\n"), (254, "", self.absent + "\0"),
+                    (254, "", "aws: [ERROR]: " + self.absent + "; unknown"),
+                    (254, "", "private-detail\n" + self.absent), (254, "", self.absent.split(":")[0]),
+                ):
+                    logs = io.StringIO()
+                    with (self.subTest(code=code, out=out, err=err), redirect_stdout(logs), redirect_stderr(logs),
+                          self.assertRaises((provision.PlanError, ReleaseRefused, ValueError)) as exc):
+                        self.verify(reader, code, out, err)
+                    self.assertNotIn("private-detail", logs.getvalue() + str(exc.exception))
+
+    def test_uncertain_policy_stops_before_state_on_first_read_and_recheck(self):
+        header, absence = self.absent.split(": ")
+        for reader in ("Test provisioning readback", "Test state recovery", "product"):
+            for message in (
+                "HTTP 403: Permission denied",
+                absence + "; HTTP 503 Service Unavailable",
+                "RequestTimeout: Your socket connection to the server was not read from or written to "
+                "within the timeout period.",
+                "User is not authorized to perform: s3:GetBucketPolicyStatus on resource: CANARY",
+                absence + "; HTTP 403 CANARY",
+                absence + "; RequestTimeout CANARY",
+                absence + "; (ExpiredToken) CANARY",
+            ):
+                for recheck in (False, True):
+                    logs = io.StringIO()
+                    with (self.subTest(reader=reader, message=message, recheck=recheck),
+                          patch.object(provision, "state_version", return_value=None) as state,
+                          redirect_stdout(logs), redirect_stderr(logs)):
+                        args = (self.env, None, {"state_key": "fixture"}, ("--bucket", "fixture"))
+                        if recheck:
+                            provision.observe_backend(self.policy_reader(reader, 254, "", self.absent), *args)
+                            state.assert_called_once()
+                        read = self.policy_reader(reader, 254, "", header + ": " + message)
+                        with self.assertRaisesRegex(provision.PlanError, "request failed$") as exc:
+                            provision.observe_backend(read, *args)
+                        self.assertEqual(state.call_count, int(recheck))
+                        self.assertEqual(logs.getvalue(), "")
+                        for detail in (header, message, "CANARY"):
+                            self.assertNotIn(detail, str(exc.exception))
+
+    def test_missing_block_stops_before_status(self):
+        for key in list(self.blocks):
+            del self.blocks[key]
+            with self.assertRaisesRegex(ReleaseRefused, "public access blocks"):
+                self.verify("Test provisioning readback", 254, "", self.absent)
+            self.assertNotIn("get-bucket-policy-status", self.calls)
+            self.blocks[key] = True
 
 
 class ProvisioningChecks(unittest.TestCase):

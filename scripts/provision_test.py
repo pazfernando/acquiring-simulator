@@ -19,7 +19,7 @@ from zipfile import BadZipFile
 
 from deploy_test_release import TEST_REPOSITORY, provenance_env, require_current_main, verify_acl_identity
 from terraform_test_plan import (
-    BACKENDS, BUCKET, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, PlanError, REGION, SESSION, check_scope,
+    BACKENDS, BUCKET, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, NoBucketPolicy, PlanError, REGION, SESSION, check_scope,
     aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, read_state, stack_inputs, strict_json,
     PLAN_PREFIX, TEST_VARIABLES, backend_args, verify_bucket, current_matches, object_selector, SESSION_SECONDS, AWS_TIMEOUT,
 )
@@ -142,8 +142,15 @@ def verify_private_bucket(read, bucket_args, *, backend=False, located=False):
         "BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"
     } and all(value is True for value in public.values()),
             f"test {role} bucket requires all four public access blocks")
-    policy = read("s3api", "get-bucket-policy-status", *bucket_args).get("PolicyStatus")
-    require(isinstance(policy, dict) and policy.get("IsPublic") is False,
+    try:
+        status = read("s3api", "get-bucket-policy-status", *bucket_args)
+    except NoBucketPolicy:
+        if backend is True:
+            return
+        raise
+    policy = status.get("PolicyStatus") if isinstance(status, dict) else None
+    require(isinstance(policy, dict) and policy.keys() == {"IsPublic"} and policy["IsPublic"] is False
+            and status.keys() == {"PolicyStatus"},
             f"test {role} bucket policy status must explicitly confirm non-public access")
 
 

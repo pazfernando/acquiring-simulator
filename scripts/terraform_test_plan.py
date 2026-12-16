@@ -379,15 +379,44 @@ READBACK_LABELS = {
 }
 
 
+POLICY_STATUS = ("s3api", "get-bucket-policy-status")
+
+
+class NoBucketPolicy(PlanError):
+    """Only the external backend may tolerate this after checking all blocks."""
+
+
+def check_policy_result(result, stage):
+    if not result.returncode and not result.stderr:
+        return
+    # CLI v2 service errors: one record, with or without the newer prefix.
+    # Only the complete known absence message can authorize the backend exception.
+    if result.returncode == 254 and result.stdout == b"":
+        record = re.fullmatch(
+            rb"(?:\r?\n)?(?:aws: \[ERROR\]: )?An error occurred \((NoSuchBucketPolicy|AccessDenied)\) "
+            rb"when calling the GetBucketPolicyStatus operation: ([!-~][ -~]{0,1023})(?:\r?\n)?",
+            result.stderr or b"",
+        )
+        if record:
+            if record[1] == b"AccessDenied":
+                raise PlanError(f"{stage} request failed (AccessDenied)")
+            if record[1] == b"NoSuchBucketPolicy" and record[2] == b"The bucket policy does not exist":
+                raise NoBucketPolicy(f"{stage} reported no bucket policy")
+    raise PlanError(f"{stage} request failed")
+
+
 def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
+    policy = args[:2] == POLICY_STATUS
     result = subprocess.run(
         ["aws", *([] if "--region" in args else ["--region", REGION]), "--output", "json", *args],
-        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE if policy else subprocess.DEVNULL,
         timeout=timeout, check=False, pass_fds=pass_fds,
     )
     readback = stage == "Test provisioning readback"
     if readback:
         stage = f"{stage} ({READBACK_LABELS.get(args[:2], 'unknown operation')})"
+    if policy:
+        check_policy_result(result, stage)
     if result.returncode:
         raise PlanError(f"{stage} request failed")
     if readback and not result.stdout.strip() and (
