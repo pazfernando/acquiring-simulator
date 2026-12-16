@@ -562,7 +562,7 @@ def read_state(env, binding, work):
         result = {"version": identity, "lineage": snapshot["lineage"], "serial": snapshot["serial"]}
         if binding.get("release_outputs"):
             return result | {"resources": release_outputs(snapshot, binding)}
-        if binding.get("preview") or binding.get("discover_network"):
+        if binding.get("discover_network"):
             from test_preview import existing
             return result | existing(snapshot, binding)
         return result

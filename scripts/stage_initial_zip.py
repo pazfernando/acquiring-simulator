@@ -16,7 +16,7 @@ def stage(read, work, account, commit, coordinates, *, publish=True):
     if versions:
         result, = versions
     else:
-        require(publish, "missing reviewed publication")
+        require(publish, "missing reviewed publication: immutable CI Lambda ZIP version absent; read-only phase cannot stage it")
         result = put_once(read, args, key, path)
         versions, deletes = history(read, args, key)
     require(not deletes and len(versions) == 1 and versions[0]["Key"] == key and versions[0]["IsLatest"]

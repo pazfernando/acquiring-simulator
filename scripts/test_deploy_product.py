@@ -28,7 +28,7 @@ def reviewed_storage(test):
     key = tuple(BACKEND[k] for k in ("account", "role", "state_bucket", "state_key"))
     review = dict(history=["fixture-historical-state"], region="us-east-1", valid_until=4102444800,
                   active_backend=True, complete_history=True, recovery_denied=True, transport_enforced=True,
-                  state_equivalent_access=True, isolated_plan_permissions=True, exclusive_prefix=True,
+                  state_equivalent_access=True, encrypted_runner_scratch=True, isolated_plan_permissions=True, exclusive_prefix=True,
                   no_removal_barriers=True)
     test.enterContext(patch.dict(stack.BACKEND_REVIEWS, {key: review}))
     return review
@@ -183,11 +183,11 @@ class ProductGate(unittest.TestCase):
         guard, checkout, resolve = caller["jobs"]["candidate"]["steps"]
         for target, operation, status in (("test", "PLAN", 0), ("test", "APPLY", 0), ("production", "APPLY", 1),
                                           ("TEST", "PLAN", 1), ("test", "apply", 1), ("test", "", 1)):
-            result = subprocess.run(["bash", "-c", guard["run"]], env={"TARGET": target, "OPERATION": operation},
+            result = subprocess.run(["bash", "-c", guard["run"]], env={"TRUSTED": "true", "TARGET": target, "OPERATION": operation},
                                     capture_output=True)
             self.assertEqual(result.returncode, status)
         for step in (checkout, resolve):
-            self.assertEqual(step["if"], "inputs.operation == 'APPLY'")
+            self.assertNotIn("if", step)
         self.assertNotIn("if", caller["jobs"]["infrastructure"])
         for job, delta in [
             ("infrastructure", {"if": "needs.candidate.outputs.candidate != ''"}),
@@ -227,9 +227,10 @@ class ProductGate(unittest.TestCase):
     def test_caller_requires_terminal_product_success(self):
         infra, _ = policy.load(policy.DEFAULT_TERRAFORM)
         script = infra["jobs"]["result"]["steps"][0]["run"]
-        for values in (("success", "unchanged", "success", "skipped", ""),
-                       ("success", "changed", "skipped", "success", "success")):
-            env = dict(zip(("PLAN", "OUTCOME", "PLAN_PRODUCT", "APPLY", "APPLY_PRODUCT"), values))
+        for values in (("PLAN", "success", "inspected", "skipped", "skipped", ""),
+                       ("APPLY", "success", "unchanged", "success", "skipped", ""),
+                       ("APPLY", "success", "changed", "skipped", "success", "success")):
+            env = dict(zip(("OPERATION", "PLAN", "OUTCOME", "PLAN_PRODUCT", "APPLY", "APPLY_PRODUCT"), values))
             self.assertEqual(subprocess.run(["bash", "-c", script], env=env).returncode, 0)
             for key in env:
                 for value in ("failure", "cancelled", "skipped", "", "success"):

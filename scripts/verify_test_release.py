@@ -119,8 +119,19 @@ TEST_BACKENDS = {}
 def plan_configuration(inputs):
     """Project the reviewed issuer and trust generation into full-stack settings."""
     pin = test_terraform_root.TEST_EXTENSION_ARN
-    require(pin, "verified regional extension pin required")
     profile = TEST_PROFILE
+    missing = []
+    if not pin:
+        missing.append("verified Ohio Arm64 extension version")
+    for key, label in (("keycloak_image_digest", "Keycloak image digest"),
+                       ("issuer", "issuer enrollment"), ("claims", "registered claims"),
+                       ("test_service_subjects", "service subjects"),
+                       ("test_acl_identity", "ACL assertion, SSM version and KMS binding"),
+                       ("trust", "ACL and processor mTLS trust generations"),
+                       ("valid_until", "identity validity")):
+        if not profile.get(key):
+            missing.append(label)
+    require(not missing, "missing reviewed TEST inputs: " + ", ".join(missing))
     require(profile.keys() == {"account", "region", "issuer", "claims", "keycloak_image_digest",
                                "test_service_subjects", "test_acl_identity", "trust", "valid_until"}
             and profile["account"] == inputs["aws_account_id"]

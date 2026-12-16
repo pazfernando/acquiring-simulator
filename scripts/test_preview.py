@@ -1,21 +1,15 @@
-"""Read-only discovery for the unsaved test infrastructure diagnostic."""
+"""Read-only discovery for full Test planning."""
 import time
 from datetime import datetime
 
 from terraform_test_plan import (
-    DOMAINS, REGION, UUID, PlanError, console_bucket, derived_inputs, matches, release_bucket, strict_json,
+    DOMAINS, REGION, UUID, PlanError, console_bucket, derived_inputs, matches, release_bucket,
 )
 
 
 def check(ok, message):
     if not ok:
         raise PlanError(message)
-
-
-def bind(env, binding):
-    check(env["OPERATION"] == "PLAN" and env["GITHUB_JOB"] == "plan",
-          "verified release and private custody required for APPLY")
-    return basic_inputs(env, binding)
 
 
 def basic_inputs(env, binding):
@@ -196,34 +190,3 @@ def select_certificate(read, inputs, region, owned, challenges, shared):
             shared.append(challenge)
     check(len(candidates) <= 1 and (not owned or owned == candidates), "ambiguous wildcard ownership")
     return candidates[0] if candidates and not owned else None
-
-
-def validate_events(raw, fresh, status):
-    counts = {"add": 0, "change": 0, "remove": 0}
-    summaries = []
-    for line in raw.splitlines():
-        event = strict_json(line)
-        kind = event["type"]
-        check(kind not in ("resource_drift", "deferred_change", "action_invocation")
-              and event.get("@level") != "error", "unsafe diagnostic result")
-        if kind == "planned_change":
-            change = event["change"]
-            markers = {"previous_resource", "previous_address", "importing"}
-            check(markers.isdisjoint(change) and markers.isdisjoint(event),
-                  "diagnostic migration refused")
-            action = change["action"]
-            check(action in ("create", "read") or (not fresh and action == "update"),
-                  "unsafe diagnostic action")
-            if action != "read":
-                counts["add" if action == "create" else "change"] += 1
-        if kind == "change_summary":
-            summary = event["changes"]
-            check(summary.get("operation") == "plan"
-                  and all(type(value) is int and value == 0 for key, value in summary.items()
-                          if key not in counts and key != "operation"), "unsafe diagnostic summary")
-            summaries.append(summary)
-    check(len(summaries) == 1 and all(type(summaries[0].get(key)) is int and summaries[0][key] == n
-                                    for key, n in counts.items())
-          and status == (2 if any(counts.values()) else 0) and (not fresh or counts["add"]),
-          "incomplete diagnostic result")
-    return counts

@@ -11,27 +11,26 @@ OIDC_TYPE = "aws_iam_openid_connect_provider"
 TEST_EXTENSION_ARN = None
 
 
-def materialize(destination, *, omit_recovery_input=False, diagnostic=False):
+def materialize(destination):
     root = destination / "envs/stack"
     root.mkdir(parents=True)
     source = SOURCE / root.relative_to(destination)
     for path in (*source.glob("*.tf"), source / ".terraform.lock.hcl"):
-        if diagnostic and path.name not in {"backend.tf", "versions.tf", "cursor.tf", ".terraform.lock.hcl"}:
-            continue
         shutil.copyfile(path, root / path.name)
     modules = destination / "modules"
     for path in (SOURCE / "modules").glob("*/*.tf"):
-        if diagnostic and path.parent.name not in {"network", "data"}:
-            continue
         if path.parent.name == "identity" and path.name not in {"runtime.tf", "variables.tf"}:
             continue
         target = modules / path.relative_to(SOURCE / "modules")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, target)
-    if diagnostic:
-        for path in (SOURCE / "test-diagnostic").glob("*.tftpl"):
-            shutil.copyfile(path, root / path.with_suffix(".tf").name)
-        return root
+    # TEST always includes the Keycloak ALB. Its ARN suffix is unknown
+    # until creation; keep both alarm addresses at [0] on the first plan.
+    alarms = modules / "observability/main.tf"
+    condition = "count = var.alb_arn_suffix == null ? 0 : 1"
+    if alarms.read_text().count(condition) != 2:
+        raise ValueError("unexpected test alarm wiring")
+    alarms.write_text(alarms.read_text().replace(condition, "count = 1"))
     shutil.copyfile(SOURCE / "modules/identity/test/outputs.tftpl",
                     modules / "identity/outputs.tf")
     # Never transpose another region's publisher. An empty allowlist denies
@@ -43,18 +42,6 @@ def materialize(destination, *, omit_recovery_input=False, diagnostic=False):
     if count != 1:
         raise ValueError("unexpected extension validation")
     api.write_text(text)
-    if omit_recovery_input:
-        # The deployment policy that consumes this set is absent in test.
-        # Remove its unused wiring rather than asserting an empty inventory.
-        for path, pattern in (
-            (root / "main.tf", r"^  legacy_state_bucket_names += var\.legacy_state_bucket_names\n"),
-            *((directory / "variables.tf", r'^variable "legacy_state_bucket_names" \{.*?^\}\n')
-              for directory in (root, modules / "identity")),
-        ):
-            text, count = re.subn(pattern, "", path.read_text(), flags=re.M | re.S)
-            if count != 1 or "legacy_state_bucket_names" in text:
-                raise ValueError("unexpected recovery input wiring")
-            path.write_text(text)
     records = re.findall(r'^resource "aws_route53_record" "(\w+)" \{$', (root / "dns.tf").read_text(), re.M)
     if len(set(records)) != 7:
         raise ValueError("unexpected test DNS records")
@@ -232,5 +219,6 @@ def guard_plan(plan, role, error, bucket=None):
 
 if __name__ == "__main__":
     destination = Path(sys.argv[1])
-    materialize(destination, diagnostic=sys.argv[2:] == ["--diagnostic"],
-                omit_recovery_input=sys.argv[2:] == ["--omit-recovery-input"])
+    if len(sys.argv) != 2:
+        sys.exit("expected only the isolated Test destination")
+    materialize(destination)

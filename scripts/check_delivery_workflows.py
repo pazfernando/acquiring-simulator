@@ -845,8 +845,8 @@ def check_terraform(doc: dict, report: Report) -> None:
             f'"$TARGET" != test || {operation_guard} || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then '
             f'echo "::error::Terraform requires manual test dispatch on protected main in the canonical repository." '
             'exit 1 fi '
-            'if [[ ( "$OPERATION" == PLAN && -n "$CANDIDATE" ) || ( "$OPERATION" == APPLY && -z "$CANDIDATE" ) ]]; then '
-            'echo "::error::A CI candidate is required only for APPLY." exit 1 fi'
+            'if [[ ! "$CANDIDATE" =~ ^[1-9][0-9]*:[1-9][0-9]*:[a-f0-9]{64}$ ]]; then '
+            'echo "::error::Expected a verified CI candidate for the full Test plan." exit 1 fi'
         ),
     )
 
@@ -983,22 +983,22 @@ def check_product(doc, terraform, report):
                  and doc.get("concurrency") == {"group": "acquiring-simulator-test-product",
                                                 "cancel-in-progress": False}
                  and candidate == {
-                     "if": "github.repository_id == '1464183820' && github.repository_owner_id == '819418' && "
-                           "github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1'",
                      "runs-on": "ubuntu-latest", "timeout-minutes": 10,
                      "permissions": {"contents": "read", "actions": "read"},
                      "outputs": {"candidate": "${{ steps.ci.outputs.candidate }}"},
                      "steps": [
                          {"name": "Validate TEST dispatch",
-                          "env": {"TARGET": "${{ inputs.target }}", "OPERATION": "${{ inputs.operation }}"},
-                          "run": 'if [[ "$TARGET" != test || ( "$OPERATION" != PLAN && "$OPERATION" != APPLY ) ]]; then\n'
+                          "env": {"TARGET": "${{ inputs.target }}", "OPERATION": "${{ inputs.operation }}",
+                                  "TRUSTED": "${{ github.repository_id == '1464183820' && github.repository_owner_id == '819418' && "
+                                             "github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' }}"},
+                          "run": 'if [[ "$TRUSTED" != true || "$TARGET" != test || ( "$OPERATION" != PLAN && "$OPERATION" != APPLY ) ]]; then\n'
                                  '  echo "::error::Expected target test and operation PLAN or APPLY."\n  exit 1\nfi\n'},
-                         writer["steps"][1] | {"if": "inputs.operation == 'APPLY'"},
-                         {"id": "ci", "if": "inputs.operation == 'APPLY'", "env": {"GH_TOKEN": "${{ github.token }}"},
+                         writer["steps"][1],
+                         {"id": "ci", "env": {"GH_TOKEN": "${{ github.token }}"},
                           "run": "python3 -B scripts/deploy_product.py candidate"},
                      ],
                  })
-    report.check("both operations call Terraform after successful validation, including PLAN without a bundle",
+    report.check("both operations require the verified CI bundle",
                  flow.get("infrastructure") == {
                      "uses": "./.github/workflows/terraform.yml", "needs": "candidate",
                      "permissions": writer["permissions"],
@@ -1007,14 +1007,15 @@ def check_product(doc, terraform, report):
                  })
     report.check("status only: require product success on exactly the terminal branch",
                  gate == {"needs": ["plan", "apply"], "permissions": {}, "runs-on": "ubuntu-latest",
-                          "timeout-minutes": 5, "if": "${{ !cancelled() && inputs.operation == 'APPLY' }}",
-                          "steps": [{"name": "Require successful product completion on the correct branch",
-                                     "env": {"PLAN": "${{ needs.plan.result }}", "APPLY": "${{ needs.apply.result }}",
+                          "timeout-minutes": 5, "if": "${{ !cancelled() }}",
+                          "steps": [{"name": "Require full inspection or successful product completion",
+                                     "env": {"OPERATION": "${{ inputs.operation }}",
+                                             "PLAN": "${{ needs.plan.result }}", "APPLY": "${{ needs.apply.result }}",
                                              "OUTCOME": "${{ needs.plan.outputs.outcome }}",
                                              "PLAN_PRODUCT": "${{ needs.plan.outputs.product }}",
                                              "APPLY_PRODUCT": "${{ needs.apply.outputs.product }}"},
-                                     "run": 'case "$PLAN:$OUTCOME:$PLAN_PRODUCT:$APPLY:$APPLY_PRODUCT" in\n'
-                                            '  success:unchanged:success:skipped:|success:changed:skipped:success:success) exit 0 ;;\n'
+                                     "run": 'case "$OPERATION:$PLAN:$OUTCOME:$PLAN_PRODUCT:$APPLY:$APPLY_PRODUCT" in\n'
+                                            '  PLAN:success:inspected:skipped:skipped:|APPLY:success:unchanged:success:skipped:|APPLY:success:changed:skipped:success:success) exit 0 ;;\n'
                                             '  *) exit 1 ;;\nesac\n'}]})
     report.check("no error suppression in release graph",
                  all("continue-on-error" not in node for job in [*flow.values(), gate]
@@ -1121,6 +1122,7 @@ def main(argv: list[str]) -> int:
         and 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"' in static_run
         and static_run.count("terraform init -backend=false") == 2
         and 'python3 -B scripts/test_terraform_root.py "$work"' in static_run
+        and "--diagnostic" not in static_run and "--omit-recovery-input" not in static_run
         and 'terraform -chdir="$work/envs/stack" init -backend=false -lockfile=readonly' in static_run
         and 'terraform -chdir="$work/envs/stack" validate -no-color' in static_run
         and "$work/bootstrap" not in static_run

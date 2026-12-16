@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -212,7 +213,7 @@ class ProvisioningChecks(unittest.TestCase):
 
     def test_legacy_enrollment_cannot_replace_product_pins(self):
         from test_terraform_test_plan import OPTIONAL_FIXTURE
-        with self.assertRaisesRegex(ReleaseRefused, "regional extension"):
+        with self.assertRaisesRegex(ReleaseRefused, "Ohio Arm64 extension"):
             provision.product_release(workload_fixture() | OPTIONAL_FIXTURE)
 
     def test_resolve_single_publication_without_package_receipt(self):
@@ -482,7 +483,8 @@ class StackDispatch(unittest.TestCase):
         discover = provision.test_preview.discover
         self.legacy_fixtures.enter_context(patch.object(provision.test_preview, "discover", side_effect=lambda read, inputs, state:
             discover(read, inputs, state) if "environment" not in inputs else inputs | {
-                "availability_zones": ["us-east-2a", "us-east-2b"], "existing_certificate": None}))
+                "availability_zones": ["us-east-2a", "us-east-2b"], "existing_certificate": None,
+                "viewer_certificate": None, "external_validation": None}))
         self.state = None
         self.unversioned = False
         self.state_size = 32
@@ -661,16 +663,61 @@ class StackDispatch(unittest.TestCase):
                                   {"name": "console.test.example", "type": "A", "zone_id": "ZFIXTURE"} | self.dns,
                                   "aws_route53_record"))
             changes[-1]["change"]["after_unknown"] = self.unknown
+            extra = {}
+            if hasattr(self, "deployed_outputs"):
+                root = Path(args[1].split("=", 1)[1])
+                modules = root.parents[1] / "modules"
+                seen = {item["address"] for item in changes}
+                for component in ("stack", "network", "data", "identity", "api", "console", "keycloak",
+                                  "mtls_acl", "mtls_processor", "ws", "observability"):
+                    directory = root if component == "stack" else modules / component.split("_")[0]
+                    prefix = "" if component == "stack" else "module." + component + "."
+                    for path in directory.glob("*.tf"):
+                        for kind, name, body in re.findall(r'^resource "(\w+)" "(\w+)" \{(.*?)^\}', path.read_text(), re.M | re.S):
+                            address = prefix + kind + "." + name
+                            if address in seen:
+                                continue
+                            seen.add(address)
+                            suffixes = [""]
+                            if kind == "aws_dynamodb_table":
+                                suffixes = [f'["{key}"]' for key in ("journal", "events", "issuer_truth", "registry",
+                                                                      "connections", "assertion_replay")]
+                            elif kind == "aws_subnet":
+                                suffixes = ["[0]", "[1]"]
+                            elif re.search(r"^  count\s*=", body, re.M):
+                                if "test_live" in body or "nat_required" in body or kind == "aws_route53_record":
+                                    continue
+                                suffixes = ["[0]"]
+                            elif re.search(r"^  for_each\s*=", body, re.M):
+                                suffixes = ['["private diagnostic"]']
+                            attrs = {"name": name}
+                            if kind.startswith("aws_s3"):
+                                attrs["bucket"] = workload_fixture()["console_bucket_name"]
+                            if kind == "aws_route53_record":
+                                attrs.update(name=name.split("_")[0]+".test.example", zone_id="ZFIXTURE",
+                                             type=name.split("_")[1].upper(), allow_overwrite=False)
+                            changes.extend(change(address + suffix, attrs.copy(), kind) for suffix in suffixes)
+                challenge = change("aws_route53_record.validation[0]",
+                                   dict(type="CNAME", zone_id="ZFIXTURE", allow_overwrite=False), "aws_route53_record")
+                if self.state:
+                    challenge["change"]["after"]["name"] = "_challenge.test.example"
+                else:
+                    challenge["change"]["after_unknown"] = {"name": True}
+                changes.append(challenge)
+                extra = dict(checks=[dict(status="pass", instances=[dict(status="pass")])],
+                             planned_values={"root_module": {"resources": changes}},
+                             output_changes={key: {"actions": ["no-op" if self.state else "create"]}
+                                             for key in self.deployed_outputs})
             if self.state:
                 for item in changes:
                     item["change"].update(before=item["change"]["after"].copy(), actions=["no-op"])
                 if not self.noop:
-                    changes[-2]["change"].update(actions=["update"])
-                    changes[-2]["change"]["after"]["tags"] = {"test": "updated"}
+                    changes[6]["change"].update(actions=["update"])
+                    changes[6]["change"]["after"]["tags"] = {"test": "updated"}
                 if self.code_update:
                     changes[0]["change"]["before"]["s3_object_version"] = "old"
                     changes[0]["change"]["actions"] = ["update"]
-            return result(saved_plan(changes) | {"applyable": not self.noop, "prior_state": {
+            return result(saved_plan(changes) | extra | {"applyable": not self.noop, "prior_state": {
                 "values": {"root_module": {"resources": [{"mode": "managed", "type": "random_password",
                                                            "address": "random_password.origin_verify",
                                                            "values": {"result": "private diagnostic"}}]}}}})
@@ -687,14 +734,26 @@ class StackDispatch(unittest.TestCase):
         if args[1] == "plan":
             self.assertEqual(kwargs["cwd"].relative_to(kwargs["env"]["HOME"]), Path("envs/stack"))
             self.assertIn("-detailed-exitcode", args)
-            if "-json" in args:
-                if not self.noop:
-                    kwargs["stdout"].write(b'{"type":"planned_change","change":{"action":"create"}}\n')
-                kwargs["stdout"].write(json.dumps({"type": "change_summary", "changes": {
-                    "operation": "plan", "add": int(not self.noop), "change": 0, "remove": 0}}).encode())
-                self.assertFalse(any(arg.startswith("-out") for arg in args))
-                process.wait.return_value = 0 if self.noop else 2
-                return manager
+            self.assertNotIn("-json", args)
+            if hasattr(self, "artifact"):
+                root = kwargs["cwd"]
+                path = next(Path(a.split("=", 1)[1]) for a in args if a.startswith("-var-file="))
+                values = json.loads(path.read_text())
+                self.assertEqual(values["environment"], "test")
+                for field in provision.RELEASE_FUNCTIONS.values():
+                    self.assertEqual(values[field], self.artifact)
+                for backend in provision.BACKENDS:
+                    self.assertTrue(values[backend+"_backend_lambda_invoke_arn"].endswith(":test/invocations"))
+                variables = {}
+                for source in root.glob("*.tf"):
+                    for name, body in re.findall(r'^variable "(\w+)" \{([^\n]*\}$|.*?^\})',
+                                                 source.read_text(), re.M | re.S):
+                        variables.setdefault(name, []).append(body)
+                self.assertFalse(values.keys() - variables.keys())
+                self.assertFalse({name for name, blocks in variables.items()
+                                  if not any(re.search(r"^\s*default\s*=", block, re.M) for block in blocks)}
+                                 - values.keys())
+                self.planning_inputs = values
             Path(args[-1].removeprefix("-out=")).write_bytes(self.plan_bytes)
             process.wait.return_value = 0 if self.noop else 2
             return manager
@@ -733,7 +792,7 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(status, expected, out.getvalue())
         return out.getvalue()
 
-    def diagnostic_workflow(self, config):
+    def plan_workflow(self, config):
         caller, _ = delivery.load(delivery.DEFAULT_TERRAFORM.with_name("deploy-product.yml"))
         workflow, _ = delivery.load(delivery.DEFAULT_TERRAFORM)
         route, job = (workflow["jobs"][name] for name in ("route", "plan"))
@@ -761,7 +820,7 @@ class StackDispatch(unittest.TestCase):
                    for key, value in resolve(route["outputs"], outputs).items()}
         defaults = {"${{ inputs." + key + " }}": item["default"]
                     for key, item in delivery.dispatch_inputs(caller).items()}
-        defaults["${{ needs.candidate.outputs.candidate }}"] = ""
+        defaults["${{ needs.candidate.outputs.candidate }}"] = self.env["CANDIDATE"]
         inputs = resolve(caller["jobs"]["infrastructure"]["with"], defaults)
         context.update({"${{ inputs." + key + " }}": value for key, value in inputs.items()})
         self.assertEqual(context[job["environment"]], "test")
@@ -772,100 +831,64 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(steps["binding"]["env"], steps["stack"]["env"])
         self.env.update(resolve(steps["binding"]["env"], context))
 
-    def test_seven_input_unsaved_plan_and_update(self):
+    def test_seven_input_full_plan_and_update(self):
         import terraform_test_plan as config
+        from test_deploy_product import IDS, environment, profile_fixture
+        self.deployed_outputs = IDS | {"console_bucket_name": workload_fixture()["console_bucket_name"]}
         self.legacy_fixtures.close()
-        self.diagnostic_workflow(config)
-        del self.env["TEST_STACK_INPUTS"]
-        for field in config.SUPPLIED | config.OPTIONAL | config.DERIVED:
-            if field not in {"base_domain", "dns_zone_id"}:
-                self.env.pop(config.input_name(field), None)
-        self.assertFalse(provision.BACKEND_REVIEWS)
-        self.env.update(ACL_FQDN="acl.production.example.org", ENABLE_LIVE_TRACE="true",
-                        HISTORY_CURSOR="ignored", CURSOR_CONFIGURED="true", LAMBDA_PACKAGE="ignored")
-        read = self.aws
-        placements = []
+        self.env.update(environment())
+        self.candidate_fixture()
+        self.plan_workflow(config)
+        self.assertEqual(self.env["OPERATION"], "PLAN")
+        message = self.dispatch("bind", 1)
+        for label in ("Ohio Arm64", "Keycloak", "SSM", "mTLS", "issuer", "backend"):
+            self.assertIn(label, message)
+        profile_fixture(self)
+        review = next(iter(provision.BACKEND_REVIEWS.values()))
+        del review["isolated_plan_permissions"]
+        self.dispatch("bind")
+        self.assertIn("immutable CI Lambda ZIP version absent", self.dispatch("execute", 1))
+        self.assertFalse(self.objects or self.verbs)
+        key = self.artifact["bucket"], self.artifact["key"]
+        self.objects[key] = (self.bundle / "lambda/lambda.zip").read_bytes()
+        before = self.objects.copy()
         def lookup(env, stage, service, action, *args, **kwargs):
-            if service == "s3api":
-                self.assertEqual(args[args.index("--expected-bucket-owner")+1], BACKEND["account"])
-                if "--region" in args:
-                    self.assertEqual(args[args.index("--region")+1], "us-east-1")
-            if action == "list-object-versions":
-                self.assertIn(args[args.index("--prefix")+1], (BACKEND["state_key"], self.audit_prefix))
-                if len(placements) >= 2 and BACKEND["state_key"] in args:
-                    lock = BACKEND["state_key"] + ".tflock"
-                    listing = read(env, stage, service, action, *args)
-                    ids = range(len(placements), 0, -1)
-                    listing["Versions"].extend(dict(Key=lock, VersionId=f"held{i}", IsLatest=False,
-                                                    LastModified=f"2026-12-14T10:{i:02}:00+00:00") for i in ids)
-                    listing["DeleteMarkers"] = [dict(Key=lock, VersionId=f"released{i}",
-                                                     LastModified=f"2026-12-14T10:{i:02}:0{i % 2}.000Z",
-                                                     IsLatest=i == len(placements)) for i in ids]
-                    return listing
+            self.assertNotIn(action, ("put-object", "delete-object", "get-bucket-lifecycle-configuration"))
+            self.assertNotIn(provision.PLAN_PREFIX, args)
             if action == "describe-availability-zones":
                 return {"AvailabilityZones": [
                     dict(RegionName="us-east-2", ZoneName="us-east-2"+suffix, State="available",
                          ZoneType="availability-zone", OptInStatus="opted-in") for suffix in "cba"]}
-            self.assertIn(action, ("get-caller-identity", "get-bucket-location", "list-object-versions",
-                                   "get-bucket-encryption", "get-public-access-block",
-                                   "get-bucket-policy-status", "get-hosted-zone", "list-resource-record-sets",
-                                   "list-certificates"))
-            return read(env, stage, service, action, *args, **kwargs)
+            return self.aws(env, stage, service, action, *args, **kwargs)
 
-        def plan(args, **kwargs):
-            self.assertEqual(args[1], "plan")
-            self.assertIn("-json", args)
-            self.assertIn("-lock=true", args)
-            self.assertFalse(any(arg.startswith("-out") for arg in args))
-            root = kwargs["cwd"]
-            self.assertTrue((root / "certificate.tf").exists())
-            self.assertTrue((root / "cursor.tf").exists())
-            values = json.loads((root.parents[1] / "inputs.tfvars.json").read_text())
-            self.assertIsNone(values["existing_certificate"])
-            self.assertIsNone(values["viewer_certificate"])
-            self.assertIsNone(values["external_validation"])
-            placements.append(values["availability_zones"])
-            self.assertNotIn("test_history_cursor", values)
-            self.assertNotIn("legacy_state_bucket_names", values)
-            action = "update" if self.state else "create"
-            kwargs["stdout"].write(json.dumps({"type": "planned_change", "change": {"action": action},
-                                               "@message": "private diagnostic"}).encode() + b"\n")
-            kwargs["stdout"].write(json.dumps({"type": "change_summary", "changes": {
-                "operation": "plan", "add": int(not self.state), "change": int(bool(self.state)), "remove": 0}}).encode())
-            manager = MagicMock()
-            manager.__enter__.return_value.wait.return_value = 2
-            return manager
-
-        with patch.object(provision, "aws_json", lookup), patch.object(provision.subprocess, "Popen", plan):
-            self.check_diagnostic_refusals(lookup)
+        with patch.object(provision, "aws_json", lookup):
+            self.check_backend_refusals(lookup)
             with patch.object(provision.subprocess, "Popen") as cancelled:
                 process = cancelled.return_value.__enter__.return_value
                 process.wait.side_effect = [KeyboardInterrupt, 1]
                 with self.assertRaises(KeyboardInterrupt):
                     self.dispatch("execute")
                 process.send_signal.assert_called_once_with(provision.signal.SIGINT)
-                self.assertFalse(self.objects)
-            for run in ("203", "204"):
-                self.env["GITHUB_RUN_ID"] = run
-                self.dispatch("bind")
-                self.assertIn("Diagnostic only", self.dispatch("execute"))
-
-            self.state = "v1"
-            self.env["GITHUB_RUN_ID"] = "206"
-            self.dispatch("bind")
+            logs = self.dispatch("execute")
+            self.assertIn("| data | aws_dynamodb_table | create | 6 |", logs)
+            self.assertEqual(self.verbs, ["init", "init", "plan", "show"])
             self.check_cursor_admission(config)
+        summary = (self.work / "summary").read_text()
+        for label in ("| api | aws_lambda_function | create | 1 |", "| stack | output | no-op |", "| update |"):
+            self.assertIn(label, summary)
+        for secret in ("private diagnostic", "journal", "Review SHA", self.artifact["key"], "fixture-test-state"):
+            self.assertNotIn(secret, summary + logs)
+        self.assertFalse(list(self.work.rglob("review.tfplan")))
+        self.assertEqual(self.objects, before)
         self.assertEqual({line.split("=")[0] for line in (self.work / "output").read_text().splitlines()},
-                         {"role", "account", "region"})
-        self.assertFalse(self.downloads)
-        self.assertFalse((self.work / "summary").exists())
-        self.assertEqual(placements, [["us-east-2a", "us-east-2b"]] * 2 + [["us-east-2c", "us-east-2a"]] * 4)
-        self.assertEqual(self.objects, {})
+                         {"role", "account", "region", "outcome"})
+        self.assert_no_dispatch()
         for invalid in ({"OPERATION": "APPLY"}, {"CANDIDATE": "unexpected"}, {"GITHUB_WORKFLOW_REF": "terraform.yml"},
                         {"DNS_ZONE_ID": ""}, {"BASE_DOMAIN": ""}, {"AWS_REGION": "us-east-1"}, {"AWS_REGION": ""},
                         {"GITHUB_REF_PROTECTED": "false"}, {"GITHUB_RUN_ATTEMPT": "2"}, {"GITHUB_JOB": "apply"}):
             self.dispatch("bind", expected=1, **invalid)
 
-    def check_diagnostic_refusals(self, lookup):
+    def check_backend_refusals(self, lookup):
         key = BACKEND["state_key"]
         lock = dict(Key=key+".tflock", VersionId="lock", IsLatest=True, LastModified="2026-12-14T10:00:00Z")
         incident = dict(lock, Key=self.prefix+"incidents/9/errored.tfstate")
@@ -902,7 +925,7 @@ class StackDispatch(unittest.TestCase):
 
             with self.subTest(operation=operation, delta=delta), patch.object(provision, "aws_json", conflict):
                 self.dispatch("execute", 1)
-                self.assertFalse(self.verbs or self.objects)
+                self.assertFalse(self.verbs)
 
     def check_cursor_admission(self, config):
         account = BACKEND["account"]
@@ -954,8 +977,9 @@ class StackDispatch(unittest.TestCase):
             self.verbs.clear()
             with patch.object(config, "aws_json", state_read):
                 result = self.dispatch("execute", expected=0 if valid and not drift else 1)
-            self.assertEqual(self.verbs, ["init"] if valid else [])
-            self.assertIn("backend changed" if drift else "Diagnostic only" if valid else "cursor state", result)
+            self.assertEqual(self.verbs, ["init", "plan", "show"] if valid else [])
+            success = "No changes." if self.noop else "Changes detected"
+            self.assertIn("backend changed" if drift else success if valid else "cursor state", result)
             self.assertNotIn(arn, result)
             self.assertNotIn(key, result)
 
@@ -967,6 +991,9 @@ class StackDispatch(unittest.TestCase):
         attempt([], True)
         self.state = "v1"
         attempt([], True)
+        self.noop = True
+        attempt([], True)
+        self.noop = False
         attempt([], True, drift=True)
         attempt([meta, current, consumer(arn, key)], True)
         attempt([meta, current, consumer(arn, "2"*36)])
@@ -1020,6 +1047,7 @@ class StackDispatch(unittest.TestCase):
         for field in SUPPLIED | OPTIONAL | DERIVED:
             self.env.pop(input_name(field), None)
         self.env.update(environment())
+        self.smoke = self.enterContext(patch.object(provision, "resolve_smoke_runner"))
         profile_fixture(self)
         self.deployed_outputs = IDS | {"console_bucket_name": workload_fixture()["console_bucket_name"]}
 
@@ -1071,6 +1099,57 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(self.verbs, ["init", "plan", "show", "output"])
         self.deployed_outputs.pop("acl_api_id")
         self.dispatch("execute", 1)
+
+    def test_same_full_inputs_and_output_only_change_requires_approval(self):
+        self.product_route(full=True)
+        self.state = "v1"
+        self.objects[self.artifact["bucket"], self.artifact["key"]] = (self.bundle / "lambda/lambda.zip").read_bytes()
+        self.dispatch("execute", OPERATION="PLAN")
+        inspection = self.planning_inputs
+        (self.work / "output").unlink()
+        def output_change(args, **kwargs):
+            response = self.tool(args, **kwargs)
+            if args[0] == "terraform" and args[2] == "show":
+                plan = json.loads(response.stdout)
+                for item in plan["resource_changes"]:
+                    item["change"].update(actions=["no-op"], after=item["change"]["before"])
+                plan["output_changes"]["console_bucket_name"] = {"actions": ["update"]}
+                response.stdout = json.dumps(plan).encode()
+            return response
+        with patch.object(provision.subprocess, "run", output_change):
+            self.plan()
+        self.assertEqual(self.planning_inputs, inspection)
+        self.assertIn("| stack | output | update | 1 |", (self.work / "summary").read_text())
+        self.assertNotIn("release=", (self.work / "output").read_text())
+        self.assertNotIn("apply", self.verbs)
+
+    def test_incomplete_inventory_or_uncertain_checks_never_report_success(self):
+        self.product_route(full=True)
+        self.objects[self.artifact["bucket"], self.artifact["key"]] = (self.bundle / "lambda/lambda.zip").read_bytes()
+        for fault in ("inventory", "missing", "failed", "unknown", "move", "deferred", "foreign"):
+            def damaged(args, **kwargs):
+                response = self.tool(args, **kwargs)
+                if args[0] == "terraform" and args[2] == "show":
+                    plan = json.loads(response.stdout)
+                    if fault == "inventory":
+                        plan["resource_changes"] = [item for item in plan["resource_changes"]
+                                                    if item["type"] != "aws_vpc"]
+                    elif fault == "missing":
+                        del plan["checks"]
+                    elif fault == "move":
+                        plan["resource_changes"][0]["previous_address"] = "private diagnostic"
+                    elif fault == "foreign":
+                        plan["resource_changes"][0]["type"] = "private diagnostic"
+                    elif fault == "deferred":
+                        plan["deferred_changes"] = [{}]
+                    else:
+                        plan["checks"][0]["instances"][0]["status"] = fault
+                    response.stdout = json.dumps(plan).encode()
+                return response
+            with self.subTest(fault=fault), patch.object(provision.subprocess, "run", damaged):
+                self.dispatch("execute", 1, OPERATION="PLAN")
+                self.assertFalse((self.work / "summary").exists() or (self.work / "output").exists())
+                self.assertFalse(list(self.work.rglob("review.tfplan")))
 
     def test_owner_full_route_rejects_wrong_effective_region_before_identity(self):
         self.legacy_fixtures.close()
@@ -1140,6 +1219,10 @@ class StackDispatch(unittest.TestCase):
         self.assertNotIn("release=", output.read_text())
         with patch.dict(verify.TEST_BACKENDS, clear=True):
             self.assertIn("verified synthetic backend builds required", self.dispatch("bind", 1))
+        self.smoke.return_value = None
+        self.assertIn("smoke transport", self.dispatch("bind", 1))
+        self.assertNotIn("apply", self.verbs)
+        self.smoke.return_value = MagicMock()
         output.unlink()
         self.dispatch("bind")
         self.dispatch("execute")
@@ -1326,16 +1409,9 @@ class StackDispatch(unittest.TestCase):
         self.assertFalse(self.objects)
         self.assertNotIn("apply", self.verbs)
 
-    def test_diagnostic_cannot_apply(self):
-        self.rule = {}
-        self.assertIn("Diagnostic only", self.dispatch("execute", PRIVATE_BUCKET=""))
-        self.assertFalse(self.objects)
-        self.dispatch("execute", OPERATION="APPLY", PRIVATE_BUCKET="")
-        self.assertFalse((self.work / "output").exists())
-        self.dispatch("bind", 1, GITHUB_JOB="apply", OPERATION="APPLY", PRIVATE_BUCKET="")
-
-    def test_diagnostic_rejects_cancelled_or_foreign_run(self):
-        self.legacy_fixtures.close()
+    def test_full_plan_rejects_cancelled_or_foreign_run(self):
+        self.product_route(full=True)
+        self.env["OPERATION"] = "PLAN"
         github = provision.github
         for delta in ({"status": "completed", "conclusion": "cancelled"}, {"path": "other.yml"},
                       {"head_branch": "foreign"}, {"head_sha": "b"*40}):
@@ -1462,6 +1538,7 @@ class StackDispatch(unittest.TestCase):
                         self.objects.clear()
 
     def test_conflicting_upload_readback_requires_reconciliation(self):
+        self.env["OPERATION"] = "APPLY"
         def conflict(env, stage, service, action, *args):
             result = self.aws(env, stage, service, action, *args)
             if action == "head-object" and "plans/test/202.tfplan" in args:
@@ -1475,6 +1552,7 @@ class StackDispatch(unittest.TestCase):
         self.assertFalse((self.work / "summary").exists())
 
     def test_missing_object_expiry_removes_upload_without_reference(self):
+        self.env["OPERATION"] = "APPLY"
         self.expiration = ""
         output = self.dispatch("execute", 1)
         self.assertIn("empty history verified", output)
@@ -1516,12 +1594,12 @@ class StackDispatch(unittest.TestCase):
         self.dispatch("execute")
         self.assertEqual(self.downloads, ["101", "101"])
 
-    def test_unverified_retention_is_diagnostic_only(self):
+    def test_unverified_retention_blocks_apply(self):
         rule = self.rule
         for delta in ({"Status": "Disabled"}, {"Filter": {"Prefix": ""}}, {"Expiration": {}},
                       {"NoncurrentVersionExpiration": {"NoncurrentDays": 1, "NewerNoncurrentVersions": 1}}):
             self.rule = rule | delta
-            self.assertIn("Diagnostic only", self.dispatch("execute"))
+            self.assertIn("verified custody", self.dispatch("execute", 1, OPERATION="APPLY"))
         self.assertFalse(self.objects)
         self.rule = rule
         self.plan()
@@ -1542,7 +1620,7 @@ class StackDispatch(unittest.TestCase):
                       {"Filter": {}}, {}):
             with self.subTest(scope=scope):
                 self.extra_rules = [{"Status": "Enabled", "Expiration": {"Days": 1}, **scope}]
-                self.assertIn("Diagnostic only", self.dispatch("execute"))
+                self.assertIn("verified custody", self.dispatch("execute", 1, OPERATION="APPLY"))
                 self.assertFalse(self.objects)
 
     def test_new_noncurrent_expiry_blocks_apply_before_reservation(self):
@@ -1602,6 +1680,7 @@ class StackDispatch(unittest.TestCase):
         state.return_value = {"version": "v2", "serial": 2, "lineage": "fixture"}
         with patch.object(provision, "plan_retention", return_value=False):
             self.assertIn("Changes detected", self.dispatch("execute"))
+            (self.work / "output").unlink()
         self.noop = True
         self.assertIn("No changes", self.dispatch("execute", OPERATION="APPLY"))
         self.assertFalse((self.work / "output").exists())
@@ -1634,17 +1713,14 @@ class StackDispatch(unittest.TestCase):
         self.assertIn("backend changed", self.dispatch("execute", 1))
         self.assertFalse(self.objects)
 
-    @patch.object(provision, "read_state", return_value={"version": "v2"})
-    def test_no_inventory_is_diagnostic_only(self, state):
-        del self.env["LEGACY_STATE_BUCKET_NAMES"]
-        del self.env["TEST_STACK_INPUTS"]
-        for self.state in (None, "v2"):
-            self.dispatch("bind")
-            self.assertIn("Diagnostic only", self.dispatch("execute"))
-        self.assertEqual(self.verbs, ["init", "plan"]*2)
-        self.assertFalse(self.objects)
-        self.dispatch("bind", 1, OPERATION="APPLY")
-        self.dispatch("bind", PRIVATE_BUCKET=BACKEND["state_bucket"])
+    def test_missing_history_or_scratch_proof_blocks_both_modes(self):
+        self.product_route(full=True)
+        review = next(iter(provision.BACKEND_REVIEWS.values()))
+        for field in ("history", "complete_history", "encrypted_runner_scratch"):
+            with patch.dict(review, {field: None}):
+                for operation in ("PLAN", "APPLY"):
+                    self.dispatch("bind", 1, OPERATION=operation)
+        self.assertFalse(self.verbs or self.objects)
 
     def test_slow_preflight_and_slow_reservation(self):
         self.plan()
