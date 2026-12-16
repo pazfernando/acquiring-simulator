@@ -102,7 +102,11 @@ def discover(read, inputs, state):
     hosted = read("route53", "get-hosted-zone", "--id", zone)["HostedZone"]
     check(hosted["Id"].split("/")[-1] == zone and hosted["Name"].rstrip(".") == base
           and hosted["Config"]["PrivateZone"] is False, "unexpected public DNS zone")
-    records = read("route53", "list-resource-record-sets", "--hosted-zone-id", zone, "--no-paginate")
+    # Let the CLI collect all pages, as in the pre-apply collision check.
+    records = read("route53", "list-resource-record-sets", "--hosted-zone-id", zone)
+    check(isinstance(records["ResourceRecordSets"], list) and records.get("IsTruncated", False) is False
+          and not records.get("NextToken") and not any(field.startswith("NextRecord") for field in records),
+          "incomplete DNS listing")
     hosts = {f"{name}.{base}" for name in DOMAINS}
     actual = []
     challenges = state.get("challenges", []) if state else []
@@ -118,8 +122,7 @@ def discover(read, inputs, state):
             check(record["Type"] == "CNAME" and not record.get("SetIdentifier")
                   and len(record["ResourceRecords"]) == 1, "unexpected wildcard validation record")
             seen.append([name, record["ResourceRecords"][0]["Value"].rstrip(".")])
-    check(records["IsTruncated"] is False and not records.get("NextToken")
-          and seen == challenges
+    check(seen == challenges
           and sorted(actual) == (state.get("records", []) if state else []),
           "test DNS collision or incomplete listing")
     zones = sorted(z["ZoneName"] for z in read("ec2", "describe-availability-zones")["AvailabilityZones"]

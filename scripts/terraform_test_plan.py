@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Shared test input and versioned backend validators. Never log input values."""
+"""Shared test input and backend validators. Never log input values."""
 
 import base64
+import hashlib
 import json
 from math import isfinite
 import os
@@ -389,6 +390,9 @@ def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
         stage = f"{stage} ({READBACK_LABELS.get(args[:2], 'unknown operation')})"
     if result.returncode:
         raise PlanError(f"{stage} request failed")
+    if (readback and args[:2] == ("s3api", "delete-object") and "--if-match" in args
+            and not result.stdout.strip()):
+        return {}  # Conditional cleanup still requires a complete empty listing.
     if readback and not result.stdout.strip():
         raise PlanError(f"{stage} returned blank output")
     try:
@@ -436,11 +440,10 @@ def backend_args(read, binding):
     return (*args, "--region", region)
 
 
-def verify_bucket(read, bucket_args, region, error):
-    if bucket_region(read, bucket_args, error) != region:
+def verify_bucket(read, bucket_args, region, error, *, backend=False, located=False):
+    if not located and bucket_region(read, bucket_args, error) != region:
         raise error("unexpected test bucket region")
-    versioning = read("s3api", "get-bucket-versioning", *bucket_args)
-    if versioning.get("Status") != "Enabled":
+    if not backend and read("s3api", "get-bucket-versioning", *bucket_args).get("Status") != "Enabled":
         raise error("test bucket requires enabled versioning")
     encryption = read("s3api", "get-bucket-encryption", *bucket_args)
     configuration = encryption.get("ServerSideEncryptionConfiguration")
@@ -451,10 +454,28 @@ def verify_bucket(read, bucket_args, region, error):
         raise error("test state bucket must default to SSE-S3 (AES256)")
 
 
+def current_matches(metadata, identity):
+    if metadata.get("DeleteMarker") or not is_sse_s3(metadata):
+        return False
+    if isinstance(identity, dict):
+        return (metadata.get("VersionId", "null") == "null"
+                and matches(r'"[a-zA-Z0-9._-]+"', identity["etag"])
+                and metadata.get("ETag") == identity["etag"]
+                and ("modified" not in identity or metadata.get("LastModified") == identity["modified"])
+                and type(identity["size"]) is int and identity["size"] > 0
+                and type(metadata.get("ContentLength")) is int and metadata["ContentLength"] == identity["size"])
+    return object_version(identity) and metadata.get("VersionId") == identity
+
+
+def object_selector(identity):
+    if isinstance(identity, dict):
+        return "--if-match", identity["etag"]
+    return "--version-id", identity
+
+
 def verify_current_state(env, binding):
     state = aws_json(env, "Existing test state", "s3api", "head-object", *state_object_args(binding))
-    if (state.get("DeleteMarker") or state.get("VersionId") != binding["state_version"]
-            or not is_sse_s3(state)
+    if (not current_matches(state, binding["state_version"])
             or type(state.get("ContentLength")) is not int
             or not 0 < state["ContentLength"] <= MAX_STATE_BYTES):
         raise PlanError("current test state does not match the listed version, encryption or size bounds")
@@ -464,38 +485,40 @@ def verify_current_state(env, binding):
 def read_state(env, binding, work):
     size = verify_current_state(env, binding)
     # Linux runner: an anonymous file means there is no state pathname to
-    # recover even if the verifier is killed. Request only the observed version.
+    # recover even if the verifier is killed.
+    identity = binding["state_version"]
     with TemporaryFile(dir=work) as state:
         fd = state.fileno()
         metadata = aws_json(
-            env, "Versioned test state read", "s3api", "get-object", *state_object_args(binding),
-            "--version-id", binding["state_version"], "--range", f"bytes=0-{size - 1}",
+            env, "Test state read", "s3api", "get-object", *state_object_args(binding),
+            *object_selector(identity), "--range", f"bytes=0-{size - 1}",
             f"/proc/self/fd/{fd}", pass_fds=(fd,),
         )
-        if (metadata.get("VersionId") != binding["state_version"]
+        if (not current_matches(metadata, identity)
                 or metadata.get("ContentRange") != f"bytes 0-{size - 1}/{size}"
                 or metadata.get("ContentLength") != size
-                or not is_sse_s3(metadata)
                 or os.fstat(fd).st_size != size):
-            raise PlanError("versioned test state read did not match the requested object")
+            raise PlanError("test state read did not match the requested object")
         try:
-            snapshot = strict_json(state.read(size))
+            raw = state.read(size)
+            snapshot = strict_json(raw)
         except (ValueError, RecursionError):
-            raise PlanError("versioned test state is not valid JSON") from None
+            raise PlanError("test state is not valid JSON") from None
         if (not isinstance(snapshot, dict) or snapshot.get("version") != 4
                 or not matches(UUID, snapshot.get("lineage"))
                 or type(snapshot.get("serial")) is not int or snapshot["serial"] < 0
                 or not isinstance(snapshot.get("resources"), list)):
             raise PlanError("invalid test state structure or lineage")
         guard_state(snapshot, binding["role"], PlanError, binding["state_bucket"])
+        if isinstance(identity, dict):
+            identity = identity | {"sha256": hashlib.sha256(raw).hexdigest()}
+        result = {"version": identity, "lineage": snapshot["lineage"], "serial": snapshot["serial"]}
         if binding.get("release_outputs"):
-            return {"version": binding["state_version"], "lineage": snapshot["lineage"],
-                    "serial": snapshot["serial"], "resources": release_outputs(snapshot, binding)}
+            return result | {"resources": release_outputs(snapshot, binding)}
         if binding.get("preview") or binding.get("discover_network"):
             from test_preview import existing
-            return {"version": binding["state_version"], "lineage": snapshot["lineage"],
-                    "serial": snapshot["serial"], **existing(snapshot, binding)}
-        return {"version": binding["state_version"], "lineage": snapshot["lineage"], "serial": snapshot["serial"]}
+            return result | existing(snapshot, binding)
+        return result
 
 
 def release_outputs(snapshot, binding):

@@ -409,8 +409,19 @@ class ReadbackTests(unittest.TestCase):
             with patch.object(plan.subprocess, "run", return_value=result):
                 self.assertEqual(plan.aws_json({}, "Test provisioning readback", "s3api", "get-bucket-location"), obj)
 
+    def test_empty_response_only_for_successful_conditional_cleanup(self):
+        args = ({}, "Test provisioning readback", "s3api", "delete-object", "--key", "plans/test/1.tfplan")
+        result = subprocess.CompletedProcess([], 0, stdout=b"")
+        with patch.object(plan.subprocess, "run", return_value=result):
+            self.assertEqual(plan.aws_json(*args, "--if-match", '"plan"'), {})
+            with self.assertRaisesRegex(plan.PlanError, "blank output"):
+                plan.aws_json(*args, "--version-id", "v1")
+            result.returncode = 254
+            with self.assertRaisesRegex(plan.PlanError, "request failed"):
+                plan.aws_json(*args, "--if-match", '"plan"')
+
     def test_other_stages_keep_generic_errors(self):
-        for stage in ("Test state recovery", "Existing test state", "Versioned test state read"):
+        for stage in ("Test state recovery", "Existing test state", "Test state read"):
             for output in (b"", b"private-output", b"[]"):
                 self.check_failure(output, "returned invalid metadata", stage=stage, label="")
             self.check_failure(b"{}", "request failed", code=1, stage=stage, label="")
@@ -541,7 +552,7 @@ class BackendTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as directory,
               patch.object(plan, "aws_json", side_effect=wrong_encryption),
               patch.object(plan.subprocess, "Popen") as terraform):
-            with self.assertRaisesRegex(plan.PlanError, "versioned test state read did not match"):
+            with self.assertRaisesRegex(plan.PlanError, "test state read did not match"):
                 plan.read_state({}, BINDING, directory)
             terraform.assert_not_called()
             self.assertEqual(list(Path(directory).iterdir()), [])
@@ -555,6 +566,25 @@ class BackendTests(unittest.TestCase):
                 plan.read_state({}, BINDING, directory)
             terraform.assert_not_called()
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_null_state_conditional_read_and_races(self):
+        identity = {"etag": '"fixture"', "size": len(self.body)}
+        binding = BINDING | {"state_version": identity}
+        self.head.pop("VersionId")
+        self.head["ETag"] = identity["etag"]
+        with tempfile.TemporaryDirectory() as work:
+            with patch.object(plan, "aws_json", side_effect=self.responses()) as aws:
+                result = plan.read_state({}, binding, work)
+                self.assertEqual(len(result["version"]["sha256"]), 64)
+                self.assertIn("--if-match", aws.call_args.args)
+                self.assertNotIn("--version-id", aws.call_args.args)
+            for delta in (dict(ETag='"changed"'), dict(VersionId="v2"), dict(VersionId=None),
+                          dict(DeleteMarker=True), dict(ContentLength=1), dict(ServerSideEncryption="aws:kms")):
+                def race(*args, **kwargs):
+                    return self.head if "head-object" in args else self.get_object(*args, **kwargs) | delta
+
+                with self.subTest(delta=delta), patch.object(plan, "aws_json", side_effect=race), self.assertRaises(plan.PlanError):
+                    plan.read_state({}, binding, work)
 
     def test_corrupt_state_is_never_absence(self):
         for raw in (b"{", b"null", b"{}", b'{"version":4,"serial":0,"lineage":"bad","resources":[]}'):

@@ -174,11 +174,19 @@ class ProvisioningChecks(unittest.TestCase):
         listing = {"Name": bucket[1], "Prefix": key, "IsTruncated": False}
         read = MagicMock(return_value=listing)
         self.assertIsNone(provision.observe_backend(read, {}, None, BACKEND, bucket))
+        mixed = [dict(Key=key, VersionId="null", IsLatest=False),
+                 dict(Key=key, VersionId="v2", IsLatest=True)]
+        read.return_value = listing | {"Versions": mixed}
+        self.assertEqual(provision.state_version(read, bucket, key), "v2")
+        with self.assertRaises(ReleaseRefused):
+            provision.history(read, bucket, key)
         lock = {"Key": key + ".tflock", "IsLatest": True, "VersionId": "new"}
         read.return_value = listing | {"Versions": [lock | {"IsLatest": False, "VersionId": "old"}],
                              "DeleteMarkers": [lock]}
         self.assertIsNone(provision.observe_backend(read, {}, None, BACKEND, bucket))
         for bad in ({"Versions": [lock]}, {"Versions": [lock | {"Key": key, "IsLatest": False}]},
+                    {"Versions": [dict(lock, VersionId="null")]},
+                    {"Versions": [dict(mixed[0], IsLatest=True), mixed[1]]},
                     {"DeleteMarkers": [lock | {"Key": key}]},
                     {"DeleteMarkers": [lock | {"Key": key + ".test-release"}]},
                     {"Versions": [lock | {"Key": key}, lock | {"Key": key, "IsLatest": False}]},
@@ -304,6 +312,9 @@ class StackDispatch(unittest.TestCase):
             discover(read, inputs, state) if "environment" not in inputs else inputs | {
                 "availability_zones": ["us-east-2a", "us-east-2b"], "existing_certificate": None}))
         self.state = None
+        self.unversioned = False
+        self.state_size = 32
+        self.plan_etag = '"plan"'
         self.code_update = False
         self.version = "v1"
         self.expiration = 'expiry-date="Fri, 01 Jan 2100 00:00:00 GMT", rule-id="fixture"'
@@ -353,6 +364,7 @@ class StackDispatch(unittest.TestCase):
             self.assertEqual(args[args.index("--expected-bucket-owner")+1], BACKEND["account"])
             return {"LocationConstraint": None if bucket == BACKEND["state_bucket"] else "us-east-2"}
         if action == "get-bucket-versioning":
+            self.assertNotEqual(bucket, BACKEND["state_bucket"])
             return {"Status": "Enabled"}
         if action == "get-bucket-encryption":
             return {"ServerSideEncryptionConfiguration": {"Rules": [
@@ -366,17 +378,27 @@ class StackDispatch(unittest.TestCase):
             self.assertEqual(args[args.index("--region")+1], "us-east-1")
         if action == "get-bucket-lifecycle-configuration":
             return {"Rules": [self.rule, *self.extra_rules]}
+        unversioned = self.unversioned and bucket == BACKEND["state_bucket"]
+        modified = "2026-12-16T10:00:00+00:00"
         if action == "list-object-versions":
             prefix = args[args.index("--prefix")+1] if "--prefix" in args else ""
             listing = {"Name": bucket, "Prefix": prefix, "IsTruncated": False}
             if prefix == BACKEND["state_key"]:
                 states = [] if not self.state else [
                     {"Key": BACKEND["state_key"], "IsLatest": True, "VersionId": self.state}]
+                if self.state == "null":
+                    states[0].update(ETag='"state"', Size=self.state_size)
                 return listing | {"Versions": states}
-            return listing | {"Versions": [{"Key": key, "VersionId": self.version, "IsLatest": True}
-                                           for b, key in self.objects if b == bucket and key.startswith(prefix)]}
+            return listing | {"Versions": [
+                dict(Key=key, VersionId="null" if unversioned else self.version, IsLatest=True,
+                     ETag=self.plan_etag, Size=len(body), LastModified=modified)
+                for (b, key), body in self.objects.items() if b == bucket and key.startswith(prefix)]}
         key = bucket, args[args.index("--key")+1]
         receipt = {"VersionId": self.version, "ServerSideEncryption": "AES256"}
+        if unversioned:
+            receipt = dict(ServerSideEncryption="AES256", ETag=self.plan_etag)
+            if key in self.objects:
+                receipt.update(ContentLength=len(self.objects[key]), LastModified=modified)
         if action == "head-object":
             if hasattr(self, "artifact") and bucket == self.artifact["bucket"]:
                 data = self.objects[key]
@@ -386,11 +408,16 @@ class StackDispatch(unittest.TestCase):
                 return {"VersionId": "truststore-v1", "ChecksumSHA256": "A"*43 + "="}
             return receipt | {"Expiration": self.expiration}
         if action in ("delete-object", "get-object"):
-            self.assertEqual(args[args.index("--version-id")+1], self.version)
+            if unversioned:
+                self.assertNotIn("--version-id", args)
+                if args[args.index("--if-match")+1] != self.plan_etag:
+                    raise provision.PlanError("conditional request failed")
+            else:
+                self.assertEqual(args[args.index("--version-id")+1], self.version)
             self.assertEqual(key, ("fixture-test-state", "plans/test/202.tfplan"))
         if action == "delete-object":
             del self.objects[key]
-            return {"VersionId": self.version}
+            return {} if unversioned else {"VersionId": self.version}
         if action == "get-object":
             Path(args[-1]).write_bytes(self.objects[key])
             return receipt | {"ChecksumSHA256": base64.b64encode(hashlib.sha256(self.objects[key]).digest()).decode()}
@@ -504,7 +531,7 @@ class StackDispatch(unittest.TestCase):
         def wait(timeout):
             if not self.failure:
                 if hasattr(self, "deployed_outputs"):
-                    self.state = "v2"
+                    self.state = "null" if self.unversioned else "v2"
                 return 0
             if isinstance(self.failure, (KeyboardInterrupt, subprocess.TimeoutExpired)):
                 if timeout == provision.APPLY_TIMEOUT:
@@ -583,24 +610,14 @@ class StackDispatch(unittest.TestCase):
                         HISTORY_CURSOR="ignored", CURSOR_CONFIGURED="true", LAMBDA_PACKAGE="ignored")
         read = self.aws
         placements = []
-        arn = "arn:aws:s3:::" + BACKEND["state_bucket"]
-        policy = [
-            dict(Effect="Deny", Principal="*", Action="s3:*", Resource=[arn, arn+"/*"],
-                 Condition={"Bool": {"aws:SecureTransport": "false"}}),
-            dict(Effect="Deny", Principal={"AWS": BACKEND["role"]}, Action=["s3:GetObject", "s3:GetObjectVersion"],
-                 Resource=arn+"/first-test/*"),
-        ]
-
         def lookup(env, stage, service, action, *args, **kwargs):
             if service == "s3api":
                 self.assertEqual(args[args.index("--expected-bucket-owner")+1], BACKEND["account"])
                 if "--region" in args:
                     self.assertEqual(args[args.index("--region")+1], "us-east-1")
-            if action == "get-bucket-policy":
-                return {"Policy": json.dumps({"Statement": policy})}
             if action == "list-object-versions":
                 self.assertIn(args[args.index("--prefix")+1], (BACKEND["state_key"], self.audit_prefix))
-                if placements and BACKEND["state_key"] in args:
+                if len(placements) >= 2 and BACKEND["state_key"] in args:
                     lock = BACKEND["state_key"] + ".tflock"
                     listing = read(env, stage, service, action, *args)
                     ids = range(len(placements), 0, -1)
@@ -615,7 +632,7 @@ class StackDispatch(unittest.TestCase):
                     dict(RegionName="us-east-2", ZoneName="us-east-2"+suffix, State="available",
                          ZoneType="availability-zone", OptInStatus="opted-in") for suffix in "cba"]}
             self.assertIn(action, ("get-caller-identity", "get-bucket-location", "list-object-versions",
-                                   "get-bucket-versioning", "get-bucket-encryption", "get-public-access-block",
+                                   "get-bucket-encryption", "get-public-access-block",
                                    "get-bucket-policy-status", "get-hosted-zone", "list-resource-record-sets",
                                    "list-certificates"))
             return read(env, stage, service, action, *args, **kwargs)
@@ -645,7 +662,7 @@ class StackDispatch(unittest.TestCase):
             return manager
 
         with patch.object(provision, "aws_json", lookup), patch.object(provision.subprocess, "Popen", plan):
-            self.check_diagnostic_refusals(lookup, policy)
+            self.check_diagnostic_refusals(lookup)
             with patch.object(provision.subprocess, "Popen") as cancelled:
                 process = cancelled.return_value.__enter__.return_value
                 process.wait.side_effect = [KeyboardInterrupt, 1]
@@ -658,76 +675,32 @@ class StackDispatch(unittest.TestCase):
                 self.dispatch("bind")
                 self.assertIn("Diagnostic only", self.dispatch("execute"))
 
-            def changed_history(env, stage, service, action, *args, **kwargs):
-                nonlocal corrupt_at
-                listing = lookup(env, stage, service, action, *args, **kwargs)
-                if action == "list-object-versions" and BACKEND["state_key"] in args and len(placements) == corrupt_at:
-                    corrupt_at = None
-                    if lose_pair:
-                        listing["Versions"].pop()
-                        listing["DeleteMarkers"].pop()
-                    else:
-                        listing["Versions"][-1]["LastModified"] = "2026-12-14T10:01:00.500Z"
-                return listing
-
-            with patch.object(provision, "aws_json", changed_history):
-                for run, lose_pair in (("205", True), ("207", False)):
-                    corrupt_at = len(placements) + 1
-                    self.assertIn("unexpected native lock history", self.dispatch("execute", 1, GITHUB_RUN_ID=run))
-                self.state = "v1"
-                self.env["GITHUB_RUN_ID"] = "206"
-                self.dispatch("bind")
-                corrupt_at = len(placements) + 1
-                lose_pair = True
-                self.check_cursor_admission(config)
+            self.state = "v1"
+            self.env["GITHUB_RUN_ID"] = "206"
+            self.dispatch("bind")
+            self.check_cursor_admission(config)
         self.assertEqual({line.split("=")[0] for line in (self.work / "output").read_text().splitlines()},
                          {"role", "account", "region"})
         self.assertFalse(self.downloads)
         self.assertFalse((self.work / "summary").exists())
-        self.assertEqual(placements, [["us-east-2a", "us-east-2b"]] * 4 + [["us-east-2c", "us-east-2a"]] * 4)
+        self.assertEqual(placements, [["us-east-2a", "us-east-2b"]] * 2 + [["us-east-2c", "us-east-2a"]] * 4)
         self.assertEqual(self.objects, {})
         for invalid in ({"OPERATION": "APPLY"}, {"CANDIDATE": "unexpected"}, {"GITHUB_WORKFLOW_REF": "terraform.yml"},
                         {"DNS_ZONE_ID": ""}, {"BASE_DOMAIN": ""}, {"AWS_REGION": "us-east-1"}, {"AWS_REGION": ""},
                         {"GITHUB_REF_PROTECTED": "false"}, {"GITHUB_RUN_ATTEMPT": "2"}, {"GITHUB_JOB": "apply"}):
             self.dispatch("bind", expected=1, **invalid)
 
-    def check_diagnostic_refusals(self, lookup, policy):
+    def check_diagnostic_refusals(self, lookup):
         key = BACKEND["state_key"]
         lock = dict(Key=key+".tflock", VersionId="lock", IsLatest=True, LastModified="2026-12-14T10:00:00Z")
         incident = dict(lock, Key=self.prefix+"incidents/9/errored.tfstate")
 
-        def history_delta(first, release, second, latest):
-            def entry(version, stamp):
-                item = dict(lock, VersionId=version, IsLatest=version == "end")
-                if stamp is None:
-                    del item["LastModified"]
-                else:
-                    item["LastModified"] = "2026-12-14T10:00:" + stamp
-                return item
-            return {"Versions": [entry("a", second), entry("z", first)],
-                    "DeleteMarkers": [entry("end", latest), entry("start", release)]}
-
-        invalid = [
-            ("00Z", "02Z", "01Z", "03Z"),  # overlapping acquisitions
-            ("01Z", "00Z", "02Z", "03Z"),
-            ("02Z", "01Z", "00Z", "03Z"),
-            ("00Z", "03Z", "02Z", "01Z"),
-            ("00Z", "01Z", "01.000+00:00", "02Z"),
-            ("00Z", "00Z", "00Z", "00Z"),
-            ("00Z", "01Z", "02.900Z", "02.100Z"),
-        ]
-        invalid.extend(("00Z", stamp, "02Z", "03Z") for stamp in
-                       (None, "01", "01.1234567Z", "01+00:60", "01-00:00", "60Z"))
         for operation, delta in (
-            *(("list-object-versions", history_delta(*times)) for times in invalid),
             ("get-caller-identity", {"Account": "999999999999"}),
-            ("get-bucket-location", {"LocationConstraint": "us-west-2"}),
-            ("get-bucket-versioning", {"Status": "Suspended"}),
+            ("get-bucket-location", {"LocationConstraint": "invalid"}),
             ("get-bucket-encryption", {"ServerSideEncryptionConfiguration": {}}),
             ("get-bucket-policy-status", {"PolicyStatus": {"IsPublic": True}}),
             ("get-public-access-block", {"PublicAccessBlockConfiguration": {}}),
-            ("get-bucket-policy", {"Policy": json.dumps({"Statement": policy[:1]})}),
-            ("get-bucket-policy", {"Policy": json.dumps({"Statement": policy[1:]})}),
             ("list-object-versions", None),
             ("list-object-versions", {"IsTruncated": True}),
             ("list-object-versions", {"KeyMarker": key}),
@@ -735,8 +708,6 @@ class StackDispatch(unittest.TestCase):
             ("list-object-versions", {"Versions": [lock]}),
             ("list-object-versions", {"Versions": [dict(lock, IsLatest=False)]}),
             ("list-object-versions", {"Versions": [dict(lock, IsLatest=False)], "DeleteMarkers": [lock]}),
-            ("list-object-versions", {"Versions": [dict(lock, IsLatest=False), dict(lock, IsLatest=False, VersionId="old")],
-                                      "DeleteMarkers": [dict(lock, VersionId="retired")]}),
             ("list-object-versions", {"Versions": [dict(lock, Key=key+".test-release", IsLatest=False)],
                                       "DeleteMarkers": [dict(lock, Key=key+".test-release", VersionId="retired")]}),
             ("list-object-versions", {"Versions": [dict(lock, Key=key+".test-release")]}),
@@ -744,7 +715,7 @@ class StackDispatch(unittest.TestCase):
         ):
             def conflict(env, stage, service, action, *args, **kwargs):
                 result = lookup(env, stage, service, action, *args, **kwargs)
-                if action != operation or (action == "get-bucket-location" and "--region" not in args):
+                if action != operation:
                     return result
                 if delta is None:
                     raise provision.PlanError("denied")
@@ -779,10 +750,15 @@ class StackDispatch(unittest.TestCase):
         meta = resource("aws_secretsmanager_secret", secret)
         current = resource("aws_secretsmanager_secret_version", version)
 
-        def attempt(pair, valid=False, *, drift=False, lost=False):
+        def attempt(pair, valid=False, *, drift=False):
             body = json.dumps(dict(version=4, serial=7, lineage="12345678-1234-1234-1234-123456789012",
                                    resources=[journal, *subnets, *pair])).encode()
             head = dict(ContentLength=len(body), VersionId=self.state, ServerSideEncryption="AES256")
+
+            self.state_size = len(body)
+            if self.state == "null":
+                head.pop("VersionId")
+                head["ETag"] = '"state"'
 
             def state_read(env, stage, service, action, *args, **kwargs):
                 for flag, field in (("--expected-bucket-owner", account), ("--region", "us-east-1"),
@@ -791,17 +767,20 @@ class StackDispatch(unittest.TestCase):
                 if action == "head-object":
                     return head
                 self.assertEqual(action, "get-object")
-                self.assertEqual(args[args.index("--version-id")+1], self.state)
+                if self.state == "null":
+                    self.assertNotIn("--version-id", args)
+                    self.assertEqual(args[args.index("--if-match")+1], head["ETag"])
+                else:
+                    self.assertEqual(args[args.index("--version-id")+1], self.state)
                 with open(args[-1], "wb") as output:
                     output.write(body.replace(b"12345678-", b"12345679-") if drift and self.verbs else body)
                 return head | {"ContentRange": f"bytes 0-{len(body)-1}/{len(body)}"}
 
             self.verbs.clear()
             with patch.object(config, "aws_json", state_read):
-                result = self.dispatch("execute", expected=0 if valid and not drift and not lost else 1)
+                result = self.dispatch("execute", expected=0 if valid and not drift else 1)
             self.assertEqual(self.verbs, ["init"] if valid else [])
-            self.assertIn("unexpected native lock history" if lost else
-                          "backend changed" if drift else "Diagnostic only" if valid else "cursor state", result)
+            self.assertIn("backend changed" if drift else "Diagnostic only" if valid else "cursor state", result)
             self.assertNotIn(arn, result)
             self.assertNotIn(key, result)
 
@@ -809,7 +788,9 @@ class StackDispatch(unittest.TestCase):
             variables = dict(HISTORY_CURSOR_SECRET_ARN=cursor_arn, HISTORY_CURSOR_KEY_ID=cursor_key)
             return resource("aws_lambda_function", dict(environment=[dict(variables=variables)]), name="console")
 
-        attempt([], True, lost=True)
+        self.state = "null"
+        attempt([], True)
+        self.state = "v1"
         attempt([], True)
         attempt([], True, drift=True)
         attempt([meta, current, consumer(arn, key)], True)
@@ -856,8 +837,7 @@ class StackDispatch(unittest.TestCase):
         self.assertIn("previous apply", self.dispatch("execute", 1))
         self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply"])
         self.assertEqual(len(self.objects), 2)
-        self.dispatch("execute", OPERATION="PLAN", GITHUB_JOB="plan", GITHUB_RUN_ID="404")
-        self.assertIn("Run: `404`", (self.work / "summary").read_text())
+        self.assertIn("missing state", self.dispatch("execute", 1, OPERATION="PLAN", GITHUB_JOB="plan", GITHUB_RUN_ID="404"))
 
     def product_route(self, *, full=False):
         from test_deploy_product import IDS, environment, profile_fixture
@@ -869,7 +849,9 @@ class StackDispatch(unittest.TestCase):
         self.deployed_outputs = IDS | {"console_bucket_name": workload_fixture()["console_bucket_name"]}
 
         def state(env, binding, work):
-            return dict(version=self.state, lineage="fixture", serial=2,
+            serial = 3 if self.unversioned and "apply" in self.verbs else 2
+            version = {"sha256": str(serial)*64} if self.unversioned else self.state
+            return dict(version=version, lineage="fixture", serial=serial,
                         zones=workload_fixture()["availability_zones"], certs=[]) | (
                 {"resources": IDS} if binding.get("release_outputs") else {})
 
@@ -992,6 +974,60 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply", "output"])
         self.assertEqual(self.objects[self.artifact["bucket"], self.artifact["key"]],
                          (self.bundle / "lambda/lambda.zip").read_bytes())
+
+    def test_unversioned_creation_and_handoff(self):
+        self.unversioned = True
+        self.product_route(full=True)
+        del self.rule["NoncurrentVersionExpiration"]
+        self.assertIn("verified custody", self.dispatch("execute", 1))
+        next(iter(provision.BACKEND_REVIEWS.values()))["unversioned"] = True
+        self.plan()
+        self.assertIn("empty history verified", self.dispatch("execute"))
+        self.assertEqual(self.state, "null")
+        self.assertIn("release=", (self.work / "output").read_text())
+        self.assertIn((BACKEND["state_bucket"], self.prefix+"attempts/202/success"), self.objects)
+        self.assertEqual(self.artifact["version"], "v1")
+        bucket = ("--bucket", BACKEND["state_bucket"], "--region", "us-east-1")
+        def read(*args):
+            return self.aws({}, "fixture", *args)
+
+        provision.check_attempts(read, bucket, bucket[1], self.state, "202", product_writer=True)
+        for suffix in ("start", "success"):
+            self.objects[bucket[1], self.audit_prefix+"product/attempts/202/"+suffix] = b"marker"
+            with self.assertRaises(ReleaseRefused):
+                provision.check_attempts(read, bucket, bucket[1], self.state, "202", product_writer=True)
+
+    def test_unversioned_update_and_handoff(self):
+        self.unversioned, self.state = True, "null"
+        self.product_route(full=True)
+        self.plan()
+        self.assertIn("empty history verified", self.dispatch("execute"))
+        self.assertEqual(self.verbs[-2:], ["apply", "output"])
+
+    def test_unversioned_plan_replacement_and_conditional_delete_race(self):
+        self.unversioned = True
+        self.plan()
+        self.plan_etag = '"replacement"'
+        self.assertIn("reviewed inputs changed", self.dispatch("execute", 1))
+        self.plan_etag = '"plan"'
+
+        def race(env, stage, service, action, *args):
+            if action == "delete-object":
+                self.plan_etag = '"replacement"'
+            return self.aws(env, stage, service, action, *args)
+
+        with patch.object(provision, "aws_json", race):
+            self.assertIn("conditional request failed", self.dispatch("execute", 1))
+        self.assertIn((BACKEND["state_bucket"], "plans/test/202.tfplan"), self.objects)
+        self.assertNotIn("apply", self.verbs)
+
+    def test_unversioned_expired_plan_removed_without_apply(self):
+        self.unversioned = True
+        self.plan()
+        with patch.object(provision.time, "time", return_value=4102444800):
+            self.assertIn("expired", self.dispatch("execute", 1))
+        self.assertFalse(self.objects)
+        self.assertNotIn("apply", self.verbs)
 
     def test_diagnostic_cannot_apply(self):
         self.rule = {}
@@ -1348,6 +1384,7 @@ class StackDispatch(unittest.TestCase):
         self.dispatch("bind", LEGACY_STATE_BUCKET_NAMES="[]")
 
     def test_emergency_state_private_and_attempt_retained(self):
+        self.unversioned = True
         self.plan()
         self.failure = provision.ReleaseRefused("private diagnostic")
         self.assertIn("incident 202", self.dispatch("execute", 1))

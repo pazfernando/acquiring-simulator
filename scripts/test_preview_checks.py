@@ -63,6 +63,7 @@ class PreviewChecks(unittest.TestCase):
                                           *(replies or [{"CertificateSummaryList": [cert]}, {"Certificate": cert}]),
                                           {"CertificateSummaryList": []}])
             selected = preview.discover(read, inputs, state)["existing_certificate"]
+            self.assertNotIn("--no-paginate", read.call_args_list[1].args)
             if replies and replies[0].get("NextToken"):
                 self.assertEqual(read.call_args_list[4].args[-2:], ("--starting-token", replies[0]["NextToken"]))
             return selected
@@ -88,6 +89,13 @@ class PreviewChecks(unittest.TestCase):
             select({"zones": ["us-east-2a", "us-east-2b"], "certs": [arn]},
                    [{"CertificateSummaryList": [other]}, {"Certificate": other}])
         self.assertEqual(select(), arn)
+        records.pop("IsTruncated")
+        self.assertEqual(select(), arn)
+        for key in ("IsTruncated", "NextToken", "NextRecordName"):
+            records[key] = True
+            with self.assertRaisesRegex(preview.PlanError, "incomplete DNS"):
+                select()
+            del records[key]
         with self.assertRaisesRegex(preview.PlanError, "challenge"):
             select({"zones": ["us-east-2a", "us-east-2b"], "certs": [arn]})
         with self.assertRaisesRegex(preview.PlanError, "managed wildcard"):

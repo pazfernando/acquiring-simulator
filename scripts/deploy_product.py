@@ -170,10 +170,9 @@ def deploy(env, binding, data, runtime, smoke, work):
             f"arn:aws:sts::{account}:assumed-role/{binding['role'].split('/')[-1]}/test-release", "wrong writer")
     binding = binding.copy()
     private = bucket = stack.backend_args(call, binding)
-    require(stack.backend_review(binding)["region"] == binding["backend_region"]
-            and stack.plan_retention(call, private, binding["state_key"]), "backend protections changed")
-    stack.verify_private_bucket(call, private)
-    stack.check_attempts(call, private, prefix, env["GITHUB_RUN_ID"])
+    review = stack.backend_review(binding)
+    require(review["region"] == binding["backend_region"]
+            and stack.plan_retention(call, private, binding["state_key"], review), "backend protections changed")
     require(stack.candidate_run(env["GITHUB_SHA"]) == run, "CI candidate changed")
     package = stage(call, work, account, env["GITHUB_SHA"], (release_bucket(binding), run, artifact, digest),
                     publish=False)
@@ -189,10 +188,15 @@ def deploy(env, binding, data, runtime, smoke, work):
     bundle = work / "bundle"
     existing = inspect_console(bundle, console, account, digest)
     state = refresh()
+    stack.check_attempts(call, private, binding["state_bucket"], state["version"], env["GITHUB_RUN_ID"],
+                         product_writer=True)
     marker = work / "product"
     marker.write_text(stack.fingerprint(data))
     fresh()
-    reservation = stack.put_once(call, private, attempt + "/start", marker)
+    reservation = stack.put_once(call, private, attempt + "/start", marker, backend=True)
+    reservation_id = reservation.get("VersionId", "null")
+    if reservation_id == "null":
+        reservation_id = stack.fingerprint([attempt + "/start", reservation["ChecksumSHA256"]])
     for backend in reversed(BACKENDS):
         refresh()
         install(call, account, data[backend + "_api_id"], backend, runtime["backends"][backend], package, refresh)
@@ -200,7 +204,7 @@ def deploy(env, binding, data, runtime, smoke, work):
     staged = stage_console(bundle, console, account, digest, package, expected=existing, guard=fresh)
     fresh()
     raw = json.dumps(staged, sort_keys=True).encode()
-    request = RunnerSmokeRequest(stack.TEST_REPOSITORY, env["GITHUB_RUN_ID"], reservation["VersionId"],
+    request = RunnerSmokeRequest(stack.TEST_REPOSITORY, env["GITHUB_RUN_ID"], reservation_id,
                                  account, REGION, "test", bucket[1] + "/" + binding["state_key"],
                                  state["lineage"], state["serial"], env["GITHUB_SHA"], digest,
                                  hashlib.sha256(raw).hexdigest(), int(time()))
@@ -211,7 +215,7 @@ def deploy(env, binding, data, runtime, smoke, work):
     check_runner_cutover(request, stage_receipt=raw, observed_payloads=check_payloads(staged, account),
                          smoke=evidence, now=int(time()))
     refresh()
-    stack.put_once(call, private, attempt + "/success", marker)
+    stack.put_once(call, private, attempt + "/success", marker, backend=True)
 
 
 def main(env, phase):

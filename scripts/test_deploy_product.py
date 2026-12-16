@@ -473,13 +473,13 @@ class ProductGate(unittest.TestCase):
                 mock(stack, "require_current_main")
                 mock(stack, "observe_backend", return_value=state | {"serial": 3} if failure == "state" else state)
                 mock(product, "stage", return_value=package | {"run": "101", "artifact_id": "105"})
-                marker = mock(stack, "put_once", return_value={"VersionId": "immutable"})
+                marker = mock(stack, "put_once", return_value={"ChecksumSHA256": "verified"})
                 mock(product, "install", side_effect=install)
                 mock(product, "inspect_console", return_value={},
                      side_effect=ReleaseRefused("conflict") if failure == "preflight" else None)
                 mock(product, "stage_console", side_effect=lambda *args, **kw: record("console"))
                 mock(product, "check_payloads")
-                mock(product, "check_staged_payloads")
+                staged = mock(product, "check_staged_payloads")
                 mock(product, "check_runner_cutover", side_effect=lambda *args, **kwargs: record("verified"))
                 args = (env, BACKEND, data, runtime, lambda *args: record("smoke"), Path(tmp))
                 if failure:
@@ -492,6 +492,8 @@ class ProductGate(unittest.TestCase):
                     product.deploy(*args)
                     self.assertEqual(events, sequence)
                     self.assertTrue(marker.call_args.args[2].endswith("/success"))
+                    start = marker.call_args_list[0].args[2]
+                    self.assertEqual(staged.call_args.args[0].reservation, stack.fingerprint([start, "verified"]))
 
     def test_expiry_at_effect_boundaries(self):
         state = dict(resources=IDS, serial=2, lineage="fixture", version="one")
