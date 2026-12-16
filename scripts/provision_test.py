@@ -240,75 +240,174 @@ def verify_artifact(read, path, artifact, account):
     return artifact | {"sha256_b64": checksum}
 
 
-def inventory(root):
-    """Only names declared in the checked-out isolated stack can label a summary."""
+def expansions(inputs):
+    """Closed set of loops in this Test revision, independent of plan JSON."""
+    tables = ("journal", "events", "issuer_truth", "registry", "connections", "assertion_replay")
+    functions = ("console-api", "ws-authorizer", "ws-notifier", "acl-mtls-authorizer", "processor-mtls-authorizer")
+    zones = range(len(inputs["availability_zones"]))
+    regional = inputs["existing_certificate"] is None
+    viewer = inputs["viewer_certificate"] is None
+    validation = inputs["external_validation"] is None and (regional or viewer)
+    live = inputs.get("enable_test_live_trace", False)
+    controls = ("ready", "subscribe", "unsubscribe") if live else ()
+    lifecycle = ("$connect", "$disconnect", *controls) if live else ()
+    return {
+        "local.idle_callers": ("events", "states") if live else (),
+        "var.test_live == null ? 0 : 1": range(live),
+        "var.test_live == null ? {} : {": ("schedule-failed", "sweep-failed", "sweep-timed-out") if live else (),
+        'var.test_live == null ? toset([]) : toset(["ready", "subscribe", "unsubscribe"])': controls,
+        'var.test_live == null ? toset([]) : toset(["$connect", "$disconnect", "ready", "subscribe", "unsubscribe"])': lifecycle,
+        "local.az_count": zones,
+        "local.nat_required ? local.az_count : 0": (),  # Test default: no NAT
+        "local.interface_endpoints": ("ecr.api", "ecr.dkr", "logs", "secretsmanager", "ssm", "ssmmessages", "kms"),
+        "local.tables": tables,
+        "length(local.allowed_paths)": range(5),
+        "var.create_waf ? 1 : 0": (0,),  # Test default: enabled
+        "var.api_ids": ("console", "ws"),
+        "var.lambda_function_names": tuple("acq-sim-test-" + name for name in functions),
+        "var.dynamodb_table_names": tuple("acq-sim-test-" + key.replace("_", "-") for key in tables),
+        "1": (0,),
+        "var.ecs_cluster_name == null || var.ecs_service_name == null ? 0 : 1": (0,),
+        'var.environment == "test" ? 1 : 0': (0,),
+        'var.environment == "test" && var.test_acl_identity != null ? 1 : 0': (0,),
+        "var.test_oidc == null ? 0 : 1": (0,),
+        "var.existing_certificate == null ? 1 : 0": range(regional),
+        "var.viewer_certificate == null ? 1 : 0": range(viewer),
+        "length(aws_acm_certificate.test)": range(regional),
+        "length(aws_acm_certificate.viewer)": range(viewer),
+        "var.external_validation == null && length(local.challenges) > 0 ? 1 : 0": range(validation),
+    }
+
+
+def inventory(root, inputs):
+    """Expand the isolated root's formatted declarations, never the producer's inventory."""
     modules = {"stack": root}
     for name in re.findall(r'^module "(\w+)"', (root / "main.tf").read_text(), re.M):
         modules[name] = root.parents[1] / "modules" / ("mtls" if name.startswith("mtls_") else name)
-    declarations = {}
+    require(set(modules) == {"stack", "network", "data", "identity", "api", "console", "ws",
+                             "keycloak", "mtls_acl", "mtls_processor", "observability"},
+            "unexpected Test module inventory")
+    resources, checks, outputs = {}, {}, set()
+    loops = expansions(inputs)
     for component, directory in modules.items():
+        prefix = "" if component == "stack" else f"module.{component}."
         for path in directory.glob("*.tf"):
             if path.name.endswith("_override.tf"):
                 continue
+            text = path.read_text()
+            if not prefix:
+                outputs.update(re.findall(r'^output "(\w+)"', text, re.M))
+            for name, body in re.findall(r'^variable "(\w+)" \{([^\n]*\}$|\n.*?^\})', text, re.M | re.S):
+                if re.search(r"^  validation \{", body, re.M):
+                    address = prefix + "var." + name
+                    checks[address] = {address: None}
             for mode, kind, name, body in re.findall(
-                    r'^(resource|data) "(\w+)" "(\w+)" \{(\}|\n.*?^\})',
-                    path.read_text(), re.M | re.S):
-                prefix = "" if component == "stack" else f"module.{component}."
+                    r'^(resource|data) "(\w+)" "(\w+)" \{(\}|\n.*?^\})', text, re.M | re.S):
                 address = prefix + ("data." if mode == "data" else "") + kind + "." + name
-                required = mode == "resource" and not re.search(r"^  (count|for_each)\s*=", body, re.M)
-                declarations[address] = (component, kind, mode == "data", required)
-    return declarations
+                loop = re.search(r"^  (?:count|for_each)\s*=\s*(.+)$", body, re.M)
+                require(not loop or loop[1] in loops, "unrecognized Test resource expansion")
+                keys = loops[loop[1]] if loop else (None,)
+                instances = {address if key is None else f"{address}[{json.dumps(key)}]": key for key in keys}
+                for instance, key in instances.items():
+                    resources[instance] = (component, kind, name, "data" if mode == "data" else "managed", key)
+                if re.search(r"^    (?:pre|post)condition \{", body, re.M):
+                    checks[address] = instances
+    return resources, checks, outputs
+
+
+def check_coverage(rows, expected):
+    """Terraform groups validations by configuration; count=0 has no instances."""
+    message = "missing, duplicate or inconsistent Terraform checks"
+    require(expected and isinstance(rows, list) and len(rows) == len(expected), message)
+    remaining = expected.copy()
+    unresolved = set()
+    for row in rows:
+        address = row["address"]["to_display"]
+        require(address in remaining, message)
+        instances = remaining.pop(address).copy()
+        path, _, name = address.rpartition(".")
+        module, _, kind = path.rpartition(".")
+        identity = {"to_display": address, "name": name, "kind": "var" if kind == "var" else "resource"}
+        if module:
+            identity["module"] = module
+        if kind != "var":
+            identity.update(mode="managed", type=kind)
+        require(row["address"] == identity, message)
+        actual = row.get("instances", [])
+        require(isinstance(actual, list) and len(actual) == len(instances), message)
+        statuses = set()
+        for item in actual:
+            target = item["address"]["to_display"]
+            require(target in instances, message)
+            key = instances.pop(target)
+            instance = {"to_display": target}
+            if module:
+                instance["module"] = module
+            if key is not None:
+                instance["instance_key"] = key
+            require(item["address"] == instance and type(item["address"].get("instance_key")) is type(key),
+                    message)
+            statuses.add(item["status"])
+        require(statuses <= {"pass", "unknown"} and row["status"] == (
+            "unknown" if "unknown" in statuses else "pass"), "failed or inconsistent Terraform checks")
+        if row["status"] == "unknown":
+            unresolved.add(address)
+    return unresolved
 
 
 def breakdown(plan, root, inputs):
-    declarations = inventory(root)
+    declarations, checks, outputs = inventory(root, inputs)
+    required = {a for a, fields in declarations.items() if fields[3] == "managed"}
     counts = Counter()
-    managed = set()
+    message = "incomplete or inconsistent full Test inventory"
+
+    def validate(item, seen, parent):
+        address = item["address"]
+        require(address not in seen and address in declarations, message)
+        seen.add(address)
+        component, kind, name, mode, key = declarations[address]
+        require((kind, name, mode) == (item["type"], item["name"], item["mode"])
+                and parent == (None if component == "stack" else "module." + component)
+                and type(item.get("index")) is type(key) and item.get("index") == key, message)
+        return component, kind
+
     seen = set()
     for item in plan["resource_changes"]:
-        address = item["address"]
-        base = address.partition("[")[0]
-        require(address not in seen and base in declarations, "duplicate or foreign Test resource")
-        seen.add(address)
-        component, kind, data, _ = declarations[base]
-        require(kind == item["type"] and (item["mode"] == "data") == data,
-                "inconsistent Test resource type")
-        if item["mode"] == "managed":
-            managed.add(address)
+        component, kind = validate(item, seen, item.get("module_address"))
         counts[component, kind, item["change"]["actions"][0]] += 1
     planned = plan["planned_values"]["root_module"]
-    expected = [r["address"] for module in [planned, *planned.get("child_modules", [])]
-                for r in module.get("resources", []) if r["mode"] == "managed"]
-    required = {a for a, (_, _, _, needed) in declarations.items() if needed}
-    for region, field in (("test", "existing_certificate"), ("viewer", "viewer_certificate")):
-        if inputs[field] is None:
-            required.update(f"{kind}.{region}[0]" for kind in ("aws_acm_certificate", "aws_acm_certificate_validation"))
-    if inputs["external_validation"] is None and None in (inputs["existing_certificate"], inputs["viewer_certificate"]):
-        required.add("aws_route53_record.validation[0]")
-    required.update({"aws_secretsmanager_secret.history_cursor[0]",
-                     "aws_secretsmanager_secret_version.history_cursor[0]",
-                     "module.api.aws_iam_policy.test_acl_identity[0]",
-                     "module.api.aws_iam_role_policy_attachment.test_acl_identity[0]",
-                     "module.api.aws_iam_role_policy.cursor[0]",
-                     "module.console.aws_cloudfront_response_headers_policy.test_callback[0]",
-                     *(f"module.observability.aws_cloudwatch_metric_alarm.{name}[0]"
-                       for name in ("alb_5xx", "alb_unhealthy", "ecs_running_tasks")),
-                     *(f'module.data.aws_dynamodb_table.this["{key}"]' for key in
-                       ("journal", "events", "issuer_truth", "registry", "connections", "assertion_replay")),
-                     *(f"module.network.aws_subnet.{side}[{i}]" for side in ("public", "private") for i in range(2))})
-    require(required <= managed == set(expected) and len(expected) == len(managed)
-            and {c for c, _, _ in counts} == {c for c, *_ in declarations.values()},
-            "incomplete full Test inventory")
+    values, modules = set(), set()
+    expected_modules = {None if c == "stack" else "module." + c for c, *_ in declarations.values()}
+    for module in [planned, *planned.get("child_modules", [])]:
+        parent = module.get("address")
+        require(parent not in modules and (module is planned or not module.get("child_modules")), message)
+        modules.add(parent)
+        for item in module.get("resources", []):
+            validate(item, values, parent)
+    # Data sources resolved during planning need not have a pending read.
+    require(modules == expected_modules and required <= seen and seen == values, message)
+    require(plan["output_changes"].keys() == plan["planned_values"]["outputs"].keys() == outputs,
+            "incomplete full Test outputs")
     for output in plan["output_changes"].values():
         counts["stack", "output", output["actions"][0]] += 1
-    return counts
+    return counts, check_coverage(plan.get("checks"), checks)
 
 
-def summarize(environ, run, counts, changed):
+def summarize(environ, run, counts, changed, unresolved=None):
     require(matches("[a-f0-9]{40}", environ["GITHUB_SHA"]) and matches("[1-9][0-9]*", run),
             "invalid summary identity")
+    result = "Changes detected." if changed else "No changes."
+    if unresolved:
+        labels = {"module.api.var.edge_origin_verify": "origin verification",
+                  "module.console.var.origin_verify_secret": "origin verification",
+                  "module.api.aws_lambda_function.console": "cursor, ACL and audience",
+                  "aws_route53_record.validation": "regional ACM challenge agreement",
+                  "aws_acm_certificate_validation.test": "regional ACM validation",
+                  "aws_acm_certificate_validation.viewer": "viewer ACM validation"}
+        groups = sorted({labels.get(a, "other Terraform checks") for a in unresolved})
+        result = "**INCOMPLETE — blocked.** Unresolved: " + "; ".join(groups) + ". Provisional counts only."
     lines = ["### Terraform test / stack", f"Commit: `{environ['GITHUB_SHA']}` · Run: `{run}`",
-             "Changes detected." if changed else "No changes.", "",
+             result, "",
              "| Component | Resource type | Action | Count |", "|---|---|---|---:|"]
     for (component, kind, action), number in sorted(counts.items()):
         lines.append(f"| {component} | {kind} | {action} | {number} |")
@@ -324,11 +423,6 @@ def check_plan(plan, binding, inputs, fresh, read, env):
             and not any(plan.get(key) for key in ("resource_drift", "deferred_changes", "action_invocations")),
             "incomplete plan, drift or unsupported actions")
     if binding.get("product"):
-        checks = plan.get("checks")
-        require(isinstance(checks, list) and checks and all(
-            check["status"] == "pass" and isinstance(check.get("instances"), list)
-            and check["instances"] and all(instance["status"] == "pass" for instance in check["instances"])
-            for check in checks), "missing, failed or unresolved Terraform checks")
         require(isinstance(plan.get("output_changes"), dict)
                 and {"console_bucket_name", "console_distribution_id", "acl_api_id", "processor_api_id"}
                 <= plan["output_changes"].keys(), "missing full Test outputs")
@@ -766,7 +860,10 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         rendered = strict_json(tf("show", "-json", str(plan)))
         installs = check_plan(rendered, binding, inputs, observed is None, read, env)
         validate_exit(2 if approval else status, rendered, installs)
-        counts = breakdown(rendered, root, inputs) if product else Counter()
+        counts, unresolved = breakdown(rendered, root, inputs) if product else (Counter(), set())
+        if unresolved:
+            summarize(environ, plan_run, counts, installs is not None, unresolved)
+            raise PlanError("unresolved Terraform checks; no verified plan")
         require(not (root / "errored.tfstate").exists(), "emergency state requires reconciliation")
         if installs:
             require(all(binding["candidate"]) and binding["candidate"][0] != plan_run,
