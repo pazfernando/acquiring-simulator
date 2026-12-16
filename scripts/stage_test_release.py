@@ -50,10 +50,12 @@ def put(path, bucket, key, account, mime, *, guard=None):
                         "--if-none-match", "*", "--checksum-sha256", checksum,
                         "--content-type", mime))
     version = receipt.get("VersionId")
+    require(is_sse_s3(receipt), "test release upload did not confirm SSE-S3")
     require(isinstance(version, str) and version not in ("null", ""),
             "S3 did not return an immutable version")
     stored = parse(aws("s3api", "head-object", *target, "--version-id", version,
                        "--checksum-mode", "ENABLED"))
+    require(is_sse_s3(stored), "test release readback did not confirm SSE-S3")
     require(stored["VersionId"] == version and stored["ChecksumSHA256"] == checksum
             and stored["ContentLength"] == path.stat().st_size and stored["ContentType"] == mime,
             "staged object did not match candidate bytes")

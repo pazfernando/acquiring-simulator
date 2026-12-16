@@ -420,7 +420,8 @@ def state_object_args(binding):
 def is_sse_s3(metadata):
     return (isinstance(metadata, dict) and metadata.get("ServerSideEncryption") == "AES256"
             and metadata.get("BucketKeyEnabled", False) is False
-            and not metadata.keys() & {"SSEKMSKeyId", "SSECustomerAlgorithm", "SSECustomerKeyMD5"})
+            and not metadata.keys() & {"SSEKMSKeyId", "SSEKMSEncryptionContext",
+                                       "SSECustomerAlgorithm", "SSECustomerKeyMD5"})
 
 
 def bucket_region(read, bucket_args, error):
@@ -442,18 +443,33 @@ def backend_args(read, binding):
     return (*args, "--region", region)
 
 
+def sse_s3_default(encryption):
+    if not isinstance(encryption, dict) or encryption.keys() != {"ServerSideEncryptionConfiguration"}:
+        return False
+    configuration = encryption["ServerSideEncryptionConfiguration"]
+    if not isinstance(configuration, dict) or configuration.keys() != {"Rules"}:
+        return False
+    rules = configuration["Rules"]
+    if not isinstance(rules, list) or len(rules) != 1 or not isinstance(rules[0], dict):
+        return False
+    rule = rules[0]
+    # The bucket preference is independent of the default algorithm. Object receipts are stricter.
+    return (rule.keys() <= {"ApplyServerSideEncryptionByDefault", "BucketKeyEnabled", "BlockedEncryptionTypes"}
+            and rule.get("ApplyServerSideEncryptionByDefault") == {"SSEAlgorithm": "AES256"}
+            and type(rule.get("BucketKeyEnabled", False)) is bool
+            and ("BlockedEncryptionTypes" not in rule or rule["BlockedEncryptionTypes"] in (
+                {"EncryptionType": ["SSE-C"]}, {"EncryptionType": ["NONE"]})))
+
+
 def verify_bucket(read, bucket_args, region, error, *, backend=False, located=False):
     if not located and bucket_region(read, bucket_args, error) != region:
         raise error("unexpected test bucket region")
     if not backend and read("s3api", "get-bucket-versioning", *bucket_args).get("Status") != "Enabled":
         raise error("test bucket requires enabled versioning")
     encryption = read("s3api", "get-bucket-encryption", *bucket_args)
-    configuration = encryption.get("ServerSideEncryptionConfiguration")
-    rules = configuration.get("Rules") if isinstance(configuration, dict) else None
-    if (not isinstance(rules, list) or len(rules) != 1 or not isinstance(rules[0], dict)
-            or rules[0].get("ApplyServerSideEncryptionByDefault") != {"SSEAlgorithm": "AES256"}
-            or rules[0].get("BucketKeyEnabled", False) is not False):
-        raise error("test state bucket must default to SSE-S3 (AES256)")
+    if not sse_s3_default(encryption):
+        role = "backend" if backend else "release"
+        raise error(f"test {role} bucket requires a single valid SSE-S3 (AES256) default")
 
 
 def current_matches(metadata, identity):

@@ -173,9 +173,16 @@ class TestReleasePreflight(unittest.TestCase):
             self.assertEqual(read_stage_policy(file, sha256(file)), policy)
             with self.assertRaisesRegex(ValueError, "unapproved"):
                 read_stage_policy(file, "0" * 64)
+            receipt = {"VersionId": "version-1", "ServerSideEncryption": "AES256"}
+            conflict = json.dumps(receipt | {"SSEKMSEncryptionContext": "synthetic"})
+            for phase, replies in (("upload", [conflict]), ("readback", [json.dumps(receipt), conflict])):
+                with (self.subTest(phase=phase), patch("stage_test_release.aws", side_effect=replies),
+                      self.assertRaisesRegex(ValueError, phase + " did not confirm SSE-S3")):
+                    put(file, policy["console_bucket"], "releases/test/example/app.js",
+                        account, "application/javascript")
             with patch("stage_test_release.aws", side_effect=[
-                b'{"VersionId":"version-1"}',
-                b'{"VersionId":"version-1","ChecksumSHA256":"wrong","ContentLength":5}',
+                json.dumps(receipt),
+                json.dumps(receipt | {"ChecksumSHA256": "wrong", "ContentLength": 5}),
             ]) as aws:
                 with self.assertRaisesRegex(ValueError, "did not match"):
                     put(file, policy["console_bucket"], "releases/test/example/app.js",

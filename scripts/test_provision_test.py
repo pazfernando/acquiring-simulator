@@ -38,6 +38,57 @@ def saved_plan(changes):
 
 
 class ProvisioningChecks(unittest.TestCase):
+    def check_bucket(self, backend, rules, **overrides):
+        responses = {
+            "get-bucket-location": {"LocationConstraint": provision.REGION},
+            "get-bucket-encryption": {"ServerSideEncryptionConfiguration": {"Rules": rules}},
+            "get-public-access-block": {"PublicAccessBlockConfiguration": dict.fromkeys(
+                ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"), True)},
+            "get-bucket-policy-status": {"PolicyStatus": {"IsPublic": False}},
+        }
+        if not backend:
+            responses["get-bucket-versioning"] = {"Status": "Enabled"}
+        responses.update(overrides)
+        provision.verify_private_bucket(lambda service, action, *args: responses[action], (), backend=backend)
+
+    def test_bucket_key_preference_and_sse_c_block_are_independent(self):
+        for backend in (True, False):
+            for preference in ({}, {"BucketKeyEnabled": True}, {"BucketKeyEnabled": False}):
+                for blocked in ({}, {"BlockedEncryptionTypes": {"EncryptionType": ["SSE-C"]}},
+                                {"BlockedEncryptionTypes": {"EncryptionType": ["NONE"]}}):
+                    with self.subTest(backend=backend, preference=preference, blocked=blocked):
+                        rule = {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}
+                        self.check_bucket(backend, [rule | preference | blocked])
+
+    def test_bucket_rejects_ambiguous_or_malformed_encryption(self):
+        default = "ApplyServerSideEncryptionByDefault"
+        rule = {default: {"SSEAlgorithm": "AES256"}, "BucketKeyEnabled": True}
+        invalid = [
+            None, [], rule, [None], [rule, rule], [{}], [{default: None}],
+            [{default: {"SSEAlgorithm": "aws:kms"}}], [{default: {"SSEAlgorithm": "aws:kms:dsse"}}],
+            [rule | {default: rule[default] | {"KMSMasterKeyID": "private-value"}}],
+            [rule | {"KMSMasterKeyID": None}],
+        ]
+        invalid.extend([rule | {"BucketKeyEnabled": v}] for v in (None, 0, 1, "true", [], {}))
+        invalid.extend([rule | {"BlockedEncryptionTypes": v}] for v in (
+            None, {}, ["SSE-C"], {"EncryptionType": "SSE-C"}, {"EncryptionType": []},
+            {"EncryptionType": ["SSE-C", "NONE"]}, {"EncryptionType": ["aws:kms"]}))
+        for backend, role in ((True, "backend"), (False, "release")):
+            for rules in invalid:
+                with self.subTest(role=role, rules=rules):
+                    with self.assertRaisesRegex(provision.PlanError, role) as exc:
+                        self.check_bucket(backend, rules)
+                    self.assertNotIn("private-value", str(exc.exception))
+
+    def test_bucket_requires_boolean_privacy_proof(self):
+        rules = [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]
+        flags = dict.fromkeys(("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"), 1)
+        with self.assertRaisesRegex(ReleaseRefused, "public access blocks"):
+            self.check_bucket(True, rules, **{"get-public-access-block": {"PublicAccessBlockConfiguration": flags}})
+        for response in ({}, {"PolicyStatus": None}, {"PolicyStatus": {}}, {"PolicyStatus": {"IsPublic": 0}}):
+            with self.subTest(response=response), self.assertRaisesRegex(ReleaseRefused, "policy status"):
+                self.check_bucket(True, rules, **{"get-bucket-policy-status": response})
+
     def test_legacy_enrollment_cannot_replace_product_pins(self):
         from test_terraform_test_plan import OPTIONAL_FIXTURE
         with self.assertRaisesRegex(ReleaseRefused, "regional extension"):
