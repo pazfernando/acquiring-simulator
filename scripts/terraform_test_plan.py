@@ -390,17 +390,17 @@ def check_policy_result(result, stage):
     if not result.returncode and not result.stderr:
         return
     # CLI v2 service errors: one record, with or without the newer prefix.
-    # The message is private, variable prose, never evidence of absence.
+    # Only the complete known absence message can authorize the backend exception.
     if result.returncode == 254 and result.stdout == b"":
         record = re.fullmatch(
-            rb"(?:\r?\n)*(?:aws: \[ERROR\]: )?An error occurred \((NoSuchBucketPolicy|AccessDenied)\) "
-            rb"when calling the GetBucketPolicyStatus operation: ([!-~][ -~]*)(?:\r?\n)*",
+            rb"(?:\r?\n)?(?:aws: \[ERROR\]: )?An error occurred \((NoSuchBucketPolicy|AccessDenied)\) "
+            rb"when calling the GetBucketPolicyStatus operation: ([!-~][ -~]{0,1023})(?:\r?\n)?",
             result.stderr or b"",
         )
-        if record and not re.search(rb"An error occurred|aws: \[|when calling the ", record[2]):
+        if record:
             if record[1] == b"AccessDenied":
                 raise PlanError(f"{stage} request failed (AccessDenied)")
-            if not re.search(rb"Access ?Denied|Forbidden|NoSuchBucket\b|::error::", record[2], re.I):
+            if record[1] == b"NoSuchBucketPolicy" and record[2] == b"The bucket policy does not exist":
                 raise NoBucketPolicy(f"{stage} reported no bucket policy")
     raise PlanError(f"{stage} request failed")
 
