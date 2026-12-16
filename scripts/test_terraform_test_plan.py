@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 import check_delivery_workflows as delivery
@@ -363,6 +363,57 @@ class WorkflowTests(unittest.TestCase):
                 report = delivery.Report("fixture")
                 delivery.check_environments({"fixture.yml": (doc, command)}, report)
                 self.assertFalse(report.emit())
+
+
+class ReadbackTests(unittest.TestCase):
+    def check_failure(self, output, reason, *, code=0, pair=("sts", "get-caller-identity"),
+                      label=" (sts get-caller-identity)", stage="Test provisioning readback"):
+        result = subprocess.CompletedProcess([], code, stdout=output, stderr=b"private-stderr")
+        logs = io.StringIO()
+        with (patch.object(plan.subprocess, "run", return_value=result) as run,
+              redirect_stdout(logs), redirect_stderr(logs), self.assertRaises(plan.PlanError) as error):
+            plan.aws_json({"TOKEN": "private-token"}, stage, *pair, "--key", "private-key")
+        self.assertEqual(str(error.exception), f"{stage}{label} {reason}")
+        self.assertEqual(logs.getvalue(), "")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+
+    def test_response_classes_and_strict_parsing(self):
+        for output in (b"", b" \t\r\n"):
+            self.check_failure(output, "returned blank output")
+        for output in (b"private-output", b"\xff", b'{"x":1,"x":2}', b'{"x":NaN}',
+                       b'{"x":Infinity}', b'{"x":-Infinity}', b'{"x":1e999}'):
+            self.check_failure(output, "returned invalid JSON")
+        for output in (b'["private-output"]', b'"private-output"', b"null", b"false", b"42"):
+            self.check_failure(output, "returned non-object JSON")
+
+    def test_decoder_recursion_is_sanitized_only_for_readback(self):
+        with patch.object(plan, "strict_json", side_effect=RecursionError("private-detail")):
+            self.check_failure(b"private-output", "returned invalid JSON")
+            with (patch.object(plan.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"{}")),
+                  self.assertRaises(RecursionError)):
+                plan.aws_json({}, "Test state recovery", "sts", "get-caller-identity")
+
+    def test_nonzero_precedes_output_and_only_exact_pairs_are_named(self):
+        for output in (b"", b"private-output", b"{}"):
+            self.check_failure(output, "request failed", code=1, pair=("s3api", "put-object"),
+                               label=" (s3api put-object)")
+        for pair in (("sts", "get-caller-identity\n::error::private"), ("private", "get-object"),
+                     ("s3api", "get-caller-identity"), ("sts get-caller-identity",)):
+            self.check_failure(b"private-output", "returned invalid JSON", pair=pair, label=" (unknown operation)")
+            self.check_failure(b"", "request failed", code=1, pair=pair, label=" (unknown operation)")
+
+    def test_valid_objects_preserved(self):
+        for obj in ({}, {"LocationConstraint": None}, {"LocationConstraint": "eu-west-1"}):
+            result = subprocess.CompletedProcess([], 0, stdout=json.dumps(obj).encode())
+            with patch.object(plan.subprocess, "run", return_value=result):
+                self.assertEqual(plan.aws_json({}, "Test provisioning readback", "s3api", "get-bucket-location"), obj)
+
+    def test_other_stages_keep_generic_errors(self):
+        for stage in ("Test state recovery", "Existing test state", "Versioned test state read"):
+            for output in (b"", b"private-output", b"[]"):
+                self.check_failure(output, "returned invalid metadata", stage=stage, label="")
+            self.check_failure(b"{}", "request failed", code=1, stage=stage, label="")
 
 
 class BackendTests(unittest.TestCase):
