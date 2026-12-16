@@ -364,7 +364,10 @@ class StackDispatch(unittest.TestCase):
             self.assertEqual(args[args.index("--expected-bucket-owner")+1], BACKEND["account"])
             return {"LocationConstraint": None if bucket == BACKEND["state_bucket"] else "us-east-2"}
         if action == "get-bucket-versioning":
-            self.assertNotEqual(bucket, BACKEND["state_bucket"])
+            if bucket == BACKEND["state_bucket"]:
+                self.assertNotIn("NoncurrentVersionExpiration", self.rule)
+                if self.unversioned:
+                    return {}
             return {"Status": "Enabled"}
         if action == "get-bucket-encryption":
             return {"ServerSideEncryptionConfiguration": {"Rules": [
@@ -996,6 +999,128 @@ class StackDispatch(unittest.TestCase):
             self.objects[bucket[1], self.audit_prefix+"product/attempts/202/"+suffix] = b"marker"
             with self.assertRaises(ReleaseRefused):
                 provision.check_attempts(read, bucket, bucket[1], self.state, "202", product_writer=True)
+
+    def current_only(self):
+        self.unversioned = True
+        self.product_route(full=True)
+        del self.rule["NoncurrentVersionExpiration"]
+        next(iter(provision.BACKEND_REVIEWS.values()))["unversioned"] = True
+
+    def assert_no_dispatch(self):
+        self.assertNotIn("apply", self.verbs)
+        for name in ("output", "summary"):
+            path = self.work / name
+            if path.exists():
+                for token in ("apply_ready", "review_digest", "Review SHA-256", "release="):
+                    self.assertNotIn(token, path.read_text())
+
+    def test_current_only_rejects_versioned_fresh_update_and_noop_before_writes(self):
+        self.current_only()
+        self.unversioned = False
+        for self.state, self.noop in ((None, False), ("v1", False), ("v1", True)):
+            self.assertIn("verified custody", self.dispatch("execute", 1))
+            self.assertFalse(self.objects)
+            self.assert_no_dispatch()
+
+    def test_current_only_rejects_suspension_and_mixed_history(self):
+        self.current_only()
+        self.state = "null"
+        for conflict in ("Suspended", "history", "lock", "attempts"):
+            def changed(env, stage, service, action, *args, **kwargs):
+                result = self.aws(env, stage, service, action, *args, **kwargs)
+                if BACKEND["state_bucket"] not in args:
+                    return result
+                if action == "get-bucket-versioning" and conflict == "Suspended":
+                    return {"Status": "Suspended"}
+                if action == "list-object-versions":
+                    key = BACKEND["state_key"]
+                    if result["Prefix"] == key and conflict == "history":
+                        result["Versions"].append(dict(Key=key, IsLatest=False, VersionId="old"))
+                    if result["Prefix"] == key and conflict == "lock":
+                        result["DeleteMarkers"] = [dict(Key=key+".tflock", IsLatest=True, VersionId="old")]
+                    if result["Prefix"] == self.audit_prefix and conflict == "attempts":
+                        result["Versions"] = [dict(Key=self.prefix+"attempts/101/"+suffix, IsLatest=True,
+                                                  VersionId="old") for suffix in ("start", "success")]
+                return result
+            with self.subTest(conflict=conflict), patch.object(provision, "aws_json", changed):
+                self.dispatch("execute", 1)
+                self.assertFalse(self.objects)
+                self.assertFalse(self.verbs)
+                self.assert_no_dispatch()
+
+    def test_current_only_put_race_removes_exact_version(self):
+        self.current_only()
+        def changed(env, stage, service, action, *args, **kwargs):
+            if action == "put-object" and BACKEND["state_bucket"] in args:
+                self.unversioned = False
+            if action == "delete-object" and denied:
+                raise provision.PlanError("private diagnostic")
+            return self.aws(env, stage, service, action, *args, **kwargs)
+
+        for denied in (False, True):
+            self.unversioned = True
+            with patch.object(provision, "aws_json", changed):
+                message = self.dispatch("execute", 1)
+            self.assertIn("reconcile privately" if denied else "version removed", message)
+            self.assertEqual((BACKEND["state_bucket"], "plans/test/202.tfplan") in self.objects, denied)
+            self.assert_no_dispatch()
+
+    def test_current_only_head_conflict_preserves_uncertain_copy(self):
+        self.current_only()
+        def changed(env, stage, service, action, *args, **kwargs):
+            result = self.aws(env, stage, service, action, *args, **kwargs)
+            if action == "head-object" and BACKEND["state_bucket"] in args:
+                result["VersionId"] = "foreign"
+            return result
+        with patch.object(provision, "aws_json", changed):
+            self.assertIn("reconcile privately", self.dispatch("execute", 1))
+        self.assertIn((BACKEND["state_bucket"], "plans/test/202.tfplan"), self.objects)
+        self.assert_no_dispatch()
+
+    def test_current_only_late_get_or_reservation_conflict_blocks_apply(self):
+        self.current_only()
+        self.plan()
+        (self.work / "output").unlink()
+        (self.work / "summary").unlink()
+        for conflict in ("get-object", "put-object"):
+            def changed(env, stage, service, action, *args, **kwargs):
+                result = self.aws(env, stage, service, action, *args, **kwargs)
+                if action == conflict and BACKEND["state_bucket"] in args:
+                    result["VersionId"] = "unexpected"
+                return result
+            with patch.object(provision, "aws_json", changed):
+                self.assertIn("reconcile privately", self.dispatch("execute", 1))
+            self.assert_no_dispatch()
+
+    def test_current_only_noop(self):
+        self.current_only()
+        self.state, self.noop = "null", True
+        self.dispatch("execute")
+        self.assertIn("outcome=unchanged", (self.work / "output").read_text())
+        self.assertNotIn("apply", self.verbs)
+
+    def test_current_only_status_change_after_upload_blocks_ready(self):
+        self.current_only()
+        key = (BACKEND["state_bucket"], "plans/test/202.tfplan")
+
+        def changed(env, stage, service, action, *args, **kwargs):
+            if action == "get-bucket-versioning" and key[0] in args and key in self.objects:
+                return {"Status": "Enabled"}
+            return self.aws(env, stage, service, action, *args, **kwargs)
+
+        with patch.object(provision, "aws_json", changed):
+            self.assertIn("retention changed after upload", self.dispatch("execute", 1))
+        self.assertIn(key, self.objects)
+        self.assert_no_dispatch()
+
+    def test_approval_binds_retention_mode_even_on_null_storage(self):
+        self.current_only()
+        self.state = "null"
+        self.plan()
+        self.rule["NoncurrentVersionExpiration"] = {"NoncurrentDays": 1}
+        self.assertIn("reviewed inputs changed", self.dispatch("execute", 1))
+        self.assertNotIn("apply", self.verbs)
+        self.assertIn((BACKEND["state_bucket"], "plans/test/202.tfplan"), self.objects)
 
     def test_unversioned_update_and_handoff(self):
         self.unversioned, self.state = True, "null"

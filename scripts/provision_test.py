@@ -390,7 +390,7 @@ def backend_review(binding):
 
 
 def plan_retention(read, private, state_key, review=None):
-    """Only unconditional expiry at the exact temporary prefix can authorize custody."""
+    """Return the verified expiry coverage ('both' or 'current'), or False."""
     try:
         rules = read("s3api", "get-bucket-lifecycle-configuration", *private)["Rules"]
         found = set()
@@ -418,9 +418,30 @@ def plan_retention(read, private, state_key, review=None):
                         return False
                     found.add(field)
         # A null object alone cannot distinguish suspended from never versioned.
-        return len(found) == 2 or (found == {"Expiration"} and (review or {}).get("unversioned") is True)
+        if len(found) == 2:
+            return "both"
+        if (found == {"Expiration"} and (review or {}).get("unversioned") is True
+                and read("s3api", "get-bucket-versioning", *private) == {}):
+            return "current"
+        return False
     except (PlanError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
         return False
+
+
+def custody_reader(read, bucket, retention):
+    """Check every backend observation, including noncurrent and companion records."""
+    if retention != "current":
+        return read
+
+    def checked(*args):
+        result = read(*args)
+        if args[0] == "s3api" and "--bucket" in args and args[args.index("--bucket") + 1] == bucket:
+            require(result.get("VersionId", "null") == "null" and not result.get("DeleteMarkers")
+                    and all(item["VersionId"] == "null" for item in result.get("Versions", [])),
+                    "backend history contradicts current-only expiry; reconcile privately")
+        return result
+
+    return checked
 
 
 def remove_plan(read, private, key, version):
@@ -586,8 +607,11 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             require(review["region"] == binding["backend_region"], "unreviewed backend location")
         prefix = f"first-test/{bucket}/stack"
         saved_key = f"{PLAN_PREFIX}{plan_run}.tfplan"
+        retention = custody and plan_retention(read, private, key, binding.get("storage_review"))
+        diagnostic = not retention
+        raw_read = read
+        read = custody_reader(read, bucket, retention)
         observed = observe_backend(read, env, work, binding, bucket_args, located=True, plan_run=plan_run)
-        diagnostic = not custody or not plan_retention(read, private, key, binding.get("storage_review"))
         require(not approval or not diagnostic, "unverified plan custody or retention; APPLY unavailable")
         require(observed is not None or not (inputs.get("enable_test_live_trace")
                                              or inputs.get("test_console_release_sha256")),
@@ -609,7 +633,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                             publish=not approval)
             require(package.pop("run") == run and package.pop("artifact_id") == artifact_id, "CI identity changed")
             inputs = inputs | dict.fromkeys(RELEASE_FUNCTIONS.values(), package)
-            binding = binding | {"candidate": [run, artifact_id], "state": observed}
+            binding = binding | {"candidate": [run, artifact_id], "state": observed, "retention": retention}
         elif preview:
             require(not custody and not approval and environ["OPERATION"] == "PLAN", "diagnostic only")
         else:
@@ -668,7 +692,8 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         require(observe_backend(read, env, work, binding, bucket_args) == observed, "backend changed")
 
         if product:
-            require(plan_retention(read, private, key, review) and backend_review(binding) == binding["storage_review"],
+            require(plan_retention(read, private, key, review) == retention
+                    and backend_review(binding) == binding["storage_review"],
                     "backend protections changed")
 
         def publish(outcome):
@@ -701,8 +726,20 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                     publish("unchanged")
                 print("No changes. No saved plan or APPLY required.")
                 return
-            receipt = put_once(read, private, saved_key, plan, backend=True)
+            # A mode change can race the last status check. Only a verified PUT
+            # receipt authorizes cleanup of a newly discovered real version.
+            receipt = put_once(raw_read, private, saved_key, plan, backend=True)
+            if retention == "current" and object_version(receipt.get("VersionId")):
+                try:
+                    remove_plan(raw_read, private, saved_key, receipt["VersionId"])
+                except (PlanError, ReleaseRefused, KeyError, TypeError, AttributeError, OSError,
+                        subprocess.SubprocessError) as exc:
+                    raise ReleaseRefused("unexpected plan version; cleanup uncertain; reconcile privately") from exc
+                raise ReleaseRefused("unexpected plan version removed; review backend custody")
             identity = plan_identity(read, private, saved_key, uploaded=receipt)
+            if product:
+                require(plan_retention(read, private, key, review) == retention,
+                        "plan retention changed after upload; reconcile privately")
             binding["plan"] = identity
             digest = review_digest(plan_run, environ["GITHUB_SHA"], binding, inputs, plan)
             actions = [item["change"]["actions"] for item in rendered["resource_changes"]]

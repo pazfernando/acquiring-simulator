@@ -390,9 +390,11 @@ def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
         stage = f"{stage} ({READBACK_LABELS.get(args[:2], 'unknown operation')})"
     if result.returncode:
         raise PlanError(f"{stage} request failed")
-    if (readback and args[:2] == ("s3api", "delete-object") and "--if-match" in args
-            and not result.stdout.strip()):
-        return {}  # Conditional cleanup still requires a complete empty listing.
+    if readback and not result.stdout.strip() and (
+            args[:2] == ("s3api", "get-bucket-versioning")
+            or args[:2] == ("s3api", "delete-object") and "--if-match" in args):
+        # No versioning configuration, or conditional cleanup pending history verification.
+        return {}
     if readback and not result.stdout.strip():
         raise PlanError(f"{stage} returned blank output")
     try:

@@ -154,7 +154,7 @@ def deploy(env, binding, data, runtime, smoke, work):
         # markers, each Lambda write and permissions after alias creation.
         fresh()
         raw = aws(*args)
-        return strict_json(raw) if raw else {}
+        return strict_json(raw) if raw.strip() else {}
 
     def refresh():
         stack.require_current_main()
@@ -171,8 +171,10 @@ def deploy(env, binding, data, runtime, smoke, work):
     binding = binding.copy()
     private = bucket = stack.backend_args(call, binding)
     review = stack.backend_review(binding)
-    require(review["region"] == binding["backend_region"]
-            and stack.plan_retention(call, private, binding["state_key"], review), "backend protections changed")
+    require(review["region"] == binding["backend_region"], "backend protections changed")
+    retention = stack.plan_retention(call, private, binding["state_key"], review)
+    require(retention, "backend protections changed")
+    call = stack.custody_reader(call, binding["state_bucket"], retention)
     require(stack.candidate_run(env["GITHUB_SHA"]) == run, "CI candidate changed")
     package = stage(call, work, account, env["GITHUB_SHA"], (release_bucket(binding), run, artifact, digest),
                     publish=False)

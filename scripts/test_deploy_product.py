@@ -435,9 +435,12 @@ class ProductGate(unittest.TestCase):
         data = product.validate(env, env["RELEASE"])
         runtime = {"backends": {"acl": {}, "processor": {}}}
 
-        self.enterContext(patch.object(stack, "plan_retention", return_value=True))
+        self.enterContext(patch.object(stack, "plan_retention", return_value="current"))
 
         def aws(service, action, *args):
+            if action == "put-object":
+                return json.dumps(dict(VersionId="unexpected", ServerSideEncryption="AES256",
+                                       ChecksumSHA256=args[-1]))
             if action == "get-bucket-location":
                 return json.dumps({"LocationConstraint": None})
             if service == "sts":
@@ -449,7 +452,7 @@ class ProductGate(unittest.TestCase):
                 "DistributionConfig": {"Aliases": {"Items": ["console.test.example"]}}}})
 
         sequence = ["processor", "acl", "console", "smoke", "verified"]
-        for failure in [None, "state", "preflight", *sequence]:
+        for failure in [None, "state", "preflight", "reservation", *sequence]:
             events = []
 
             def record(name):
@@ -473,7 +476,8 @@ class ProductGate(unittest.TestCase):
                 mock(stack, "require_current_main")
                 mock(stack, "observe_backend", return_value=state | {"serial": 3} if failure == "state" else state)
                 mock(product, "stage", return_value=package | {"run": "101", "artifact_id": "105"})
-                marker = mock(stack, "put_once", return_value={"ChecksumSHA256": "verified"})
+                marker = mock(stack, "put_once", return_value={"ChecksumSHA256": "verified"},
+                              side_effect=stack.put_once if failure == "reservation" else None)
                 mock(product, "install", side_effect=install)
                 mock(product, "inspect_console", return_value={},
                      side_effect=ReleaseRefused("conflict") if failure == "preflight" else None)
@@ -486,7 +490,7 @@ class ProductGate(unittest.TestCase):
                     with self.assertRaises(ReleaseRefused):
                         product.deploy(*args)
                     early = failure in ("state", "preflight")
-                    self.assertEqual(events, [] if early else sequence[:sequence.index(failure)+1])
+                    self.assertEqual(events, [] if early or failure == "reservation" else sequence[:sequence.index(failure)+1])
                     self.assertEqual(marker.call_count, 0 if early else 1)
                 else:
                     product.deploy(*args)

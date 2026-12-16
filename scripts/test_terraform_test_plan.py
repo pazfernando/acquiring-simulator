@@ -409,7 +409,19 @@ class ReadbackTests(unittest.TestCase):
             with patch.object(plan.subprocess, "run", return_value=result):
                 self.assertEqual(plan.aws_json({}, "Test provisioning readback", "s3api", "get-bucket-location"), obj)
 
-    def test_empty_response_only_for_successful_conditional_cleanup(self):
+    def test_blank_versioning_configuration_is_not_a_failed_read(self):
+        args = ({}, "Test provisioning readback", "s3api", "get-bucket-versioning")
+        result = subprocess.CompletedProcess([], 0, stdout=b" \n")
+        with patch.object(plan.subprocess, "run", return_value=result):
+            self.assertEqual(plan.aws_json(*args), {})
+            for action in ("put-object", "head-object", "get-object", "list-object-versions"):
+                with self.assertRaisesRegex(plan.PlanError, "blank output"):
+                    plan.aws_json(*args[:-1], action)
+            result.returncode = 254
+            with self.assertRaisesRegex(plan.PlanError, "request failed"):
+                plan.aws_json(*args)
+
+    def test_empty_delete_only_for_successful_conditional_cleanup(self):
         args = ({}, "Test provisioning readback", "s3api", "delete-object", "--key", "plans/test/1.tfplan")
         result = subprocess.CompletedProcess([], 0, stdout=b"")
         with patch.object(plan.subprocess, "run", return_value=result):

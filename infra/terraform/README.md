@@ -89,7 +89,10 @@ and serial. Unversioned loss can be undetectable and unrecoverable. Under the
 [test demo ADR](../../docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md),
 new and existing stacks use native locking and require verified private custody
 and current expiry for saved plans. Noncurrent expiry is required unless
-custody evidence confirms a never-versioned bucket. Only the existing
+custody review and a successful empty versioning-status check confirm a
+never-versioned bucket with no conflicting history or object responses.
+Complete history listing remains mandatory even without versioning. Standalone
+PLAN and dual-expiry custody need no backend versioning-status check. Only the existing
 backend bucket and exclusive `plans/test/` prefix are eligible. State, locks,
 audit, attempts and recovery stay outside that prefix; release storage stays
 separate. Remove only the approved temporary object by version or conditional
