@@ -44,7 +44,7 @@ infra/terraform/
 | Registry / journal / event / connection / assertion tables | `modules/data` |
 | Per-function roles, runtime guardrail; production deployment identity | `modules/identity` and runtime modules |
 | Observations: 7-day retention, alarms | `modules/observability`, plus log groups in each module |
-| S3 state: versioning, SSE-S3, BPA, `use_lockfile`, external bucket | `envs/stack/backend.tf` |
+| S3 state: optional TEST backend versioning, SSE-S3, BPA, `use_lockfile`, external bucket | `envs/stack/backend.tf` |
 
 The legacy Processor → Network → Issuer function chain remains in
 `infra/template.yaml` and is **not** recreated here; recording that parity gap
@@ -81,21 +81,27 @@ Full provisioning and APPLY remain blocked. Job ordering alone does not prove
 that GitHub requests a separate decision after PLAN in the same run.
 The test state bucket and its settings are externally
 managed. Both initial and subsequent `PLAN` runs check ownership, region,
-versioning, privacy, [SSE-S3](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/state-encryption-sse-s3.md)
+privacy, [SSE-S3](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/state-encryption-sse-s3.md)
 and exact key history. Only confirmed absence of state permits a new stack.
-Existing state is read by version and bound by lineage and serial. Under the
+Versioning is optional on the external TEST backend. Read existing state by
+version or by conditional ETag with size and SHA-256 checks, binding lineage
+and serial. Unversioned loss can be undetectable and unrecoverable. Under the
 [test demo ADR](../../docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md),
 new and existing stacks use native locking and require verified private custody
-and current and noncurrent version expiry for saved plans. Only the existing
+and current expiry for saved plans. Noncurrent expiry is required unless
+custody review and a successful empty versioning-status check confirm a
+never-versioned bucket with no conflicting history or object responses.
+Complete history listing remains mandatory even without versioning. Standalone
+PLAN and dual-expiry custody need no backend versioning-status check. Only the existing
 backend bucket and exclusive `plans/test/` prefix are eligible. State, locks,
 audit, attempts and recovery stay outside that prefix; release storage stays
-separate. Only exact temporary versions may be removed. No environment input
+separate. Remove only the approved temporary object by version or conditional
+ETag and verify empty history before mutation. No environment input
 can attest historical safety or effective permissions. Full custody evidence
 is absent. Standalone PLAN independently checks the owner-bound location,
-private versioned storage, transport and recovery denies, exact state and
-writer history, and compatible TEST identity before init and after planning.
-Without state history, earlier released native lock pairs are allowed; the
-diagnostic must add one released pair without losing any earlier pair.
+private storage, current state, writer and incident metadata, and compatible
+TEST identity before init and after planning. It requires no archived lock
+pairs or policy template and cannot certify transport or recovery denies.
 It cannot establish historical exclusions or publish a plan. Expiry never
 authorizes deleting a replacement version. See the [manual procedure](../../docs/aws-operation-a.md#manual-test-terraform).
 A missing state bucket, ambiguous history,
@@ -183,7 +189,7 @@ inputs and credentials, and this slice is forbidden from contacting AWS.
 
 ## Security invariants encoded here
 
-- State: private, SSE-S3 with explicit AES256 writes, versioned, Block Public
+- State: private, SSE-S3 with explicit AES256 writes, versioned except for the external TEST exception, Block Public
   Access, TLS-only policy, principal allowlist, `prevent_destroy` in historical source; verify external controls separately.
 - No authored secret value, private key or account literal in Terraform or logs.
   The test demo ADR permits prior-state origin material only in temporary

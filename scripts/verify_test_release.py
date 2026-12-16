@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Verify reviewed test inputs and immutable release bytes without acquiring AWS credentials."""
 import base64
-from datetime import datetime
 import hashlib
 import json
 import os
@@ -60,7 +59,7 @@ def require(condition, label):
         raise ReleaseRefused(label)
 
 
-def history(read, bucket, prefix):
+def history(read, bucket, prefix, *, backend=False):
     listing = read("s3api", "list-object-versions", *bucket, "--prefix", prefix, "--no-paginate")
     require(listing.get("Name") == bucket[1] and listing.get("Prefix") == prefix
             and listing.get("IsTruncated") is False and not any(listing.get(field) for field in (
@@ -70,25 +69,14 @@ def history(read, bucket, prefix):
     versions, deletes = listing.get("Versions", []), listing.get("DeleteMarkers", [])
     require(isinstance(versions, list) and isinstance(deletes, list)
             and all(item["Key"].startswith(prefix) and type(item["IsLatest"]) is bool
-                    and object_version(item["VersionId"]) for item in versions + deletes),
+                    and (object_version(item["VersionId"]) or backend and item["VersionId"] == "null")
+                    for item in versions + deletes),
             "ambiguous object history")
     return versions, deletes
 
 
-def lock_time(item):
-    stamp = item.get("LastModified")
-    # Require explicit UTC and reject precision that would be silently truncated.
-    require(isinstance(stamp, str) and re.fullmatch(
-        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)", stamp, re.ASCII),
-        "invalid writer lock timestamp")
-    try:
-        return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    except ValueError:
-        raise ReleaseRefused("invalid writer lock timestamp") from None
-
-
-def state_version(read, bucket, key, *, diagnostic=False, native_locks=None):
-    versions, deletes = history(read, bucket, key)
+def state_version(read, bucket, key):
+    versions, deletes = history(read, bucket, key, backend=True)
     require(all(item["Key"] in {key, key + ".tflock", key + ".test-release"} for item in versions + deletes)
             and not any(item["Key"] == key for item in deletes), "incompatible state history")
     states = [item for item in versions if item["Key"] == key]
@@ -97,30 +85,18 @@ def state_version(read, bucket, key, *, diagnostic=False, native_locks=None):
         if entries:
             latest = [item for item in entries if item["IsLatest"]]
             require(len(latest) == 1 and latest[0] not in versions, "active or ambiguous test writer lock")
-            if diagnostic:
-                locks = [item for item in versions if item["Key"] == key + suffix]
-                markers = [item for item in deletes if item["Key"] == key + suffix]
-                require(len({item["VersionId"] for item in entries}) == len(entries) == 2 * len(locks)
-                        and markers[0]["IsLatest"],
-                        "incomplete writer lock history")
-                # Both lists must already be newest first. A single pair can
-                # share a tick, but a tie between cycles obscures their order.
-                newer_start = None
-                for lock, marker in zip(locks, markers, strict=True):
-                    start, end = lock_time(lock), lock_time(marker)
-                    require(start <= end and (newer_start is None or end < newer_start),
-                            "ambiguous writer lock chronology")
-                    newer_start = start
-                    if native_locks is not None:
-                        native_locks.append((suffix, lock["VersionId"], marker["VersionId"], start, end))
+            require(len({item["VersionId"] for item in entries}) == len(entries), "ambiguous lock metadata")
     if not states:
         require(not any(item["Key"] == key + ".test-release" for item in versions + deletes),
                 "release history without test state; reconcile privately")
         return None
     require(len({item["VersionId"] for item in states}) == len(states), "duplicate state version")
-    current = [item["VersionId"] for item in states if item["IsLatest"]]
+    current = [item for item in states if item["IsLatest"]]
     require(len(current) == 1, "ambiguous current state version")
-    return current[0]
+    item = current[0]
+    if item["VersionId"] == "null":
+        return {"etag": item["ETag"], "size": item["Size"]}
+    return item["VersionId"]
 
 
 def require_live_trace_inputs(inputs, account):
