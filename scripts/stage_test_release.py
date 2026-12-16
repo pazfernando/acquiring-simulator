@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS
-from terraform_test_plan import is_sse_s3, object_version
+from terraform_test_plan import POLICY_STATUS, check_policy_result, is_sse_s3, object_version
 from verify_test_release import history, parse, require, sha256
 
 MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -18,11 +18,15 @@ MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
 
 
 def aws(*args):
-    return subprocess.run(
+    policy = args[:2] == POLICY_STATUS
+    result = subprocess.run(
         ["aws", *([] if "--region" in args else ["--region", "us-east-2"]), "--no-cli-pager", "--output", "json", *args],
-        check=True, capture_output=True, timeout=90,
+        check=not policy, capture_output=True, timeout=90,
         env={**os.environ, "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true", "AWS_MAX_ATTEMPTS": "1"},
-    ).stdout
+    )
+    if policy:
+        check_policy_result(result, "Test release (s3api get-bucket-policy-status)")
+    return result.stdout
 
 
 def read_stage_policy(path, digest):
