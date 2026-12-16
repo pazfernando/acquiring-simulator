@@ -554,6 +554,13 @@ class BackendTests(unittest.TestCase):
                         plan.verify_bucket(lambda *args: replies.pop(1), (), plan.REGION, plan.PlanError)
                 self.assertEqual(list(Path(directory).iterdir()), [])
 
+    def test_object_bucket_key_is_not_a_default_preference(self):
+        self.assertTrue(plan.is_sse_s3(self.head | {"BucketKeyEnabled": False}))
+        for extra in ({"BucketKeyEnabled": True}, {"BucketKeyEnabled": 0}, {"BucketKeyEnabled": None},
+                      {"SSEKMSEncryptionContext": "synthetic"}, {"SSECustomerKeyMD5": ""}):
+            with self.subTest(extra=extra):
+                self.assertFalse(plan.current_matches(self.head | extra, self.head["VersionId"]))
+
     def test_versioned_get_must_also_report_sse_s3(self):
         respond = self.responses()
 

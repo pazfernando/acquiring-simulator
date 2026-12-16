@@ -136,11 +136,15 @@ def verify_absent_bucket(env, bucket_args):
 def verify_private_bucket(read, bucket_args, *, backend=False, located=False):
     region = bucket_args[bucket_args.index("--region") + 1] if "--region" in bucket_args else REGION
     verify_bucket(read, bucket_args, region, PlanError, backend=backend, located=located)
-    public = read("s3api", "get-public-access-block", *bucket_args)["PublicAccessBlockConfiguration"]
-    require(public == dict.fromkeys(("BlockPublicAcls", "IgnorePublicAcls",
-                                    "BlockPublicPolicy", "RestrictPublicBuckets"), True)
-            and read("s3api", "get-bucket-policy-status", *bucket_args)["PolicyStatus"]["IsPublic"] is False,
-            "test bucket privacy could not be verified; check public blocks and bucket policy")
+    role = "backend" if backend else "release"
+    public = read("s3api", "get-public-access-block", *bucket_args).get("PublicAccessBlockConfiguration")
+    require(isinstance(public, dict) and public.keys() == {
+        "BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"
+    } and all(value is True for value in public.values()),
+            f"test {role} bucket requires all four public access blocks")
+    policy = read("s3api", "get-bucket-policy-status", *bucket_args).get("PolicyStatus")
+    require(isinstance(policy, dict) and policy.get("IsPublic") is False,
+            f"test {role} bucket policy status must explicitly confirm non-public access")
 
 
 def reject_known_conflicts(binding):
