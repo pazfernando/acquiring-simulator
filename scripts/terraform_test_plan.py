@@ -362,21 +362,48 @@ def stack_inputs(environ, binding, *, discover_package=False, discover_network=F
     }
 
 
+# Only fixed labels may reach the workflow annotation, never command arguments.
+READBACK_LABELS = {
+    tuple(label.split()): label for label in (
+        "acm describe-certificate", "acm list-certificates",
+        "ec2 describe-availability-zones", "lambda get-function-configuration",
+        "route53 get-hosted-zone", "route53 list-resource-record-sets",
+        "s3api delete-object", "s3api get-bucket-encryption",
+        "s3api get-bucket-lifecycle-configuration", "s3api get-bucket-location",
+        "s3api get-bucket-policy", "s3api get-bucket-policy-status",
+        "s3api get-bucket-versioning", "s3api get-object", "s3api get-public-access-block",
+        "s3api head-object", "s3api list-object-versions", "s3api put-object",
+        "ssm get-parameter", "sts get-caller-identity",
+    )
+}
+
+
 def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
     result = subprocess.run(
         ["aws", *([] if "--region" in args else ["--region", REGION]), "--output", "json", *args],
         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=timeout, check=False, pass_fds=pass_fds,
     )
+    readback = stage == "Test provisioning readback"
+    if readback:
+        stage = f"{stage} ({READBACK_LABELS.get(args[:2], 'unknown operation')})"
     if result.returncode:
         raise PlanError(f"{stage} request failed")
+    if readback and not result.stdout.strip():
+        raise PlanError(f"{stage} returned blank output")
     try:
         metadata = strict_json(result.stdout)
-        if not isinstance(metadata, dict):
-            raise ValueError
-        return metadata
+    except RecursionError:
+        if not readback:
+            raise
+        raise PlanError(f"{stage} returned invalid JSON") from None
     except (ValueError, UnicodeError):
-        raise PlanError(f"{stage} returned invalid metadata") from None
+        reason = "invalid JSON" if readback else "invalid metadata"
+        raise PlanError(f"{stage} returned {reason}") from None
+    if not isinstance(metadata, dict):
+        reason = "non-object JSON" if readback else "invalid metadata"
+        raise PlanError(f"{stage} returned {reason}")
+    return metadata
 
 
 def state_object_args(binding):
