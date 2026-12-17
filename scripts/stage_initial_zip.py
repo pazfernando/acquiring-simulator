@@ -2,11 +2,16 @@
 from provision_test import (
     candidate_zip, history, put_once, require, require_current_main, verify_artifact, verify_private_bucket,
 )
+from package_candidate import TEST_BACKEND_HANDLERS, PRIVATE_HANDLERS
+from terraform_test_plan import BACKENDS
 
 
 def stage(read, work, account, commit, coordinates, *, publish=True):
     bucket, run, artifact, digest = coordinates
     path, artifact_id, manifest = candidate_zip(work, commit, run, artifact, digest)
+    require(TEST_BACKEND_HANDLERS.keys() == set(BACKENDS) | PRIVATE_HANDLERS.keys()
+            and len(set(TEST_BACKEND_HANDLERS.values())) == len(TEST_BACKEND_HANDLERS),
+            "incomplete TEST REST backend package; refusing publication")
     args = ("--bucket", bucket, "--expected-bucket-owner", account)
     key = f"releases/test/{manifest}/lambda.zip"
     verify_private_bucket(read, args)

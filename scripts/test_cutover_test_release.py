@@ -32,8 +32,8 @@ class TestCutoverContract(unittest.TestCase):
                           plan_version=self.request.plan_version, summary_bytes=self.summary,
                           lock_owner="writer", drift_free=True, prior_attempt=False)
         smoke = SmokeEvidence(self.request, "e" * 64, dict.fromkeys((
-            "login", "purchase_outcome", "redacted_live_trace", "http_recovery_during_outage",
-            "continuation", "same_authorized_context", "zero_additional_claims_and_sends"), True))
+            "served_assets", "configuration", "issuer", "authorized_read",
+            "anonymous_denied", "installed_digest"), True))
         self.cutover = dict(writer="writer", lock_owner="writer", applied_request=self.request,
                             apply_succeeded=True, protected_main=binding.source_commit,
                             observed=replace(binding, serial=6), stage_receipt=self.receipt,

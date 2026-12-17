@@ -142,3 +142,52 @@ def publish_console(bundle, bucket, account, digest, guard):
             assets[name] = put(scratch, bucket, f"{prefix}/{name}",
                                account, MIME[Path(name).suffix], guard=guard)
     return assets
+
+
+def serve_console(bundle, bucket, account, digest, staged, guard, call):
+    """Product owns only unprefixed assets. Never adopt foreign or partial serving state."""
+    target = ("--bucket", bucket, "--expected-bucket-owner", account)
+    previous = {}
+    generations = set()
+    for name in sorted(CONSOLE_FILES):
+        versions, deletes = history(call, target, name)
+        if not versions and not deletes:
+            continue
+        latest = [v for v in versions if v["IsLatest"]]
+        require(not deletes and len(latest) == 1 and all(v["Key"] == name for v in versions),
+                "ambiguous serving history")
+        head = call("s3api", "head-object", *target, "--key", name, "--checksum-mode", "ENABLED")
+        generation = head.get("Metadata", {}).get("release", "")
+        require(re.fullmatch("[0-9a-f]{64}", generation) and head["VersionId"] == latest[0]["VersionId"]
+                and object_version(head["VersionId"]) and is_sse_s3(head)
+                and head["Metadata"] == {"release": generation}
+                and not head.keys() & {"ContentEncoding", "ContentDisposition", "WebsiteRedirectLocation",
+                                       "Expires", "ContentLanguage", "MissingMeta"}
+                and head["CacheControl"] == "no-store" and head["ContentType"] == MIME[Path(name).suffix],
+                "unowned serving generation")
+        origin = call("s3api", "head-object", *target, "--key", f"releases/test/{generation}/{name}",
+                      "--checksum-mode", "ENABLED")
+        require(head["ChecksumSHA256"] == origin["ChecksumSHA256"]
+                and (generation != digest or head["ChecksumSHA256"] == staged["staged_console"][name]["sha256_b64"]),
+                "serving bytes differ from prior release")
+        generations.add(generation)
+        previous[name] = head
+    require(not previous or (previous.keys() == CONSOLE_FILES and len(generations) == 1),
+            "partial serving generation; reconcile before retry")
+    if generations == {digest}:
+        return
+    with ZipFile(bundle / "console/console.zip") as archive, TemporaryDirectory(dir=bundle.parent) as directory:
+        scratch = Path(directory) / "asset"
+        for name in sorted(CONSOLE_FILES, key=lambda n: (n.endswith(".html"), n == "index.html", n)):
+            data = archive.read(name)
+            checksum = base64.b64encode(hashlib.sha256(data).digest()).decode()
+            require(checksum == staged["staged_console"][name]["sha256_b64"], "serving candidate changed")
+            scratch.write_bytes(data)
+            condition = ("--if-match", previous[name]["ETag"]) if previous else ("--if-none-match", "*")
+            guard()
+            result = call("s3api", "put-object", *target, "--key", name, "--body", str(scratch),
+                               *condition, "--checksum-sha256", checksum, "--cache-control", "no-store",
+                          "--server-side-encryption", "AES256", "--metadata", "release=" + digest,
+                          "--content-type", MIME[Path(name).suffix])
+            require(is_sse_s3(result) and object_version(result["VersionId"])
+                    and result["ChecksumSHA256"] == checksum, "unverified serving version")

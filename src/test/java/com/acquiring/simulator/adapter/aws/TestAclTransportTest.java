@@ -10,13 +10,12 @@ import org.junit.jupiter.api.Test;
 class TestAclTransportTest {
     private static final String NAME = "/test/fixture";
     private static final String VALUE = WireJson.write(Map.of(
-            "tlsPkcs12B64", "c3ludGhldGlj", "tlsPassword", "fixture-only",
             "assertionPkcs8B64", "Zml4dHVyZQ=="));
 
     @Test
     void acceptsOnlyThePinnedSecureString() throws IOException {
-        assertEquals("c3ludGhldGlj", TestAclTransport.parameterIdentity(
-                response(NAME, "SecureString", 2, VALUE), NAME, 2).tlsPkcs12B64());
+        assertEquals("Zml4dHVyZQ==", TestAclTransport.parameterIdentity(
+                response(NAME, "SecureString", 2, VALUE), NAME, 2).assertionPkcs8B64());
         assertThrows(IOException.class, () -> TestAclTransport.parameterIdentity(
                 response(NAME, "SecureString", 1, VALUE), NAME, 2));
         assertThrows(IOException.class, () -> TestAclTransport.parameterIdentity(

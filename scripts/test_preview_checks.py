@@ -49,6 +49,14 @@ class PreviewChecks(unittest.TestCase):
                 self.assertIn(required, graph)
             self.assertNotIn("test_history_cursor", (root / "variables_inputs.tf").read_text())
             self.assertIn("allow_overwrite = false", (root / "certificate.tf").read_text())
+            service = root.parents[1] / "modules/mtls"
+            effective = graph + "".join(p.read_text() for p in service.glob("*.tf"))
+            for marker in ("mutual_tls_authentication", "truststore_", "ENV#test#TLS#", "MTLS_DOMAIN"):
+                self.assertNotIn(marker, effective)
+            for marker in ('authorization      = "CUSTOM"', 'security_policy          = "TLS_1_2"',
+                           "disable_execute_api_endpoint = true", "ENV#test#SERVICE#",
+                           "authorizer_result_ttl_in_seconds = 0"):
+                self.assertIn(marker, effective)
         with self.assertRaisesRegex(preview.PlanError, "legacy cursor"):
             guard_resource({"type": "aws_lambda_function"},
                            {"environment": [{"variables": {"HISTORY_CURSOR_KEY_B64": "never-print"}}]},

@@ -10,10 +10,11 @@ from time import time
 from zipfile import BadZipFile
 
 import provision_test as stack
+from installation import check_invocation_review, digest as binding_digest, parameter
 from cutover_test_release import RunnerSmokeRequest, check_runner_cutover, check_staged_payloads
 from deploy_test_release import check_payloads, resolve_smoke_runner
 from stage_initial_zip import stage
-from stage_test_release import aws, inspect_console, stage_console
+from stage_test_release import aws, inspect_console, serve_console, stage_console
 from terraform_test_plan import (
     BACKENDS, REGION, PlanError, backend_binding, check_scope, console_bucket, matches, release_bucket, strict_json,
 )
@@ -24,7 +25,8 @@ def context(env):
     require(matches(stack.CANDIDATE, env["CANDIDATE"]) and env["GITHUB_RUN_ATTEMPT"] == "1"
             and env["GITHUB_WORKFLOW_REF"] == f"{stack.TEST_REPOSITORY}/.github/workflows/deploy-product.yml@refs/heads/main",
             "invalid product invocation")
-    return stack.fingerprint(["test", env["GITHUB_RUN_ID"], env["GITHUB_SHA"], env["CANDIDATE"]])
+    return stack.fingerprint(["test", env["GITHUB_RUN_ID"], env["GITHUB_SHA"], env["CANDIDATE"],
+                              backend_binding(env), env["BASE_DOMAIN"], env["DNS_ZONE_ID"], env["OUTSIDE_SCOPE"]])
 
 
 def target(env):
@@ -55,7 +57,7 @@ def validate(env, raw):
     return data
 
 
-def terminal(env):
+def terminal(env, *, preflight=False):
     """Only a changed PLAN may finish the full stack step without a receipt."""
     require(env["OPERATION"] == "APPLY" and env["STACK"] == "success", "incomplete stack")
     job = env["GITHUB_JOB"]
@@ -73,10 +75,94 @@ def terminal(env):
     require(not any(env[key] for key in ("REVIEW", "READY")), "ambiguous terminal result")
     data = validate(env, env["RELEASE"])
     require(data["outcome"] == env["OUTCOME"] and data["review"] == review
-            and data["target"] == target(env), "wrong stack receipt")
+            and (preflight or data["target"] == target(env)), "wrong stack receipt")
     require(stack.operation(env) == (env["GITHUB_RUN_ID"], review or None),
             "run or plan binding changed")
     return data
+
+
+def matches_configuration(live, config):
+    return (all(live.get(k) == v for k, v in config.items() if k != "Layers")
+            and [layer["Arn"] for layer in live.get("Layers", [])] == config.get("Layers", []))
+
+
+def private_authority(call, arn):
+    installed, revision = stack.bootstrap_evidence("enrollment")
+    target = installed["target"]
+    account = target["account"]
+    name = "/test/acq/" + binding_digest(target) + "/enrollment"
+    current, generation = parameter(call, account, name)
+    require(revision == generation and binding_digest(current) == binding_digest(installed)
+            and time() < current["expires"], "private enrollment changed")
+    check_invocation_review(current["invocation_review"], target)
+    require(arn + ":test" in current["invocation_review"]["only_allowed"], "unreviewed private invocation target")
+
+
+def private_grants(call, arn, version):
+    private_authority(call, arn)
+    require(matches("[1-9][0-9]*", version), "invalid private invocation version")
+    fn = ("--function-name", arn)
+    for qualifier in ((), ("--qualifier", "test"), ("--qualifier", version)):
+        try:
+            call("lambda", "get-policy", *fn, *qualifier)
+        except subprocess.CalledProcessError as error:
+            # AWS CLI service error only. Denials, malformed results and transport
+            # failures are not absence. Confirm the queried resources still exist below.
+            if (error.returncode == 254 and not error.stdout and isinstance(error.stderr, bytes)
+                    and error.stderr.strip() == b"An error occurred (ResourceNotFoundException) when calling "
+                    b"the GetPolicy operation: The resource you requested does not exist."):
+                continue
+            raise ReleaseRefused("private invocation policy unreadable") from None
+        raise ReleaseRefused("unexpected private invocation policy")
+    alias = call("lambda", "get-alias", *fn, "--name", "test")
+    live = call("lambda", "get-function-configuration", *fn, "--qualifier", version)
+    require(alias["AliasArn"] == arn+":test" and alias["FunctionVersion"] == version
+            and not alias.get("RoutingConfig", {}).get("AdditionalVersionWeights")
+            and live["FunctionArn"] == arn+":"+version and live["State"] == "Active",
+            "private invocation target changed")
+
+
+def installed_backend(call, account, api, backend, config):
+    arn = f"arn:aws:lambda:{REGION}:{account}:function:acq-sim-test-{backend}"
+    alias = call("lambda", "get-alias", "--function-name", arn, "--name", "test")
+    version = alias["FunctionVersion"]
+    require(matches("[1-9][0-9]*", version) and alias["AliasArn"] == arn + ":test"
+            and not alias.get("RoutingConfig", {}).get("AdditionalVersionWeights"), "foreign TEST alias")
+    live = call("lambda", "get-function-configuration", "--function-name", arn, "--qualifier", version)
+    require(live["FunctionArn"] == arn + ":" + version and live["State"] == "Active"
+            and matches_configuration(live, config)
+            and matches("[A-Za-z0-9+/]{43}=", live["CodeSha256"]), "unexpected TEST alias target")
+    if backend in ("issuer", "network"):
+        private_grants(call, arn, version)
+    return dict(arn=arn, api=api, version=version, revision=alias["RevisionId"],
+                configuration=stack.fingerprint(config), previous_sha256_b64=live["CodeSha256"])
+
+
+def ownership(call, private, prefix, account, data, specs):
+    """Only a prior successful writer can authorize updating either backend."""
+    versions, deletes = stack.history(call, private, prefix + "/attempts/", backend=True)
+    require(not deletes, "ambiguous product ownership")
+    keys = stack.validate_attempts(versions, prefix + "/attempts/")
+    if not keys:
+        # create-function is conditional on absence, including on first use.
+        return {name: spec | {"new": True} for name, spec in specs.items()}
+    successes = [v for v in versions if v["Key"].endswith("/success")]
+    newest = max(v["LastModified"] for v in successes)
+    latest = [v for v in successes if v["LastModified"] == newest]
+    require(len(latest) == 1, "ambiguous product completion")
+    marker = latest[0]
+    previous = {name: installed_backend(call, account, data[name + "_api_id"] if name in BACKENDS else None,
+                                        name, spec["configuration"])
+                for name, spec in specs.items()}
+    head = call("s3api", "head-object", *private, "--key", marker["Key"], "--checksum-mode", "ENABLED")
+    require(head.get("VersionId", "null") == marker["VersionId"]
+            and head["ChecksumSHA256"] == ownership_checksum(previous), "unproven prior TEST installation")
+    return {name: spec | previous[name] | {"new": False} for name, spec in specs.items()}
+
+
+def ownership_checksum(installed):
+    import base64
+    return base64.b64encode(hashlib.sha256(stack.fingerprint(installed).encode()).digest()).decode()
 
 
 def install(call, account, api, backend, spec, package, refresh):
@@ -84,39 +170,53 @@ def install(call, account, api, backend, spec, package, refresh):
     arn = f"arn:aws:lambda:{REGION}:{account}:function:acq-sim-test-{backend}"
     fn = ("--function-name", arn)
     alias = (*fn, "--name", "test")
-    source = f"arn:aws:execute-api:{REGION}:{account}:{api}/*/*"
+    prefix = f"arn:aws:execute-api:{REGION}:{account}:{api}/v1/"
+    routes = {
+        "acl": {"AllowBackendInvoke": "POST/console/v1/authorizations", "AllowVersionRead": "GET/version"},
+        "processor": {"AllowBackendInvoke": "POST/internal/sim-iso87a/v1/authorizations"},
+        "issuer": {}, "network": {},
+    }[backend]
+    require((api is None) == (not routes), "wrong TEST integration type")
 
-    def verify_grant():
+    def verify_grant(version):
+        if not routes:
+            return private_grants(call, arn, version)
         policy = strict_json(call("lambda", "get-policy", *fn, "--qualifier", "test")["Policy"])
-        require(policy["Statement"] == [dict(Sid="AllowBackendInvoke", Effect="Allow",
+        expected = [dict(Sid=sid, Effect="Allow",
                 Principal={"Service": "apigateway.amazonaws.com"}, Action="lambda:InvokeFunction",
-                Resource=arn + ":test", Condition={"ArnLike": {"AWS:SourceArn": source}})],
+                Resource=arn + ":test", Condition={"ArnLike": {"AWS:SourceArn": prefix + route}})
+                    for sid, route in routes.items()]
+        require(sorted(policy["Statement"], key=lambda statement: statement["Sid"]) == expected,
                 "unverified integration grant")
 
     code = ("--s3-bucket", package["bucket"], "--s3-key", package["key"],
             "--s3-object-version", package["version"])
     checksum = package["sha256_b64"]
     config = spec["configuration"]
-    require(config.keys() <= {"Role", "Handler", "Runtime", "Architectures", "Timeout", "MemorySize"}
+    require(config.keys() <= {"Role", "Handler", "Runtime", "Architectures", "Timeout", "MemorySize",
+                              "Environment", "Layers"}
             and config["Role"].startswith(f"arn:aws:iam::{account}:role/")
             and config["Handler"] and config["Runtime"] and spec["sha256_b64"] == checksum,
             "unverified backend configuration or build")
     if spec["new"] is True:
         # Create fails on collision. Never interpret a denied lookup as absence.
+        if not routes:
+            private_authority(call, arn)
         created = call("lambda", "create-function", *fn, "--cli-input-json", json.dumps(config),
                        "--code", json.dumps(dict(S3Bucket=code[1], S3Key=code[3], S3ObjectVersion=code[5])),
                        "--publish")
         version = created["Version"]
     else:
         require(spec["new"] is False, "ambiguous backend ownership")
-        verify_grant()
+        verify_grant(spec["version"])
         old = call("lambda", "get-alias", *alias)
         before = call("lambda", "get-function-configuration", *fn)
         require(old["AliasArn"] == arn + ":test" and old["FunctionVersion"] == spec["version"]
+                and old["RevisionId"] == spec["revision"]
                 and not old.get("RoutingConfig", {}).get("AdditionalVersionWeights")
                 and before["FunctionArn"] == arn and before["CodeSha256"] == spec["previous_sha256_b64"]
                 and before["State"] == "Active" and before["LastUpdateStatus"] == "Successful"
-                and all(before[k] == v for k, v in config.items()), "unexpected existing backend")
+                and matches_configuration(before, config), "unexpected existing backend")
         version = old["FunctionVersion"]
         if before["CodeSha256"] != checksum:
             version = call("lambda", "update-function-code", *fn, *code, "--revision-id",
@@ -125,19 +225,23 @@ def install(call, account, api, backend, spec, package, refresh):
     call("lambda", "wait", "published-version-active", *fn, "--qualifier", version)
     actual = call("lambda", "get-function-configuration", *fn, "--qualifier", version)
     require(actual["FunctionArn"] == arn + ":" + version and actual["State"] == "Active"
-            and actual["CodeSha256"] == checksum and all(actual[k] == v for k, v in config.items()),
+            and actual["CodeSha256"] == checksum and matches_configuration(actual, config),
             "published backend mismatch")
     refresh()
     if spec["new"]:
         call("lambda", "create-alias", *alias, "--function-version", version)
-        call("lambda", "add-permission", *fn, "--qualifier", "test", "--statement-id", "AllowBackendInvoke",
-             "--action", "lambda:InvokeFunction", "--principal", "apigateway.amazonaws.com", "--source-arn", source)
+        for sid, route in routes.items():
+            call("lambda", "add-permission", *fn, "--qualifier", "test", "--statement-id", sid,
+                 "--action", "lambda:InvokeFunction", "--principal", "apigateway.amazonaws.com",
+                 "--source-arn", prefix + route)
     elif version != old["FunctionVersion"]:
         call("lambda", "update-alias", *alias, "--revision-id", old["RevisionId"], "--function-version", version)
     live = call("lambda", "get-alias", *alias)
-    verify_grant()
+    verify_grant(version)
     require(live["AliasArn"] == arn + ":test" and live["FunctionVersion"] == version
             and not live.get("RoutingConfig", {}).get("AdditionalVersionWeights"), "unverified backend alias")
+    return dict(arn=arn, api=api, version=version, revision=live["RevisionId"],
+                configuration=stack.fingerprint(config), previous_sha256_b64=checksum)
 
 
 def deploy(env, binding, data, runtime, smoke, work):
@@ -192,6 +296,7 @@ def deploy(env, binding, data, runtime, smoke, work):
     state = refresh()
     stack.check_attempts(call, private, binding["state_bucket"], state["version"], env["GITHUB_RUN_ID"],
                          product_writer=True)
+    specs = ownership(call, private, prefix, account, data, runtime["backends"])
     marker = work / "product"
     marker.write_text(stack.fingerprint(data))
     fresh()
@@ -199,9 +304,11 @@ def deploy(env, binding, data, runtime, smoke, work):
     reservation_id = reservation.get("VersionId", "null")
     if reservation_id == "null":
         reservation_id = stack.fingerprint([attempt + "/start", reservation["ChecksumSHA256"]])
-    for backend in reversed(BACKENDS):
+    installed = {}
+    for backend in ("issuer", "network", *reversed(BACKENDS)):
         refresh()
-        install(call, account, data[backend + "_api_id"], backend, runtime["backends"][backend], package, refresh)
+        api = data[backend + "_api_id"] if backend in BACKENDS else None
+        installed[backend] = install(call, account, api, backend, specs[backend], package, refresh)
     refresh()
     staged = stage_console(bundle, console, account, digest, package, expected=existing, guard=fresh)
     fresh()
@@ -212,15 +319,27 @@ def deploy(env, binding, data, runtime, smoke, work):
                                  hashlib.sha256(raw).hexdigest(), int(time()))
     check_staged_payloads(request, raw, check_payloads(staged, account))
     refresh()
+    serve_console(bundle, console, account, digest, staged, fresh, call)
     evidence = smoke(request, raw)
     fresh()
     check_runner_cutover(request, stage_receipt=raw, observed_payloads=check_payloads(staged, account),
                          smoke=evidence, now=int(time()))
     refresh()
+    for name in ("issuer", "network"):
+        private_grants(call, installed[name]["arn"], installed[name]["version"])
+    marker.write_text(stack.fingerprint(installed))
     stack.put_once(call, private, attempt + "/success", marker, backend=True)
 
 
 def main(env, phase):
+    token = stack.bootstrap_scope.set(None)
+    try:
+        return run_phase(env, phase)
+    finally:
+        stack.bootstrap_scope.reset(token)
+
+
+def run_phase(env, phase):
     os.umask(0o077)
     if phase == "bind":
         require(not any(env.get(k) for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")),
@@ -234,25 +353,37 @@ def main(env, phase):
             with open(env["GITHUB_OUTPUT"], "a") as out:
                 print(f"candidate={run}:{artifact}:{digest}", file=out)
             return
-        data = terminal(env)
+        if phase == "deploy":
+            stack.bootstrap_scope.set(stack.federated(env, backend_binding(env), release=True))
+        data = terminal(env, preflight=phase == "bind")
         if phase == "bind" and data is None:
             return
         require(phase in ("bind", "deploy") and data is not None, "nonterminal product invocation")
         binding = backend_binding(env)
-        runtime = stack.verified_runtime(env, stack.test_preview.basic_inputs(env, binding))
-        smoke = resolve_smoke_runner()
+        smoke = resolve_smoke_runner(env["BASE_DOMAIN"])
         require(callable(smoke), "missing smoke transport")
         if phase == "bind":
+            check_scope(env)
+            stack.validate_request(env, binding)
             with open(env["GITHUB_OUTPUT"], "a") as out:
                 for name in ("role", "account", "region"):
                     print(f"{name}={binding[name]}", file=out)
         else:
+            basic = stack.test_preview.basic_inputs(env, binding)
+            runtime = stack.verified_runtime(env, basic)
+            profile = stack.bootstrap_evidence("identity")
+            read = lambda *args: strict_json(aws(*args))
+            stack.verify_acl_identity(profile, binding["account"], read)
+            stack.verify_runtime_pins(read, basic | profile)
             deploy(env, binding, data, runtime, smoke, work)
+            print("DEPLOYED; functional acceptance: NOT_RUN")
 
 
 if __name__ == "__main__":
     try:
         main(dict(os.environ), sys.argv[1])
-    except (PlanError, ReleaseRefused, OSError, KeyError, ValueError, TypeError, AttributeError,
+    except (PlanError, ReleaseRefused) as error:
+        sys.exit(f"::error::DEPLOYMENT_FAILED: {error}; functional acceptance: NOT_RUN")
+    except (OSError, KeyError, ValueError, TypeError, AttributeError,
             BadZipFile, subprocess.SubprocessError):
-        sys.exit("::error::TEST release unverified. Reconcile candidate, run, state and writer before retry.")
+        sys.exit("::error::DEPLOYMENT_FAILED. Reconcile candidate, run, state and writer before retry.")

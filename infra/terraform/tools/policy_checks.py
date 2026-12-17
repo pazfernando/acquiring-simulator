@@ -14,6 +14,7 @@ import json
 import pathlib
 import re
 import sys
+from tempfile import TemporaryDirectory
 
 import hcl2
 
@@ -265,7 +266,33 @@ def check_test_certificates(parsed):
         fail("test-acm", "require one guarded non-overwriting validation record")
 
 
+def check_materialized_services():
+    sys.path.insert(0, str(ROOT.parents[1] / "scripts"))
+    try:
+        from test_terraform_root import materialize
+        with TemporaryDirectory() as work:
+            materialize(pathlib.Path(work))
+            for path in pathlib.Path(work).rglob("*.tf"):
+                text = path.read_text()
+                parsed = hcl2.loads(text)
+                if re.search(r"mutual_tls_authentication|truststore_|ENV#test#TLS#|MTLS_DOMAIN", text):
+                    fail("test-service", f"retired client identity in {path.name}")
+                if path.parent.name != "mtls":
+                    continue
+                for kind, name, body in resources(parsed):
+                    if (kind == "aws_api_gateway_authorizer" and body.get("authorizer_result_ttl_in_seconds") != 0
+                            or kind == "aws_api_gateway_method" and (
+                                (name == "version" and (body.get("authorization") != "AWS_IAM"
+                                                        or body.get("http_method") != "GET"))
+                                or (name != "version" and body.get("authorization") != "CUSTOM"))
+                            or kind == "aws_api_gateway_rest_api" and body.get("disable_execute_api_endpoint") is not True):
+                        fail("test-service", f"unsafe REST protection: {kind}.{name}")
+    finally:
+        sys.path.pop(0)
+
+
 def main() -> int:
+    check_materialized_services()
     check_test_certificates(hcl2.loads((ROOT / "test-diagnostic/certificate.tftpl").read_text()))
     files = load_all()
     if not files:

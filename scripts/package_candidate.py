@@ -31,7 +31,15 @@ PROVENANCE = ("source_commit", "source_ref", "repository", "workflow_ref",
               "workflow_run_id", "workflow_run_attempt")
 # Only reviewed REST service adapters belong here. Neither the HTTP v2
 # processor nor a stack authorizer implements these service contracts.
-TEST_BACKEND_HANDLERS = {}
+PRIVATE_HANDLERS = {
+    "issuer": "com.acquiring.simulator.adapter.aws.TestIssuerHandler::handleRequest",
+    "network": "com.acquiring.simulator.adapter.aws.TestNetworkHandler::handleRequest",
+}
+TEST_BACKEND_HANDLERS = {
+    **PRIVATE_HANDLERS,
+    "acl": "com.acquiring.simulator.adapter.aws.TestAclHandler::handleRequest",
+    "processor": "com.acquiring.simulator.adapter.aws.TestProcessorHandler::handleRequest",
+}
 
 
 def files(root):

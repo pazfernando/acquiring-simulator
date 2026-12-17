@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify reviewed test inputs and immutable release bytes without acquiring AWS credentials."""
 import base64
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -11,7 +12,7 @@ from time import time
 from zipfile import ZipFile
 
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS, PROVENANCE, ROOT, files, handlers
-from package_candidate import TEST_BACKEND_HANDLERS
+from package_candidate import TEST_BACKEND_HANDLERS, PRIVATE_HANDLERS
 from terraform_test_plan import (
     BACKENDS, IDENTITY, REGION, derived_hosts, input_name, live_trace_validators, object_version, valid_state_key,
 )
@@ -111,24 +112,25 @@ def require_live_trace_inputs(inputs, account):
         require(validate(inputs.get(key)), f"missing or invalid {key}")
 
 
-# Only reviewed public pins in the protected product revision are eligible.
-# No issuer registration or trust generation has been verified for TEST yet.
-TEST_PROFILE = {}
-# Reviewed execution settings and prior deployment identity, never workflow input.
-TEST_BACKENDS = {}
+bootstrap_scope = ContextVar("test_federated_readback", default=None)
+
+
+def bootstrap_evidence(section):
+    load = bootstrap_scope.get()
+    require(load is not None, "missing federated bootstrap evidence: storage, Keycloak and Ohio Arm64 extension")
+    return load()[section]
 
 
 def plan_configuration(inputs):
-    """Project the reviewed issuer and trust generation into full-stack settings."""
-    pin = test_terraform_root.TEST_EXTENSION_ARN
-    profile = TEST_PROFILE
+    """Proposed identity bindings only. No pre-creation claim of registration."""
+    pin = test_terraform_root.extension_pin()
+    profile = bootstrap_evidence("identity")
     evidence = {
         "account": "account binding", "region": "region binding",
         "keycloak_image_digest": "Keycloak image digest",
-        "issuer": "issuer enrollment", "claims": "registration of derived audiences and demo subject",
-        "test_service_subjects": "service subjects",
+        "issuer": "issuer target", "claims": "proposed audiences and demo subject",
         "test_acl_identity": "ACL assertion, SSM version and KMS binding",
-        "trust": "ACL and processor mTLS trust generations", "valid_until": "identity validity",
+        "valid_until": "identity validity",
     }
     missing = [label for key, label in evidence.items() if not profile.get(key)]
     if not pin:
@@ -143,38 +145,22 @@ def plan_configuration(inputs):
             "verify TEST issuer enrollment and registered claims against derived hosts and identities")
     require(type(profile["valid_until"]) is int and profile["valid_until"] > time() + 1200,
             "renew reviewed TEST identity generation; more than 20 minutes of validity required")
-    require_live_trace_inputs(profile, profile["account"])
-    require(profile["test_acl_identity"]["extension_arn"] == pin
-            and len(set(profile["test_service_subjects"].values()) | {IDENTITY["demo_subject"]}) == 3,
-            "unverified extension or overlapping TEST identities")
+    require(live_trace_validators(profile["account"])["test_acl_identity"](profile["test_acl_identity"])
+            and profile["test_acl_identity"]["extension_arn"] == pin, "unverified TEST assertion reference")
     settings = {"KEYCLOAK_IMAGE_DIGEST": profile["keycloak_image_digest"]}
-    for field in ("test_service_subjects", "test_acl_identity"):
-        settings[input_name(field)] = json.dumps(profile[field], sort_keys=True)
-    require(profile["trust"].keys() == set(BACKENDS), "incomplete TEST trust generation")
-    for name, trust in profile["trust"].items():
-        require(trust.keys() == {"uri", "version", "sha256"}
-                and re.fullmatch("[0-9a-f]{64}", trust["sha256"])
-                and object_version(trust["version"]), "unverified TEST truststore")
-        settings[input_name(name + "_truststore_uri")] = trust["uri"]
-        settings[input_name(name + "_truststore_version")] = trust["version"]
+    settings[input_name("test_acl_identity")] = json.dumps(profile["test_acl_identity"], sort_keys=True)
+    if test_terraform_root.supply()["live"]:
+        from test_realm import CONTEXT
+        settings["ENABLE_LIVE_TRACE"] = "true"
+        settings["LIVE_DEMO_CONTEXT"] = json.dumps(CONTEXT | {"currency": "USD"})
     return settings
-
-
-def verify_truststores(read, inputs):
-    for name in BACKENDS:
-        _, _, bucket, key = inputs[name + "_truststore_uri"].split("/", 3)
-        head = read("s3api", "head-object", "--bucket", bucket, "--key", key,
-                    "--expected-bucket-owner", inputs["aws_account_id"], "--checksum-mode", "ENABLED")
-        expected = bytes.fromhex(TEST_PROFILE["trust"][name]["sha256"])
-        require(head["VersionId"] == inputs[name + "_truststore_version"]
-                and head["ChecksumSHA256"] == base64.b64encode(expected).decode()
-                and not head.get("DeleteMarker"), "TEST truststore generation changed")
 
 
 def product_release(inputs, bundle=None):
     plan_configuration(inputs)
-    require(bundle is not None and TEST_BACKEND_HANDLERS.keys() == TEST_BACKENDS.keys() == set(BACKENDS)
-            and len(set(TEST_BACKEND_HANDLERS.values())) == len(BACKENDS),
+    require(bundle is not None and (bundle / "lambda/artifact-manifest.json").is_file()
+            and TEST_BACKEND_HANDLERS.keys() == set(BACKENDS) | PRIVATE_HANDLERS.keys()
+            and len(set(TEST_BACKEND_HANDLERS.values())) == len(TEST_BACKEND_HANDLERS),
             "verified synthetic backend builds required")
     # candidate_zip authenticates the CI run, source and nested manifests.
     nested = bundle / "lambda/artifact-manifest.json"
@@ -187,17 +173,85 @@ def product_release(inputs, bundle=None):
             and manifest.get("test_backend_handlers") == TEST_BACKEND_HANDLERS
             and digest == manifest["sha256"], "unverified backend package")
     builds = {}
+    runtime = backend_settings(inputs)
     with ZipFile(path) as archive:
         for name, handler in TEST_BACKEND_HANDLERS.items():
-            spec = TEST_BACKENDS[name]
-            config = spec["configuration"]
-            require(spec["scope"] == DEPENDENCIES[name] and config["Handler"] == handler
-                    and handler not in manifest["lambda_handlers_by_stack_artifact_input"].values()
+            config = dict(Handler=handler, Runtime="java25", Architectures=["arm64"], Timeout=40,
+                          MemorySize=1024, Role=f"arn:aws:iam::{inputs['aws_account_id']}:role/acq-sim-test-{name}",
+                          **runtime[name])
+            require(handler not in manifest["lambda_handlers_by_stack_artifact_input"].values()
                     and handler.split("::")[0].replace(".", "/") + ".class" in archive.namelist()
-                    and valid_role(inputs["aws_account_id"], config["Role"])
-                    and type(spec["new"]) is bool, "unverified backend contract")
-            builds[name] = spec | {"sha256_b64": base64.b64encode(bytes.fromhex(digest)).decode()}
+                    and valid_role(inputs["aws_account_id"], config["Role"]), "unverified backend contract")
+            builds[name] = dict(configuration=config, scope=DEPENDENCIES.get(name, "private-invoke"),
+                                sha256_b64=base64.b64encode(bytes.fromhex(digest)).decode())
     return {"backends": builds}
+
+
+def backend_settings(inputs):
+    """Closed, non-secret settings. Only the protected checkout may select runtime dependencies."""
+    account = inputs["aws_account_id"]
+    profile = bootstrap_evidence("identity")
+    settings = bootstrap_evidence("services")
+    require(settings.keys() == {"processor_identity", "evidence",
+                                "critical_max", "critical_slots", "release_role"}
+            and valid_role(account, settings["release_role"])
+            and settings["release_role"] == inputs["release_role"]
+            and settings["evidence"].keys() == PRIVATE_HANDLERS.keys()
+            and all(type(settings[k]) is int for k in ("critical_max", "critical_slots"))
+            and 0 < settings["critical_max"] <= settings["critical_slots"] <= 2147483647,
+            "invalid TEST service runtime binding")
+    identity = settings["processor_identity"]
+    other = profile["test_acl_identity"]
+    require(live_trace_validators(account)["test_acl_identity"](identity)
+            and identity["extension_arn"] == other["extension_arn"]
+            and all(identity[k] != other[k] for k in ("parameter_name", "assertion_key_id")),
+            "unverified or overlapping TEST service key references")
+    subjects = bootstrap_evidence("subjects")
+    require(subjects.keys() == {"console", "acl"} and len(set(subjects.values()) | {IDENTITY["demo_subject"]}) == 3
+            and all(re.fullmatch("[A-Za-z0-9_.:-]{1,128}", s) for s in subjects.values()),
+            "invalid service subject")
+    common = dict(ENVIRONMENT="test", REGISTRY_TABLE="acq-sim-test-registry", JOURNAL_TABLE="acq-sim-test-journal",
+                  EVENT_TABLE="acq-sim-test-events", DEMO_SUBJECT=IDENTITY["demo_subject"],
+                  CONSOLE_SUBJECT=subjects["console"], ACL_SUBJECT=subjects["acl"], OIDC_ISSUER_URL=profile["issuer"],
+                  CRITICAL_MAX_EVENTS_PER_OPERATION=str(settings["critical_max"]),
+                  CRITICAL_SLOT_BUDGET=str(settings["critical_slots"]))
+    hosts = derived_hosts(inputs["base_domain"])
+    result = {}
+    for name, subject, audience, other_audience in (("acl", "console", "acl", "simulator"),
+                                                    ("processor", "acl", "simulator", "acl")):
+        boundary = "acq-sim-test-" + name
+        env = common | dict(BOUNDARY=boundary, BOOT_INSTANCE_ID=boundary, SERVICE_DOMAIN=hosts[name+"_fqdn"],
+                            EXPECTED_AUDIENCE=IDENTITY[audience+"_audience"], REQUIRED_SCOPE=DEPENDENCIES[name],
+                            SERVICE_CLIENT="svc-" + subject, OTHER_SERVICE_AUDIENCE=IDENTITY[other_audience+"_audience"])
+        result[name] = dict(Environment={"Variables": env})
+        if name == "acl":
+            role = settings["release_role"].split("/")[-1]
+            env.update(VERSION_READER=f"arn:aws:sts::{account}:assumed-role/{role}/test-release",
+                       TEST_ACL_FQDN=hosts["processor_fqdn"], TEST_ACL_IDENTITY_PARAMETER=identity["parameter_name"],
+                       TEST_ACL_IDENTITY_VERSION=str(identity["parameter_version"]),
+                       TEST_ACL_ASSERTION_KEY_ID=identity["assertion_key_id"], SSM_PARAMETER_STORE_TTL="0",
+                       PARAMETERS_SECRETS_EXTENSION_LOG_LEVEL="ERROR")
+            result[name]["Layers"] = [identity["extension_arn"]]
+        else:
+            env["MASTERCARD_FUNCTION"] = (f"arn:aws:lambda:{REGION}:{account}:function:"
+                                          "acq-sim-test-network:test")
+    for name, ref in settings["evidence"].items():
+        require(live_trace_validators(account)["test_acl_identity"](ref)
+                and ref["parameter_name"] == "/test/acq/evidence-" + name
+                and ref["extension_arn"] == identity["extension_arn"]
+                and ref["parameter_name"] not in (identity["parameter_name"], other["parameter_name"]),
+                "invalid TEST evidence custody")
+        env = dict(ENVIRONMENT="test", TEST_ACL_IDENTITY_PARAMETER=ref["parameter_name"],
+                   TEST_ACL_IDENTITY_VERSION=str(ref["parameter_version"]),
+                   TEST_ACL_ASSERTION_KEY_ID=ref["assertion_key_id"], SSM_PARAMETER_STORE_TTL="0",
+                   PARAMETERS_SECRETS_EXTENSION_LOG_LEVEL="ERROR")
+        if name == "issuer":
+            env["ISSUER_TRUTH_TABLE"] = "acq-sim-test-issuer-truth"
+        else:
+            env.update(REGISTRY_TABLE=common["REGISTRY_TABLE"],
+                       ISSUER_FUNCTION=f"arn:aws:lambda:{REGION}:{account}:function:acq-sim-test-issuer:test")
+        result[name] = dict(Environment={"Variables": env}, Layers=[ref["extension_arn"]])
+    return result
 
 
 def unique_fields(pairs):
@@ -261,10 +315,12 @@ def verify_bundle(directory, provenance):
                         "console inventory mismatch")
             else:
                 mapping = handlers(ROOT)
-                require(nested["lambda_handlers_by_stack_artifact_input"] == mapping
+                require(nested.get("test_backend_handlers", {}) == TEST_BACKEND_HANDLERS
+                        and nested["lambda_handlers_by_stack_artifact_input"] == mapping
                         and mapping.keys() == LAMBDA_INPUTS.keys()
+                        and not set(mapping.values()) & set(TEST_BACKEND_HANDLERS.values())
                         and all(f"{handler.split('::')[0].replace('.', '/')}.class" in names
-                                for handler in mapping.values()), "Lambda inventory mismatch")
+                                for handler in (mapping | TEST_BACKEND_HANDLERS).values()), "Lambda inventory mismatch")
     return sha256(release_path)
 
 

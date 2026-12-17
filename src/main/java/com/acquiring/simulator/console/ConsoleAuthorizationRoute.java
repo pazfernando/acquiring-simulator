@@ -102,7 +102,7 @@ public final class ConsoleAuthorizationRoute {
         this.dispatch = (principal, submitted, body, now) -> {
             AuthorizedContext context;
             try {
-                context = contexts.contextFor(principal);
+                context = contexts.contextFor(principal.identity());
             } catch (RuntimeException unavailable) {
                 context = null;
             }
@@ -118,9 +118,22 @@ public final class ConsoleAuthorizationRoute {
     }
 
     /** Hosted C1 edge. Only an authorized synthetic context crosses the service hop. */
+    @FunctionalInterface
+    public interface BoundDispatch {
+        ConsoleHttpResponse submit(ConsolePrincipal principal, ConsoleHistoryMandateRegistry.Mandate mandate,
+                ChannelAuthorizationRequest request, byte[] body, Instant now);
+    }
+
     public ConsoleAuthorizationRoute(ConsoleAuthorizer authorizer, ConsoleHistoryMandateRegistry mandates,
             BiFunction<ChannelAuthorizationRequest, byte[], ConsoleHttpResponse> acl,
             ConsoleRateLimitHook rateLimit, Clock clock) {
+        this(authorizer, mandates, (principal, mandate, submitted, body, now) -> acl.apply(submitted, body),
+                rateLimit, clock);
+        Objects.requireNonNull(acl);
+    }
+
+    public ConsoleAuthorizationRoute(ConsoleAuthorizer authorizer, ConsoleHistoryMandateRegistry mandates,
+            BoundDispatch acl, ConsoleRateLimitHook rateLimit, Clock clock) {
         this.authorizer = Objects.requireNonNull(authorizer);
         this.rateLimit = Objects.requireNonNull(rateLimit);
         this.clock = Objects.requireNonNull(clock);
@@ -128,14 +141,14 @@ public final class ConsoleAuthorizationRoute {
         Objects.requireNonNull(acl);
         this.dispatch = (principal, submitted, body, now) -> {
             try {
-                var mandate = mandates.currentMandate(principal, "test");
+                var mandate = mandates.currentMandate(principal.identity(), "test");
                 if (mandate == null || !mandate.acquirerRef().equals(submitted.acquirerRef())
                         || !mandate.merchantRef().equals(submitted.merchantRef())
                         || (mandate.terminalRef() != null
                             && !mandate.terminalRef().equals(submitted.terminalRef()))) {
                     return denial(Denial.CONTEXT_DENIED, now);
                 }
-                return acl.apply(submitted, body);
+                return acl.submit(principal, mandate, submitted, body, now);
             } catch (RuntimeException unavailable) {
                 return ConsoleHttpResponse.empty(503);
             }
@@ -194,7 +207,7 @@ public final class ConsoleAuthorizationRoute {
             throw new ConsoleAuthenticationException(
                     ConsoleAuthenticationException.Reason.MISSING_TOKEN);
         }
-        return authorizer.authorize(values.isEmpty() ? null : values.get(0), now).identity();
+        return authorizer.authorize(values.isEmpty() ? null : values.get(0), now);
     }
 
     /**

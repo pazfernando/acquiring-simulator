@@ -52,7 +52,7 @@ SUPPLIED = {
     "keycloak_image_digest",
     *(f"{name}_certificate_arn" for name in DOMAINS),
     *(f"{name}_{suffix}" for name in BACKENDS for suffix in (
-        "backend_lambda_invoke_arn", "truststore_uri", "truststore_version",
+        "backend_lambda_invoke_arn",
     )),
 }
 OPTIONAL = {
@@ -72,7 +72,6 @@ HCL_DEFAULTS = {
 
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 BUCKET = r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]"
-TRUSTSTORE_URI = rf"s3://{BUCKET}/[A-Za-z0-9_.+/-]+"
 FQDN = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+"
 
 
@@ -127,17 +126,14 @@ def valid_bucket_separation(inputs, state_bucket, *, allow_missing_history=False
     legacy = inputs.get("legacy_state_bucket_names")
     console = inputs.get("console_bucket_name")
     artifacts = inputs.get("release_artifact_bucket_name")
-    truststores = [inputs.get(f"{name}_truststore_uri") for name in BACKENDS]
     if not (allow_missing_history and "legacy_state_bucket_names" not in inputs):
         if not isinstance(legacy, list) or not all(matches(BUCKET, bucket) for bucket in legacy):
             return False
-    if (not matches(BUCKET, console) or not matches(BUCKET, artifacts)
-            or not all(matches(TRUSTSTORE_URI, uri) for uri in truststores)):
+    if not matches(BUCKET, console) or not matches(BUCKET, artifacts):
         return False
     publication = {console, artifacts}
-    truststore_buckets = {uri.split("/")[2] for uri in truststores}
-    return (len(publication) == 2 and state_bucket not in publication | truststore_buckets
-            and (legacy is None or not set(legacy) & (publication | truststore_buckets | {state_bucket})))
+    return (len(publication) == 2 and state_bucket not in publication
+            and (legacy is None or not set(legacy) & (publication | {state_bucket})))
 
 
 def text(value):
@@ -269,6 +265,8 @@ def derived_inputs(environ, binding):
 
 def stack_inputs(environ, binding, *, discover_package=False, discover_network=False, product=False, history=None):
     failures = []
+    if any(key.endswith(("_TRUSTSTORE_URI", "_TRUSTSTORE_VERSION")) for key in environ):
+        raise PlanError("retired TEST truststore input")
     account = re.escape(binding["account"])
     validators = {
         "dns_zone_id": lambda v: matches(r"Z[A-Z0-9]{1,32}", v),
@@ -296,8 +294,6 @@ def stack_inputs(environ, binding, *, discover_package=False, discover_network=F
         )
     validators["api_fqdn"] = lambda v: matches(FQDN, v) and "execute-api" not in v
     for backend in BACKENDS:
-        validators[f"{backend}_truststore_uri"] = lambda v: matches(TRUSTSTORE_URI, v)
-        validators[f"{backend}_truststore_version"] = object_version
         validators[f"{backend}_backend_lambda_invoke_arn"] = lambda v: matches(
             rf"arn:aws:apigateway:{REGION}:lambda:path/2015-03-31/functions/"
             rf"arn:aws:lambda:{REGION}:{account}:function:[A-Za-z0-9_-]{{1,64}}:[1-9][0-9]*/invocations", v)
@@ -353,10 +349,6 @@ def stack_inputs(environ, binding, *, discover_package=False, discover_network=F
         failures.append(f"live trace requires {input_name('test_live_demo_context')}")
     if not valid_bucket_separation(inputs, binding["state_bucket"], allow_missing_history=True):
         failures.append("fresh state, historical state and application bucket bindings must be separate")
-    if inputs.get("release_artifact_bucket_name") in {
-        inputs[f"{b}_truststore_uri"].split("/")[2] for b in BACKENDS if f"{b}_truststore_uri" in inputs
-    }:
-        failures.append("release bucket must be separate from truststores")
     if failures:
         raise PlanError("\n".join(failures))
     return inputs | {
@@ -377,7 +369,7 @@ READBACK_LABELS = {
         "s3api get-bucket-policy", "s3api get-bucket-policy-status",
         "s3api get-bucket-versioning", "s3api get-object", "s3api get-public-access-block",
         "s3api head-object", "s3api list-object-versions", "s3api put-object",
-        "ssm get-parameter", "sts get-caller-identity",
+        "ssm get-parameter", "sts get-caller-identity", "lambda get-layer-version-by-arn", "ecr describe-images",
     )
 }
 
@@ -574,13 +566,24 @@ def read_state(env, binding, work):
 
 def release_outputs(snapshot, binding):
     """Validate non-sensitive outputs against the same version's managed instances."""
-    def managed(module, kind, name):
+    def public_string(key):
+        # Raw v4 state omits false. Do not apply this to CLI output JSON.
+        output = snapshot["outputs"][key]
+        if (not isinstance(output, dict) or set(output) - {"type", "value", "sensitive"}
+                or output.get("type") != "string" or not isinstance(output.get("value"), str)
+                or output.get("sensitive", False) is not False):
+            raise PlanError("invalid TEST resource output")
+        return output["value"]
+
+    def managed(module, kind, name, *, indexed=False):
         resources = [r for r in snapshot["resources"] if r["mode"] == "managed"
                      and r.get("module") == "module." + module and r["type"] == kind and r["name"] == name]
         if len(resources) != 1 or len(resources[0]["instances"]) != 1:
             raise PlanError("missing or ambiguous TEST resource")
         instance = resources[0]["instances"][0]
-        if {"deposed", "status", "index_key"} & instance.keys():
+        if ({"deposed", "status"} & instance.keys() or
+                (type(instance.get("index_key")) is not int or instance["index_key"] != 0
+                 if indexed else "index_key" in instance)):
             raise PlanError("unexpected TEST instance")
         return instance["attributes"]
 
@@ -591,14 +594,35 @@ def release_outputs(snapshot, binding):
         ("console_distribution_id", "console", "aws_cloudfront_distribution", "console", "E[A-Z0-9]{8,19}"),
         ("console_bucket_name", "console", "aws_s3_bucket", "console", re.escape(console_bucket(binding))),
     ):
-        output = snapshot["outputs"][key]
         primary = managed(module, kind, name)
-        value = output["value"]
-        if (output.get("sensitive", False) is not False or output["type"] != "string"
-                or not matches(pattern, value) or primary["id"] != value):
+        value = public_string(key)
+        if not matches(pattern, value) or primary["id"] != value:
             raise PlanError("invalid TEST resource output")
         if kind == "aws_api_gateway_rest_api":
             backend = module.removeprefix("mtls_")
+            role = f"arn:aws:iam::{binding['account']}:role/acq-sim-test-{backend}"
+            producer = "issuer" if backend == "acl" else "network"
+            if (managed(module, "aws_iam_role", "backend")["arn"] != role
+                    or managed(module, "aws_iam_role", "producer")["arn"] !=
+                    f"arn:aws:iam::{binding['account']}:role/acq-sim-test-{producer}"
+                    or public_string(backend+"_role_arn") != role
+                    or (primary.get("binary_media_types") or []) != (
+                        ["application/octet-stream"] if backend == "processor" else [])):
+                raise PlanError("unexpected TEST service role or body encoding")
+            if backend == "acl":
+                route = managed(module, "aws_api_gateway_resource", "version", indexed=True)
+                get = managed(module, "aws_api_gateway_method", "version", indexed=True)
+                target = managed(module, "aws_api_gateway_integration", "version", indexed=True)
+                arn = f"arn:aws:execute-api:{REGION}:{binding['account']}:{value}/v1/GET/version"
+                if (public_string("version_read_arn") != arn
+                        or any(item["rest_api_id"] != value for item in (route, get, target))
+                        or route["path_part"] != "version" or route["parent_id"] != primary["root_resource_id"]
+                        or get["authorization"] != "AWS_IAM" or target["type"] != "AWS_PROXY"
+                        or target["integration_http_method"] != "POST"
+                        or target["uri"] != backend_uri(binding["account"], backend)
+                        or any(item["resource_id"] != route["id"] or item["http_method"] != "GET"
+                               for item in (get, target))):
+                    raise PlanError("unexpected protected version route")
             proxy = managed(module, "aws_api_gateway_resource", "proxy")
             method = managed(module, "aws_api_gateway_method", "proxy_any")
             auth = managed(module, "aws_api_gateway_authorizer", "mtls")

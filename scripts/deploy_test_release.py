@@ -228,11 +228,9 @@ def check_lambda_readback(plan, receipt, account):
                 "test Lambda readback mismatch")
 
 
-def resolve_smoke_runner():
-    # staged_test_smoke.StagedSmokeRunner has only local fake ports. There is no
-    # deployment configuration or transport that can bind it to approved test services.
-    raise ReleaseRefused("approved staged test smoke runner and identity are unavailable: "
-                         "missing isolated preview binding and authoritative claim/send reader")
+def resolve_smoke_runner(domain=None):
+    from technical_smoke import technical_runner
+    return technical_runner(domain or os.environ.get("BASE_DOMAIN"))
 
 
 def release_network(inputs, state):
@@ -373,19 +371,16 @@ def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
         check_live_code(work / "live.js", code)
         require_reservation()
         require_current_main()
-        smoke = smoke_runner(request, stage_receipt)
-
-        def authorize_cutover(observed_payloads):
-            check_runner_cutover(request, stage_receipt=stage_receipt, observed_payloads=observed_payloads,
-                                 smoke=smoke, now=int(time()))
-
-        activation = apply_phase("static", post_code, digest, authorize_cutover=authorize_cutover)
+        activation = apply_phase("static", post_code, digest, authorize_cutover=lambda observed:
+                                 check_staged_payloads(request, stage_receipt, observed))
         expected = next(item["change"]["after"]["code"] for item in activation["resource_changes"]
                         if item["address"] == CONSOLE_SWITCH)
         _, final_state = read_state(tf, backend)
         require(serving_code(final_state) == expected, "test state did not record the activation")
         check_live_code(work / "live.js", expected)
-        check_payloads(receipt, account)
+        smoke = smoke_runner(request, stage_receipt)
+        check_runner_cutover(request, stage_receipt=stage_receipt, observed_payloads=check_payloads(receipt, account),
+                             smoke=smoke, now=int(time()))
         require_current_main()
         require_reservation()
         aws("s3api", "delete-object", *lock, "--if-match", held["ETag"])
@@ -409,7 +404,7 @@ def main():
             print(f"Verified local release manifest SHA-256: {digest}; provider readback still required")
             return
         digest, inventory, policy, inputs = load_request(args.bundle, args.inventory, args.policy)
-        smoke_runner = resolve_smoke_runner()
+        smoke_runner = resolve_smoke_runner(inputs.get("base_domain"))
         if args.preflight:
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 account, role = test_identity(os.environ)

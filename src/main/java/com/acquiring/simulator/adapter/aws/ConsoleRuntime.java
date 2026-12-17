@@ -84,8 +84,17 @@ final class ConsoleRuntime {
         var unavailable = deployedApplication();
         var purchase = "true".equals(environment.apply("TEST_ACL_ENABLED"))
                 ? new ConsoleAuthorizationRoute(authorizer, mandates,
-                        (request, body) -> TestAclTransport.from(environment, token.issuer(), clock)
-                                .submit(request, body),
+                        (principal, mandate, request, body, now) -> {
+                            var binding = TestMandates.issue(principal, mandate, request, body, now);
+                            TestMandates.save(db, registry, binding);
+                            var reply = TestAclTransport.from(environment, token.issuer(), clock)
+                                    .submit(request, body, binding.mandateRef());
+                            if (!mandate.equals(mandates.currentMandate(principal, "test"))
+                                    || !clock.instant().isBefore(binding.validUntil())) {
+                                return ConsoleHttpResponse.empty(403);
+                            }
+                            return reply;
+                        },
                         ConsoleRateLimitHook.PERMISSIVE, clock)
                 : null;
         return request -> {

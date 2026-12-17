@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import test_preview
+import installation
 from tempfile import mkdtemp, TemporaryDirectory
 from zipfile import BadZipFile
 
@@ -27,7 +28,7 @@ from terraform_test_plan import (
 from test_terraform_root import guard_plan, materialize
 from verify_test_release import (
     CODE_FIELDS, CONSOLE_SWITCH, RELEASE_FUNCTIONS, ReleaseRefused, product_release, require,
-    history, plan_configuration, sha256, state_version, validate_builds, verify_bundle, verify_truststores,
+    bootstrap_evidence, bootstrap_scope, history, plan_configuration, sha256, state_version, validate_builds, verify_bundle,
 )
 
 HASH = r"[a-f0-9]{64}"
@@ -107,7 +108,8 @@ def verified_runtime(env, basic):
     candidate = env["CANDIDATE"]
     with TemporaryDirectory(dir=env["RUNNER_TEMP"]) as tmp:
         candidate_zip(Path(tmp), env["GITHUB_SHA"], *candidate.split(":"))
-        return product_release(basic | {"candidate": candidate}, Path(tmp) / "bundle")
+        return product_release(basic | {"candidate": candidate, "release_role": env["AWS_ROLE_ARN"]},
+                               Path(tmp) / "bundle")
 
 
 def resolve_package(read, work, binding, inputs, commit):
@@ -157,7 +159,7 @@ def verify_private_bucket(read, bucket_args, *, backend=False, located=False):
 
 def reject_known_conflicts(binding):
     # A valid review cannot override conflicting evidence on another binding.
-    for (account, role, name, key), evidence in BACKEND_REVIEWS.items():
+    for (account, role, name, key), evidence in reviewed_bindings().items():
         if account != binding["account"]:
             continue
         if evidence.get("history") is not None:
@@ -240,6 +242,32 @@ def verify_artifact(read, path, artifact, account):
     return artifact | {"sha256_b64": checksum}
 
 
+def verify_runtime_pins(read, inputs):
+    """Verify existing supply-chain inputs, never look up future registrations."""
+    services = bootstrap_evidence("services")
+    account = inputs["aws_account_id"]
+    verify_acl_identity({"test_acl_identity": services["processor_identity"]}, account, read)
+    for name in ("issuer", "network"):
+        verify_acl_identity({"test_acl_identity": services["evidence"][name]}, account, read)
+    layer = bootstrap_evidence("extension")
+    arn = inputs["test_acl_identity"]["extension_arn"]
+    require(arn == layer["arn"], "different Ohio layer pin")
+    result = read("lambda", "get-layer-version-by-arn", "--arn", arn,
+                  "--query", "{arn:LayerVersionArn,arch:CompatibleArchitectures,digest:Content.CodeSha256}")
+    require(result == dict(arn=arn, arch=["arm64"], digest=layer["sha256_b64"]),
+            "Ohio layer bytes or architecture differ")
+    image = inputs["keycloak_image_digest"]
+    registry = f"{inputs['aws_account_id']}.dkr.ecr.{REGION}.amazonaws.com/"
+    require(image.startswith(registry), "expected private Ohio Keycloak mirror")
+    name, digest = image[len(registry):].split("@")
+    require(matches("[a-z0-9][a-z0-9./_-]*", name) and matches("sha256:" + HASH, digest),
+            "invalid Keycloak mirror identity")
+    found = read("ecr", "describe-images", "--registry-id", inputs["aws_account_id"],
+                 "--repository-name", name, "--image-ids", "imageDigest=" + digest)
+    require(len(found["imageDetails"]) == 1 and found["imageDetails"][0]["imageDigest"] == digest,
+            "missing reviewed Keycloak image")
+
+
 def expansions(inputs):
     """Closed set of loops in this Test revision, independent of plan JSON."""
     tables = ("journal", "events", "issuer_truth", "registry", "connections", "assertion_replay")
@@ -290,6 +318,7 @@ def inventory(root, inputs):
     resources, checks, outputs = {}, {}, set()
     loops = expansions(inputs)
     for component, directory in modules.items():
+        loops["local.test_processor ? 0 : 1"] = (0,) if component == "mtls_acl" else ()
         prefix = "" if component == "stack" else f"module.{component}."
         for path in directory.glob("*.tf"):
             if path.name.endswith("_override.tf"):
@@ -396,11 +425,35 @@ def breakdown(plan, root, inputs):
 
 # Includes the certificate predicates, provider aliases/account restrictions,
 # attachment references and overrides. Re-review before changing the pin.
-ACM_ROOT = "0fb9707f01b5b5535ea5155db702d9c2b67b9e149d6de3612d7d8aca354c3b82"
+ACM_ROOT = "f1edefc9f1eb3b7885eecbf1c8003ddf2435a1ad4161930916ac4a46546f6642"
 
 
 def root_identity(root):
     return fingerprint({p.name: sha256(p) for p in root.iterdir() if p.name.endswith((".tf", ".tf.json"))})
+
+
+ORIGIN_CHECKS = {"module.api.var.edge_origin_verify", "module.console.var.origin_verify_secret"}
+
+
+def pending_origin(plan, root, binding, unresolved):
+    if not unresolved & ORIGIN_CHECKS:
+        return set()
+    message = "unproven generated TEST origin"
+    require(unresolved >= ORIGIN_CHECKS and plan["applyable"] is True
+            and binding["root"] == root_identity(root) == ACM_ROOT, message)
+    rows = [item for item in plan["resource_changes"] if item["address"] == "random_password.origin_verify"]
+    require(len(rows) == 1 and rows[0]["mode"] == "managed" and rows[0]["type"] == "random_password", message)
+    change = rows[0]["change"]
+    require(change["actions"] == ["create"] and change["before"] is None
+            and change["after_unknown"]["result"] is True and change["after_sensitive"]["result"] is True
+            and change["after"].get("result") is None and change["after"]["length"] == 48
+            and change["after"]["special"] is False, message)
+    calls = plan["configuration"]["root_module"]["module_calls"]
+    for field in ORIGIN_CHECKS:
+        _, module, _, name = field.split(".")
+        require(calls[module]["expressions"][name]["references"] ==
+                ["random_password.origin_verify.result", "random_password.origin_verify"], message)
+    return ORIGIN_CHECKS
 
 
 def pending_acm(plan, root, binding, inputs, unresolved):
@@ -511,7 +564,8 @@ def summarize(environ, run, counts, changed, unresolved=None, pending=None):
         groups = sorted({labels.get(a.removesuffix("[0]"), "other Terraform checks") for a in unresolved})
         result = "**INCOMPLETE — blocked.** Unresolved: " + "; ".join(groups) + ". Provisional counts only."
     if pending:
-        result = "**PENDING ACM — checked during APPLY**: " + ", ".join(sorted(pending)) + ". No release yet."
+        label = "ACM and origin" if pending & ORIGIN_CHECKS else "ACM"
+        result = f"**PENDING {label} — checked during APPLY**: " + ", ".join(sorted(pending)) + ". No release yet."
     lines = ["### Terraform test / stack", f"Commit: `{environ['GITHUB_SHA']}` · Run: `{run}`",
              result, "",
              "| Component | Resource type | Action | Count |", "|---|---|---|---:|"]
@@ -666,14 +720,18 @@ def put_once(read, bucket, key, path, *, backend=False):
     return result
 
 
-# No reviewed deployment evidence is available in this checkout. Never derive
-# complete history or effective IAM permissions from bucket metadata or env vars.
-BACKEND_REVIEWS = {}
+def reviewed_bindings():
+    result = {}
+    for item in bootstrap_evidence("storage")["bindings"]:
+        key = tuple(item[k] for k in ("account", "role", "state_bucket", "state_key"))
+        require(key not in result, "ambiguous TEST backend authority")
+        result[key] = item["review"]
+    return result
 
 
 def backend_review(binding, *, remote=True):
     key = tuple(binding[k] for k in ("account", "role", "state_bucket", "state_key"))
-    review = BACKEND_REVIEWS.get(key, {})
+    review = reviewed_bindings().get(key, {})
     require(review, "missing Test backend review: region, active state, complete historical exclusions, "
             "TLS, recovery isolation, state-equivalent access and encrypted private runner scratch"
             + ("; missing remote plan permissions, exclusive prefix and removal evidence" if remote else ""))
@@ -798,8 +856,6 @@ def custody_bucket(environ, binding, inputs):
     custody = binding["state_bucket"]
     excluded = set(inputs.get("legacy_state_bucket_names", ()))
     excluded.update((inputs["release_artifact_bucket_name"], inputs["console_bucket_name"]))
-    for backend in BACKENDS:
-        excluded.add(inputs[f"{backend}_truststore_uri"].split("/")[2])
     require(matches(BUCKET, custody)
             and custody not in excluded,
             "invalid or overlapping private test custody or state bucket")
@@ -914,7 +970,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         read = custody_reader(read, bucket, retention)
         observed = observe_backend(read, env, work, binding, bucket_args, located=True, plan_run=plan_run)
         require(standalone or retention, "verified custody and retention required; APPLY unavailable")
-        require(observed is not None or not (inputs.get("enable_test_live_trace")
+        require(observed is not None or not ((inputs.get("enable_test_live_trace") and not binding.get("product"))
                                              or inputs.get("test_console_release_sha256")),
                 "initial stack must leave LIVE and console release inactive")
         inputs = test_preview.discover(read, inputs, observed)
@@ -926,7 +982,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                 require(not deletes and all(item["Key"] == saved_key and item["IsLatest"] for item in versions)
                         and len(versions) == int(bool(approval)), "unexpected temporary prefix history")
             verify_acl_identity(inputs, account, read)
-            verify_truststores(read, inputs)
+            verify_runtime_pins(read, inputs)
             run, artifact_id, manifest = product.split(":")
             require(run == candidate_run(environ["GITHUB_SHA"]) and run != plan_run, "CI run changed")
             package = stage(read, work, account, environ["GITHUB_SHA"],
@@ -969,9 +1025,10 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         installs = check_plan(rendered, binding, inputs, observed is None, read, env)
         validate_exit(2 if approval else status, rendered, installs)
         counts, unresolved = breakdown(rendered, root, inputs) if product else (Counter(), set())
-        pending = set()
+        pending = pending_origin(rendered, root, binding, unresolved)
+        unresolved = unresolved - pending
         if unresolved and pending_acm(rendered, root, binding, inputs, unresolved):
-            pending = unresolved
+            pending = pending | unresolved
         elif unresolved:
             summarize(environ, plan_run, counts, installs is not None, unresolved)
             raise PlanError("unresolved Terraform checks; no verified plan")
@@ -987,6 +1044,8 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         require(observe_backend(read, env, work, binding, bucket_args) == observed, "backend changed")
 
         if product:
+            if bootstrap_scope.get() is not None:
+                bootstrap_scope.get().cache_clear()
             require((standalone or plan_retention(read, private, key, review) == retention)
                     and backend_review(binding, remote=not standalone) == binding["storage_review"],
                     "backend protections changed")
@@ -1006,6 +1065,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             outputs = strict_json(tf("output", "-json"))
             selected = current["resources"] | {"console_bucket_name": inputs["console_bucket_name"]}
             require(all(outputs.get(k) == {"type": "string", "sensitive": False, "value": v}
+                        and outputs[k]["sensitive"] is False
                         for k, v in selected.items()), "missing, sensitive or inconsistent stack outputs")
             if approval:
                 require(not observed or (current["lineage"] == observed["lineage"]
@@ -1096,13 +1156,18 @@ def validate_exit(status, rendered, installs):
     require(changed or all(action == ["no-op"] for action in actions), "pending reads on unchanged plan")
 
 
-def configure(environ, binding):
-    """Only reviewed internal settings may supplement the seven TEST variables."""
+def validate_request(environ, binding):
     require(environ.get("GITHUB_WORKFLOW_REF") == f"{TEST_REPOSITORY}/.github/workflows/deploy-product.yml@refs/heads/main",
             "unexpected product caller")
     candidate = environ.get("CANDIDATE", "")
     require(environ["OPERATION"] in ("PLAN", "APPLY") and matches(CANDIDATE, candidate), "missing CI candidate")
-    basic = test_preview.basic_inputs(environ, binding)
+    return test_preview.basic_inputs(environ, binding)
+
+
+def configure(environ, binding):
+    """Only reviewed internal settings may supplement the seven TEST variables."""
+    basic = validate_request(environ, binding)
+    candidate = environ["CANDIDATE"]
     failures = []
     try:
         settings = plan_configuration(basic)
@@ -1116,24 +1181,48 @@ def configure(environ, binding):
     external = {key: environ[key] for key in TEST_VARIABLES}
     inputs = stack_inputs(external | settings, binding, discover_package=True,
                           discover_network=True, product=True, history=binding["storage_review"]["history"])
-    if environ.get("GITHUB_JOB") == "apply":
-        verified_runtime(environ, basic)
-        require(callable(resolve_smoke_runner()), "missing verified product smoke transport")
     binding.update(product=candidate, discover_network=True, custody=custody_bucket(environ, binding, inputs))
     binding.update(base_domain=inputs["base_domain"], dns_zone_id=inputs["dns_zone_id"])
     return inputs
 
 
+def bind_plan(environ, binding):
+    validate_request(environ, binding)
+    if environ["GITHUB_JOB"] == "apply":
+        require(environ["OPERATION"] == "APPLY" and matches(HASH, environ.get("REVIEW_DIGEST", "")),
+                "missing reviewed APPLY")
+        with TemporaryDirectory(dir=environ["RUNNER_TEMP"]) as tmp:
+            candidate_zip(Path(tmp), environ["GITHUB_SHA"], *environ["CANDIDATE"].split(":"))
+        require(callable(resolve_smoke_runner(environ["BASE_DOMAIN"])), "missing verified product smoke transport")
+
+
+def federated(env, binding, *, release=False):
+    basic = validate_request(env, binding)
+    keys = ("PATH", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
+    safe = {k: env[k] for k in keys}
+    safe.update(AWS_REGION=REGION, AWS_PAGER="", AWS_EC2_METADATA_DISABLED="true",
+                AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true", HOME=env["RUNNER_TEMP"])
+    target = installation.scope(binding, basic["base_domain"], basic["dns_zone_id"])
+    return installation.discovery(lambda *args: aws_json(safe, "Test provisioning readback", *args),
+                                  target, release)
+
+
 def main():
+    token = bootstrap_scope.set(None)
     try:
         (mode,) = sys.argv[1:]
         require(mode in {"bind", "execute"}, "unknown provisioning step")
         os.umask(0o077)
         binding = backend_binding(os.environ)
         check_scope(os.environ)
-        inputs = configure(dict(os.environ), binding)
         verify_source(os.environ)
         plan_run, approval = operation(os.environ)
+        if mode == "bind":
+            bind_plan(os.environ, binding)
+        else:
+            if os.environ.get("CANDIDATE"):
+                bootstrap_scope.set(federated(os.environ, binding))
+            inputs = configure(dict(os.environ), binding)
         if mode == "bind":
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 for name in ("role", "account", "region"):
@@ -1146,6 +1235,8 @@ def main():
     except (OSError, KeyError, TypeError, ValueError, AttributeError, BadZipFile, subprocess.SubprocessError):
         print("::error::Test Terraform could not verify inputs, tools or readback.", file=sys.stderr)
         return 1
+    finally:
+        bootstrap_scope.reset(token)
     return 0
 
 
