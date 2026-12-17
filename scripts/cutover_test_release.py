@@ -75,10 +75,12 @@ class RunnerSmokeEvidence:
     finished_at: int
 
 
-SMOKE_CHECKS = frozenset({
+ACCEPTANCE_CHECKS = frozenset({
     "login", "purchase_outcome", "redacted_live_trace", "http_recovery_during_outage",
     "continuation", "same_authorized_context", "zero_additional_claims_and_sends",
 })
+SMOKE_CHECKS = frozenset({"served_assets", "configuration", "issuer", "authorized_read",
+                          "anonymous_denied", "installed_digest"})
 SMOKE_WINDOW_SECONDS = 600
 
 

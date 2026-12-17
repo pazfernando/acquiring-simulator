@@ -206,6 +206,8 @@ jobs:
           APPLY_PRODUCT: ${{ needs.apply.outputs.product }}
         run: |
           case "$OPERATION:$PLAN:$OUTCOME:$PLAN_PRODUCT:$APPLY:$APPLY_PRODUCT" in
-            PLAN:success:inspected:skipped:skipped:|APPLY:success:unchanged:success:skipped:|APPLY:success:changed:skipped:success:success) exit 0 ;;
-            *) exit 1 ;;
+            PLAN:success:inspected:skipped:skipped:) echo "INSPECTED; no deployment" ;;
+            APPLY:success:unchanged:success:skipped:|APPLY:success:changed:skipped:success:success) echo "DEPLOYED; acceptance NOT_RUN" ;;
+            PLAN:*) echo "::error::TEST inspection failed or incomplete"; exit 1 ;;
+            *) echo "::error::DEPLOYMENT_FAILED; check plan, approval, apply and terminal product results"; exit 1 ;;
           esac

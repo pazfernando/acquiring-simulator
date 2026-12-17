@@ -30,20 +30,30 @@ def reviewed_storage(test):
                   active_backend=True, complete_history=True, recovery_denied=True, transport_enforced=True,
                   state_equivalent_access=True, encrypted_runner_scratch=True, isolated_plan_permissions=True, exclusive_prefix=True,
                   no_removal_barriers=True)
-    test.enterContext(patch.dict(stack.BACKEND_REVIEWS, {key: review}))
+    test.enterContext(patch.object(stack, "reviewed_bindings", return_value={key: review}))
     return review
 
 
 def profile_fixture(test):
     reviewed_storage(test)
     values = workload_fixture() | OPTIONAL_FIXTURE
-    profile = deepcopy({k: values[k] for k in ("keycloak_image_digest", "test_acl_identity", "test_service_subjects")})
+    profile = deepcopy({k: values[k] for k in ("keycloak_image_digest", "test_acl_identity")})
+    test.enterContext(patch.object(root_config, "supply", return_value={"live": False}))
+    profile["keycloak_image_digest"] = f"{ACCOUNT}.dkr.ecr.us-east-2.amazonaws.com/keycloak@sha256:" + "b"*64
+    layer = dict(arn=profile["test_acl_identity"]["extension_arn"], sha256_b64="A"*43 + "=")
     profile.update(account=BACKEND["account"], region=tf.REGION, issuer="https://auth.test.example/realms/acq-test",
-                   claims=tf.IDENTITY.copy(), valid_until=4102444800,
-                   trust={name: dict(uri=values[name + "_truststore_uri"], version="truststore-v1", sha256="0"*64)
-                          for name in tf.BACKENDS})
-    test.enterContext(patch.object(root_config, "TEST_EXTENSION_ARN", profile["test_acl_identity"]["extension_arn"]))
-    test.enterContext(patch.object(verify, "TEST_PROFILE", profile))
+                   claims=tf.IDENTITY.copy(), valid_until=4102444800)
+    test.enterContext(patch.object(root_config, "extension_pin", return_value=profile["test_acl_identity"]["extension_arn"]))
+    services = dict(processor_identity=profile["test_acl_identity"] | dict(
+        parameter_name="/test/synthetic-acl", assertion_key_id="synthetic-acl"),
+        release_role=BACKEND["role"], evidence={n: profile["test_acl_identity"] | dict(
+            parameter_name="/test/acq/evidence-"+n, assertion_key_id=n) for n in ("issuer","network")},
+        critical_max=5, critical_slots=8)
+    for module in (stack, verify):
+        test.enterContext(patch.object(module, "bootstrap_evidence",
+            side_effect=lambda key: {"identity":profile, "services":services, "extension":layer,
+                                     "registration": {"realm":"acq-test"},
+                                     "subjects":values["test_service_subjects"]}[key]))
     return profile
 
 
@@ -72,7 +82,7 @@ class ProductGate(unittest.TestCase):
                       dict(exclusive_prefix=False), dict(state_equivalent_access=False), dict(isolated_plan_permissions=False)):
             with patch.dict(review, delta), self.assertRaises((ReleaseRefused, tf.PlanError)):
                 stack.configure(environment(), BACKEND.copy())
-        with patch.dict(stack.BACKEND_REVIEWS, clear=True), self.assertRaises(ReleaseRefused):
+        with patch.object(stack, "reviewed_bindings", return_value={}), self.assertRaises(ReleaseRefused):
             stack.configure(environment(), BACKEND.copy())
         with patch.dict(review, history=[]):
             self.assertEqual(stack.configure(environment(), BACKEND.copy())["legacy_state_bucket_names"], [])
@@ -121,6 +131,72 @@ class ProductGate(unittest.TestCase):
             staging.stage_console(*args, guard=lambda: verify.require(not store.objects, "expired"))
         self.assertEqual(len(store.objects), 1)
 
+    def test_root_activation_is_conditional_and_rejects_partial_reuse(self):
+        bundle = Path(self.enterContext(TemporaryDirectory()))
+        (bundle / "console").mkdir()
+        rows = {}
+        with ZipFile(bundle / "console/console.zip", "w") as archive:
+            for name in staging.CONSOLE_FILES:
+                archive.writestr(name, name)
+                rows[name] = dict(sha256_b64=staging.base64.b64encode(staging.hashlib.sha256(name.encode()).digest()).decode())
+        served = {}
+        def call(service, action, *args):
+            self.assertEqual(service, "s3api")
+            def arg(key):
+                return args[args.index("--" + key) + 1]
+            if action == "list-object-versions":
+                key = arg("prefix")
+                versions = [dict(Key=key, VersionId="v1", IsLatest=True)] if key in served else []
+                return dict(Name=arg("bucket"), Prefix=key, IsTruncated=False, Versions=versions)
+            key = arg("key")
+            if action == "head-object":
+                return served[key.removeprefix(f"releases/test/{DIGEST}/")]
+            self.assertEqual(action, "put-object")
+            self.assertEqual(arg("if-none-match"), "*")
+            self.assertEqual(Path(arg("body")).read_text(), key)
+            self.assertEqual(arg("metadata"), "release=" + DIGEST)
+            served[key] = dict(VersionId="v1", ServerSideEncryption="AES256", Metadata={"release": DIGEST},
+                               ChecksumSHA256=arg("checksum-sha256"), ContentType=arg("content-type"),
+                               CacheControl=arg("cache-control"))
+            return served[key]
+        def activate():
+            staging.serve_console(bundle, "fixture", ACCOUNT, DIGEST, {"staged_console": rows}, lambda: None, call)
+        activate()
+        self.assertEqual(list(served)[-1], "index.html")
+        activate()
+        del served["index.html"]
+        with self.assertRaises(ReleaseRefused):
+            activate()
+
+    def test_prior_alias_requires_matching_success_marker(self):
+        specs = {name: dict(configuration={"Handler": name}) for name in tf.BACKENDS}
+        prefix = "fixture/product"
+        versions = []
+        checksum = "A"*43 + "="
+        alias_revision = "first"
+        def read(service, action, *args):
+            if action == "head-object":
+                return dict(VersionId="v1", ChecksumSHA256=proof)
+            arn = args[1]
+            if action == "get-alias":
+                return dict(AliasArn=arn+":test", FunctionVersion="1", RevisionId=alias_revision)
+            self.assertEqual(action, "get-function-configuration")
+            return dict(FunctionArn=arn+":1", CodeSha256=checksum, State="Active", Handler=arn.split("-")[-1])
+
+        with patch.object(stack, "history", return_value=(versions, [])):
+            def observe():
+                return product.ownership(read, (), prefix, ACCOUNT, IDS, specs)
+            self.assertTrue(all(s["new"] for s in observe().values()))
+            versions.extend(dict(Key=prefix+"/attempts/1/"+k, VersionId="v1", LastModified="today",
+                                 IsLatest=True) for k in ("start", "success"))
+            proof = product.ownership_checksum({
+                name: product.installed_backend(read, ACCOUNT, IDS[name+"_api_id"], name, spec["configuration"])
+                for name, spec in specs.items()})
+            self.assertFalse(any(s["new"] for s in observe().values()))
+            alias_revision = "replaced"
+            with self.assertRaises(ReleaseRefused):
+                observe()
+
     def test_scope_continuity(self):
         env = environment()
         product.target(env)
@@ -136,20 +212,17 @@ class ProductGate(unittest.TestCase):
         bundle = Path(self.enterContext(TemporaryDirectory()))
         directory = bundle / "lambda"
         directory.mkdir()
-        handlers = {name: f"fixture.{name}::handleRequest" for name in tf.BACKENDS}
-        specs = {name: dict(new=True, scope=verify.DEPENDENCIES[name], configuration=dict(
-            Role=f"arn:aws:iam::{ACCOUNT}:role/test-{name}", Runtime="java25", Handler=handler))
-                 for name, handler in handlers.items()}
+        handlers = {name: f"fixture.{name}::handleRequest" for name in (*tf.BACKENDS,"issuer","network")}
         self.enterContext(patch.dict(verify.TEST_BACKEND_HANDLERS, handlers))
-        self.enterContext(patch.dict(verify.TEST_BACKENDS, specs))
         inputs = stack.test_preview.basic_inputs(environment(), BACKEND)
+        inputs["release_role"] = BACKEND["role"]
         archive = directory / "lambda.zip"
         manifest = directory / "artifact-manifest.json"
         release = bundle / "release-manifest.json"
-        for missing in (True, False):
+        for missing in ("issuer", "network", "processor", "acl", None):
             with ZipFile(archive, "w") as output:
-                for name in tf.BACKENDS:
-                    if not missing or name != "processor":
+                for name in handlers:
+                    if name != missing:
                         output.writestr(f"fixture/{name}.class", "synthetic")
             manifest.write_text(json.dumps(dict(sha256=verify.sha256(archive), test_backend_handlers=handlers,
                                                 lambda_handlers_by_stack_artifact_input={})))
@@ -158,7 +231,16 @@ class ProductGate(unittest.TestCase):
             if missing:
                 with self.assertRaises(ReleaseRefused):
                     verify.product_release(inputs, bundle)
-        self.assertEqual(set(verify.product_release(inputs, bundle)["backends"]), set(tf.BACKENDS))
+        self.assertEqual(set(verify.product_release(inputs, bundle)["backends"]), set(handlers))
+        runtime = verify.backend_settings(inputs)
+        self.assertNotIn("Layers", runtime["processor"])
+        self.assertEqual(runtime["acl"]["Environment"]["Variables"]["SERVICE_CLIENT"], "svc-console")
+        self.assertEqual(runtime["processor"]["Environment"]["Variables"]["SERVICE_CLIENT"], "svc-acl")
+        live = dict(Environment=runtime["acl"]["Environment"], Layers=[{"Arn": runtime["acl"]["Layers"][0]}])
+        self.assertTrue(product.matches_configuration(live, runtime["acl"]))
+        self.assertFalse(product.matches_configuration(live | {"Layers":[]}, runtime["acl"]))
+        with self.assertRaises(ReleaseRefused):
+            verify.backend_settings(inputs | {"release_role": BACKEND["role"]+"foreign"})
         for path in (release, manifest, archive):
             raw = path.read_bytes()
             path.write_bytes(raw + b" ")
@@ -294,7 +376,8 @@ class ProductGate(unittest.TestCase):
                 with self.assertRaisesRegex(ReleaseRefused, "session not cleared"):
                     product.main(case | {key: "fixture"}, "bind")
             for delta in ({"GITHUB_RUN_ID": "other"}, {"GITHUB_RUN_ATTEMPT": "2"},
-                          {"GITHUB_SHA": "e"*40}, {"CANDIDATE": "101:106:" + "b"*64}):
+                          {"GITHUB_SHA": "e"*40}, {"CANDIDATE": "101:106:" + "b"*64},
+                          {"BASE_DOMAIN": "other.example"}, {"DNS_ZONE_ID": "ZOTHER"}):
                 with self.assertRaises(ReleaseRefused):
                     product.validate(case | delta, raw)
             for delta in ({"issued": 0}, {"issued": 10**12}, {"outcome": "diagnostic"},
@@ -316,7 +399,8 @@ class ProductGate(unittest.TestCase):
             if api:
                 name = field.split("_")[0]
                 snapshot["resources"][-1]["instances"][0]["attributes"].update(
-                    name=f"acq-sim-test-{name}-mtls", disable_execute_api_endpoint=True, root_resource_id="root")
+                    name=f"acq-sim-test-{name}-mtls", disable_execute_api_endpoint=True, root_resource_id="root",
+                    binary_media_types=["application/octet-stream"] if name == "processor" else [])
                 def add(kind, label, **attrs):
                     snapshot["resources"].append(dict(module="module.mtls_" + name, mode="managed",
                         type="aws_api_gateway_" + kind, name=label,
@@ -331,7 +415,39 @@ class ProductGate(unittest.TestCase):
                                    f"arn:aws:lambda:us-east-2:{BACKEND['account']}:function:"
                                    f"acq-sim-test-{name}-mtls-authorizer/invocations",
                     identity_source="method.request.header.Authorization", authorizer_result_ttl_in_seconds=0)
+        for backend in tf.BACKENDS:
+            role = f"arn:aws:iam::{ACCOUNT}:role/acq-sim-test-{backend}"
+            snapshot["outputs"][backend+"_role_arn"] = dict(value=role, type="string", sensitive=False)
+            snapshot["resources"].append(dict(module="module.mtls_"+backend, mode="managed",
+                type="aws_iam_role", name="backend", instances=[dict(attributes={"arn":role})]))
+            producer = "issuer" if backend == "acl" else "network"
+            snapshot["resources"].append(dict(module="module.mtls_"+backend, mode="managed",
+                type="aws_iam_role", name="producer", instances=[dict(attributes={
+                    "arn": f"arn:aws:iam::{ACCOUNT}:role/acq-sim-test-{producer}"})]))
+        api = IDS["acl_api_id"]
+        snapshot["outputs"]["version_read_arn"] = dict(type="string", sensitive=False,
+            value=f"arn:aws:execute-api:us-east-2:{ACCOUNT}:{api}/v1/GET/version")
+        for kind, attrs in (("resource",dict(id="v",path_part="version",parent_id="root")),
+                ("method",dict(resource_id="v",http_method="GET",authorization="AWS_IAM")),
+                ("integration",dict(resource_id="v",http_method="GET",integration_http_method="POST",
+                                    type="AWS_PROXY",uri=tf.backend_uri(ACCOUNT,"acl")))):
+            snapshot["resources"].append(dict(module="module.mtls_acl", mode="managed",
+                type="aws_api_gateway_"+kind, name="version",
+                instances=[dict(index_key=0,attributes=dict(rest_api_id=api,**attrs))]))
         self.assertEqual(tf.release_outputs(snapshot, BACKEND), IDS)
+        for key in ("acl_role_arn", "processor_role_arn", "version_read_arn"):
+            raw = deepcopy(snapshot)
+            output = raw["outputs"][key]
+            del output["sensitive"]
+            self.assertEqual(tf.release_outputs(raw, BACKEND), IDS)
+            for change in (dict(sensitive=True), dict(sensitive=0), dict(sensitive=None),
+                           dict(type="number"), dict(value="other"), dict(extra=False)):
+                with patch.dict(output, change), self.assertRaises(tf.PlanError):
+                    tf.release_outputs(raw, BACKEND)
+        bad = deepcopy(snapshot)
+        bad["resources"][-2]["instances"][0]["attributes"]["authorization"] = "NONE"
+        with self.assertRaises(tf.PlanError):
+            tf.release_outputs(bad, BACKEND)
         for index in range(10):
             for delta in (dict(status="invalid"), dict(index_key=0), dict(deposed="old")):
                 bad = deepcopy(snapshot)
@@ -358,7 +474,7 @@ class ProductGate(unittest.TestCase):
 
     def test_full_route_never_uses_foundation_or_manual_inputs(self):
         env = environment()
-        with self.assertRaisesRegex(ReleaseRefused, "protected revision.*issuer enrollment.*extension"):
+        with self.assertRaisesRegex(ReleaseRefused, "bootstrap evidence.*extension"):
             stack.configure(env, BACKEND.copy())
         for delta in ({"CANDIDATE": ""}, {"CANDIDATE": "invalid"}, {"GITHUB_WORKFLOW_REF": "terraform.yml"}):
             with self.assertRaises((ReleaseRefused, tf.PlanError)):
@@ -375,7 +491,7 @@ class ProductGate(unittest.TestCase):
                          {name + ".test.example" for name in ("acl", "processor", "auth", "api", "ws", "console")})
         self.assertEqual(binding["product"], env["CANDIDATE"])
         self.assertNotIn("preview", binding)
-        self.assertEqual(inputs["test_service_subjects"], profile["test_service_subjects"])
+        self.assertNotIn("test_service_subjects", inputs)
         self.assertEqual(profile["issuer"], f"https://{inputs['auth_fqdn']}/realms/acq-test")
         self.assertEqual(profile["claims"], {key: inputs[key] for key in tf.IDENTITY})
         with self.assertRaisesRegex(ReleaseRefused, "registered claims") as error:
@@ -390,15 +506,77 @@ class ProductGate(unittest.TestCase):
                       dict(account="999999999999"), dict(region="us-east-1")):
             with patch.dict(profile, delta), self.assertRaises(ReleaseRefused):
                 stack.configure(env, BACKEND.copy())
-        with TemporaryDirectory() as tmp, patch.object(stack, "candidate_zip"), \
-                self.assertRaisesRegex(ReleaseRefused, "backend builds"):
+        with TemporaryDirectory() as tmp, patch.object(stack, "candidate_zip") as package:
             stack.configure(env | {"GITHUB_JOB": "apply", "RUNNER_TEMP": tmp}, BACKEND.copy())
-        with self.assertRaisesRegex(ReleaseRefused, "truststore"):
-            verify.verify_truststores(lambda *args: {"VersionId": "wrong"}, inputs)
+            package.assert_not_called()
         with TemporaryDirectory() as tmp:
             root = stack.materialize(Path(tmp))
             self.assertIn("module.mtls_acl.api_id", (root / "product.tf").read_text())
             self.assertNotIn('resource "aws_lambda_permission" "backend"', (Path(tmp)/"modules/mtls/main.tf").read_text())
+
+    def test_private_reuse_requires_effective_and_resource_policy_checks(self):
+        from test_installation import invocation_fixture
+        target = dict(account=ACCOUNT)
+        review = invocation_fixture(target)
+        enrollment = dict(target=target, invocation_review=review, expires=review["valid_until"])
+        self.enterContext(patch.object(stack, "bootstrap_evidence", return_value=(enrollment, 1)))
+        message = (b"An error occurred (ResourceNotFoundException) when calling the GetPolicy operation: "
+                   b"The resource you requested does not exist.")
+        package = dict(bucket="fixture", key="key", version="zip", sha256_b64="checksum")
+        for name in ("issuer", "network"):
+            arn = f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:acq-sim-test-{name}"
+            config = dict(Role=f"arn:aws:iam::{ACCOUNT}:role/acq-sim-test-{name}", Handler=name, Runtime="java25")
+            spec = dict(new=False, configuration=config, version="1", revision="alias",
+                        previous_sha256_b64="checksum", sha256_b64="checksum")
+            writes = []
+
+            def call(service, action, *args):
+                if action == "get-parameter":
+                    return dict(Parameter=dict(ARN=f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{args[1]}",
+                                               Type="String", Version=1, Value=json.dumps(enrollment)))
+                if action == "get-policy":
+                    reads.append(args[-1] if "--qualifier" in args else None)
+                    if len(reads) == fail_at:
+                        if isinstance(fault, bytes):
+                            raise subprocess.CalledProcessError(254, "fixture", stderr=fault)
+                        return fault
+                    raise subprocess.CalledProcessError(254, "fixture", stderr=message)
+                if action in ("create-function", "create-alias"):
+                    writes.append(action)
+                    return {"Version": "1"}
+                if action == "get-alias":
+                    return dict(AliasArn=arn+":test", FunctionVersion="1", RevisionId="alias")
+                if action == "get-function-configuration":
+                    return config | dict(FunctionArn=arn+(":1" if "--qualifier" in args else ""),
+                                         State="Active", LastUpdateStatus="Successful", CodeSha256="checksum")
+                self.assertEqual(action, "wait")
+
+            def reuse():
+                return product.install(call, ACCOUNT, None, name, spec, package, lambda: None)
+            fail_at, reads = 0, []
+            self.assertEqual(reuse()["version"], "1")
+            self.assertEqual(reads, [None, "test", "1"]*2)
+            for fail_at in range(1, 7):
+                for fault in ({}, {"Policy": '{"Statement":[{"Principal":"*","Effect":"Allow"}]}'},
+                              b"AccessDeniedException", message+b" ambiguous"):
+                    reads = []
+                    with self.assertRaises(ReleaseRefused):
+                        reuse()
+                    self.assertEqual(len(reads), fail_at)
+            for grant in review["only_allowed"].values():
+                for change in (dict(source=""), dict(role=config["Role"]+"-other")):
+                    with patch.dict(grant, change), self.assertRaises(ReleaseRefused):
+                        reuse()
+            self.assertFalse(writes)
+            with patch.dict(spec, new=True):
+                with patch.dict(review, valid_until=0), self.assertRaises(ReleaseRefused):
+                    reuse()
+                self.assertFalse(writes)
+                fail_at, reads, fault = 3, [], {"Policy": '{"Statement":[{"Principal":"*"}]}'}
+                with self.assertRaises(ReleaseRefused):
+                    reuse()
+                self.assertEqual(writes, ["create-function", "create-alias"])
+                self.assertEqual(reads, [None, "test", "1"])
 
     def test_backend_create_and_revision_guarded_update(self):
         account = BACKEND["account"]
@@ -407,7 +585,7 @@ class ProductGate(unittest.TestCase):
         package = dict(bucket="artifacts", key="immutable", version="v1", sha256_b64="checksum")
         for new in (True, False):
             calls = []
-            spec = dict(configuration=config, new=new, version="1", previous_sha256_b64="previous",
+            spec = dict(configuration=config, new=new, version="1", revision="alias", previous_sha256_b64="previous",
                         sha256_b64="checksum")
 
             def call(service, action, *args):
@@ -422,10 +600,12 @@ class ProductGate(unittest.TestCase):
                     return dict(AliasArn=arn + ":test", RevisionId="alias",
                                 FunctionVersion="2" if new or "update-alias" in calls else "1")
                 if action == "get-policy":
-                    source = f"arn:aws:execute-api:us-east-2:{account}:{IDS['acl_api_id']}/*/*"
-                    return dict(Policy=json.dumps({"Statement": [dict(Sid="AllowBackendInvoke", Effect="Allow",
+                    source = f"arn:aws:execute-api:us-east-2:{account}:{IDS['acl_api_id']}/v1/"
+                    return dict(Policy=json.dumps({"Statement": [dict(Sid=sid, Effect="Allow",
                         Principal={"Service": "apigateway.amazonaws.com"}, Action="lambda:InvokeFunction",
-                        Resource=arn + ":test", Condition={"ArnLike": {"AWS:SourceArn": source}})]}))
+                        Resource=arn + ":test", Condition={"ArnLike": {"AWS:SourceArn": source + path}})
+                        for sid,path in (("AllowBackendInvoke","POST/console/v1/authorizations"),
+                                         ("AllowVersionRead","GET/version"))]}))
                 if action.startswith("update"):
                     self.assertIn("--revision-id", args)
                 return {"Version": "2"}
@@ -442,7 +622,7 @@ class ProductGate(unittest.TestCase):
         package = {"version": "zip-version"}
         env["RELEASE"] = product.receipt(env, state, "unchanged", "", package)
         data = product.validate(env, env["RELEASE"])
-        runtime = {"backends": {"acl": {}, "processor": {}}}
+        runtime = {"backends": {"issuer": {}, "network": {}, "acl": {}, "processor": {}}}
 
         self.enterContext(patch.object(stack, "plan_retention", return_value="current"))
 
@@ -460,7 +640,7 @@ class ProductGate(unittest.TestCase):
             return json.dumps({"Distribution": {"Id": args[-1], "Status": "Deployed",
                 "DistributionConfig": {"Aliases": {"Items": ["console.test.example"]}}}})
 
-        sequence = ["processor", "acl", "console", "smoke", "verified"]
+        sequence = ["issuer", "network", "processor", "acl", "console", "serve", "smoke", "verified"]
         for failure in [None, "state", "preflight", "reservation", *sequence]:
             events = []
 
@@ -470,9 +650,10 @@ class ProductGate(unittest.TestCase):
                     raise ReleaseRefused("fixture failure")
 
             def install(call, account, api, backend, spec, artifact, refresh):
-                self.assertEqual(api, IDS[backend + "_api_id"])
+                self.assertEqual(api, IDS.get(backend + "_api_id"))
                 self.assertEqual(artifact, package)
                 record(backend)
+                return dict(arn=backend, version="1")
 
             with self.subTest(failure=failure), TemporaryDirectory() as tmp, ExitStack() as mocks:
                 def mock(module, name, **kwargs):
@@ -488,9 +669,12 @@ class ProductGate(unittest.TestCase):
                 marker = mock(stack, "put_once", return_value={"ChecksumSHA256": "verified"},
                               side_effect=stack.put_once if failure == "reservation" else None)
                 mock(product, "install", side_effect=install)
+                mock(product, "private_grants")
+                mock(product, "ownership", side_effect=lambda *args: args[-1])
                 mock(product, "inspect_console", return_value={},
                      side_effect=ReleaseRefused("conflict") if failure == "preflight" else None)
                 mock(product, "stage_console", side_effect=lambda *args, **kw: record("console"))
+                mock(product, "serve_console", side_effect=lambda *args: record("serve"))
                 mock(product, "check_payloads")
                 staged = mock(product, "check_staged_payloads")
                 mock(product, "check_runner_cutover", side_effect=lambda *args, **kwargs: record("verified"))
@@ -510,11 +694,13 @@ class ProductGate(unittest.TestCase):
                     self.assertEqual(staged.call_args.args[0].reservation, stack.fingerprint([start, "verified"]))
 
     def test_expiry_at_effect_boundaries(self):
+        self.enterContext(patch.object(product, "private_authority"))
+        self.enterContext(patch.object(product, "private_grants"))
         state = dict(resources=IDS, serial=2, lineage="fixture", version="one")
         config = dict(Role=f"arn:aws:iam::{ACCOUNT}:role/test", Handler="fixture", Runtime="java25")
         package = dict(version="zip", bucket="fixture", key="key", sha256_b64="checksum")
         spec = dict(configuration=config, new=True, sha256_b64="checksum")
-        runtime = {"backends": dict.fromkeys(tf.BACKENDS, spec)}
+        runtime = {"backends": dict.fromkeys((*tf.BACKENDS,"issuer","network"), spec)}
         work = Path(self.enterContext(TemporaryDirectory()))
         clock = self.enterContext(patch.object(product, "time"))
         for name in ("verify_private_bucket", "check_attempts", "require_current_main"):
@@ -561,27 +747,30 @@ class ProductGate(unittest.TestCase):
                 return json.dumps(dict(AliasArn=arn+":test", RevisionId="alias",
                                        FunctionVersion="2" if spec["new"] else "1"))
             if action == "get-policy":
-                return json.dumps({"Policy": json.dumps({"Statement": [grant]})})
+                return json.dumps({"Policy": json.dumps({"Statement": grant[arn]})})
             writes.append(action)
             delay(action)
             if action == "add-permission":
-                grant.update(Sid="AllowBackendInvoke", Effect="Allow", Principal={"Service": "apigateway.amazonaws.com"},
+                grant.setdefault(arn, []).append(dict(Sid=args[args.index("--statement-id")+1], Effect="Allow", Principal={"Service": "apigateway.amazonaws.com"},
                              Action="lambda:InvokeFunction", Resource=arn+":test",
-                             Condition={"ArnLike": {"AWS:SourceArn": args[-1]}})
+                             Condition={"ArnLike": {"AWS:SourceArn": args[-1]}}))
             return '{"Version":"2"}'
 
         self.enterContext(patch.object(stack, "observe_backend", side_effect=observe))
         self.enterContext(patch.object(product, "aws", side_effect=aws))
         self.enterContext(patch.object(product, "stage_console", side_effect=lambda *a, **k: delay("console")))
+        self.enterContext(patch.object(product, "serve_console"))
+        self.enterContext(patch.object(product, "ownership", side_effect=lambda *args: args[-1]))
         self.enterContext(patch.object(product, "check_runner_cutover", side_effect=lambda *a, **k: delay("verified")))
-        full = ["start"] + ["create-function", "create-alias", "add-permission"]*2 + ["smoke", "success"]
+        full = (["start"] + ["create-function", "create-alias"]*2
+                + ["create-function", "create-alias", "add-permission"]*2 + ["add-permission", "smoke", "success"])
         for outcome in ("unchanged", "applied"):
             clock.return_value = 1000
             env = environment()
             env["RELEASE"] = product.receipt(env, state, outcome, "" if outcome == "unchanged" else "b"*64, package)
             data = product.validate(env, env["RELEASE"])
             for stop, count in (("state", 0), ("after-start", 1), ("wait", 2), ("create-alias", 3),
-                                ("console", 7), ("verified", 8)):
+                                ("console", 12), ("verified", 13)):
                 for expiry in (2199, 2200, 2201):
                     writes, grant = [], {}
                     clock.return_value = 2199
@@ -590,11 +779,11 @@ class ProductGate(unittest.TestCase):
                             checks.enter_context(self.assertRaisesRegex(ReleaseRefused, "stale"))
                         product.deploy(env, BACKEND, data, runtime, lambda *a: writes.append("smoke"), work)
                     self.assertEqual(writes, full if expiry == 2199 else full[:count])
-        spec.update(new=False, version="1", previous_sha256_b64="previous")
+        spec.update(new=False, version="1", revision="alias", previous_sha256_b64="previous")
         arn = f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:acq-sim-test-processor"
-        grant = dict(Sid="AllowBackendInvoke", Effect="Allow", Principal={"Service": "apigateway.amazonaws.com"},
+        grant = {arn: [dict(Sid="AllowBackendInvoke", Effect="Allow", Principal={"Service": "apigateway.amazonaws.com"},
                      Action="lambda:InvokeFunction", Resource=arn+":test", Condition={"ArnLike": {
-                         "AWS:SourceArn": f"arn:aws:execute-api:us-east-2:{ACCOUNT}:{IDS['processor_api_id']}/*/*"}})
+                         "AWS:SourceArn": f"arn:aws:execute-api:us-east-2:{ACCOUNT}:{IDS['processor_api_id']}/v1/POST/internal/sim-iso87a/v1/authorizations"}})]}
         for stop in ("before-update", "wait"):
             writes = []
             clock.return_value, expiry = 2199, 2200

@@ -1015,8 +1015,10 @@ def check_product(doc, terraform, report):
                                              "PLAN_PRODUCT": "${{ needs.plan.outputs.product }}",
                                              "APPLY_PRODUCT": "${{ needs.apply.outputs.product }}"},
                                      "run": 'case "$OPERATION:$PLAN:$OUTCOME:$PLAN_PRODUCT:$APPLY:$APPLY_PRODUCT" in\n'
-                                            '  PLAN:success:inspected:skipped:skipped:|APPLY:success:unchanged:success:skipped:|APPLY:success:changed:skipped:success:success) exit 0 ;;\n'
-                                            '  *) exit 1 ;;\nesac\n'}]})
+                                            '  PLAN:success:inspected:skipped:skipped:) echo "INSPECTED; no deployment" ;;\n'
+                                            '  APPLY:success:unchanged:success:skipped:|APPLY:success:changed:skipped:success:success) echo "DEPLOYED; acceptance NOT_RUN" ;;\n'
+                                            '  PLAN:*) echo "::error::TEST inspection failed or incomplete"; exit 1 ;;\n'
+                                            '  *) echo "::error::DEPLOYMENT_FAILED; check plan, approval, apply and terminal product results"; exit 1 ;;\nesac\n'}]})
     report.check("no error suppression in release graph",
                  all("continue-on-error" not in node for job in [*flow.values(), gate]
                      for node in [job, *steps_of(job)]))

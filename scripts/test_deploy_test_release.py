@@ -222,8 +222,8 @@ class FakeAdapters:
 
     def smoke(self, request, stage_receipt):
         self.calls.append(("runner", "smoke"))
-        assert self.locked and self.code == OLD_CODE
-        assert self.calls.count(("tf", "apply")) == 1
+        assert self.locked and self.code == NEW_CODE
+        assert self.calls.count(("tf", "apply")) == 2
         assert ("lambda", "wait") in self.calls
         assert request.stage_receipt_sha256 == hashlib.sha256(stage_receipt).hexdigest()
         if self.fault == "missing smoke":
@@ -256,7 +256,7 @@ class TestReleaseInputs(unittest.TestCase):
         self.bundle = work / "bundle"
         shutil.copytree(candidate.ROOT / "console-ui", work / "console-ui")
         mapping = candidate.handlers(candidate.ROOT)
-        for handler in mapping.values():
+        for handler in (mapping | candidate.TEST_BACKEND_HANDLERS).values():
             member = work / "target/lambda" / (handler.split("::")[0].replace(".", "/") + ".class")
             member.parent.mkdir(parents=True, exist_ok=True)
             member.write_bytes(b"synthetic class contents")
@@ -526,7 +526,7 @@ class TestReleaseInputs(unittest.TestCase):
                 patch("sys.stderr") as stderr, self.assertRaises(SystemExit) as error:
             release.main()
         self.assertEqual(error.exception.code, 1)
-        self.assertIn("approved staged test smoke runner and identity are unavailable",
+        self.assertIn("missing TEST serving domain",
                       stderr.write.call_args.args[0])
         self.assertFalse(output.exists())
         deploy.assert_not_called()
@@ -579,7 +579,7 @@ class TestReleaseInputs(unittest.TestCase):
             ({"legacy_state_bucket_names": [BACKEND["bucket"]]}, "must be separate"),
             ({"legacy_state_bucket_names": [POLICY["console_bucket"]]}, "must be separate"),
             ({"legacy_state_bucket_names": [POLICY["artifact_bucket"]]}, "must be separate"),
-            ({"legacy_state_bucket_names": ["fixture-truststores"]}, "must be separate"),
+            ({"legacy_state_bucket_names": [POLICY["artifact_bucket"]]}, "must be separate"),
         ):
             with self.subTest(change=change):
                 raw = json.dumps(json.loads(self.env["TEST_STACK_INPUTS"]) | change)
@@ -785,8 +785,8 @@ class TestDeployRelease(unittest.TestCase):
                     self.run_release(adapter, through_cli=True)
                 self.assertEqual(refused.exception.code, 1)
                 self.assertEqual(adapter.calls.count(("runner", "smoke")), 1)
-                self.assertEqual(adapter.calls.count(("tf", "apply")), 1)
-                self.assertEqual(adapter.code, OLD_CODE)
+                self.assertEqual(adapter.calls.count(("tf", "apply")), 2)
+                self.assertEqual(adapter.code, NEW_CODE)
                 self.assertTrue(adapter.locked)
                 self.assertFalse(adapter.saved.exists())
 
@@ -798,7 +798,7 @@ class TestDeployRelease(unittest.TestCase):
                 self.assertRaises(SystemExit) as refused:
             release.main()
         self.assertEqual(refused.exception.code, 1)
-        self.assertIn("approved staged test smoke runner and identity are unavailable",
+        self.assertIn("missing TEST serving domain",
                       stderr.write.call_args.args[0])
         aws.assert_not_called()
 

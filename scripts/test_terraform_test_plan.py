@@ -66,8 +66,6 @@ def workload_fixture():
             f"arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/"
             f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:{name}:3/invocations"
         )
-        values[f"{backend}_truststore_uri"] = f"s3://fixture-test-truststores/{backend}.pem"
-        values[f"{backend}_truststore_version"] = "truststore-v1"
     return values
 
 
@@ -169,7 +167,7 @@ class InputTests(unittest.TestCase):
         for backend in plan.BACKENDS:
             self.assertEqual(inputs[backend+"_backend_lambda_name"], "test-"+backend)
         for delta in ({"key": "latest.zip"}, {"version": "null"}, {"version": "latest"}, {"run": 1},
-                      {"sha256_b64": "A"*42+"B="}, {"bucket": "fixture-test-truststores"}, {"extra": "value"}):
+                      {"sha256_b64": "A"*42+"B="}, {"bucket": inputs["console_bucket_name"]}, {"extra": "value"}):
             with self.subTest(delta=delta), self.assertRaises(plan.PlanError):
                 plan.stack_inputs(env | {"LAMBDA_PACKAGE": json.dumps(package | delta)}, BACKEND)
         arn = env["ACL_BACKEND_LAMBDA_INVOKE_ARN"]
@@ -219,8 +217,7 @@ class InputTests(unittest.TestCase):
         self.assertEqual(plan.backend_binding(enrolled() | {"TF_STATE_KEY": key})["state_key"], key)
 
     def test_historical_buckets_cannot_overlap_state_or_application_buckets(self):
-        for bucket in ("fixture-test-state", workload_fixture()["console_bucket_name"], "fixture-artifacts",
-                       "fixture-test-truststores"):
+        for bucket in ("fixture-test-state", workload_fixture()["console_bucket_name"], "fixture-artifacts"):
             with self.subTest(bucket=bucket), self.assertRaisesRegex(plan.PlanError, "must be separate"):
                 plan.stack_inputs(enrolled({"legacy_state_bucket_names": [bucket]}), BACKEND)
         self.assertEqual(plan.stack_inputs(enrolled({"legacy_state_bucket_names": []}), BACKEND)
@@ -231,7 +228,8 @@ class InputTests(unittest.TestCase):
         for path in STACK.glob("*.tf"):
             declared.update(re.findall(r'^variable "([^"]+)"', path.read_text(), re.MULTILINE))
         inputs = plan.stack_inputs(enrolled(), BACKEND)
-        self.assertEqual(declared - {"github_oidc_subject", "create_oidc_provider", "existing_oidc_provider_arn"},
+        shared_only = {f"{name}_truststore_{suffix}" for name in plan.BACKENDS for suffix in ("uri", "version")}
+        self.assertEqual(declared - shared_only - {"github_oidc_subject", "create_oidc_provider", "existing_oidc_provider_arn"},
                          set(inputs) | plan.HCL_DEFAULTS | plan.OPTIONAL)
         self.assertEqual(plan.OPTIONAL, set(OPTIONAL_FIXTURE))
         self.assertNotIn("github_oidc_subject", inputs)
@@ -257,7 +255,6 @@ class InputTests(unittest.TestCase):
     def test_rejects_bad_sensitive_and_account_bound_data(self):
         cases = {
             "lambda_package": '{"bucket":"first","bucket":"LEAK-MARKER"}',
-            "processor_truststore_version": "latest",
             "base_domain": "execute-api.test.example",
             "api_certificate_arn": f"arn:aws:acm:us-east-2:000000000001:certificate/{KEY_ID}",
             "processor_backend_lambda_invoke_arn": "unmatched",

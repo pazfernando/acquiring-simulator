@@ -74,18 +74,19 @@ def full_render(changes, existing):
         "api": "api_fqdn edge_origin_verify test_acl_identity",
         "console": "console_fqdn http_api_domain_name origin_verify_secret price_class",
         "identity": "console_bucket_name environment github_oidc_subject legacy_state_bucket_names "
-                    "release_artifact_bucket_name state_bucket_arn state_key truststore_uris",
+                    "release_artifact_bucket_name state_bucket_arn state_key",
         "keycloak": "keycloak_image_digest task_cpu_architecture",
         "network": "availability_zones",
     }
     for side in ("mtls_acl", "mtls_processor"):
-        variables[side] = "api_fqdn test_backend_version truststore_uri truststore_version"
+        variables[side] = "api_fqdn test_backend_version"
     checks = [passing_check((f"module.{module}." if module else "") + "var." + name)
               for module, names in variables.items() for name in names.split()]
     checks.append(passing_check("module.api.aws_lambda_function.console"))
     checks.extend(passing_check(name, [0]) for name in (
         "aws_acm_certificate_validation.test", "aws_acm_certificate_validation.viewer", "aws_route53_record.validation"))
-    names = ("acl_api_id acl_api_url alarm_names console_api_endpoint_disabled console_api_origin console_bucket_name "
+    names = ("acl_role_arn processor_role_arn version_read_arn "
+             "acl_api_id acl_api_url alarm_names console_api_endpoint_disabled console_api_origin console_bucket_name "
              "console_distribution_id console_url deploy_role_arn issuer_url keycloak_alb_dns_name keycloak_service_name "
              "processor_api_id processor_api_url table_names test_certificate_arn viewer_certificate_arn ws_url").split()
     return dict(checks=checks, planned_values=dict(root_module=root, outputs={key: {} for key in names}),
@@ -645,6 +646,7 @@ class StackDispatch(unittest.TestCase):
 
         self.legacy_fixtures = self.enterContext(ExitStack())
         self.legacy_fixtures.enter_context(patch.object(provision, "configure", fixture_inputs))
+        self.legacy_fixtures.enter_context(patch.object(provision, "bind_plan", fixture_inputs))
         discover = provision.test_preview.discover
         self.legacy_fixtures.enter_context(patch.object(provision.test_preview, "discover", side_effect=lambda read, inputs, state:
             discover(read, inputs, state) if "environment" not in inputs else inputs | {
@@ -694,8 +696,13 @@ class StackDispatch(unittest.TestCase):
             return {"CertificateSummaryList": []}
         if service == "ssm":
             self.assertIn("--no-with-decryption", args)
-            return dict(ARN=f"arn:aws:ssm:us-east-2:{BACKEND['account']}:parameter/test/fixture-identity",
+            name = args[1].split(":")[0]
+            return dict(ARN=f"arn:aws:ssm:us-east-2:{BACKEND['account']}:parameter{name}",
                         Version=3, Type="SecureString")
+        if action == "get-layer-version-by-arn":
+            return dict(arn=args[1], arch=["arm64"], digest="A"*43 + "=")
+        if service == "ecr":
+            return {"imageDetails": [{"imageDigest": "sha256:" + "b"*64}]}
         if service == "lambda":
             return {"FunctionArn": args[-1], "State": "Active", "CodeSha256": "A"*43 + "="}
         bucket = args[args.index("--bucket")+1]
@@ -746,8 +753,6 @@ class StackDispatch(unittest.TestCase):
                 data = self.objects[key]
                 return receipt | dict(ContentLength=len(data),
                                       ChecksumSHA256=base64.b64encode(hashlib.sha256(data).digest()).decode())
-            if bucket == "fixture-test-truststores":
-                return {"VersionId": "truststore-v1", "ChecksumSHA256": "A"*43 + "="}
             return receipt | {"Expiration": self.expiration}
         if action in ("delete-object", "get-object"):
             if unversioned:
@@ -844,11 +849,26 @@ class StackDispatch(unittest.TestCase):
                                 continue
                             seen.add(address)
                             suffixes = [""]
+                            if component == "mtls_processor" and name == "version":
+                                continue
                             if kind == "aws_dynamodb_table":
                                 suffixes = [f'["{key}"]' for key in ("journal", "events", "issuer_truth", "registry",
                                                                       "connections", "assertion_replay")]
-                            elif "local.nat_required" in body or component == "ws" and re.search(
-                                    r"^  (count|for_each)\s*=", body, re.M):
+                            elif component == "ws" and (loop := re.search(
+                                    r"^  (?:count|for_each)\s*= (.*)$", body, re.M)):
+                                if not getattr(self, "live", False):
+                                    continue
+                                expr = loop[1]
+                                if "local.idle_callers" in expr:
+                                    keys = ["events", "states"]
+                                elif "toset" in expr:
+                                    keys = json.loads(expr.split("toset(")[-1][:-1])
+                                elif "{}" in expr:
+                                    keys = ["schedule-failed", "sweep-failed", "sweep-timed-out"]
+                                else:
+                                    keys = [0]
+                                suffixes = [f'[{json.dumps(k)}]' for k in keys]
+                            elif "local.nat_required" in body:
                                 continue
                             elif "local.az_count" in body:
                                 suffixes = ["[0]", "[1]"]
@@ -1009,6 +1029,62 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(steps["binding"]["env"], steps["stack"]["env"])
         self.env.update(resolve(steps["binding"]["env"], context))
 
+    def test_federated_first_plan_without_future_subjects(self):
+        import terraform_test_plan as config
+        from test_deploy_product import IDS, environment
+        from test_terraform_root import supply
+        from test_terraform_test_plan import KEY_ID
+        self.deployed_outputs = IDS
+        self.legacy_fixtures.close()
+        self.env.update(environment())
+        self.candidate_fixture()
+        self.plan_workflow(config)
+        self.live = True
+        account = BACKEND["account"]
+        target = provision.installation.scope(BACKEND, "test.example", "ZFIXTURE")
+        prefix = "/test/acq/" + provision.installation.digest(target)
+        custody = dict(target=target, evidence_sha256="e"*64, valid_until=4102444800,
+                       history=[], active_backend=True, region="us-east-1", complete_history=True,
+                       transport_enforced=True, recovery_denied=True, state_equivalent_access=True,
+                       encrypted_runner_scratch=True)
+        kms = f"arn:aws:kms:us-east-2:{account}:key/{KEY_ID}"
+        from test_installation import registration_fixture
+        refs = {name: dict(parameter_name="/test/acq/"+group+name, parameter_version=3, kms_key_arn=kms,
+                           assertion_key_id=group+name+"-v3", extension_arn=supply()["extension"])
+                for group, names in [("svc-", ("console","acl")), ("evidence-", ("issuer","network"))]
+                for name in names}
+        records = {prefix+"/custody": custody, prefix+"/registration": registration_fixture(refs)}
+
+        def lookup(env, stage, service, action, *args, **kwargs):
+            if action == "get-parameter" and args[1].startswith(prefix):
+                name = args[1]
+                self.assertIn(name, records)
+                return dict(Parameter=dict(ARN=f"arn:aws:ssm:us-east-2:{account}:parameter{name}",
+                                           Type="String", Version=1, Value=json.dumps(records[name])))
+            if action == "describe-parameters":
+                return dict(Parameters=[dict(Name=args[-1].split("=")[-1], Version=3, KeyId=kms, Type="SecureString")])
+            if action == "describe-key":
+                return dict(KeyMetadata=dict(Arn=kms, KeyManager="CUSTOMER", KeyUsage="ENCRYPT_DECRYPT",
+                                             KeyState="Disabled" if fault == "key" else "Enabled"))
+            if action == "describe-images":
+                return dict(imageDetails=[dict(imageDigest="other" if fault == "mirror"
+                                              else supply()["keycloak"]["linux_amd64"])])
+            if action == "get-layer-version-by-arn" and fault == "publisher":
+                return dict(arn="foreign", arch=["arm64"], digest="A"*43+"=")
+            return self.aws(env, stage, service, action, *args, **kwargs)
+
+        with patch.object(provision, "aws_json", lookup):
+            self.dispatch("bind")
+            for fault in ("key", "mirror", "publisher"):
+                self.dispatch("execute", 1)
+                self.assertFalse(self.objects or self.verbs)
+            fault = None
+            self.dispatch("execute")
+        self.assertEqual(self.verbs, ["init", "plan", "show"])
+        self.assertTrue(self.planning_inputs["enable_test_live_trace"])
+        self.assertNotIn("test_service_subjects", self.planning_inputs)
+        self.assertEqual(self.planning_inputs["test_acl_identity"]["extension_arn"], supply()["extension"])
+
     def test_seven_input_full_plan_and_update(self):
         import terraform_test_plan as config
         from test_deploy_product import IDS, environment, profile_fixture
@@ -1018,11 +1094,11 @@ class StackDispatch(unittest.TestCase):
         self.candidate_fixture()
         self.plan_workflow(config)
         self.assertEqual(self.env["OPERATION"], "PLAN")
-        message = self.dispatch("bind", 1)
-        for label in ("Ohio Arm64", "Keycloak", "SSM", "mTLS", "issuer", "backend"):
-            self.assertIn(label, message)
+        self.dispatch("bind")
+        message = self.dispatch("execute", 1)
+        self.assertIn("readback", message)
         profile_fixture(self)
-        review = next(iter(provision.BACKEND_REVIEWS.values()))
+        review = next(iter(provision.reviewed_bindings().values()))
         del review["isolated_plan_permissions"]
         self.dispatch("bind")
         self.assertIn("dispatch manifest", self.dispatch("execute", 1, CANDIDATE="101:105:" + "f"*64))
@@ -1065,7 +1141,9 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual({line.split("=")[0] for line in (self.work / "output").read_text().splitlines()},
                          {"role", "account", "region", "outcome"})
         self.assert_no_dispatch()
-        for invalid in ({"OPERATION": "APPLY"}, {"CANDIDATE": "unexpected"}, {"GITHUB_WORKFLOW_REF": "terraform.yml"},
+        # Both operations have the same seven-input pre-federation checks.
+        self.dispatch("bind", OPERATION="APPLY")
+        for invalid in ({"OPERATION": "invalid"}, {"CANDIDATE": "unexpected"}, {"GITHUB_WORKFLOW_REF": "terraform.yml"},
                         {"DNS_ZONE_ID": ""}, {"BASE_DOMAIN": ""}, {"AWS_REGION": "us-east-1"}, {"AWS_REGION": ""},
                         {"GITHUB_REF_PROTECTED": "false"}, {"GITHUB_RUN_ATTEMPT": "2"}, {"GITHUB_JOB": "apply"}):
             self.dispatch("bind", expected=1, **invalid)
@@ -1456,7 +1534,7 @@ class StackDispatch(unittest.TestCase):
 
         with patch.object(provision.test_preview, "discover", external), patch.object(provision.subprocess, "run", rendered):
             logs = self.dispatch("execute", OPERATION="PLAN")
-        self.assertIn("| stack | output | no-op | 18 |", logs)
+        self.assertIn("| stack | output | no-op | 21 |", logs)
         self.assertIn("| network | aws_vpc_endpoint | no-op | 8 |", logs)
         self.assertNotIn("aws_acm_", logs)
 
@@ -1474,8 +1552,7 @@ class StackDispatch(unittest.TestCase):
         import package_candidate as ci
         import verify_test_release as verify
         from terraform_test_plan import release_bucket
-        handlers = {name: f"fixture.{name}::handleRequest" for name in provision.BACKENDS}
-        self.enterContext(patch.dict(verify.TEST_BACKEND_HANDLERS, handlers))
+        handlers = verify.TEST_BACKEND_HANDLERS
         self.bundle = self.work / "candidate"
         packages = {}
         provenance = dict(source_commit=self.env["GITHUB_SHA"], source_ref="refs/heads/main",
@@ -1506,10 +1583,6 @@ class StackDispatch(unittest.TestCase):
         self.artifact = dict(bucket=release_bucket(BACKEND), version=self.version,
                              key=f"releases/test/{digest}/lambda.zip",
                              sha256_b64=base64.b64encode(bytes.fromhex(packages["lambda"]["sha256"])).decode())
-        specs = {name: dict(new=True, scope=DEPENDENCIES[name], configuration=dict(
-            Role=f"arn:aws:iam::{BACKEND['account']}:role/test-{name}", Runtime="java25", Handler=handler))
-                 for name, handler in handlers.items()}
-        self.enterContext(patch.dict(verify.TEST_BACKENDS, specs))
 
     def check_terminal(self, fields):
         import deploy_product as product
@@ -1517,8 +1590,8 @@ class StackDispatch(unittest.TestCase):
                               REVIEW="", READY="", AWS_ACCESS_KEY_ID="", AWS_SECRET_ACCESS_KEY="", AWS_SESSION_TOKEN="")
         with patch.dict(os.environ, env, clear=True):
             self.assertEqual(product.terminal(env), json.loads(fields["release"]))
-            with self.assertRaisesRegex(ReleaseRefused, "missing isolated preview binding"):
-                product.main(env, "bind")
+            product.main(env, "bind")
+            self.assertIn("region=us-east-2", Path(env["GITHUB_OUTPUT"]).read_text())
 
     def test_apply_refuses_disappeared_zip_without_republishing(self):
         self.product_route(full=True)
@@ -1752,8 +1825,8 @@ class StackDispatch(unittest.TestCase):
         self.plan()
         output = self.work / "output"
         self.assertNotIn("release=", output.read_text())
-        with patch.dict(verify.TEST_BACKENDS, clear=True):
-            self.assertIn("verified synthetic backend builds required", self.dispatch("bind", 1))
+        with patch.dict(verify.TEST_BACKEND_HANDLERS, clear=True):
+            self.assertIn("Lambda inventory mismatch", self.dispatch("bind", 1))
         self.smoke.return_value = None
         self.assertIn("smoke transport", self.dispatch("bind", 1))
         self.assertNotIn("apply", self.verbs)
@@ -1773,7 +1846,7 @@ class StackDispatch(unittest.TestCase):
         self.product_route(full=True)
         del self.rule["NoncurrentVersionExpiration"]
         self.assertIn("verified custody", self.dispatch("execute", 1))
-        next(iter(provision.BACKEND_REVIEWS.values()))["unversioned"] = True
+        next(iter(provision.reviewed_bindings().values()))["unversioned"] = True
         self.plan()
         self.assertIn("empty history verified", self.dispatch("execute"))
         self.assertEqual(self.state, "null")
@@ -1794,7 +1867,7 @@ class StackDispatch(unittest.TestCase):
         self.unversioned = True
         self.product_route(full=True)
         del self.rule["NoncurrentVersionExpiration"]
-        next(iter(provision.BACKEND_REVIEWS.values()))["unversioned"] = True
+        next(iter(provision.reviewed_bindings().values()))["unversioned"] = True
 
     def assert_no_dispatch(self):
         self.assertNotIn("apply", self.verbs)
@@ -2250,11 +2323,11 @@ class StackDispatch(unittest.TestCase):
 
     def test_missing_history_or_scratch_proof_blocks_both_modes(self):
         self.product_route(full=True)
-        review = next(iter(provision.BACKEND_REVIEWS.values()))
+        review = next(iter(provision.reviewed_bindings().values()))
         for field in ("history", "complete_history", "encrypted_runner_scratch"):
             with patch.dict(review, {field: None}):
                 for operation in ("PLAN", "APPLY"):
-                    self.dispatch("bind", 1, OPERATION=operation)
+                    self.dispatch("execute", 1, OPERATION=operation)
         self.assertFalse(self.verbs or self.objects)
 
     def test_slow_preflight_and_slow_reservation(self):

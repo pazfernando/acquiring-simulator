@@ -213,6 +213,12 @@
     <div class="row">
       <label for="history-transaction">Transaction ID</label>
       <input id="history-transaction" type="text" maxlength="64" autocomplete="off" spellcheck="false">
+      <label>First page
+        <select id="history-first-limit">
+          <option value="100">Up to 100 events</option>
+          <option value="1">One event</option>
+        </select>
+      </label>
       <button id="history-read" type="button" class="button button-primary">Read history</button>
       <button id="history-next" type="button" class="button button-ghost" disabled>Read next page</button>
     </div>

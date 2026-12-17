@@ -12,9 +12,9 @@ const reads = [];
 let gap = false;
 let head = 1001;
 
-function history(after) {
+function history(after, limit) {
   const events = [];
-  for (let n = after + 1; !gap && n <= Math.min(head, after + 100); n++) {
+  for (let n = after + 1; !gap && n <= Math.min(head, after + limit); n++) {
     events.push({ sourceSequence: n, eventSha256: String(n).padStart(64, "0"),
       event: { ...tx, ...context, producerId: "P", eventId: `E${n}`, operationId: `OP${n}` } });
   }
@@ -38,9 +38,12 @@ async function fixture(presenter) {
       return route.abort();
     }
     if (pathname === "/console/v1/transactions/TX/events" || pathname === "/api/console/v1/transactions/TX/events") {
-      const after = Number(/^\?after=(\d+)&limit=100$/.exec(search)?.[1]);
+      const match = /^\?after=(\d+)&limit=(1|100)$/.exec(search);
+      const after = Number(match?.[1]);
+      const limit = Number(match?.[2]);
+      if (limit !== (shortFirst && after === 0 ? 1 : 100)) errors.push("unexpected page size");
       reads.push(after);
-      return route.fulfill({ json: history(after) });
+      return route.fulfill({ json: history(after, limit) });
     }
     if (pathname === "/presenter/v1/session") return route.fulfill({ json: {
       context, identityMode: "fixture", environmentId: "test", expiresAt: new Date(expiry).toISOString()
@@ -62,6 +65,7 @@ async function fixture(presenter) {
   return { page, expiry };
 }
 
+let shortFirst = false;
 try {
   const { page, expiry } = await fixture(true);
   await page.locator("#history-refresh").click();
@@ -105,6 +109,20 @@ try {
   const read = consolePage.locator("#history-read");
   const next = consolePage.locator("#history-next");
   const status = consolePage.locator("#history-read-status");
+  shortFirst = true;
+  head = 2;
+  await consolePage.locator("#history-first-limit").selectOption("1");
+  await read.click();
+  await consolePage.locator("#history-coverage").filter({ hasText: "Covered through 1 of 2" }).waitFor();
+  head = 3;
+  await next.click();
+  await consolePage.locator("#history-coverage").filter({ hasText: "Covered through 3 of 3" }).waitFor();
+  assert.equal(await consolePage.locator("#history-events li").count(), 3);
+  assert.deepEqual(reads, [0, 1]);
+  shortFirst = false;
+  await consolePage.locator("#history-first-limit").selectOption("100");
+  reads.length = 0;
+  head = 1001;
   async function pause() {
     const before = reads.slice();
     await consolePage.evaluate(() => { window.remaining = 4000; });

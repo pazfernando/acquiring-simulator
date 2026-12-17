@@ -74,7 +74,8 @@ export function mountServerHistory(tokenClient, apiBasePath = "") {
     pending = request;
     updateButtons();
 
-    const query = `after=${after}&limit=100`;
+    const limit = after === 0 && document.getElementById("history-first-limit")?.value === "1" ? 1 : 100;
+    const query = `after=${after}&limit=${limit}`;
     try {
       const response = await fetch(`${apiBasePath}/console/v1/transactions/${encodeURIComponent(id)}/events?${query}`, {
         method: "GET",
@@ -105,7 +106,7 @@ export function mountServerHistory(tokenClient, apiBasePath = "") {
         return;
       }
       if (page?.version !== 1 || page.transactionId !== id || !Array.isArray(page.events)
-          || page.events.length > 100 || !Number.isSafeInteger(page.snapshotHead)
+          || page.events.length > limit || !Number.isSafeInteger(page.snapshotHead)
           || !Array.isArray(page.gapRanges) || !Array.isArray(page.expiredRanges)
           || ![...page.expiredRanges, ...page.gapRanges].every((range) =>
             Array.isArray(range) && range.length === 2 && range.every(Number.isSafeInteger)
