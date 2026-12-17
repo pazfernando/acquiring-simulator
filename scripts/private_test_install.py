@@ -1,4 +1,4 @@
-"""Private TEST operator only. No deployment job imports this command."""
+"""Retired TEST operator model for offline contract tests only."""
 import base64
 import json
 import os
@@ -9,18 +9,14 @@ from time import time
 from installation import check_invocation_review, digest, parameter, reference, registration_digest, scope, verify_task
 from test_terraform_root import supply
 from render_aws_fixtures import render
-from terraform_test_plan import IDENTITY, REGION, UUID, backend_binding, matches
+from terraform_test_plan import IDENTITY, REGION, UUID, target_binding, matches
 from test_preview import basic_inputs
 from test_realm import CONTEXT, HOPS, SERVICE_SUBJECTS, public_registration
 from verify_test_release import parse, require
 
 
 def aws(service, operation, **body):
-    # Keep key material out of argv/logs.
-    result = subprocess.run(["aws", "--region", REGION, "--output", "json", "--no-cli-pager",
-                             service, operation, "--cli-input-json", "file:///dev/stdin"],
-                            input=json.dumps(body).encode(), capture_output=True, check=True, timeout=30)
-    return parse(result.stdout or b"{}")
+    raise RuntimeError("Retired TEST operator; no provider access")
 
 
 def metadata(service, operation, flag, value):
@@ -133,7 +129,7 @@ def main(action, options):
     require(action in ("keys", "initialize", "readback"), "unknown operation")
     require(options.keys() == ({"kms"} if action == "keys" else
             {"critical_max", "critical_slots", "invocation_review"}), "unexpected TEST enrollment inputs")
-    binding = backend_binding(os.environ)
+    binding = target_binding(os.environ)
     inputs = basic_inputs(os.environ, binding)
     target = scope(binding, inputs["base_domain"], inputs["dns_zone_id"])
     account = target["account"]
@@ -147,7 +143,7 @@ def main(action, options):
             Value=json.dumps(dict(references=refs, public=public, evidence=evidence)), Overwrite=False)
         return
     # Initialization and renewal use only public registration and key metadata.
-    registration, _ = parameter(read_private, account, "/test/acq/" + digest(target) + "/registration")
+    registration, _ = parameter(read_private, target, "registration")
     refs = {n: reference(metadata, account, ("svc-" if n in HOPS else "evidence-")+n)
             for n in (*HOPS, "issuer", "network")}
     require(registration.keys() == {"references", "public", "evidence"}
@@ -177,8 +173,4 @@ def main(action, options):
 
 
 if __name__ == "__main__":
-    try:
-        require(not sys.stdin.isatty() and len(sys.argv) == 2, "private input required")
-        main(sys.argv[1], parse(sys.stdin.buffer.read()))
-    except Exception:
-        sys.exit("TEST enrollment stopped. Reconcile privately; do not retry creation.")
+    sys.exit("Retired TEST operator. Only protected deploy-product is active; fresh installation blocked.")

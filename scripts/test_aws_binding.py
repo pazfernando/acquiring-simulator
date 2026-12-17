@@ -28,7 +28,7 @@ def scope_digest(value):
     return hashlib.sha256(value.lower().encode()).hexdigest()
 
 
-def test_identity(environ):
+def target_identity(environ):
     account = environ.get("AWS_ACCOUNT_ID", "")
     role = environ.get("AWS_ROLE_ARN", "")
     for field, value, valid in (
@@ -37,6 +37,11 @@ def test_identity(environ):
     ):
         if not valid:
             raise BindingError(f"{'invalid' if value else 'missing'} test variable: AWS_{field}")
+    return account, role
+
+
+def test_identity(environ):
+    account, role = target_identity(environ)
     for field, value in (("ACCOUNT_ID", account), ("ROLE_ARN", role)):
         outside = environ.get("OUTSIDE_AWS_" + field, "")
         if not re.fullmatch(r"[0-9a-f]{64}", outside) or outside == scope_digest(value):

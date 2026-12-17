@@ -60,8 +60,8 @@ The test release path is incomplete; see the [operational limits](../../docs/aws
 The only manual [TEST workflow](../../docs/aws-operation-a.md#manual-test-terraform)
 is `deploy-product.yml`. It validates `target: test` and `operation: PLAN` (defaults)
 or `APPLY` before Environment access. Both call the reusable-only `terraform.yml`.
-PLAN skips CI candidate resolution and needs no bundle; native locking is its only remote write.
-APPLY requires the exact successful push CI candidate and starts with a new full PLAN.
+Both operations require the exact successful push CI candidate for the protected `main` commit.
+APPLY starts with a new full PLAN; it cannot reuse a standalone inspection.
 
 Only `AWS_ACCOUNT_ID`, `AWS_ROLE_ARN`, `AWS_REGION`, `TF_STATE_BUCKET`,
 `TF_STATE_KEY`, `DNS_ZONE_ID` and `BASE_DOMAIN` enter both scope checks.
@@ -72,7 +72,10 @@ The `console`, `auth`, `ws`, `api`, `acl` and `processor` hosts are derived
 from the validated base domain. The workflow
 materializes a private root using the pinned backend and providers from `envs/stack`.
 Both operations use the same complete TEST root and verified protected-main bundle.
-Standalone PLAN needs the existing immutable Lambda ZIP and never stages one.
+Standalone PLAN may take the native lock and reuse the verified Lambda ZIP.
+Only if the ZIP has no version or delete history may the planning job conditionally
+stage it in existing private, versioned release storage. Standalone PLAN ends at
+`inspected` without saving a remote plan, applying infrastructure or installing the product.
 The TEST root uses one wildcard name. It discovers or requests the CloudFront
 certificate in `us-east-1` and the regional certificate in `us-east-2`. Identical
 challenges share one CNAME; DNS overwrite is forbidden. No test
@@ -158,9 +161,10 @@ Manual `TF_STATE_KEY` must fully match `(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-
 and fit in 1024 bytes including the `.test-release` suffix. Use references only for the ACL identity.
 The table describes stack fields, not additional GitHub settings. No private stack JSON is accepted by deploy-product.
 
-The [private operator](../../scripts/private_test_install.py) builds the TEST
-realm from public keys and the derived domain after creation. Administration
-and key custody are external to Terraform. See [installation](../../docs/test-installation.md).
+The protected TEST workflow derives the realm import from the domain and
+verified public registration. It cannot issue independent evidence or create
+private keys. The former operator commands are retired. See
+[first-use limits](../../docs/test-installation.md).
 
 ## Validation (local, no cloud)
 

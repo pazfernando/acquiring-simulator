@@ -18,7 +18,6 @@ import installation
 import private_test_install as private
 import test_bootstrap_operator as operator
 from terraform_test_plan import BACKEND_VARIABLES, PlanError
-from test_aws_binding import scope_digest
 from test_realm import CONTEXT
 from test_staged_test_smoke import alter_counts, check_diagnostics, expected_status, receipt_cases
 from test_terraform_test_plan import ACCOUNT, BACKEND, KEY_ID
@@ -49,6 +48,13 @@ def registration_fixture(refs):
 
 
 class Installation(unittest.TestCase):
+    def test_retired_foundation_has_no_provider_transport(self):
+        with patch.object(private.subprocess, "run") as process:
+            for provider in (private.aws, operator.aws):
+                with self.assertRaises(RuntimeError):
+                    provider("sts", "get-caller-identity")
+            process.assert_not_called()
+
     def test_keycloak_service_waits_for_forwarding_writer_and_execution_permissions(self):
         from test_terraform_root import materialize
         with TemporaryDirectory() as tmp:
@@ -295,8 +301,8 @@ class Installation(unittest.TestCase):
             if service == "sts":
                 return dict(Account=ACCOUNT, Arn=f"arn:aws:sts::{ACCOUNT}:assumed-role/FixtureWriter/test-release")
             if action == "get-parameter":
-                return dict(Parameter=dict(ARN=f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{args[1]}",
-                                           Type="String", Version=2, Value=accept_test.encoded(records[args[1]])))
+                return dict(Parameter=dict(Name=args[1], ARN=f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{args[1]}",
+                                           Type="String", Version=2, Value=accept_test.encoded(records[args[1]]).decode()))
             if action == "get-bucket-location":
                 return {"LocationConstraint": None}
             if action == "get-layer-version-by-arn":
@@ -339,9 +345,7 @@ class Installation(unittest.TestCase):
             records[body["Name"]] = writes[-1]
 
         env_vars = {k: BACKEND[v] for k, v in BACKEND_VARIABLES.items()}
-        env_vars.update(BASE_DOMAIN="test.invalid", DNS_ZONE_ID="ZTEST",
-                        OUTSIDE_AWS_ACCOUNT_ID=scope_digest("999999999999"),
-                        OUTSIDE_AWS_ROLE_ARN=scope_digest("arn:aws:iam::999999999999:role/OtherWriter"))
+        env_vars.update(BASE_DOMAIN="test.invalid", DNS_ZONE_ID="ZTEST")
         with patch.dict(private.os.environ, env_vars, clear=True), patch.object(private, "aws", operator_call), \
                 patch.object(private.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
             private.main("initialize", options)
@@ -410,7 +414,7 @@ class Installation(unittest.TestCase):
                             (subjects, dict(console=IMPORTED["acl"])),
                             (installed, dict(subjects={"acl": IMPORTED["acl"]})),
                             (subjects, dict(console=IMPORTED["acl"], acl=IMPORTED["console"]))]:
-            with patch.dict(obj, change), self.assertRaises(ReleaseRefused):
+            with patch.dict(obj, change), self.assertRaises(PlanError if obj is refs["acl"] else ReleaseRefused):
                 runtime()
 
     def test_grants_and_profiles_are_create_only_and_correlated(self):
@@ -453,8 +457,8 @@ class Installation(unittest.TestCase):
             if service == "ssm":
                 self.assertEqual(params["Name"], "/test/acq/"+installation.digest(target)+"/custody")
                 self.assertIs(params["WithDecryption"], False)
-                return dict(Parameter=dict(ARN=f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{params['Name']}",
-                                           Type="String", Version=1, Value=accept_test.encoded(custody)))
+                return dict(Parameter=dict(Name=params["Name"], ARN=f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{params['Name']}",
+                                           Type="String", Version=1, Value=accept_test.encoded(custody).decode()))
             self.assertEqual(params["Bucket"], operator.release_bucket(target))
             writes.append(action)
             return dict(Status=status, PolicyStatus=dict(IsPublic=False))

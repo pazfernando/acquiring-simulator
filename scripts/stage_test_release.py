@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage exact test artifacts in versioned S3. This does not activate the console."""
+"""Stage exact versioned assets; serve_console publishes the root assets before smoke."""
 import base64
 import hashlib
 import os
@@ -10,7 +10,8 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS
-from terraform_test_plan import POLICY_STATUS, check_policy_result, is_sse_s3, object_version
+from terraform_test_plan import (GET_PARAMETER, POLICY_STATUS, check_parameter_result, check_policy_result,
+                                 is_sse_s3, object_version)
 from verify_test_release import history, parse, require, sha256
 
 MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -21,11 +22,13 @@ def aws(*args):
     policy = args[:2] == POLICY_STATUS
     result = subprocess.run(
         ["aws", *([] if "--region" in args else ["--region", "us-east-2"]), "--no-cli-pager", "--output", "json", *args],
-        check=not policy, capture_output=True, timeout=90,
+        check=not policy and args[:2] != GET_PARAMETER, capture_output=True, timeout=90,
         env={**os.environ, "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true", "AWS_MAX_ATTEMPTS": "1"},
     )
     if policy:
         check_policy_result(result, "Test release (s3api get-bucket-policy-status)")
+    if args[:2] == GET_PARAMETER:
+        check_parameter_result(result)
     return result.stdout
 
 

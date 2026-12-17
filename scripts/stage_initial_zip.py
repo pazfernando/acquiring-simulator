@@ -1,4 +1,5 @@
 """Immutable publication inside the protected full PLAN; APPLY can only read."""
+from installation import prerequisite
 from provision_test import (
     candidate_zip, history, put_once, require, require_current_main, verify_artifact, verify_private_bucket,
 )
@@ -14,7 +15,8 @@ def stage(read, work, account, commit, coordinates, *, publish=True):
             "incomplete TEST REST backend package; refusing publication")
     args = ("--bucket", bucket, "--expected-bucket-owner", account)
     key = f"releases/test/{manifest}/lambda.zip"
-    verify_private_bucket(read, args)
+    with prerequisite("verify existing private versioned Ohio release storage and read access before ZIP staging."):
+        verify_private_bucket(read, args)
     versions, deletes = history(read, args, key)
     require(not deletes and len(versions) <= 1, "ambiguous ZIP history; reconcile before retry")
     require_current_main()

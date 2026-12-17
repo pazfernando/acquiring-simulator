@@ -1,14 +1,13 @@
-"""Separate, private TEST foundation operator. Never called by PLAN/APPLY."""
+"""Retired foundation model for offline contract tests only."""
 import json
-import os
 import sys
 from time import time
 
-from installation import digest, parameter, scope
+from installation import digest, parameter
 from private_test_install import aws, foundation_session, read_private
-from terraform_test_plan import BUCKET, REGION, backend_binding, matches, release_bucket
-from test_preview import basic_inputs, check_exclusions
-from verify_test_release import parse, require
+from terraform_test_plan import BUCKET, REGION, matches, release_bucket
+from test_preview import check_exclusions
+from verify_test_release import require
 
 
 def check_custody(target, decision):
@@ -28,7 +27,7 @@ def check_custody(target, decision):
 
 
 def create_release_storage(binding):
-    record, _ = parameter(read_private, binding["account"], "/test/acq/" + digest(binding) + "/custody")
+    record, _ = parameter(read_private, binding, "custody")
     check_custody(binding, record)
     bucket = release_bucket(binding)
     args = dict(Bucket=bucket, ExpectedBucketOwner=binding["account"])
@@ -65,12 +64,4 @@ def produce(action, target, decision):
 
 
 if __name__ == "__main__":
-    try:
-        binding = backend_binding(os.environ)
-        inputs = basic_inputs(os.environ, binding)
-        target = scope(binding, inputs["base_domain"], inputs["dns_zone_id"])
-        action, = sys.argv[1:]
-        decision = parse(sys.stdin.buffer.read()) if action == "custody" else {}
-        produce(action, target, dict(target=target, **decision))
-    except Exception:
-        sys.exit("TEST bootstrap stopped. Reconcile privately before further operations.")
+    sys.exit("Retired TEST operator. Only protected deploy-product is active; fresh installation blocked.")

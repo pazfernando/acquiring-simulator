@@ -89,9 +89,7 @@ def matches_configuration(live, config):
 def private_authority(call, arn):
     installed, revision = stack.bootstrap_evidence("enrollment")
     target = installed["target"]
-    account = target["account"]
-    name = "/test/acq/" + binding_digest(target) + "/enrollment"
-    current, generation = parameter(call, account, name)
+    current, generation = parameter(call, target, "enrollment")
     require(revision == generation and binding_digest(current) == binding_digest(installed)
             and time() < current["expires"], "private enrollment changed")
     check_invocation_review(current["invocation_review"], target)
@@ -219,6 +217,8 @@ def install(call, account, api, backend, spec, package, refresh):
                 and matches_configuration(before, config), "unexpected existing backend")
         version = old["FunctionVersion"]
         if before["CodeSha256"] != checksum:
+            if not routes:
+                private_authority(call, arn)
             version = call("lambda", "update-function-code", *fn, *code, "--revision-id",
                            before["RevisionId"], "--publish")["Version"]
     require(matches("[1-9][0-9]*", version), "missing immutable version")
@@ -228,6 +228,9 @@ def install(call, account, api, backend, spec, package, refresh):
             and actual["CodeSha256"] == checksum and matches_configuration(actual, config),
             "published backend mismatch")
     refresh()
+    # Neither the waiter nor receipt refresh authenticates current enrollment.
+    if not routes and (spec["new"] or version != old["FunctionVersion"]):
+        private_authority(call, arn)
     if spec["new"]:
         call("lambda", "create-alias", *alias, "--function-version", version)
         for sid, route in routes.items():
@@ -353,18 +356,18 @@ def run_phase(env, phase):
             with open(env["GITHUB_OUTPUT"], "a") as out:
                 print(f"candidate={run}:{artifact}:{digest}", file=out)
             return
+        binding = backend_binding(env)
+        check_scope(env)
+        stack.validate_request(env, binding)
         if phase == "deploy":
-            stack.bootstrap_scope.set(stack.federated(env, backend_binding(env), release=True))
+            stack.bootstrap_scope.set(stack.federated(env, binding, release=True))
         data = terminal(env, preflight=phase == "bind")
         if phase == "bind" and data is None:
             return
         require(phase in ("bind", "deploy") and data is not None, "nonterminal product invocation")
-        binding = backend_binding(env)
         smoke = resolve_smoke_runner(env["BASE_DOMAIN"])
         require(callable(smoke), "missing smoke transport")
         if phase == "bind":
-            check_scope(env)
-            stack.validate_request(env, binding)
             with open(env["GITHUB_OUTPUT"], "a") as out:
                 for name in ("role", "account", "region"):
                     print(f"{name}={binding[name]}", file=out)
@@ -373,7 +376,7 @@ def run_phase(env, phase):
             runtime = stack.verified_runtime(env, basic)
             profile = stack.bootstrap_evidence("identity")
             read = lambda *args: strict_json(aws(*args))
-            stack.verify_acl_identity(profile, binding["account"], read)
+            stack.verify_acl_identity(profile, binding["account"], read, "svc-console")
             stack.verify_runtime_pins(read, basic | profile)
             deploy(env, binding, data, runtime, smoke, work)
             print("DEPLOYED; functional acceptance: NOT_RUN")
