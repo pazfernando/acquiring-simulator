@@ -131,8 +131,10 @@ def verify_absent_bucket(env, bucket_args):
     result = subprocess.run(["aws", "--region", REGION, "--output", "json", "s3api",
                              "get-bucket-location", *bucket_args], env=env, capture_output=True,
                             stdin=subprocess.DEVNULL, timeout=30, check=False)
-    require(result.returncode == 254 and re.match(
-        rb"\s*An error occurred \(NoSuchBucket\) when calling the GetBucketLocation operation:",
+    require(result.returncode == 254 and result.stdout == b"" and isinstance(result.stderr, bytes)
+            and re.fullmatch(
+        rb"(?:\r?\n)?(?:aws: \[ERROR\]: )?An error occurred \(NoSuchBucket\) when calling "
+        rb"the GetBucketLocation operation: The specified bucket does not exist(?:\r?\n)?",
         result.stderr), "console bucket exists or its absence could not be established")
 
 
@@ -246,9 +248,9 @@ def verify_runtime_pins(read, inputs):
     """Verify existing supply-chain inputs, never look up future registrations."""
     services = bootstrap_evidence("services")
     account = inputs["aws_account_id"]
-    verify_acl_identity({"test_acl_identity": services["processor_identity"]}, account, read)
+    verify_acl_identity({"test_acl_identity": services["processor_identity"]}, account, read, "svc-acl")
     for name in ("issuer", "network"):
-        verify_acl_identity({"test_acl_identity": services["evidence"][name]}, account, read)
+        verify_acl_identity({"test_acl_identity": services["evidence"][name]}, account, read, "evidence-" + name)
     layer = bootstrap_evidence("extension")
     arn = inputs["test_acl_identity"]["extension_arn"]
     require(arn == layer["arn"], "different Ohio layer pin")
@@ -262,10 +264,11 @@ def verify_runtime_pins(read, inputs):
     name, digest = image[len(registry):].split("@")
     require(matches("[a-z0-9][a-z0-9./_-]*", name) and matches("sha256:" + HASH, digest),
             "invalid Keycloak mirror identity")
-    found = read("ecr", "describe-images", "--registry-id", inputs["aws_account_id"],
-                 "--repository-name", name, "--image-ids", "imageDigest=" + digest)
-    require(len(found["imageDetails"]) == 1 and found["imageDetails"][0]["imageDigest"] == digest,
-            "missing reviewed Keycloak image")
+    with installation.prerequisite("verify the pinned Ohio Keycloak mirror and DescribeImages access."):
+        found = read("ecr", "describe-images", "--registry-id", inputs["aws_account_id"],
+                     "--repository-name", name, "--image-ids", "imageDigest=" + digest)
+        require(len(found["imageDetails"]) == 1 and found["imageDetails"][0]["imageDigest"] == digest,
+                "missing or conflicting reviewed Keycloak image; verify the pinned Ohio mirror")
 
 
 def expansions(inputs):
@@ -981,7 +984,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                 versions, deletes = history(read, private, PLAN_PREFIX, backend=True)
                 require(not deletes and all(item["Key"] == saved_key and item["IsLatest"] for item in versions)
                         and len(versions) == int(bool(approval)), "unexpected temporary prefix history")
-            verify_acl_identity(inputs, account, read)
+            verify_acl_identity(inputs, account, read, "svc-console")
             verify_runtime_pins(read, inputs)
             run, artifact_id, manifest = product.split(":")
             require(run == candidate_run(environ["GITHUB_SHA"]) and run != plan_run, "CI run changed")
@@ -1188,6 +1191,7 @@ def configure(environ, binding):
 
 def bind_plan(environ, binding):
     validate_request(environ, binding)
+    installation.supply()
     if environ["GITHUB_JOB"] == "apply":
         require(environ["OPERATION"] == "APPLY" and matches(HASH, environ.get("REVIEW_DIGEST", "")),
                 "missing reviewed APPLY")
@@ -1199,6 +1203,7 @@ def bind_plan(environ, binding):
 def federated(env, binding, *, release=False):
     basic = validate_request(env, binding)
     keys = ("PATH", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
+    require(all(env.get(k) for k in keys), "missing temporary GitHub OIDC session")
     safe = {k: env[k] for k in keys}
     safe.update(AWS_REGION=REGION, AWS_PAGER="", AWS_EC2_METADATA_DISABLED="true",
                 AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true", HOME=env["RUNNER_TEMP"])

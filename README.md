@@ -56,8 +56,9 @@ product execution only on verified no-change. Changes require independent
 APPLY approval and successful application of the exact reviewed plan. The
 terminal job verifies deployed outputs, installs product Lambdas, stages the
 console and runs smoke without a third review. Standalone **PLAN** inspects the
-same full stack and verified CI candidate without publishing a ZIP, passing a
-plan to APPLY or releasing. Both use the existing `test` Environment.
+same full stack and may conditionally stage the missing verified CI ZIP in
+existing release storage. It cannot pass a plan to APPLY or release. Both
+use the existing `test` Environment and its OIDC role. No local AWS setup.
 
 **Hosted delivery remains blocked.** See [TEST operation and limits](docs/aws-operation-a.md#manual-test-terraform)
 for configuration, native GitHub reviews, runtime gaps and recovery. The state

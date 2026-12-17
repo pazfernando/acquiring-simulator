@@ -499,7 +499,10 @@ class ProvisioningChecks(unittest.TestCase):
     def test_only_explicit_bucket_absence_is_fresh(self, run):
         result = run.return_value
         result.returncode = 254
-        result.stderr = b"An error occurred (NoSuchBucket) when calling the GetBucketLocation operation: absent"
+        result.stdout = b""
+        result.stderr = BUCKET_ABSENT
+        provision.verify_absent_bucket({}, ())
+        result.stderr = b"\naws: [ERROR]: " + BUCKET_ABSENT + b"\n"
         provision.verify_absent_bucket({}, ())
         for status, message in ((0, b""), (254, b"AccessDenied"), (1, result.stderr)):
             result.returncode, result.stderr = status, message
@@ -591,6 +594,10 @@ class ProvisioningChecks(unittest.TestCase):
                 read.return_value = receipt | bad
                 with self.assertRaises(ReleaseRefused):
                     provision.verify_artifact(read, path, ARTIFACT, BACKEND["account"])
+
+
+BUCKET_ABSENT = (b"An error occurred (NoSuchBucket) when calling the GetBucketLocation operation: "
+                 b"The specified bucket does not exist")
 
 
 class StackDispatch(unittest.TestCase):
@@ -784,8 +791,7 @@ class StackDispatch(unittest.TestCase):
 
         if args[0] == "aws":
             self.assertIn("get-bucket-location", args)
-            return subprocess.CompletedProcess(args, 254, stderr=(
-                b"An error occurred (NoSuchBucket) when calling the GetBucketLocation operation: missing"))
+            return subprocess.CompletedProcess(args, 254, b"", BUCKET_ABSENT)
         if args[0] in ("git", "gh"):
             keys = {"PATH", "HOME", "GH_TOKEN"} if args[0] == "gh" else {"PATH", "HOME"}
             self.assertEqual(env, {k: self.env[k] for k in keys})
@@ -1029,7 +1035,7 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(steps["binding"]["env"], steps["stack"]["env"])
         self.env.update(resolve(steps["binding"]["env"], context))
 
-    def test_federated_first_plan_without_future_subjects(self):
+    def federated_fixture(self, *, saved_permissions=False):
         import terraform_test_plan as config
         from test_deploy_product import IDS, environment
         from test_terraform_root import supply
@@ -1047,6 +1053,8 @@ class StackDispatch(unittest.TestCase):
                        history=[], active_backend=True, region="us-east-1", complete_history=True,
                        transport_enforced=True, recovery_denied=True, state_equivalent_access=True,
                        encrypted_runner_scratch=True)
+        if saved_permissions:
+            custody.update(isolated_plan_permissions=True, exclusive_prefix=True, no_removal_barriers=True)
         kms = f"arn:aws:kms:us-east-2:{account}:key/{KEY_ID}"
         from test_installation import registration_fixture
         refs = {name: dict(parameter_name="/test/acq/"+group+name, parameter_version=3, kms_key_arn=kms,
@@ -1059,31 +1067,221 @@ class StackDispatch(unittest.TestCase):
             if action == "get-parameter" and args[1].startswith(prefix):
                 name = args[1]
                 self.assertIn(name, records)
-                return dict(Parameter=dict(ARN=f"arn:aws:ssm:us-east-2:{account}:parameter{name}",
+                return dict(Parameter=dict(Name=name, ARN=f"arn:aws:ssm:us-east-2:{account}:parameter{name}",
                                            Type="String", Version=1, Value=json.dumps(records[name])))
             if action == "describe-parameters":
                 return dict(Parameters=[dict(Name=args[-1].split("=")[-1], Version=3, KeyId=kms, Type="SecureString")])
             if action == "describe-key":
                 return dict(KeyMetadata=dict(Arn=kms, KeyManager="CUSTOMER", KeyUsage="ENCRYPT_DECRYPT",
-                                             KeyState="Disabled" if fault == "key" else "Enabled"))
+                                             KeyState="Disabled" if self.failure == "key" else "Enabled"))
             if action == "describe-images":
-                return dict(imageDetails=[dict(imageDigest="other" if fault == "mirror"
+                return dict(imageDetails=[dict(imageDigest="other" if self.failure == "mirror"
                                               else supply()["keycloak"]["linux_amd64"])])
-            if action == "get-layer-version-by-arn" and fault == "publisher":
+            if action == "get-layer-version-by-arn" and self.failure == "publisher":
                 return dict(arn="foreign", arch=["arm64"], digest="A"*43+"=")
             return self.aws(env, stage, service, action, *args, **kwargs)
 
-        with patch.object(provision, "aws_json", lookup):
+        return lookup
+
+    def test_federated_first_plan_without_future_subjects(self):
+        from test_terraform_root import supply
+        with patch.object(provision, "aws_json", self.federated_fixture()):
             self.dispatch("bind")
-            for fault in ("key", "mirror", "publisher"):
+            for self.failure in ("key", "mirror", "publisher"):
                 self.dispatch("execute", 1)
                 self.assertFalse(self.objects or self.verbs)
-            fault = None
+            self.failure = None
             self.dispatch("execute")
         self.assertEqual(self.verbs, ["init", "plan", "show"])
         self.assertTrue(self.planning_inputs["enable_test_live_trace"])
         self.assertNotIn("test_service_subjects", self.planning_inputs)
         self.assertEqual(self.planning_inputs["test_acl_identity"]["extension_arn"], supply()["extension"])
+
+    def test_console_absence_at_inspection_save_and_consumption(self):
+        lookup = self.federated_fixture(saved_permissions=True)
+        self.enterContext(patch.object(provision, "aws_json", lookup))
+        denied = BUCKET_ABSENT.replace(b"NoSuchBucket", b"AccessDenied")
+        cases = [(254, b'{"LocationConstraint":null}', BUCKET_ABSENT), (254, None, BUCKET_ABSENT),
+                 (254, b" ", BUCKET_ABSENT), (0, b"", BUCKET_ABSENT), (255, b"", BUCKET_ABSENT)]
+        cases.extend((254, b"", detail) for detail in (
+            denied, BUCKET_ABSENT + b"\n" + denied, BUCKET_ABSENT + denied,
+            BUCKET_ABSENT + b" AccessDenied", BUCKET_ABSENT + b"x", BUCKET_ABSENT + b"\n\n",
+            BUCKET_ABSENT + b"\x00", BUCKET_ABSENT + b" when calling the HeadBucket operation",
+            BUCKET_ABSENT.replace(b"GetBucketLocation", b"GetBucketLocationV2"),
+            BUCKET_ABSENT.replace(b"GetBucketLocation", b"HeadBucket"),
+            BUCKET_ABSENT.split(b":")[0] + b": absent", b"CANARY", None))
+        output = self.work / "output"
+
+        def conflict(args, **kwargs):
+            if args[0] != "aws":
+                return self.tool(args, **kwargs)
+            self.assertIn("get-bucket-location", args)
+            self.assertIn(self.planning_inputs["console_bucket_name"], args)
+            snapshots.append((self.objects.copy(), self.verbs.copy(), output.read_bytes()))
+            return subprocess.CompletedProcess(args, *case)
+
+        for phase in ("PLAN", "APPLY", "saved"):
+            if phase == "saved":
+                self.plan()
+                output.unlink()
+            else:
+                self.env.update(OPERATION=phase)
+            self.dispatch("bind")
+            for i, case in enumerate(cases):
+                with self.subTest(phase=phase, case=i), patch.object(subprocess, "run", conflict):
+                    snapshots = []
+                    self.assertEqual(self.dispatch("execute", 1),
+                                     "::error::console bucket exists or its absence could not be established\n")
+                    self.assertEqual(snapshots, [(self.objects, self.verbs, output.read_bytes())])
+                    self.assertNotRegex(output.read_text(), "outcome=|apply_ready=|review_digest=|release=")
+                    self.assertNotIn("apply", self.verbs)
+            if phase == "PLAN":
+                self.dispatch("execute")
+                self.assertIn("outcome=inspected", output.read_text())
+                output.unlink()
+        self.deployed_outputs = self.deployed_outputs | {"console_bucket_name": self.planning_inputs["console_bucket_name"]}
+        with patch.object(provision, "read_state", return_value=dict(
+                version="v2", lineage="fixture", serial=2, resources=self.deployed_outputs)):
+            self.dispatch("execute")
+        self.assertIn("outcome=applied", output.read_text())
+        self.assertIn("release=", output.read_text())
+
+    def test_prerequisite_failures_identify_the_protected_read(self):
+        lookup = self.federated_fixture()
+        self.dispatch("bind")
+        for operation, hint in (("get-bucket-location", "external state bucket"),
+                                ("get-layer-version-by-arn", "Ohio extension"),
+                                ("describe-parameters", "svc-console: no matching SecureString metadata"),
+                                ("describe-key", "svc-console: check the registered customer key"),
+                                ("describe-images", "Ohio Keycloak mirror"),
+                                ("get-bucket-versioning", "Ohio release storage")):
+            def fault(env, stage, service, action, *args, **kwargs):
+                if action == operation and not (action == "get-bucket-versioning" and BACKEND["state_bucket"] in args):
+                    if action == "describe-parameters":
+                        return {"Parameters": []}
+                    raise provision.PlanError("CANARY")
+                return lookup(env, stage, service, action, *args, **kwargs)
+            with self.subTest(operation=operation), patch.object(provision, "aws_json", fault):
+                text = self.dispatch("execute", 1)
+                self.assertIn(hint, text)
+                self.assertNotIn("CANARY", text)
+                self.assertFalse(self.objects or self.verbs)
+
+    def test_parameter_boundary(self):
+        import terraform_test_plan as config
+        lookup = self.federated_fixture()
+        labels = ["custody", "registration", "svc-console", "svc-acl", "evidence-issuer", "evidence-network"]
+        secret = b"CANARY-DO-NOT-PRINT"
+        missing = b"An error occurred (ParameterNotFound) when calling the GetParameter operation: " + secret
+        cases = [
+            (254, b"", missing, "not found"),
+            (254, b"", missing.replace(b"ParameterNotFound", b"ParameterVersionNotFound"), "version absent"),
+            (254, b"", missing.replace(b"ParameterNotFound", b"AccessDeniedException"), "access denied"),
+            (254, b"", missing.replace(b"GetParameter ", b"GetParameters "), "unknown"),
+            (254, b"", missing + b"\n" + secret, "unknown"),
+            (254, b"", missing + missing, "unknown"),
+            (254, b"", missing.replace(b"ParameterNotFound", b"Unrecognized"), "unknown"),
+            (254, b"", missing + b"x"*1025, "unknown"),
+            (254, b"{}", missing, "unknown"),
+            (255, b"", missing, "unknown"),
+            (0, b'{"a":1,"a":2}', b"", "unknown"),
+            (0, b'{"a":NaN}', b"", "unknown"),
+            (0, b"{"+secret, b"", "unknown"),
+            (0, b"", b"", "unknown"),
+            (0, b"[]", b"", "unknown"),
+            (0, b"\xff", b"", "unknown"),
+            (0, b"timeout", b"", "unknown"),
+            (0, b"drift", b"", "unknown"),
+            (0, None, missing, "unknown"),
+            (0, None, b"", "unknown"),
+        ]
+
+        def provider(cmd, **options):
+            if cmd[0] != "aws" or "get-parameter" not in cmd:
+                return self.tool(cmd, **options)
+            args = cmd[cmd.index("ssm"):]
+            self.assertIn("--no-with-decryption", args)
+            name = args[3]
+            reads.append(name.split("/")[-1].split(":")[0])
+            result = lookup(options["env"], "", *args)
+            status, out, err = 0, None, b""
+            if len(reads) == position:
+                status, out, err, _ = case
+                if out == b"timeout":
+                    raise subprocess.TimeoutExpired(cmd, 30, output=secret, stderr=secret)
+                if out == b"drift":
+                    result.get("Parameter", result)["ARN"] = secret.decode()
+                    out = None
+                elif out is None and not err:
+                    result.get("Parameter", result)["Version"] = True
+            return subprocess.CompletedProcess(cmd, status, json.dumps(result).encode() if out is None else out, err)
+
+        def boundary(env, stage, service, action, *args, **kwargs):
+            reader = config.aws_json if action == "get-parameter" else lookup
+            return reader(env, stage, service, action, *args, **kwargs)
+
+        with patch.object(provision, "aws_json", boundary), patch.object(subprocess, "run", provider):
+            reads = []
+            for mode in ("bind", "execute"):
+                for delta in (dict(OUTSIDE_SCOPE=""), dict(OUTSIDE_AWS_ROLE_ARN=""),
+                              dict(OUTSIDE_AWS_ROLE_ARN="f"*64),
+                              dict(OUTSIDE_AWS_ACCOUNT_ID=config.scope_digest(self.env["AWS_ACCOUNT_ID"]))):
+                    self.dispatch(mode, 1, **delta)
+            self.assertFalse(reads or self.objects or self.verbs)
+            self.dispatch("bind")
+            for position, label in enumerate(labels, 1):
+                for i, case in enumerate(cases):
+                    with self.subTest(position=position, case=i):
+                        reads.clear()
+                        text = self.dispatch("execute", 1)
+                        self.assertEqual(reads, labels[:position])
+                        self.assertFalse(self.objects or self.verbs)
+                        hint = "Check TEST scope, approved record/version and read access; stop on drift."
+                        if case[3] == "access denied":
+                            hint = "Verify protected TEST read scope; do not expand permissions."
+                        elif case[3] in ("not found", "version absent"):
+                            hint = {"custody": "Verify independent TEST backend history, recovery and custody evidence.",
+                                    "registration": "Verify the independent public registration for the current key versions."
+                                    }.get(label, "Verify the registered SecureString version with the key custodian; do not rotate.")
+                        self.assertEqual(text, f"::error::Test provisioning readback (ssm get-parameter): "
+                                         f"{label}: {case[3]}. {hint}\n")
+            position = 0
+            reads.clear()
+            self.dispatch("execute")
+            self.assertEqual(reads, labels + labels[:2])
+            self.assertEqual(self.verbs, ["init", "plan", "show"])
+
+    def test_federated_recheck_refuses_record_drift(self):
+        lookup = self.federated_fixture()
+        seen = []
+
+        def changed(env, stage, service, action, *args, **kwargs):
+            data = lookup(env, stage, service, action, *args, **kwargs)
+            if action == "get-parameter" and args[1].endswith("/registration"):
+                seen.append(action)
+                data["Parameter"]["Version"] = len(seen)
+            return data
+
+        with patch.object(provision, "aws_json", changed):
+            self.dispatch("bind")
+            self.assertIn("backend protections changed", self.dispatch("execute", 1))
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(self.verbs, ["init", "plan", "show"])
+        self.assertNotIn("outcome=", (self.work / "output").read_text())
+
+    def test_release_parameter_boundary(self):
+        error = b"An error occurred (AccessDenied) when calling the GetParameter operation: CANARY"
+        for status, out, err, reason in [(254, b"", error, "access denied"), (0, b"{}", error, "unknown"),
+                                         (254, b"CANARY", error, "unknown"), (0, b"{", b"", "unknown")]:
+            def read(*args):
+                return provision.strict_json(deploy_product.aws(*args))
+            result = subprocess.CompletedProcess([], status, out, err)
+            with patch.object(subprocess, "run", return_value=result), self.assertRaises(provision.PlanError) as stop:
+                provision.verify_acl_identity({"test_acl_identity": dict(parameter_name="/test/CANARY",
+                                                                         parameter_version=14567)},
+                                              BACKEND["account"], read, "svc-console")
+            self.assertIn("svc-console: " + reason, str(stop.exception))
+            self.assertNotRegex(str(stop.exception), "CANARY|14567|/test/")
 
     def test_seven_input_full_plan_and_update(self):
         import terraform_test_plan as config

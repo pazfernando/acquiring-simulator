@@ -18,7 +18,7 @@ from test_terraform_root import guard_plan, guard_state, materialize
 from test_preview import discover, existing
 from terraform_test_plan import (
     MAX_STATE_BYTES, RELEASE_MARKER_SUFFIX, is_sse_s3, object_version, strict_json, valid_bucket_separation,
-    bucket_region, verify_bucket,
+    bucket_region, parameter_check, verify_bucket,
 )
 from verify_test_release import (
     CONSOLE_SWITCH, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, check_lambda_release_plan, parse,
@@ -154,15 +154,17 @@ def load_request(bundle, inventory_path, policy_path):
     return digest, inventory, policy, inputs
 
 
-def verify_acl_identity(inputs, account, read=None):
+def verify_acl_identity(inputs, account, read=None, label="legacy identity"):
     acl = inputs["test_acl_identity"]
     name, version = acl["parameter_name"], acl["parameter_version"]
     args = ("ssm", "get-parameter", "--name", f"{name}:{version}", "--no-with-decryption",
             "--query", "Parameter.{ARN:ARN,Version:Version,Type:Type}")
-    metadata = read(*args) if read else parse(aws(*args))
-    require(metadata == {"ARN": f"arn:aws:ssm:us-east-2:{account}:parameter{name}",
-                         "Version": version, "Type": "SecureString"},
-            "pinned test ACL identity parameter metadata differs")
+    with parameter_check(label):
+        metadata = read(*args) if read else strict_json(aws(*args))
+        require(type(metadata["Version"]) is int and type(version) is int and version > 0
+                and metadata == {"ARN": f"arn:aws:ssm:us-east-2:{account}:parameter{name}",
+                                 "Version": version, "Type": "SecureString"},
+                "pinned test ACL identity parameter metadata differs")
 
 
 def read_state(tf, backend):

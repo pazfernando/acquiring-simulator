@@ -137,7 +137,7 @@ def check_cutover(request, *, writer, lock_owner, applied_request, apply_succeed
 
 
 def check_runner_cutover(request, *, stage_receipt, observed_payloads, smoke, now):
-    """Gate the protected-main writer after runtime install and before static apply."""
+    """Verify staged bytes and smoke before success; product assets are already serving."""
     check_staged_payloads(request, stage_receipt, observed_payloads)
     check_smoke(request, smoke, RunnerSmokeEvidence)
     require(type(smoke.started_at) is int and type(smoke.finished_at) is int

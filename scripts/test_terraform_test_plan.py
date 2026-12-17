@@ -78,8 +78,8 @@ def enrolled(overrides=None):
              for key, value in values.items() if key in plan.SUPPLIED | plan.OPTIONAL | plan.DERIVED}
             | {name: BACKEND[field] for name, field in plan.BACKEND_VARIABLES.items()}
             | {"OUTSIDE_SCOPE": json.dumps(plan.outside_scope(dict.fromkeys(plan.TEST_VARIABLES, ""))),
-               "OUTSIDE_AWS_ACCOUNT_ID": scope_digest("999999999999"),
-               "OUTSIDE_AWS_ROLE_ARN": scope_digest("arn:aws:iam::999999999999:role/OtherWriter")})
+               "OUTSIDE_AWS_ACCOUNT_ID": scope_digest(""),
+               "OUTSIDE_AWS_ROLE_ARN": scope_digest("")})
 
 
 OPTIONAL_FIXTURE = {
@@ -139,6 +139,7 @@ class InputTests(unittest.TestCase):
         env = enrolled(OPTIONAL_FIXTURE)
         other = dict.fromkeys(plan.TEST_VARIABLES, "other")
         proof = plan.outside_scope(other)
+        env.update(OUTSIDE_AWS_ACCOUNT_ID=proof["AWS_ACCOUNT_ID"], OUTSIDE_AWS_ROLE_ARN=proof["AWS_ROLE_ARN"])
         plan.check_scope(env | {"OUTSIDE_SCOPE": json.dumps(proof)})
         self.assertNotIn("HISTORY_CURSOR", proof)
         for job, operation, candidate in (("plan", "PLAN", ""), ("plan", "APPLY", "ci"),

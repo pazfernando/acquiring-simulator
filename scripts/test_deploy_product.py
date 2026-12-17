@@ -207,6 +207,15 @@ class ProductGate(unittest.TestCase):
             with self.assertRaises(tf.PlanError):
                 product.target(env | {"OUTSIDE_SCOPE": json.dumps(outside)})
 
+    def test_terminal_scope_before_discovery(self):
+        with (TemporaryDirectory() as tmp, patch.object(stack, "verify_source"),
+              patch.object(stack, "federated") as discovery):
+            env = environment() | dict(RUNNER_TEMP=tmp, OUTSIDE_SCOPE="")
+            for phase in ("bind", "deploy"):
+                with self.assertRaises(tf.PlanError):
+                    product.main(env, phase)
+            discovery.assert_not_called()
+
     def test_backend_build_requires_bound_manifest_contracts_and_classes(self):
         profile_fixture(self)
         bundle = Path(self.enterContext(TemporaryDirectory()))
@@ -532,7 +541,7 @@ class ProductGate(unittest.TestCase):
 
             def call(service, action, *args):
                 if action == "get-parameter":
-                    return dict(Parameter=dict(ARN=f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{args[1]}",
+                    return dict(Parameter=dict(Name=args[1], ARN=f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{args[1]}",
                                                Type="String", Version=1, Value=json.dumps(enrollment)))
                 if action == "get-policy":
                     reads.append(args[-1] if "--qualifier" in args else None)
@@ -577,6 +586,83 @@ class ProductGate(unittest.TestCase):
                     reuse()
                 self.assertEqual(writes, ["create-function", "create-alias"])
                 self.assertEqual(reads, [None, "test", "1"])
+
+    def test_private_authority_at_code_and_alias_writes(self):
+        from test_installation import invocation_fixture
+        target = stack.installation.scope(BACKEND, "test.example", "ZFIXTURE")
+        package = dict(bucket="fixture", key="key", version="zip", sha256_b64="new")
+        absent = (b"An error occurred (ResourceNotFoundException) when calling the GetPolicy operation: "
+                  b"The resource you requested does not exist.")
+
+        def exercise(name, new, boundary, fault):
+            arn = f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:acq-sim-test-{name}"
+            config = dict(Role=f"arn:aws:iam::{ACCOUNT}:role/test-{name}", Handler=name, Runtime="java25")
+            spec = dict(new=new, configuration=config, version="1", revision="alias",
+                        previous_sha256_b64="old", sha256_b64="new")
+            review = invocation_fixture(target) | {"valid_until": 1005 if fault == "review" else 2000}
+            installed = dict(target=target, invocation_review=review, expires=1005 if fault == "expiry" else 3100)
+            writes = []
+            changed = False
+
+            def advance(step):
+                nonlocal changed
+                changed |= step == boundary
+
+            def call(service, action, *args):
+                if action == "get-parameter":
+                    self.assertEqual(args, ("--name", "/test/acq/"+stack.installation.digest(target)+"/enrollment",
+                                            "--no-with-decryption"))
+                    current = deepcopy(installed)
+                    if changed and fault == "target":
+                        current["target"]["domain"] = "other.invalid"
+                    if changed and fault == "evidence":
+                        current["invocation_review"]["evidence_sha256"] = "b"*64
+                    return dict(Parameter=dict(Name=args[1], ARN=f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{args[1]}",
+                                               Type="String", Version=2 if changed and fault == "generation" else 1,
+                                               Value=json.dumps(current)))
+                if action == "get-policy":
+                    raise subprocess.CalledProcessError(254, "fixture", stderr=absent)
+                if action == "get-alias":
+                    return dict(AliasArn=arn+":test", FunctionVersion="2" if len(writes) == 2 else "1",
+                                RevisionId="alias")
+                if action == "get-function-configuration":
+                    if "--qualifier" not in args:
+                        advance("preparation")
+                        return config | dict(FunctionArn=arn, State="Active", LastUpdateStatus="Successful",
+                                             CodeSha256="old", RevisionId="function")
+                    return config | dict(FunctionArn=arn+":"+args[-1], State="Active",
+                                         CodeSha256="new" if args[-1] == "2" else "old")
+                if action == "wait":
+                    advance("wait")
+                    return
+                self.assertIn(action, ("create-function", "update-function-code", "create-alias", "update-alias"))
+                writes.append(action)
+                return {"Version": "2"}
+
+            def clock():
+                return 1010 if changed else 1000
+
+            def install():
+                return product.install(call, ACCOUNT, None, name, spec, package, lambda: advance("refresh"))
+
+            with (patch.object(stack, "bootstrap_evidence", return_value=(installed, 1)),
+                  patch.object(product, "time", clock), patch.object(stack.installation, "time", clock)):
+                expected = ["create-function", "create-alias"] if new else ["update-function-code", "update-alias"]
+                if fault:
+                    with self.assertRaisesRegex(ReleaseRefused, "private enrollment changed|private invocation evidence"):
+                        install()
+                    self.assertEqual(writes, [] if boundary == "preparation" else expected[:1])
+                else:
+                    self.assertEqual(install()["version"], "2")
+                    self.assertEqual(writes, expected)
+                self.assertTrue(changed)
+
+        for name in ("issuer", "network"):
+            for new in (True, False):
+                for boundary in (("wait", "refresh") if new else ("preparation", "wait", "refresh")):
+                    for fault in ("generation", "target", "evidence", "review", "expiry", None):
+                        with self.subTest(name=name, new=new, boundary=boundary, fault=fault):
+                            exercise(name, new, boundary, fault)
 
     def test_backend_create_and_revision_guarded_update(self):
         account = BACKEND["account"]

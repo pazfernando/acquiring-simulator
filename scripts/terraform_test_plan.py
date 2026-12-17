@@ -2,6 +2,7 @@
 """Shared test input and backend validators. Never log input values."""
 
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 from math import isfinite
@@ -10,7 +11,7 @@ import re
 import subprocess
 from tempfile import TemporaryFile
 
-from test_aws_binding import BindingError, scope_digest, test_identity
+from test_aws_binding import BindingError, scope_digest, target_identity, test_identity
 from test_terraform_root import guard_state
 
 REGION = "us-east-2"
@@ -95,7 +96,7 @@ def outside_scope(environ):
 def check_scope(environ):
     try:
         outside = strict_json(environ.get("OUTSIDE_SCOPE", ""))
-    except ValueError:
+    except (ValueError, RecursionError):
         raise PlanError("missing outside Environment scope evidence") from None
     if not isinstance(outside, dict) or outside.keys() != TEST_VARIABLES:
         raise PlanError("incomplete outside Environment scope evidence")
@@ -103,6 +104,7 @@ def check_scope(environ):
         value = environ.get(name, "")
         shared_region = name == "AWS_REGION" and value == REGION
         if (not matches("[a-f0-9]{64}", digest)
+                or (name in {"AWS_ACCOUNT_ID", "AWS_ROLE_ARN"} and environ.get("OUTSIDE_" + name) != digest)
                 or (not shared_region and value and digest == scope_digest(value))):
             raise PlanError(f"cannot prove test Environment scope for {name}; remove fallback or supply distinct value")
 
@@ -174,9 +176,18 @@ def parse_input(field, raw, validator, inputs, failures, *, structured=False):
 
 
 def backend_binding(environ):
-    binding = {field: environ.get(name, "") for name, field in BACKEND_VARIABLES.items()}
     try:
         test_identity(environ)
+    except BindingError as exc:
+        raise PlanError(str(exc)) from None
+    return target_binding(environ)
+
+
+def target_binding(environ):
+    """Derivation only. Workflow entrypoints require backend_binding and check_scope."""
+    binding = {field: environ.get(name, "") for name, field in BACKEND_VARIABLES.items()}
+    try:
+        target_identity(environ)
     except BindingError as exc:
         raise PlanError(str(exc)) from None
     validators = {
@@ -369,12 +380,59 @@ READBACK_LABELS = {
         "s3api get-bucket-policy", "s3api get-bucket-policy-status",
         "s3api get-bucket-versioning", "s3api get-object", "s3api get-public-access-block",
         "s3api head-object", "s3api list-object-versions", "s3api put-object",
-        "ssm get-parameter", "sts get-caller-identity", "lambda get-layer-version-by-arn", "ecr describe-images",
+        "ssm get-parameter", "ssm describe-parameters", "kms describe-key",
+        "sts get-caller-identity", "lambda get-layer-version-by-arn", "ecr describe-images",
     )
 }
 
 
 POLICY_STATUS = ("s3api", "get-bucket-policy-status")
+GET_PARAMETER = ("ssm", "get-parameter")
+
+
+class ParameterFailure(PlanError):
+    pass
+
+
+def check_parameter_result(result):
+    if result.returncode == 0 and result.stderr == b"":
+        return
+    reason = "unknown"
+    if result.returncode == 254 and result.stdout == b"" and isinstance(result.stderr, bytes):
+        record = re.fullmatch(
+            rb"(?:\r?\n)?(?:aws: \[ERROR\]: )?An error occurred "
+            rb"\((ParameterNotFound|ParameterVersionNotFound|AccessDeniedException|AccessDenied)\) "
+            rb"when calling the GetParameter operation: ([!-~][ -~]{0,1023})(?:\r?\n)?", result.stderr)
+        if record and not re.search(rb"error occurred|when calling|AccessDenied|Parameter(?:Version)?NotFound",
+                                    record[2], re.I):
+            reason = {b"ParameterNotFound": "not found", b"ParameterVersionNotFound": "version absent",
+                      b"AccessDeniedException": "access denied", b"AccessDenied": "access denied"}[record[1]]
+    raise ParameterFailure(reason)
+
+
+@contextmanager
+def parameter_check(label):
+    if label not in ("custody", "registration", "enrollment", "svc-console", "svc-acl",
+                     "evidence-issuer", "evidence-network", "legacy identity"):
+        raise PlanError("invalid parameter check")
+    try:
+        yield
+        return
+    except ParameterFailure as failure:
+        reason = str(failure) if str(failure) in ("not found", "version absent", "access denied") else "unknown"
+    except (PlanError, OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError,
+            AttributeError, IndexError, RecursionError, OverflowError):
+        reason = "unknown"
+    action = "Check TEST scope, approved record/version and read access; stop on drift."
+    if reason in ("not found", "version absent"):
+        action = {
+            "custody": "Verify independent TEST backend history, recovery and custody evidence.",
+            "registration": "Verify the independent public registration for the current key versions.",
+            "enrollment": "Verify independent enrollment and invocation review for the running TEST task.",
+        }.get(label, "Verify the registered SecureString version with the key custodian; do not rotate.")
+    elif reason == "access denied":
+        action = "Verify protected TEST read scope; do not expand permissions."
+    raise PlanError(f"Test provisioning readback (ssm get-parameter): {label}: {reason}. {action}") from None
 
 
 class NoBucketPolicy(PlanError):
@@ -402,9 +460,11 @@ def check_policy_result(result, stage):
 
 def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
     policy = args[:2] == POLICY_STATUS
+    parameter = args[:2] == GET_PARAMETER
     result = subprocess.run(
         ["aws", *([] if "--region" in args else ["--region", REGION]), "--output", "json", *args],
-        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE if policy else subprocess.DEVNULL,
+        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE if policy or parameter else subprocess.DEVNULL,
         timeout=timeout, check=False, pass_fds=pass_fds,
     )
     readback = stage == "Test provisioning readback"
@@ -412,6 +472,8 @@ def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
         stage = f"{stage} ({READBACK_LABELS.get(args[:2], 'unknown operation')})"
     if policy:
         check_policy_result(result, stage)
+    if parameter:
+        check_parameter_result(result)
     if result.returncode:
         raise PlanError(f"{stage} request failed")
     if readback and not result.stdout.strip() and (
