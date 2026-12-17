@@ -194,7 +194,7 @@ public final class ConsoleAuthorizationRoute {
             throw new ConsoleAuthenticationException(
                     ConsoleAuthenticationException.Reason.MISSING_TOKEN);
         }
-        return authorizer.authorize(values.isEmpty() ? null : values.get(0), now);
+        return authorizer.authorize(values.isEmpty() ? null : values.get(0), now).identity();
     }
 
     /**

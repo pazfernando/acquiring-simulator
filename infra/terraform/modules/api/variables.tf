@@ -140,18 +140,11 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
-variable "test_history" {
-  description = "Test-only history continuation configuration; key material is supplied externally."
-  type = object({
-    connections_table_name = string
-    connections_table_arn  = string
-    ttl_attribute          = string
-    ws_audience            = string
-    cursor_key_id          = string
-    cursor_secret_arn      = string
-  })
-  sensitive = true
-  default   = null
+
+variable "test_ws_audience" {
+  description = "Test observation audience, distinct from the HTTP audience."
+  type        = string
+  default     = null
 }
 variable "test_acl_identity" {
   type = object({

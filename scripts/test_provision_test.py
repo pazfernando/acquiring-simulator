@@ -93,6 +93,100 @@ def full_render(changes, existing):
                                 for key in names})
 
 
+def pending_render(plan, inputs):
+    """Synthetic first request: only ACM's DNS tuple is not yet available."""
+    external = inputs["external_validation"]
+    keys = ("aws_account_id", "aws_region", "dns_zone_id", "base_domain",
+            "existing_certificate", "viewer_certificate", "external_validation", "reused_challenge")
+    plan["variables"] = {k: {"value": inputs[k]} for k in keys}
+    config = []
+    plan["configuration"] = {"root_module": {"resources": config}}
+    resources = plan["planned_values"]["root_module"]["resources"]
+    checks = {row["address"]["to_display"]: row for row in plan["checks"]}
+    for item in list(plan["resource_changes"]):
+        kind, name = item["type"], item["name"]
+        address = item["address"]
+        if kind not in ("aws_acm_certificate", "aws_acm_certificate_validation") and address != "aws_route53_record.validation[0]":
+            continue
+        view = next(r for r in resources if r["address"] == address)
+        group = address[:-3]
+        dns = kind == "aws_route53_record"
+        if (external if dns else inputs["existing_certificate" if name == "test" else "viewer_certificate"]):
+            resources.remove(view)
+            plan["resource_changes"].remove(item)
+            if group in checks:
+                del checks[group]["instances"]
+            continue
+        config.append(dict(address=group, provider_config_key="aws.us_east_1" if name == "viewer" else "aws"))
+        item["provider_name"] = view["provider_name"] = "registry.terraform.io/hashicorp/aws"
+        if dns:
+            refs = dict(name="local.challenges[0][0]", records="local.challenges[0][1]", zone_id="var.dns_zone_id")
+            item["change"]["after_unknown"].update(records=[True])
+        elif kind == "aws_acm_certificate":
+            refs = dict(domain_name="var.base_domain")
+            wildcard = "*." + inputs["base_domain"]
+            item["change"].update(after=dict(domain_name=wildcard, validation_method="DNS",
+                                             domain_validation_options=[dict(domain_name=wildcard)]),
+                                  after_unknown=dict(arn=True, domain_validation_options=[
+                                      dict(resource_record_name=True, resource_record_type=True, resource_record_value=True)]))
+        else:
+            refs = dict(certificate_arn=f"aws_acm_certificate.{name}[0].arn",
+                        validation_record_fqdns="local.validation_names")
+            item["change"].update(after={"validation_record_fqdns": [external[0]]} if external else {},
+                                  after_unknown={"certificate_arn": True, "validation_record_fqdns": [False]} if external else
+                                  {"certificate_arn": True, "validation_record_fqdns": [True]})
+        config[-1]["expressions"] = {k: {"references": [v]} for k, v in refs.items()}
+        view["values"] = item["change"]["after"].copy()
+        if dns or (external and group in checks):
+            checks[group]["status"] = checks[group]["instances"][0]["status"] = "unknown"
+
+
+class ChallengePredicates(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("terraform"), "offline Terraform console unavailable")
+    def test_lifecycle_predicates_before_dns_use(self):
+        # Evaluate the shipped locals and conditions with literal ACM responses.
+        # No provider, backend, initialization or product plan.
+        source = (Path(__file__).resolve().parents[1] / "infra/terraform/test-diagnostic/certificate.tftpl").read_text()
+        body = source[source.index("  challenges ="):source.index("  validation_names")]
+        conditions = re.findall(r"^      condition\s+= (.+)$", source, re.M)
+        self.assertEqual(len(conditions), 3)
+        option = dict(domain_name="*.test.example", resource_record_type="CNAME",
+                      resource_record_name="_" + "a"*32 + ".test.example.",
+                      resource_record_value="_" + "b"*32 + ".xyz.acm-validations.aws.")
+        external = [option[k][:-1] for k in ("resource_record_name", "resource_record_value")]
+        with TemporaryDirectory() as directory:
+            def evaluate(options, evidence=None, reused=None):
+                text = ('variable "base_domain" { default = "test.example" }\n'
+                        'variable "external_validation" {\n  type = tuple([string,string])\n'
+                        f'  default = {json.dumps(evidence)}\n}}\n'
+                        'variable "reused_challenge" {\n  type = tuple([string,string,string])\n'
+                        f'  default = {json.dumps(reused)}\n}}\n'
+                        f'locals {{\n  options = {json.dumps(options)}\n{body}}}\n')
+                (Path(directory) / "main.tf").write_text(text)
+                response = subprocess.run(["terraform", "console"], cwd=directory, check=True,
+                                          env=dict(HOME=directory, CHECKPOINT_DISABLE="1", PATH=os.environ["PATH"]),
+                                          input="jsonencode([" + ",".join(conditions) + "])\n",
+                                          text=True, capture_output=True)
+                return json.loads(json.loads(response.stdout))
+
+            self.assertEqual(evaluate([option, option]), [True, True, True])
+            reused = [external[0], "CNAME", external[1]]
+            self.assertEqual(evaluate([option], external, reused), [True, True, True])
+            self.assertEqual(evaluate([option], reused=reused), [True, True, True])
+            self.assertFalse(evaluate([option])[0])
+            self.assertFalse(evaluate([option], reused=[external[0], "TXT", external[1]])[0])
+            for field, value in (("resource_record_type", "TXT"), ("domain_name", "*.other.example"),
+                                 ("resource_record_name", "_" + "a"*32 + ".other.example."),
+                                 ("resource_record_value", "_" + "b"*32 + ".acm-validations.aws.invalid."),
+                                 ("resource_record_name", "_" + "c"*32 + ".test.example."),
+                                 ("resource_record_value", "_" + "c"*32 + ".xyz.acm-validations.aws.")):
+                with self.subTest(field=field, value=value):
+                    other = option | {field: value}
+                    self.assertEqual(evaluate([option, other]), [False, True, True])
+                    self.assertEqual(evaluate([other], external, reused)[1:], [False, False])
+                    self.assertFalse(evaluate([other], reused=reused)[0])
+
+
 class PolicyStatusChecks(unittest.TestCase):
     absent = ("An error occurred (NoSuchBucketPolicy) when calling the "
               "GetBucketPolicyStatus operation: The bucket policy does not exist")
@@ -314,7 +408,9 @@ class ProvisioningChecks(unittest.TestCase):
                 "s3_object_version": ARTIFACT["version"], "source_code_hash": ARTIFACT["sha256_b64"]}
         plan = saved_plan([change(address, code, "aws_lambda_function") for address in provision.RELEASE_FUNCTIONS]
                           + [change(provision.CONSOLE_SWITCH, {"code": "return request;"}, "aws_cloudfront_function")])
-        plan["prior_state"] = {"values": {"root_module": {"resources": [{"mode": "data"}]}}}
+        plan["prior_state"] = {"values": {"root_module": {"resources": [
+            {"mode": "data", "type": "aws_region", "name": "current", "values": {"name": "us-east-2"}}
+        ]}}}
         self.assertEqual(len(provision.check_plan(plan, BACKEND, inputs, True, None, {})), 5)
         with self.assertRaisesRegex(ReleaseRefused, "inconsistent"):
             provision.check_plan(plan, BACKEND, inputs, False, None, {})
@@ -364,6 +460,21 @@ class ProvisioningChecks(unittest.TestCase):
         changes[-1]["change"].update(actions=["update"], after={"code": "/releases/test/new"})
         with self.assertRaises(ReleaseRefused):
             check(plan)
+
+    def test_legacy_history_in_child_state_or_either_plan_side_stops(self):
+        args = BACKEND["role"], ReleaseRefused, BACKEND["state_bucket"]
+        for kind, values in [("aws_secretsmanager_secret", {}), ("aws_secretsmanager_secret_version", {}),
+                             ("aws_iam_role_policy", {"name": "read-history-cursor"}),
+                             ("aws_lambda_function", {"environment": [{"variables": {"HISTORY_CURSOR_KEY_ID": "x"}}]})]:
+            resource = change(f"module.api.{kind}.renamed", values, kind)
+            child = {"resources": [dict(resource, values=values)]}
+            with self.assertRaises(ReleaseRefused):
+                guard_plan({"prior_state": {"values": {"root_module": {"child_modules": [child]}}}}, *args)
+            for actions in (["create"], ["no-op"], ["delete"], ["delete", "create"]):
+                resource["change"].update(actions=actions, before=None if actions == ["create"] else values,
+                                          after=None if actions == ["delete"] else values)
+                with self.assertRaises(ReleaseRefused):
+                    guard_plan(saved_plan([resource]), *args)
 
     def test_protected_backend_in_prior_state_and_both_change_sides(self):
         for kind in ("aws_s3_bucket", "aws_s3_bucket_policy", "aws_s3_bucket_versioning", "aws_s3_object"):
@@ -780,10 +891,14 @@ class StackDispatch(unittest.TestCase):
                 if self.code_update:
                     changes[0]["change"]["before"]["s3_object_version"] = "old"
                     changes[0]["change"]["actions"] = ["update"]
-            return result(saved_plan(changes) | extra | {"applyable": not self.noop, "prior_state": {
+            plan = saved_plan(changes) | extra | {"applyable": not self.noop, "prior_state": {
                 "values": {"root_module": {"resources": [{"mode": "managed", "type": "random_password",
                                                            "address": "random_password.origin_verify",
-                                                           "values": {"result": "private diagnostic"}}]}}}})
+                                                           "values": {"result": "private diagnostic"}}]}}}}
+            if getattr(self, "pending", False):
+                pending_render(plan, self.planning_inputs)
+                self.damage(plan, root)
+            return result(plan)
         return result(b"")
 
     def locked(self, args, **kwargs):
@@ -910,10 +1025,14 @@ class StackDispatch(unittest.TestCase):
         review = next(iter(provision.BACKEND_REVIEWS.values()))
         del review["isolated_plan_permissions"]
         self.dispatch("bind")
-        self.assertIn("immutable CI Lambda ZIP version absent", self.dispatch("execute", 1))
+        self.assertIn("dispatch manifest", self.dispatch("execute", 1, CANDIDATE="101:105:" + "f"*64))
         self.assertFalse(self.objects or self.verbs)
         key = self.artifact["bucket"], self.artifact["key"]
-        self.objects[key] = (self.bundle / "lambda/lambda.zip").read_bytes()
+        self.dispatch("execute")
+        self.assertEqual(self.verbs, ["init", "plan", "show"])
+        self.assertEqual(self.objects, {key: (self.bundle / "lambda/lambda.zip").read_bytes()})
+        self.assertEqual((self.work / "output").read_text().splitlines()[-1], "outcome=inspected")
+        self.verbs.clear()
         before = self.objects.copy()
         def lookup(env, stage, service, action, *args, **kwargs):
             self.assertNotIn(action, ("put-object", "delete-object", "get-bucket-lifecycle-configuration"))
@@ -1058,7 +1177,9 @@ class StackDispatch(unittest.TestCase):
         attempt([], True)
         self.noop = False
         attempt([], True, drift=True)
-        attempt([meta, current, consumer(arn, key)], True)
+        attempt([meta, current, consumer(arn, key)])
+        attempt([meta, current])
+        attempt([resource("aws_iam_role_policy", dict(name="read-history-cursor"), name="cursor")])
         attempt([meta, current, consumer(arn, "2"*36)])
         attempt([meta, current, consumer(arn+"x", key)])
         attempt([consumer(arn, key)])
@@ -1219,7 +1340,7 @@ class StackDispatch(unittest.TestCase):
         self.objects[self.artifact["bucket"], self.artifact["key"]] = (self.bundle / "lambda/lambda.zip").read_bytes()
         console = "module.api.aws_lambda_function.console"
         faults = ("only-environment", "duplicate", "missing-console", "missing-instance", "duplicate-instance",
-                  "wrong-index", "wrong-module", "output", "unknown", "foreign-check",
+                  "wrong-index", "wrong-module", "output", "unknown", "foreign-check", "legacy-delete",
                   'module.network.aws_vpc_endpoint.interface["kms"]',
                   "module.keycloak.aws_wafv2_web_acl_association.keycloak[0]",
                   "module.keycloak.aws_lb_listener_rule.allowlisted_paths[4]",
@@ -1235,7 +1356,11 @@ class StackDispatch(unittest.TestCase):
             checks = plan["checks"]
             by_address = {row["address"]["to_display"]: row for row in checks}
             check = by_address[console]
-            if fault == "only-environment":
+            if fault == "legacy-delete":
+                legacy = change("aws_secretsmanager_secret.history_cursor[0]", None, "aws_secretsmanager_secret")
+                legacy["change"].update(before={"name": "private diagnostic"}, actions=["delete"])
+                plan["resource_changes"].append(legacy)
+            elif fault == "only-environment":
                 plan["checks"] = [by_address["var.environment"]]
             elif fault == "duplicate":
                 checks[0] = check
@@ -1282,7 +1407,7 @@ class StackDispatch(unittest.TestCase):
                     if fault == "unknown":
                         text = summary.read_text()
                         self.assertIn("INCOMPLETE", text)
-                        self.assertIn("cursor, ACL and audience", text)
+                        self.assertIn("ACL and audience", text)
                         self.assertNotIn("No changes.", text)
                         self.assertNotIn("kms", text + logs)
                         summary.unlink()
@@ -1394,6 +1519,232 @@ class StackDispatch(unittest.TestCase):
             self.assertEqual(product.terminal(env), json.loads(fields["release"]))
             with self.assertRaisesRegex(ReleaseRefused, "missing isolated preview binding"):
                 product.main(env, "bind")
+
+    def test_apply_refuses_disappeared_zip_without_republishing(self):
+        self.product_route(full=True)
+        self.plan()
+        del self.objects[self.artifact["bucket"], self.artifact["key"]]
+        saved = self.objects.copy()
+        self.assertIn("immutable CI Lambda ZIP version absent", self.dispatch("execute", 1))
+        self.assertEqual(self.objects, saved)
+        self.assertNotIn("apply", self.verbs)
+
+    def pending_route(self, reused=None, external=None):
+        self.product_route(full=True)
+        self.pending = True
+        self.damage = lambda plan, root: None
+        if reused:
+            region = "us-east-2" if reused == "existing_certificate" else "us-east-1"
+            arn = f"arn:aws:acm:{region}:{BACKEND['account']}:certificate/12345678-1234-1234-1234-123456789abc"
+            self.challenge = external or ["_" + "a"*32 + ".test.example", "_" + "b"*32 + ".abc.acm-validations.aws"]
+
+            def lookup(env, stage, service, action, *args, **kwargs):
+                name, value = self.challenge
+                wildcard = "*.test.example"
+                cert = dict(CertificateArn=arn, DomainName=wildcard)
+                if action == "list-certificates":
+                    return dict(CertificateSummaryList=[cert] if args[1] == region else [])
+                if action == "describe-certificate":
+                    return dict(Certificate=cert | dict(
+                        Status="ISSUED", SubjectAlternativeNames=[wildcard], Type="AMAZON_ISSUED",
+                        NotBefore="2020-01-01T00:00:00Z", NotAfter="2099-01-01T00:00:00Z", KeyAlgorithm="RSA_2048",
+                        DomainValidationOptions=[dict(DomainName=wildcard, ValidationStatus="SUCCESS",
+                            ResourceRecord=dict(Name=name.upper()+".", Type="CNAME", Value=value+"."))]))
+                if action == "list-resource-record-sets" and external:
+                    return dict(ResourceRecordSets=[dict(Name=name, Type="CNAME", ResourceRecords=[dict(Value=value)])])
+                return self.aws(env, stage, service, action, *args, **kwargs)
+
+            self.enterContext(patch.object(provision, "aws_json", lookup))
+
+    def check_external_mask(self, reused):
+        self.pending_route(reused, ["_" + "a"*32 + ".test.example", "_" + "b"*32 + ".abc.acm-validations.aws"])
+
+        def damage(plan, root):
+            change = next(row["change"] for row in plan["resource_changes"]
+                          if row["type"] == "aws_acm_certificate_validation")
+            if mask == "wrong name":
+                change["after"]["validation_record_fqdns"][0] = "_other.test.example"
+            elif mask == "omitted":
+                del change["after_unknown"]["validation_record_fqdns"]
+            else:
+                change["after_unknown"]["validation_record_fqdns"] = mask
+
+        self.damage = damage
+        for mask in ([True], [0], "wrong name"):
+            self.assertIn("unproven pending ACM", self.dispatch("execute", 1, OPERATION="PLAN"))
+        for mask in ("omitted", [False]):
+            self.assertIn("PENDING ACM", self.dispatch("execute", OPERATION="PLAN"))
+        self.plan()
+        self.assertNotIn("aws_route53_record.validation[0]", (self.work / "summary").read_text())
+        for mask in ([True], [0], [None], [], [False, False], None, False, {}, "wrong name"):
+            with self.subTest(mask=mask):
+                self.assertIn("unproven pending ACM", self.dispatch("execute", 1))
+                self.assertNotIn("apply", self.verbs)
+        self.damage = lambda plan, root: None
+        self.dispatch("execute")
+        self.assertEqual(self.verbs.count("apply"), 1)
+
+    def test_external_known_mask_reusing_ohio(self):
+        self.check_external_mask("existing_certificate")
+
+    def test_external_known_mask_reusing_viewer(self):
+        self.check_external_mask("viewer_certificate")
+
+    def check_missing_record(self, reused):
+        self.pending_route(reused)
+        self.plan()
+        self.assertIn("aws_route53_record.validation[0]", (self.work / "summary").read_text())
+        name, value = self.challenge
+        self.assertEqual(self.planning_inputs["reused_challenge"], [name, "CNAME", value])
+        def substitute(plan, root):
+            plan["variables"]["reused_challenge"]["value"] = None
+
+        self.damage = substitute
+        self.assertIn("unproven pending ACM", self.dispatch("execute", 1))
+        self.damage = lambda plan, root: None
+        for index in (0, 1):
+            original = self.challenge[index]
+            self.challenge[index] = "_c" + original[2:]
+            self.assertIn("reviewed inputs changed", self.dispatch("execute", 1))
+            self.assertNotIn("apply", self.verbs)
+            self.assertNotIn("release=", (self.work / "output").read_text())
+            self.challenge[index] = original
+        self.dispatch("execute")
+        self.assertEqual(self.verbs.count("apply"), 1)
+
+    def test_missing_record_reusing_ohio(self):
+        self.check_missing_record("existing_certificate")
+
+    def test_missing_record_reusing_viewer(self):
+        self.check_missing_record("viewer_certificate")
+
+    def test_pending_both_regions_approval_readback_and_issuance(self):
+        self.pending_route()
+        self.plan()
+        text = (self.work / "summary").read_text()
+        self.assertIn("PENDING ACM — checked during APPLY", text)
+        self.assertIn("aws_route53_record.validation[0]", text)
+        self.assertNotIn("release=", (self.work / "output").read_text())
+        self.dispatch("execute")
+        self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply", "output"])
+
+    def test_pending_external_read_only_standalone(self):
+        external = ["_" + "a"*32 + ".test.example", "_" + "b"*32 + ".abc.acm-validations.aws"]
+        self.pending_route("existing_certificate", external)
+        logs = self.dispatch("execute", OPERATION="PLAN")
+        self.assertIn("PENDING ACM — checked during APPLY", logs)
+        self.assertIn("aws_acm_certificate_validation.viewer[0]", logs)
+        self.assertNotIn(external[0], logs)
+        self.assertNotIn(external[1], logs)
+        self.assertEqual((self.work / "output").read_text().strip(), "outcome=inspected")
+        self.assertFalse(any(key.startswith("plans/") for _, key in self.objects))
+        external[1] = "_wrong.invalid"
+        self.dispatch("execute", 1, OPERATION="PLAN")
+
+    def test_pending_single_region_timeout_retains_attempt_and_blocks_release(self):
+        self.pending_route("viewer_certificate")
+        self.plan()
+        self.failure = subprocess.TimeoutExpired("terraform", 600)
+        self.dispatch("execute", 1)
+        self.assertNotIn("release=", (self.work / "output").read_text())
+        self.assertNotIn("output", self.verbs)
+        self.assertIn((BACKEND["state_bucket"], self.prefix+"attempts/202/start"), self.objects)
+        self.assertNotIn((BACKEND["state_bucket"], self.prefix+"attempts/202/success"), self.objects)
+
+    def test_pending_record_create_collision_stops_without_retry(self):
+        self.pending_route()
+        self.plan()
+        # Native non-overwriting CREATE lost a race after approval.
+        self.failure = True
+        self.dispatch("execute", 1)
+        self.dispatch("execute", 1)
+        self.assertEqual(self.verbs.count("apply"), 1)
+        self.assertNotIn("output", self.verbs)
+        self.assertNotIn("release=", (self.work / "output").read_text())
+
+    def test_pending_boolean_masks_on_plan_and_saved_readback(self):
+        self.pending_route("existing_certificate")
+
+        def damage(plan, root):
+            masks = {row["address"]: row["change"]["after_unknown"] for row in plan["resource_changes"]
+                     if "after_unknown" in row["change"]}
+            target = masks[address]
+            if field == "resource_record_value":
+                target = target["domain_validation_options"][0]
+            target[field] = value
+
+        record = "aws_route53_record.validation[0]"
+        cert = "aws_acm_certificate.viewer[0]"
+        validation = "aws_acm_certificate_validation.viewer[0]"
+        invalid = [(record, "records", mask) for mask in (1, [1], [], [True, True], [False], None)]
+        invalid.extend([(record, "allow_overwrite", 0), (cert, "resource_record_value", 1),
+                        (cert, "domain_name", 0), (validation, "region", 0),
+                        (validation, "validation_record_fqdns", [1])])
+        self.damage = damage
+        for address, field, value in invalid:
+            with self.subTest(stage="plan", field=field, value=value):
+                self.assertIn("unproven pending ACM", self.dispatch("execute", 1, OPERATION="PLAN"))
+        address, field, value = record, "records", True
+        self.assertIn("PENDING ACM", self.dispatch("execute", OPERATION="PLAN"))
+        self.plan()
+        for address, field, value in invalid:
+            with self.subTest(stage="readback", field=field, value=value):
+                self.assertIn("unproven pending ACM", self.dispatch("execute", 1))
+                self.assertNotIn("apply", self.verbs)
+                self.assertNotIn("release=", (self.work / "output").read_text())
+        address, field, value = record, "records", True
+        self.dispatch("execute")
+        self.assertEqual(self.verbs.count("apply"), 1)
+
+    def test_pending_readback_requires_exact_challenge_proof(self):
+        self.pending_route()
+        self.plan()
+        def damage(plan, root):
+            items = {r["address"]: r for r in plan["resource_changes"]}
+            cert = items["aws_acm_certificate.test[0]"]
+            dns = items["aws_route53_record.validation[0]"]["change"]
+            checks = {r["address"]["to_display"]: r for r in plan["checks"]}
+            check = checks["aws_route53_record.validation"]
+            if fault in checks:
+                row = checks[fault]
+                row["status"] = row["instances"][0]["status"] = "unknown"
+            elif fault == "extra":
+                source = root / "certificate.tf"
+                source.write_text(source.read_text().replace("    precondition {",
+                    '    precondition {\n      condition = local.unrelated\n      error_message = "other"\n    }\n'
+                    '    precondition {', 1))
+            elif fault == "reference":
+                row = next(r for r in plan["configuration"]["root_module"]["resources"]
+                           if r["address"] == "aws_acm_certificate_validation.viewer")
+                row["expressions"]["certificate_arn"]["references"] = ["aws_acm_certificate.test[0].arn"]
+            elif fault == "prior":
+                plan["prior_state"]["values"]["root_module"]["resources"].append(
+                    dict(address=cert["address"], mode="managed", type=cert["type"], values={}))
+            elif fault == "provider":
+                plan["configuration"]["root_module"]["resources"][0]["provider_config_key"] = "foreign"
+            elif fault == "duplicate":
+                check["instances"] *= 2
+            elif fault == "missing":
+                del check["instances"]
+            elif fault == "computed":
+                cert["change"]["after_unknown"]["domain_validation_options"][0]["resource_record_value"] = False
+            elif fault == "known":
+                cert["change"]["after"]["domain_validation_options"][0]["resource_record_type"] = "TXT"
+            elif fault == "update":
+                cert["change"].update(actions=["update"], before={})
+            elif fault == "account":
+                plan["variables"]["aws_account_id"]["value"] = "999999999999"
+            else:
+                dns["after"][fault] = {"zone_id": "ZOTHER", "type": "TXT", "allow_overwrite": True}[fault]
+
+        self.damage = damage
+        for fault in ("extra", "reference", "prior", "provider", "duplicate", "missing", "computed", "known", "update",
+                      "account", "zone_id", "type", "allow_overwrite", "module.api.var.edge_origin_verify",
+                      "module.console.var.origin_verify_secret", "module.api.aws_lambda_function.console"):
+            with self.subTest(fault=fault):
+                self.dispatch("execute", 1)
+                self.assertNotIn("apply", self.verbs)
+                self.assertNotIn("release=", (self.work / "output").read_text())
 
     def test_product_changed_requires_apply_then_post_state(self):
         import verify_test_release as verify

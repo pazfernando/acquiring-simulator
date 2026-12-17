@@ -129,10 +129,18 @@ def discover(read, inputs, state):
           "two usable stable test zones required")
     owned = state["certs"] if state else []
     shared = []
-    selected = {}
+    selected, evidence = {}, {}
     for region, key in ((REGION, "existing_certificate"), ("us-east-1", "viewer_certificate")):
         managed = [arn for arn in owned if arn.split(":")[3] == region]
-        selected[key] = select_certificate(read, inputs, region, managed, challenges, shared)
+        selected[key], evidence[key] = select_certificate(read, inputs, region, managed, challenges, shared)
+    # A reused certificate's challenge is evidence even when DNS is missing.
+    reused = None
+    reused_keys = [key for key, arn in selected.items() if arn is not None]
+    if len(reused_keys) == 1:
+        challenge = evidence[reused_keys[0]]
+        check(challenge, "missing reused ACM challenge")
+        name, value = challenge
+        reused = [name, "CNAME", value]
     external = None
     if None in selected.values() and not challenges:
         for challenge in shared:
@@ -145,12 +153,14 @@ def discover(read, inputs, state):
                       "conflicting shared validation record")
                 external = challenge
         check(not owned or external, "missing validation ownership")
-    return inputs | selected | {"availability_zones": chosen, "external_validation": external}
+    return inputs | selected | {"availability_zones": chosen, "external_validation": external,
+                                "reused_challenge": reused}
 
 
 def select_certificate(read, inputs, region, owned, challenges, shared):
     base = inputs["base_domain"]
     candidates = []
+    challenge = None
     wildcard = "*." + base
     for summary in certificate_summaries(read, region):
         primary = summary["DomainName"].lower()
@@ -178,15 +188,15 @@ def select_certificate(read, inputs, region, owned, challenges, shared):
         candidates.append(arn)
         if arn in owned:
             check(primary == wildcard, "unexpected managed wildcard identity")
-        validation = [v["ResourceRecord"] for v in cert.get("DomainValidationOptions", [])
-                      if v["DomainName"].lower() == wildcard and v["ValidationStatus"] == "SUCCESS"
-                      and "ResourceRecord" in v]
-        if validation or arn in owned:
-            check(len(validation) == 1 and validation[0]["Type"] == "CNAME", "unverified ACM challenge")
-            challenge = [validation[0]["Name"].lower().rstrip("."), validation[0]["Value"].rstrip(".")]
+        options = [v for v in cert.get("DomainValidationOptions", []) if v["DomainName"].lower() == wildcard]
+        if any("ResourceRecord" in option for option in options) or arn in owned:
+            check(len(options) == 1 and options[0]["ValidationStatus"] == "SUCCESS"
+                  and options[0].get("ResourceRecord", {}).get("Type") == "CNAME", "unverified ACM challenge")
+            record = options[0]["ResourceRecord"]
+            challenge = [record["Name"].lower().removesuffix("."), record["Value"].removesuffix(".")]
             check(challenge[0].startswith("_") and challenge[0].partition(".")[2] == base
                   and (not challenges or challenges == [challenge]) and (not shared or challenge == shared[0]),
                   "unverified ACM challenge")
             shared.append(challenge)
     check(len(candidates) <= 1 and (not owned or owned == candidates), "ambiguous wildcard ownership")
-    return candidates[0] if candidates and not owned else None
+    return (candidates[0] if candidates and not owned else None), challenge

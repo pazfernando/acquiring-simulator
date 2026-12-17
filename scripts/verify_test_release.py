@@ -12,7 +12,9 @@ from zipfile import ZipFile
 
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS, PROVENANCE, ROOT, files, handlers
 from package_candidate import TEST_BACKEND_HANDLERS
-from terraform_test_plan import BACKENDS, IDENTITY, REGION, input_name, live_trace_validators, object_version, valid_state_key
+from terraform_test_plan import (
+    BACKENDS, IDENTITY, REGION, derived_hosts, input_name, live_trace_validators, object_version, valid_state_key,
+)
 from test_aws_binding import test_identity, valid_role
 import test_terraform_root
 
@@ -120,25 +122,27 @@ def plan_configuration(inputs):
     """Project the reviewed issuer and trust generation into full-stack settings."""
     pin = test_terraform_root.TEST_EXTENSION_ARN
     profile = TEST_PROFILE
-    missing = []
+    evidence = {
+        "account": "account binding", "region": "region binding",
+        "keycloak_image_digest": "Keycloak image digest",
+        "issuer": "issuer enrollment", "claims": "registration of derived audiences and demo subject",
+        "test_service_subjects": "service subjects",
+        "test_acl_identity": "ACL assertion, SSM version and KMS binding",
+        "trust": "ACL and processor mTLS trust generations", "valid_until": "identity validity",
+    }
+    missing = [label for key, label in evidence.items() if not profile.get(key)]
     if not pin:
         missing.append("verified Ohio Arm64 extension version")
-    for key, label in (("keycloak_image_digest", "Keycloak image digest"),
-                       ("issuer", "issuer enrollment"), ("claims", "registered claims"),
-                       ("test_service_subjects", "service subjects"),
-                       ("test_acl_identity", "ACL assertion, SSM version and KMS binding"),
-                       ("trust", "ACL and processor mTLS trust generations"),
-                       ("valid_until", "identity validity")):
-        if not profile.get(key):
-            missing.append(label)
-    require(not missing, "missing reviewed TEST inputs: " + ", ".join(missing))
-    require(profile.keys() == {"account", "region", "issuer", "claims", "keycloak_image_digest",
-                               "test_service_subjects", "test_acl_identity", "trust", "valid_until"}
+    require(not missing, "missing reviewed TEST evidence in protected revision (not workflow settings): "
+            + ", ".join(missing))
+    require(profile.keys() == evidence.keys()
             and profile["account"] == inputs["aws_account_id"]
-            and profile["region"] == inputs["aws_region"] == REGION
-            and profile["issuer"] == f"https://auth.{inputs['base_domain']}/realms/acq-test"
-            and profile["claims"] == IDENTITY and type(profile["valid_until"]) is int
-            and profile["valid_until"] > time() + 1200, "unverified TEST issuer or expired identity generation")
+            and profile["region"] == inputs["aws_region"] == REGION, "verify TEST profile schema, account and region")
+    issuer = f"https://{derived_hosts(inputs['base_domain'])['auth_fqdn']}/realms/acq-test"
+    require(profile["issuer"] == issuer and profile["claims"] == IDENTITY,
+            "verify TEST issuer enrollment and registered claims against derived hosts and identities")
+    require(type(profile["valid_until"]) is int and profile["valid_until"] > time() + 1200,
+            "renew reviewed TEST identity generation; more than 20 minutes of validity required")
     require_live_trace_inputs(profile, profile["account"])
     require(profile["test_acl_identity"]["extension_arn"] == pin
             and len(set(profile["test_service_subjects"].values()) | {IDENTITY["demo_subject"]}) == 3,

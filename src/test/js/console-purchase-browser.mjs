@@ -86,7 +86,8 @@ try {
       assert.equal(subscription.connectionEpoch, "fixture-epoch");
       assert.deepEqual(subscription.context, { acquirerRef: config.demoContext.acquirerRef,
         merchantRef: config.demoContext.merchantRef });
-      socket.send(JSON.stringify({ ...subscription, action: "subscribed", generation: 1 }));
+      socket.send(JSON.stringify({ ...subscription, action: "subscribed", generation: 1,
+        headSequence: 0, expiryRevision: 0, firstRetainedSequence: 1 }));
     });
   });
 
@@ -232,7 +233,7 @@ try {
   async function readSnapshot(payment, count, reference, outcome) {
     await target.fill(payment);
     await read.click();
-    await status.filter({ hasText: `Fixed snapshot ${count} loaded via HTTP.` }).waitFor();
+    await status.filter({ hasText: `History through head ${count} read via HTTP.` }).waitFor();
     assert.equal(await rows.count(), count);
     const snapshot = reads.at(-1);
     assert.equal(snapshot.path, historyPath(payment));
@@ -282,14 +283,16 @@ try {
         headers: { authorization: `Bearer ${accessToken}` }, redirect: "error"
       });
       assert.equal(persisted.status, 200);
-      const { event: record, sourceSequence } = (await persisted.json()).events.at(-1);
-      const frame = { ...subscription, action: "event", generation: 1,
-        authority: "RECORDED_EVENT", sourceSequence, record };
-      socket.send(JSON.stringify({ ...frame, context: { ...frame.context, acquirerRef: "FOREIGN" } }));
-      socket.send(JSON.stringify(frame));
-      socket.send(JSON.stringify(frame));
-      await page.locator("#live-events li").filter({ hasText: response.body.authorizationReference }).waitFor();
-      assert.equal(await page.locator("#live-events li").count(), 1);
+      for (const { event: record, sourceSequence, eventSha256 } of (await persisted.json()).events) {
+        const frame = { ...subscription, action: "event", generation: 1,
+          authority: "RECORDED_EVENT", sourceSequence, record, eventSha256,
+          producerId: record.producerId, eventId: record.eventId };
+        socket.send(JSON.stringify({ ...frame, context: { ...frame.context, acquirerRef: "FOREIGN" } }));
+        socket.send(JSON.stringify(frame));
+        socket.send(JSON.stringify(frame));
+      }
+      await page.locator("#live-events li").nth(2).filter({ hasText: response.body.authorizationReference }).waitFor();
+      assert.equal(await page.locator("#live-events li").count(), 3);
       outage = true;
       await socket.close({ code: 1011 });
       await page.locator("#live-status").filter({ hasText: "Live trace unavailable." }).waitFor();

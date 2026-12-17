@@ -66,12 +66,12 @@ public final class ConsoleIntegrationEntryPoint {
     public static ConsoleIntegrationEntryPoint forLocalHistory(
             ConsoleOriginVerificationGate gate, TrustedIssuerConfiguration issuer,
             JwksSource offlineKeys, ConsoleHistoryMandateRegistry mandates, EventStore store,
-            EventHistoryReader reader, ConsoleHistoryCursorCodec cursors, String environment,
+            EventHistoryReader reader, String environment,
             ConsoleOriginDenialSink denials, Clock clock, String appVersion) {
         ConsoleAuthorizer authorizer =
                 ConsoleTokenComposition.bearerAccessTokenAuthorizer(issuer, offlineKeys, clock);
         ConsoleHistoryRoute history = new ConsoleHistoryRoute(authorizer, mandates, store, reader,
-                cursors, environment, ConsoleHistoryRoute.MAX_CURSOR_TTL_SECONDS, clock);
+                environment, clock);
         return new ConsoleIntegrationEntryPoint(gate, history::handle, denials, clock, appVersion);
     }
 

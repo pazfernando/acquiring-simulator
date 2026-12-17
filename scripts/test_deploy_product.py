@@ -358,7 +358,7 @@ class ProductGate(unittest.TestCase):
 
     def test_full_route_never_uses_foundation_or_manual_inputs(self):
         env = environment()
-        with self.assertRaisesRegex(ReleaseRefused, "extension"):
+        with self.assertRaisesRegex(ReleaseRefused, "protected revision.*issuer enrollment.*extension"):
             stack.configure(env, BACKEND.copy())
         for delta in ({"CANDIDATE": ""}, {"CANDIDATE": "invalid"}, {"GITHUB_WORKFLOW_REF": "terraform.yml"}):
             with self.assertRaises((ReleaseRefused, tf.PlanError)):
@@ -376,6 +376,14 @@ class ProductGate(unittest.TestCase):
         self.assertEqual(binding["product"], env["CANDIDATE"])
         self.assertNotIn("preview", binding)
         self.assertEqual(inputs["test_service_subjects"], profile["test_service_subjects"])
+        self.assertEqual(profile["issuer"], f"https://{inputs['auth_fqdn']}/realms/acq-test")
+        self.assertEqual(profile["claims"], {key: inputs[key] for key in tf.IDENTITY})
+        with self.assertRaisesRegex(ReleaseRefused, "registered claims") as error:
+            stack.configure(env | {"BASE_DOMAIN": "private.example"}, BACKEND.copy())
+        self.assertNotIn("private.example", str(error.exception))
+        with patch.dict(profile, claims=tf.IDENTITY | {"acl_audience": "other"}), \
+                self.assertRaisesRegex(ReleaseRefused, "registered claims"):
+            stack.configure(env, BACKEND.copy())
         for name in tf.BACKENDS:
             self.assertTrue(inputs[name + "_backend_lambda_invoke_arn"].endswith(f"{name}:test/invocations"))
         for delta in (dict(issuer="foreign"), dict(claims={}), dict(valid_until=0), dict(trust={}),
@@ -476,7 +484,7 @@ class ProductGate(unittest.TestCase):
                 mock(stack, "candidate_run", return_value="101")
                 mock(stack, "require_current_main")
                 mock(stack, "observe_backend", return_value=state | {"serial": 3} if failure == "state" else state)
-                mock(product, "stage", return_value=package | {"run": "101", "artifact_id": "105"})
+                publication = mock(product, "stage", return_value=package | {"run": "101", "artifact_id": "105"})
                 marker = mock(stack, "put_once", return_value={"ChecksumSHA256": "verified"},
                               side_effect=stack.put_once if failure == "reservation" else None)
                 mock(product, "install", side_effect=install)
@@ -495,6 +503,7 @@ class ProductGate(unittest.TestCase):
                     self.assertEqual(marker.call_count, 0 if early else 1)
                 else:
                     product.deploy(*args)
+                    self.assertIs(publication.call_args.kwargs["publish"], False)
                     self.assertEqual(events, sequence)
                     self.assertTrue(marker.call_args.args[2].endswith("/success"))
                     start = marker.call_args_list[0].args[2]

@@ -174,7 +174,7 @@ try {
     return route.abort();
   });
 
-  const unauthenticated = await fetch(`${loopback}${historyPath}?snapshot=new&after=0`);
+  const unauthenticated = await fetch(`${loopback}${historyPath}?after=0&limit=100`);
   assert.equal(unauthenticated.status, 401);
   assert.deepEqual(await unauthenticated.json(), { version: 1, error: "UNAUTHENTICATED", action: null });
 
@@ -229,24 +229,16 @@ try {
   assert.equal(await rows.count(), 100);
 
   await next.click();
-  await coverage.filter({ hasText: "Covered through 101 of 101. Coverage accounted for through snapshot." }).waitFor();
-  assert.equal(await rows.count(), 101);
-  assert.match(await rows.last().textContent(), /^101 · /);
+  await coverage.filter({ hasText: "Covered through 102 of 102. Requested interval covered." }).waitFor();
+  assert.equal(await rows.count(), 102);
+  assert.match(await rows.last().textContent(), /^102 · /);
 
   await read.click();
   await coverage.filter({ hasText: "Covered through 100 of 102. Coverage incomplete." }).waitFor();
   await next.click();
-  await status.filter({ hasText: "Snapshot no longer available." }).waitFor();
-  assert.equal(await rows.count(), 0);
-  assert.equal(await coverage.textContent(), "");
+  await coverage.filter({ hasText: "Expired ranges: 1–1." }).waitFor();
   assert.equal(await next.isDisabled(), true);
   assert.equal(historyRequests.length, 4);
-
-  await read.click();
-  await coverage.filter({ hasText: "Resumed after 100. Covered through 102 of 102." }).waitFor();
-  assert.equal(await rows.count(), 2);
-  assert.match(await rows.first().textContent(), /^101 · /);
-  assert.match(await rows.last().textContent(), /^102 · /);
 
   await target.fill(foreignTransaction);
   assert.equal(await rows.count(), 0);
@@ -273,29 +265,26 @@ try {
   assert.equal(await rows.count(), 0);
   assert.equal(await coverage.textContent(), "");
   assert.equal(await next.isDisabled(), true);
-  assert.equal(await status.textContent(), "No snapshot loaded.");
+  assert.equal(await status.textContent(), "No history loaded.");
 
   await read.click();
   await status.filter({ hasText: "History read refused (HTTP 403)." }).waitFor();
   assert.equal(await rows.count(), 0);
 
-  assert.deepEqual(historyRequests.map(({ status }) => status), [200, 200, 200, 410, 200, 404, 200, 403]);
-  assert.deepEqual([...historyRequests[0].query], [["snapshot", "new"], ["after", "0"]]);
-  assert.deepEqual([...historyRequests[1].query.keys()], ["cursor"]);
-  assert.ok(historyRequests[1].query.get("cursor"));
-  assert.deepEqual([...historyRequests[4].query], [["snapshot", "new"], ["after", "100"]]);
-  assert.deepEqual(historyRequests[3].body, { version: 1, error: "RESYNC_REQUIRED", action: "RESYNC_REQUIRED" });
-  assert.equal(historyRequests[5].path, foreignPath);
-  assert.deepEqual(historyRequests[5].body, { version: 1, error: "NOT_FOUND", action: null });
-  assert.deepEqual([...historyRequests[7].query], [["snapshot", "new"], ["after", "0"]]);
-  assert.deepEqual(historyRequests[7].body, { version: 1, error: "CONTEXT_DENIED", action: null });
+  assert.deepEqual(historyRequests.map(({ status }) => status), [200, 200, 200, 200, 404, 200, 403]);
+  for (const [i, after] of [0, 100, 0, 100, 0, 0, 0].entries()) {
+    assert.deepEqual([...historyRequests[i].query], [["after", String(after)], ["limit", "100"]]);
+  }
+  assert.equal(historyRequests[4].path, foreignPath);
+  assert.deepEqual(historyRequests[4].body, { version: 1, error: "NOT_FOUND", action: null });
+  assert.deepEqual(historyRequests[6].body, { version: 1, error: "CONTEXT_DENIED", action: null });
   assert.equal(exchanges, 2);
   assert.deepEqual(purchases, []);
   assert.deepEqual(unexpected, []);
   assert.deepEqual(sockets, []);
   assert.deepEqual(pageErrors, []);
   console.log(`K1/H1 Chromium ${browser.version()}: unchanged app modules; exact /api + strict capability; `
-    + "two PKCE exchanges; loopback history 200/200/200/410/200/404/200/403; fixed head, explicit recovery, "
+    + "two PKCE exchanges; loopback history 200/200/200/200/404/200/403; moving head, explicit recovery, "
     + "foreign target isolated, no stale rows after credential replacement, current mandate refusal; "
     + "0 purchase requests, WebSockets, unexpected URLs or page errors.");
 } finally {

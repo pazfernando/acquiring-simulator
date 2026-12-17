@@ -40,6 +40,13 @@ class PreviewChecks(unittest.TestCase):
             root = materialize(Path(directory))
             self.assertEqual((root / "main.tf").read_text().count("local.test_certificate_arn"), 5)
             self.assertEqual((root / "main.tf").read_text().count("local.viewer_certificate_arn"), 1)
+            api = root.parents[1] / "modules/api"
+            graph = "\n".join(f.read_text() for folder in (root, api) for f in folder.glob("*.tf"))
+            for retired in ("history_cursor", "HISTORY_CURSOR", "READPASS#", "TestHistoryReadPasses",
+                            '"cursor"', '"aws_secretsmanager_secret"', '"aws_secretsmanager_secret_version"'):
+                self.assertNotIn(retired, graph)
+            for required in ("WS_API_AUDIENCE", "test_acl_identity", "EDGE_ORIGIN_VERIFY", "origin_verify"):
+                self.assertIn(required, graph)
             self.assertNotIn("test_history_cursor", (root / "variables_inputs.tf").read_text())
             self.assertIn("allow_overwrite = false", (root / "certificate.tf").read_text())
         with self.assertRaisesRegex(preview.PlanError, "legacy cursor"):
@@ -68,6 +75,10 @@ class PreviewChecks(unittest.TestCase):
                 self.assertEqual(read.call_args_list[4].args[-2:], ("--starting-token", replies[0]["NextToken"]))
             return selected
 
+        with self.assertRaisesRegex(preview.PlanError, "missing reused ACM challenge"):
+            select()
+        cert["DomainValidationOptions"] = [dict(DomainName="*.test.example", ValidationStatus="SUCCESS",
+            ResourceRecord=dict(Name="_proof.test.example.", Type="CNAME", Value="_value.example."))]
         apex = cert | dict(DomainName="test.example", SubjectAlternativeNames=["test.example", "*.test.example"])
         summary = dict(DomainName="test.example", CertificateArn=arn,
                        SubjectAlternativeNameSummaries=apex["SubjectAlternativeNames"],
@@ -97,14 +108,13 @@ class PreviewChecks(unittest.TestCase):
                 select()
             del records[key]
         with self.assertRaisesRegex(preview.PlanError, "challenge"):
-            select({"zones": ["us-east-2a", "us-east-2b"], "certs": [arn]})
+            select({"zones": ["us-east-2a", "us-east-2b"], "certs": [arn]},
+                   [{"CertificateSummaryList": [cert]}, {"Certificate": cert | dict(DomainValidationOptions=[])}])
         with self.assertRaisesRegex(preview.PlanError, "managed wildcard"):
             select({"zones": ["us-east-2a", "us-east-2b"], "certs": [arn]},
                    [{"CertificateSummaryList": [summary]}, {"Certificate": apex}])
         state = {"zones": ["us-east-2a", "us-east-2b"], "certs": [arn],
                  "challenges": [["_proof.test.example", "_value.example"]]}
-        cert["DomainValidationOptions"] = [dict(DomainName="*.test.example", ValidationStatus="SUCCESS",
-            ResourceRecord=dict(Name="_proof.test.example.", Type="CNAME", Value="_value.example."))]
         records["ResourceRecordSets"].append(dict(Name="_proof.test.example.", Type="CNAME",
                                                   ResourceRecords=[dict(Value="_value.example.")]))
         self.assertIsNone(select(state))
@@ -136,9 +146,9 @@ class PreviewChecks(unittest.TestCase):
         ohio, viewer = map(certificate, ("us-east-2", "us-east-1"))
         record = dict(Name=challenge["Name"], Type="CNAME", ResourceRecords=[dict(Value=challenge["Value"])])
 
-        def run(regional, edge, state=None):
+        def run(regional, edge, state=None, missing=False):
             replies = [{"HostedZone": dict(Id="ZTEST", Name="test.example.", Config={"PrivateZone": False})},
-                       dict(IsTruncated=False, ResourceRecordSets=[record]), {"AvailabilityZones": zones}]
+                       dict(IsTruncated=False, ResourceRecordSets=[] if missing else [record]), {"AvailabilityZones": zones}]
             for group in (regional, edge):
                 replies.append({"CertificateSummaryList": group})
                 replies.extend({"Certificate": cert} for cert in group)
@@ -154,6 +164,15 @@ class PreviewChecks(unittest.TestCase):
             self.assertEqual(selected["viewer_certificate"], viewer["CertificateArn"] if edge else None)
             self.assertEqual(selected["external_validation"], None if regional and edge else
                              ["_proof.test.example", "_expected.example"])
+        for regional, edge in (([ohio], []), ([], [viewer])):
+            selected = run(regional, edge, missing=True)
+            self.assertIsNone(selected["external_validation"])
+            self.assertEqual(selected["reused_challenge"], ["_proof.test.example", "CNAME", "_expected.example"])
+        option = ohio["DomainValidationOptions"][0]
+        for options in ([], [option, option], [option | dict(ValidationStatus="FAILED")],
+                        [option | dict(ResourceRecord=challenge | dict(Type="TXT"))]):
+            with self.assertRaisesRegex(preview.PlanError, "challenge"):
+                run([ohio | dict(DomainValidationOptions=options)], [], missing=True)
         state = dict(zones=[z["ZoneName"] for z in zones], certs=[ohio["CertificateArn"], viewer["CertificateArn"]],
                      challenges=[["_proof.test.example", "_expected.example"]])
         self.assertIsNone(run([ohio], [viewer], state)["external_validation"])

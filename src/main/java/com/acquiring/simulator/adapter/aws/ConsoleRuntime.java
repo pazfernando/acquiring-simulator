@@ -1,7 +1,6 @@
 package com.acquiring.simulator.adapter.aws;
 
 import com.acquiring.simulator.console.ConsoleAuthorizationRoute;
-import com.acquiring.simulator.console.ConsoleHistoryCursorCodec;
 import com.acquiring.simulator.console.ConsoleHistoryRoute;
 import com.acquiring.simulator.console.ConsoleHttpRequest;
 import com.acquiring.simulator.console.ConsoleHttpResponse;
@@ -17,9 +16,7 @@ import java.net.URI;
 import java.time.Clock;
 import java.util.Objects;
 import java.util.Set;
-import java.util.function.BiFunction;
 import java.util.function.Function;
-import java.util.function.Supplier;
 
 /**
  * Cold-start composition for the deployed console Lambda.
@@ -35,7 +32,7 @@ import java.util.function.Supplier;
  * {@code ANY /api/{proxy+}} integration is handed to
  * {@link ConsoleIntegrationEntryPoint#handle}.</p>
  *
- * <p>Test history uses the verified browser token, current registry and shared read-pass store.
+ * <p>Test history uses the verified browser token, current registry and event source.
  * The optional test purchase route requires the separate S2 service identity.</p>
  */
 final class ConsoleRuntime {
@@ -75,22 +72,14 @@ final class ConsoleRuntime {
         }
         var token = tokenConfiguration(environment, false);
         String registry = required(environment, "REGISTRY_TABLE");
-        String passes = required(environment, "CONNECTIONS_TABLE");
-        String ttl = required(environment, "CONNECTIONS_TTL_ATTRIBUTE");
         String events = required(environment, "EVENT_TABLE");
-        String keyId = required(environment, "HISTORY_CURSOR_KEY_ID");
-        String secret = required(environment, "HISTORY_CURSOR_SECRET_ARN");
         var authorizer = ConsoleTokenComposition.bearerAccessTokenAuthorizer(token,
                 HttpJwksSource.forConfiguration(token), clock);
         var db = AwsRuntime.db();
         var mandates = new HostedDemoMandates(db, registry, token.issuer(), token.demoSubject());
-        // Resolve AWSCURRENT on every history request, including warm invocations.
-        var history = perHistoryRequest(() -> TestCursorSecret.load(environment, secret, keyId),
-                (request, cursors) -> new ConsoleHistoryRoute(authorizer, mandates,
-                        context -> DynamoEventStore.readHead(db, events, context),
-                        new DynamoEventHistoryReader(db, events), cursors, "test",
-                        ConsoleHistoryRoute.MAX_CURSOR_TTL_SECONDS, clock,
-                        new DynamoHistoryReadPassStore(db, passes, ttl)).handle(request));
+        var history = new ConsoleHistoryRoute(authorizer, mandates,
+                context -> DynamoEventStore.readHead(db, events, context),
+                new DynamoEventHistoryReader(db, events), "test", clock);
 
         var unavailable = deployedApplication();
         var purchase = "true".equals(environment.apply("TEST_ACL_ENABLED"))
@@ -106,19 +95,13 @@ final class ConsoleRuntime {
             var routed = new ConsoleHttpRequest(request.method(), request.path().substring(4),
                     request.headers(), request.body(), request.query());
             if (ConsoleHistoryRoute.transactionIdOf(routed.path()) != null) {
-                return history.apply(routed);
+                return history.handle(routed);
             }
             if (purchase != null && ConsoleAuthorizationRoute.PATH.equals(routed.path())) {
                 return purchase.handle(routed);
             }
             return unavailable.apply(routed);
         };
-    }
-
-    static Function<ConsoleHttpRequest, ConsoleHttpResponse> perHistoryRequest(
-            Supplier<ConsoleHistoryCursorCodec> current,
-            BiFunction<ConsoleHttpRequest, ConsoleHistoryCursorCodec, ConsoleHttpResponse> handle) {
-        return request -> handle.apply(request, current.get());
     }
 
     static TrustedIssuerConfiguration tokenConfiguration(Function<String, String> env,

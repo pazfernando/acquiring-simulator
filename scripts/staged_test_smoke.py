@@ -87,22 +87,23 @@ def check_recovery(recovery, trace, tx, context):
     require(recovery["websocket_blocked_throughout"] is True, message)
     first, second = recovery["initial"], recovery["next"]
     for page in (first, second):
-        fields(page, {"source", "transaction_sha256", "context_sha256", "head", "representation_sha256",
-                      "fingerprint_sha256", "cursor_in", "cursor_out", "events"}, message)
+        fields(page, {"source", "transaction_sha256", "context_sha256", "head", "after", "limit",
+                      "coveredThrough", "events"}, message)
         require(page["source"] == "authorized_persisted_http" and page["transaction_sha256"] == tx
-                and page["context_sha256"] == context and type(page["head"]) is int
-                and digest(page["representation_sha256"]) and digest(page["fingerprint_sha256"])
-                and isinstance(page["events"], list) and page["events"], message)
+                and page["context_sha256"] == context
+                and all(type(page[k]) is int for k in ("head", "after", "limit", "coveredThrough"))
+                and isinstance(page["events"], list) and 0 < len(page["events"]) <= page["limit"] <= 100
+                and 0 <= page["after"] < page["coveredThrough"] <= page["head"] <= 999999999999
+                and page["coveredThrough"] == page["after"] + len(page["events"]), message)
     events = []
     for sequence, event in enumerate(first["events"] + second["events"], start=1):
         fields(event, {"sequence", "event_sha256"}, message)
         require(type(event["sequence"]) is int and event["sequence"] == sequence
                 and digest(event["event_sha256"]), message)
         events.append(event["event_sha256"])
-    require(first["cursor_in"] is None and digest(first["cursor_out"])
-            and second["cursor_in"] == first["cursor_out"] and second["cursor_out"] is None
-            and all(first[key] == second[key] for key in ("head", "representation_sha256", "fingerprint_sha256"))
-            and len(events) == first["head"] == len(set(events))
+    require(first["after"] == 0 and first["coveredThrough"] < first["head"]
+            and second["after"] == first["coveredThrough"] and second["head"] >= first["head"]
+            and len(events) == len(set(events))
             and trace["sequence"] <= len(events) and events[trace["sequence"] - 1] == trace["event_sha256"], message)
 
 
@@ -179,8 +180,8 @@ class StagedSmokeRunner:
             "smoke_config_sha256": self.config_sha256, "context_sha256": context,
             "transaction_sha256": tx, "expected_outcome": config["expected_outcome"],
             "event_sha256": trace["event_sha256"], "evidence_source_sha256": config["evidence_source_sha256"],
-            "snapshot": {key: recovery["initial"][key]
-                         for key in ("head", "representation_sha256", "fingerprint_sha256")},
+            "pages": [{key: recovery[step][key] for key in ("after", "limit", "head", "coveredThrough")}
+                      for step in ("initial", "next")],
             "counts": [{key: item[key] for key in ("receipt_sha256", "covered_through_ns", "claims", "sends")}
                        for item in (baseline, before, after)],
             "started_at": started_ns // SECOND, "finished_at": finished_ns // SECOND, "checks": checks,

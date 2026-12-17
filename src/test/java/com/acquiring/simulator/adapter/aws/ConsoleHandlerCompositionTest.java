@@ -35,7 +35,7 @@ import org.junit.jupiter.api.Test;
  * handler from being constructed at all.</p>
  *
  * <p>The last test records the deliberately limited composition: the two existing route shapes pass
- * the gate and then answer {@code 503 UNAVAILABLE}, because the authorizer, registry and cursor-key
+ * the gate and then answer {@code 503 UNAVAILABLE}, because the authorizer and registry
  * collaborators are undelivered (K1, A-4). It asserts that honest answer, not business behaviour.</p>
  */
 class ConsoleHandlerCompositionTest {
@@ -127,6 +127,24 @@ class ConsoleHandlerCompositionTest {
         assertThatThrownBy(() -> new ConsoleHandler(environment(ORIGIN_VERIFY, null)))
                 .as("absent AWS_LAMBDA_FUNCTION_VERSION")
                 .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void coldAndWarmTestHistoryRequireOnlyOrdinaryLoginBeforeReading() throws Exception {
+        var settings = Map.of("ENVIRONMENT", "test", "OIDC_ISSUER_URL", "https://issuer.invalid",
+                "OAUTH_AUDIENCE_CONSOLE", "console-api", "WS_API_AUDIENCE", "ws-api",
+                "DEMO_SUBJECT", "demo", "REGISTRY_TABLE", "registry", "EVENT_TABLE", "events");
+        var baseline = resolver();
+        try (var runtime = org.mockito.Mockito.mockStatic(AwsRuntime.class)) {
+            var db = org.mockito.Mockito.mock(software.amazon.awssdk.services.dynamodb.DynamoDbClient.class);
+            runtime.when(AwsRuntime::db).thenReturn(db);
+            var handler = new ConsoleHandler(key -> settings.getOrDefault(key, baseline.apply(key)));
+            for (int request = 0; request < 2; request++) {
+                var response = call(handler, "GET", "/api/console/v1/transactions/TXN-1/events", ORIGIN_VERIFY);
+                assertThat(response.path("statusCode").asInt()).isEqualTo(401);
+            }
+            org.mockito.Mockito.verifyNoInteractions(db);
+        }
     }
 
     @Test

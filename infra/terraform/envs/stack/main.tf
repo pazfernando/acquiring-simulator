@@ -105,14 +105,7 @@ module "api" {
   event_table_arn     = module.data.table_arns["events"]
   registry_table_name = module.data.registry_table
   registry_table_arn  = module.data.table_arns["registry"]
-  test_history = var.environment == "test" ? {
-    connections_table_name = module.data.connections_table
-    connections_table_arn  = module.data.table_arns["connections"]
-    ttl_attribute          = var.connections_ttl_attribute
-    ws_audience            = var.ws_audience
-    cursor_key_id          = aws_secretsmanager_secret_version.history_cursor[0].version_id
-    cursor_secret_arn      = aws_secretsmanager_secret.history_cursor[0].arn
-  } : null
+  test_ws_audience    = var.environment == "test" ? var.ws_audience : null
   test_acl_identity = var.environment == "test" && var.test_acl_identity != null ? merge(var.test_acl_identity, {
     fqdn          = var.acl_fqdn
     parameter_arn = "arn:aws:ssm:${var.aws_region}:${var.aws_account_id}:parameter${var.test_acl_identity.parameter_name}"

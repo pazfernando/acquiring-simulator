@@ -80,8 +80,8 @@ class FakeBrowser:
         return self.request("POST", "/block-live")
 
     def recover(self):
-        return {"initial": self.request("GET", "/history"),
-                "next": self.request("GET", "/history/next"),
+        return {"initial": self.request("GET", "/history?after=0&limit=1"),
+                "next": self.request("GET", "/history?after=1&limit=2"),
                 "websocket_blocked_throughout": self.request("GET", "/outage")}
 
 
@@ -126,10 +126,8 @@ class StagedSmokeTest(unittest.TestCase):
         evidence_reads = []
         reports = []
         events = [pin("claimed"), pin("possible send"), pin("approved")]
-        cursor = pin("opaque history cursor")
         common = {"transaction_sha256": transaction, "context_sha256": context}
-        page = {**common, "source": "authorized_persisted_http", "head": 3,
-                "representation_sha256": pin("R"), "fingerprint_sha256": pin("F")}
+        page = {**common, "source": "authorized_persisted_http", "head": 3}
         account = request.account
         url = config["preview_origin"] + "/" + prefix
         preview = {"url": url, "candidate_sha256": candidate, "environment": "test",
@@ -153,17 +151,21 @@ class StagedSmokeTest(unittest.TestCase):
                            "redacted": fault != "unredacted"},
                 "/block-live": True,
                 "/outage": fault != "reconnect",
-                "/history": {**page, "cursor_in": None, "cursor_out": cursor,
+                "/history?after=0&limit=1": {**page, "after": 0, "limit": 1, "coveredThrough": 1,
                              "events": [{"sequence": 1, "event_sha256": events[0]}]},
-                "/history/next": {**page, "cursor_in": cursor, "cursor_out": None,
+                "/history?after=1&limit=2": {**page, "after": 1, "limit": 2, "head": 4, "coveredThrough": 3,
                                   "events": [{"sequence": 2, "event_sha256": events[1]},
                                              {"sequence": 4 if fault == "gap" else 3,
                                               "event_sha256": events[2]}]},
             }
-            if fault == "changed snapshot":
-                replies["/history/next"]["fingerprint_sha256"] = pin("different F")
+            invalid = {"position": {"after": 2}, "boolean": {"after": True}, "size": {"limit": 1},
+                       "limit": {"limit": 101}, "retired": {"cursor_in": None}, "empty": {"events": []},
+                       "wrong context": {"context_sha256": pin("other")}, "coverage": {"coveredThrough": 4}}
+            replies["/history?after=1&limit=2"].update(invalid.get(fault, {}))
+            if fault == "duplicate":
+                replies["/history?after=1&limit=2"]["events"][0]["sequence"] = 1
             if fault == "cached history":
-                replies["/history"]["source"] = "browser_cache"
+                replies["/history?after=0&limit=1"]["source"] = "browser_cache"
             return replies[path]
 
         def evidence_service(method, path, data):
@@ -224,11 +226,12 @@ class StagedSmokeTest(unittest.TestCase):
         self.assertEqual(smoke.report_sha256, sha256(reports[0]).hexdigest())
         self.assertEqual(calls, [
             ("GET", "/preview"), ("POST", "/login"), ("POST", "/purchase"), ("GET", "/trace"),
-            ("POST", "/block-live"), ("GET", "/history"), ("GET", "/history/next"),
+            ("POST", "/block-live"), ("GET", "/history?after=0&limit=1"), ("GET", "/history?after=1&limit=2"),
             ("GET", "/outage"), ("CLOSE", "/browser"),
         ])
         self.assertEqual(evidence_reads, [2, 4, 9])
         report = parse(reports[0])
+        self.assertEqual([page["head"] for page in report["pages"]], [3, 4])
         self.assertEqual(report["transaction_sha256"], transaction)
         self.assertEqual([(row["claims"], row["sends"]) for row in report["counts"]], [(0, 0), (1, 1), (1, 1)])
         for private in (b"synthetic purchase", b"fixture-version", b"reservation", b"preview.invalid",
@@ -240,7 +243,8 @@ class StagedSmokeTest(unittest.TestCase):
 
     def test_invalid_observations_cannot_produce_cutover_evidence(self):
         for fault in ("expired", "wrong receipt", "old origin", "wrong asset", "wrong config", "pinned stub", "unapproved config",
-                      "login", "outcome", "unredacted", "reconnect", "changed snapshot", "gap", "cached history",
+                      "login", "outcome", "unredacted", "reconnect", "position", "boolean", "size", "limit", "retired",
+                      "empty", "wrong context", "coverage", "duplicate", "gap", "cached history",
                       "stale", "wrong source", "extra claim", "extra send", "reused receipt", "report unavailable"):
             with self.subTest(fault=fault):
                 self.run_smoke(fault)

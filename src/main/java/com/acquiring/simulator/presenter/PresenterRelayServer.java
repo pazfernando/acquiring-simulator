@@ -1,5 +1,10 @@
 package com.acquiring.simulator.presenter;
 
+import com.acquiring.simulator.console.ConsoleHistoryRoute;
+import com.acquiring.simulator.console.ConsoleAuthenticationException;
+import com.acquiring.simulator.console.ConsolePrincipal;
+import com.acquiring.simulator.console.ConsoleHistoryMandateRegistry;
+import com.acquiring.simulator.console.ConsoleHttpRequest;
 import com.acquiring.simulator.channel.C3Response;
 import com.acquiring.simulator.channel.C3ResponseBuilder;
 import com.acquiring.simulator.channel.ChannelAuthorizationRequest;
@@ -562,71 +567,18 @@ public final class PresenterRelayServer implements AutoCloseable {
     /* ------------------------------ events ------------------------------- */
 
     private void handleEvents(HttpExchange exchange, String path) throws IOException {
-        if (currentSession(exchange).isEmpty()) {
-            sendJson(exchange, 401, Map.of("error", "UNAUTHENTICATED"));
-            return;
-        }
-        String transactionId = path.substring("/console/v1/transactions/".length(),
-                path.length() - "/events".length());
-        if (transactionId.isBlank() || transactionId.contains("/")) {
-            sendJson(exchange, 404, Map.of("error", "NOT_FOUND"));
-            return;
-        }
-        Map<String, String> query = query(exchange.getRequestURI().getRawQuery());
-        long after;
-        try {
-            after = query.containsKey("after") ? Long.parseLong(query.get("after")) : 0L;
-        } catch (NumberFormatException invalid) {
-            sendJson(exchange, 400, Map.of("code", "INVALID_CURSOR"));
-            return;
-        }
-        if (after < 0) {
-            sendJson(exchange, 400, Map.of("code", "INVALID_CURSOR"));
-            return;
-        }
-        EventContext context = new EventContext(config.environmentId(), config.acquirerRef(),
-                config.merchantRef(), transactionId);
-        Optional<EventHead> head = store.head(context);
-        long snapshotHead = head.map(EventHead::lastSequence).orElse(0L);
-        long expiryRevision = head.map(EventHead::expiryRevision).orElse(1L);
-        long firstRetained = head.map(EventHead::firstRetainedSequence).orElse(1L);
-        List<RecordedEvent> rows = snapshotHead > after
-                ? history.readRange(context, after, snapshotHead, 100) : List.of();
-
-        ObjectNode page = json.createObjectNode();
-        page.put("version", 1);
-        page.put("transactionId", transactionId);
-        page.put("snapshotHead", snapshotHead);
-        page.put("expiryRevision", expiryRevision);
-        page.put("firstRetainedSequence", firstRetained);
-        ArrayNode events = page.putArray("events");
-        long coveredThrough = after;
-        for (RecordedEvent row : rows) {
-            ObjectNode item = events.addObject();
-            item.put("sourceSequence", row.sourceSequence());
-            item.put("deliveryClass", row.wrapper().deliveryClass() == null
-                    ? "CRITICAL_COMMITTED" : row.wrapper().deliveryClass().name());
-            item.put("eventSha256", row.wrapper().eventSha256());
-            if (row.wrapper().journalVersion() == null) {
-                item.putNull("journalVersion");
-            } else {
-                item.put("journalVersion", row.wrapper().journalVersion());
-            }
-            item.put("committedAt", row.wrapper().committedAt());
-            item.put("collectedAt", row.wrapper().collectedAt());
-            item.put("storedAt", row.wrapper().storedAt());
-            item.put("stateAfter", row.wrapper().stateAfter());
-            JsonNode record = json.readTree(row.canonicalJson());
-            item.set("record", record);
-            coveredThrough = Math.max(coveredThrough, row.sourceSequence());
-        }
-        page.put("coveredThrough", coveredThrough);
-        page.putArray("expiredRanges");
-        page.putArray("gapRanges");
-        page.putNull("nextCursor");
-        page.put("completeThroughSnapshot", coveredThrough >= snapshotHead);
-        page.put("retentionTruncated", false);
-        send(exchange, 200, page);
+        var route = new ConsoleHistoryRoute((ignored, now) -> {
+            var session = currentSession(exchange).orElseThrow(() -> new ConsoleAuthenticationException(
+                    ConsoleAuthenticationException.Reason.MISSING_TOKEN));
+            return new ConsolePrincipal("presenter", session.subject(), "presenter", "console",
+                    java.util.Set.of(), session.expiresAt());
+        }, (principal, environment) -> new ConsoleHistoryMandateRegistry.Mandate(
+                "presenter", 1, config.acquirerRef(), config.merchantRef(), null),
+                store, history, config.environmentId(), clock);
+        String query = exchange.getRequestURI().getRawQuery();
+        var response = route.handle(new ConsoleHttpRequest("GET", path + (query == null ? "" : "?" + query),
+                Map.of(), null));
+        send(exchange, response.status(), json.readTree(response.body()));
     }
 
     /* ------------------------------ history ------------------------------ */

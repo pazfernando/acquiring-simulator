@@ -348,10 +348,11 @@ def check_coverage(rows, expected):
             require(item["address"] == instance and type(item["address"].get("instance_key")) is type(key),
                     message)
             statuses.add(item["status"])
+            if item["status"] == "unknown":
+                require(not item.get("problems") and not row.get("problems"), message)
+                unresolved.add(target)
         require(statuses <= {"pass", "unknown"} and row["status"] == (
             "unknown" if "unknown" in statuses else "pass"), "failed or inconsistent Terraform checks")
-        if row["status"] == "unknown":
-            unresolved.add(address)
     return unresolved
 
 
@@ -393,19 +394,124 @@ def breakdown(plan, root, inputs):
     return counts, check_coverage(plan.get("checks"), checks)
 
 
-def summarize(environ, run, counts, changed, unresolved=None):
+# Includes the certificate predicates, provider aliases/account restrictions,
+# attachment references and overrides. Re-review before changing the pin.
+ACM_ROOT = "0fb9707f01b5b5535ea5155db702d9c2b67b9e149d6de3612d7d8aca354c3b82"
+
+
+def root_identity(root):
+    return fingerprint({p.name: sha256(p) for p in root.iterdir() if p.name.endswith((".tf", ".tf.json"))})
+
+
+def pending_acm(plan, root, binding, inputs, unresolved):
+    """Only after full inventory, action, discovery and detailed-exit checks."""
+    record = "aws_route53_record.validation[0]"
+    external = inputs["external_validation"]
+    regions = {"test": ("existing_certificate", REGION, "aws"),
+               "viewer": ("viewer_certificate", "us-east-1", "aws.us_east_1")}
+    enabled = {name for name, (key, _, _) in regions.items() if inputs[key] is None}
+    validations = {f"aws_acm_certificate_validation.{name}[0]" for name in enabled}
+    expected = validations if external is not None else {record}
+    if not enabled or unresolved != expected or plan["applyable"] is not True:
+        return False
+    message = "unproven pending ACM challenge"
+    require(binding["discover_network"] and binding["root"] == root_identity(root) == ACM_ROOT
+            and inputs["aws_region"] == binding["region"] == REGION
+            and inputs["aws_account_id"] == binding["account"]
+            and inputs["dns_zone_id"] == binding["dns_zone_id"]
+            and inputs["base_domain"] == binding["base_domain"], message)
+    for key in ("aws_account_id", "aws_region", "dns_zone_id", "base_domain",
+                "existing_certificate", "viewer_certificate", "external_validation", "reused_challenge"):
+        require(plan["variables"][key]["value"] == inputs[key], message)
+    base = inputs["base_domain"]
+    reused = inputs["reused_challenge"]
+    if len(enabled) == 1:
+        require(isinstance(reused, list) and len(reused) == 3 and reused[1] == "CNAME"
+                and matches(r"_[a-f0-9]{32}\." + re.escape(base), reused[0])
+                and matches(r"_[a-f0-9]{32}(\.[a-z0-9-]+)*\.acm-validations\.aws", reused[2])
+                and (external is None or external == [reused[0], reused[2]]), message)
+    else:
+        require(reused is None and external is None, message)
+
+    changes = {item["address"]: item for item in plan["resource_changes"]}
+    planned = {item["address"]: item for item in plan["planned_values"]["root_module"]["resources"]}
+    previous = (plan.get("prior_state") or {}).get("values", {}).get("root_module", {})
+    prior = {item["address"] for item in previous.get("resources", [])}
+    config = plan["configuration"]["root_module"]["resources"]
+    aws = "registry.terraform.io/hashicorp/aws"
+
+    def creation(address, provider, dependencies):
+        item, view = changes[address], planned[address]
+        change = item["change"]
+        resource, = [r for r in config if r["address"] == address.removesuffix("[0]")]
+        require(resource["provider_config_key"] == provider and item["provider_name"] == view["provider_name"] == aws
+                and address not in prior and change["before"] is None and change["actions"] == ["create"]
+                and view["values"] == change["after"], message)
+        for field, reference in dependencies.items():
+            refs = resource["expressions"][field]["references"]
+            require(isinstance(refs, list) and reference in refs
+                    and all(ref == reference or reference.startswith(ref + "[") or reference.startswith(ref + ".")
+                            for ref in refs), message)
+        return change["after"], change["after_unknown"]
+
+    def unknown_singleton(mask):
+        return mask is True or (isinstance(mask, list) and len(mask) == 1 and mask[0] is True)
+
+    state = binding["state"] or {}
+    for name, (key, region, provider) in regions.items():
+        if name not in enabled:
+            require(matches(rf"arn:aws:acm:{region}:{binding['account']}:certificate/{test_preview.UUID}",
+                            inputs[key]), message)
+            continue
+        address = f"aws_acm_certificate.{name}[0]"
+        require(not any(arn.startswith(f"arn:aws:acm:{region}:") for arn in state.get("certs", [])), message)
+        after, unknown = creation(address, provider, {"domain_name": "var.base_domain"})
+        wildcard = "*." + base
+        options = unknown["domain_validation_options"]
+        require(after["domain_name"] == wildcard and after["validation_method"] == "DNS"
+                and after.get("region", region) == region and all(unknown.get(k, False) is False for k in
+                    ("region", "domain_name", "validation_method"))
+                and unknown["arn"] is True and after.get("arn") is None
+                and after["domain_validation_options"] == [{"domain_name": wildcard}]
+                and isinstance(options, list) and len(options) == 1 and isinstance(options[0], dict)
+                and options[0].keys() == {"resource_record_name", "resource_record_type", "resource_record_value"}
+                and all(value is True for value in options[0].values()), message)
+        validation, computed = creation(f"aws_acm_certificate_validation.{name}[0]", provider, {
+            "certificate_arn": address + ".arn", "validation_record_fqdns": "local.validation_names"})
+        require(computed["certificate_arn"] is True and validation.get("certificate_arn") is None
+                and validation.get("region", region) == region and computed.get("region", False) is False, message)
+        mask = computed.get("validation_record_fqdns")
+        if external is not None:
+            require(validation["validation_record_fqdns"] == [external[0]]
+                    and ("validation_record_fqdns" not in computed or
+                         (isinstance(mask, list) and len(mask) == 1 and mask[0] is False)), message)
+        else:
+            require(unknown_singleton(mask)
+                    and validation.get("validation_record_fqdns") in (None, [None]), message)
+    if external is None:
+        after, unknown = creation(record, "aws", {"zone_id": "var.dns_zone_id",
+                                                "name": "local.challenges[0][0]", "records": "local.challenges[0][1]"})
+        require(not state.get("challenges") and unknown["name"] is True and unknown_singleton(unknown["records"])
+                and all(unknown.get(k, False) is False for k in ("allow_overwrite", "zone_id", "type"))
+                and after.get("name") is None and after.get("records") in (None, [None]), message)
+    return True
+
+
+def summarize(environ, run, counts, changed, unresolved=None, pending=None):
     require(matches("[a-f0-9]{40}", environ["GITHUB_SHA"]) and matches("[1-9][0-9]*", run),
             "invalid summary identity")
     result = "Changes detected." if changed else "No changes."
     if unresolved:
         labels = {"module.api.var.edge_origin_verify": "origin verification",
                   "module.console.var.origin_verify_secret": "origin verification",
-                  "module.api.aws_lambda_function.console": "cursor, ACL and audience",
+                  "module.api.aws_lambda_function.console": "ACL and audience",
                   "aws_route53_record.validation": "regional ACM challenge agreement",
                   "aws_acm_certificate_validation.test": "regional ACM validation",
                   "aws_acm_certificate_validation.viewer": "viewer ACM validation"}
-        groups = sorted({labels.get(a, "other Terraform checks") for a in unresolved})
+        groups = sorted({labels.get(a.removesuffix("[0]"), "other Terraform checks") for a in unresolved})
         result = "**INCOMPLETE — blocked.** Unresolved: " + "; ".join(groups) + ". Provisional counts only."
+    if pending:
+        result = "**PENDING ACM — checked during APPLY**: " + ", ".join(sorted(pending)) + ". No release yet."
     lines = ["### Terraform test / stack", f"Commit: `{environ['GITHUB_SHA']}` · Run: `{run}`",
              result, "",
              "| Component | Resource type | Action | Count |", "|---|---|---|---:|"]
@@ -825,7 +931,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             require(run == candidate_run(environ["GITHUB_SHA"]) and run != plan_run, "CI run changed")
             package = stage(read, work, account, environ["GITHUB_SHA"],
                             (inputs["release_artifact_bucket_name"], run, artifact_id, manifest),
-                            publish=not standalone and not approval)
+                            publish=not approval)
             require(package.pop("run") == run and package.pop("artifact_id") == artifact_id, "CI identity changed")
             inputs = inputs | dict.fromkeys(RELEASE_FUNCTIONS.values(), package)
             binding = binding | {"candidate": [run, artifact_id], "state": observed, "retention": retention}
@@ -839,6 +945,8 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                    f"-backend-config=region={binding['backend_region']}", f'-backend-config=allowed_account_ids=["{account}"]',
                    "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
         tf("init", "-input=false", "-lockfile=readonly", *backend)
+        if product:
+            binding["root"] = root_identity(root)
         path, plan = work / "inputs.tfvars.json", work / "review.tfplan"
         if approval:
             identity = plan_identity(read, private, saved_key)
@@ -861,7 +969,10 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         installs = check_plan(rendered, binding, inputs, observed is None, read, env)
         validate_exit(2 if approval else status, rendered, installs)
         counts, unresolved = breakdown(rendered, root, inputs) if product else (Counter(), set())
-        if unresolved:
+        pending = set()
+        if unresolved and pending_acm(rendered, root, binding, inputs, unresolved):
+            pending = unresolved
+        elif unresolved:
             summarize(environ, plan_run, counts, installs is not None, unresolved)
             raise PlanError("unresolved Terraform checks; no verified plan")
         require(not (root / "errored.tfstate").exists(), "emergency state requires reconciliation")
@@ -882,7 +993,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             require(operation(environ) == (plan_run, approval), "inactive plan run")
 
         if standalone:
-            summarize(environ, plan_run, counts, installs is not None)
+            summarize(environ, plan_run, counts, installs is not None, pending=pending)
             with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 print("outcome=inspected", file=output)
             return
@@ -934,7 +1045,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                         "plan retention changed after upload; reconcile privately")
             binding["plan"] = identity
             digest = review_digest(plan_run, environ["GITHUB_SHA"], binding, inputs, plan)
-            summarize(environ, plan_run, counts, True)
+            summarize(environ, plan_run, counts, True, pending=pending)
             with open(environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
                 print(f"\nExpires (Unix seconds): {identity['expiry']}", f"Plan SHA-256: `{sha256(plan)}`",
                       f"Review SHA-256: `{digest}`", sep="\n\n", file=summary)
