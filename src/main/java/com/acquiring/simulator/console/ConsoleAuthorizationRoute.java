@@ -102,7 +102,7 @@ public final class ConsoleAuthorizationRoute {
         this.dispatch = (principal, submitted, body, now) -> {
             AuthorizedContext context;
             try {
-                context = contexts.contextFor(principal);
+                context = contexts.contextFor(principal.identity());
             } catch (RuntimeException unavailable) {
                 context = null;
             }

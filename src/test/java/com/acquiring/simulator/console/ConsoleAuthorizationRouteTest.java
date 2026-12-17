@@ -80,6 +80,60 @@ class ConsoleAuthorizationRouteTest {
     }
 
     @Test
+    void expiringLoginMatchesStableLocalIdentityAndSubmitsOnce() {
+        var registered = new ConsolePrincipal(ISSUER, SUBJECT, CLIENT, AUDIENCE, Set.of(SCOPE));
+        var service = new RecordingService();
+        var route = new ConsoleAuthorizationRoute(authorizer(validClaims()),
+                caller -> registered.equals(caller) ? CONTEXT : null,
+                service, ConsoleRateLimitHook.PERMISSIVE, CLOCK);
+
+        assertThat(route.handle(request(BEARER, validBody())).status()).isEqualTo(200);
+        assertThat(service.calls).isOne();
+        assertThat(service.context).isSameAs(CONTEXT);
+    }
+
+    @Test
+    void validLoginCannotUseAnotherSubjectsLocalContext() {
+        var other = new ConsolePrincipal(ISSUER, "another-user", CLIENT, AUDIENCE, Set.of(SCOPE));
+        var service = new RecordingService();
+        var route = new ConsoleAuthorizationRoute(authorizer(validClaims()),
+                caller -> other.equals(caller) ? CONTEXT : null,
+                service, ConsoleRateLimitHook.PERMISSIVE, CLOCK);
+
+        assertThat(route.handle(request(BEARER, validBody())).status()).isEqualTo(403);
+        assertThat(service.calls).isZero();
+    }
+
+    @Test
+    void expiredLoginIsRefusedBeforeLocalContextLookup() {
+        var service = new RecordingService();
+        var expired = claimsOf(ISSUER, List.of(AUDIENCE), SUBJECT, CLIENT, List.of(SCOPE),
+                NOW.minusSeconds(600), NOW);
+        var route = new ConsoleAuthorizationRoute(authorizer(expired),
+                caller -> { throw new AssertionError("Unexpected context lookup"); },
+                service, ConsoleRateLimitHook.PERMISSIVE, CLOCK);
+
+        assertThat(route.handle(request(BEARER, validBody())).status()).isEqualTo(401);
+        assertThat(service.calls).isZero();
+    }
+
+    @Test
+    void hostedDispatchRetainsLoginExpiryAfterStableMandateLookup() {
+        var claims = validClaims();
+        var route = new ConsoleAuthorizationRoute(authorizer(claims),
+                (caller, environment) -> {
+                    assertThat(caller.expiresAt()).isNull();
+                    return new ConsoleHistoryMandateRegistry.Mandate("DEMO-MANDATE", 1,
+                            CONTEXT.acquirerRef(), CONTEXT.merchantRef(), "TERM-SIM-001");
+                }, (principal, mandate, submitted, body, now) -> {
+                    assertThat(principal.expiresAt()).isEqualTo(claims.expiresAt());
+                    return ConsoleHttpResponse.empty(200);
+                }, ConsoleRateLimitHook.PERMISSIVE, CLOCK);
+
+        assertThat(route.handle(request(BEARER, validBody())).status()).isEqualTo(200);
+    }
+
+    @Test
     void hostedSubmissionUsesTheCurrentTestMandateAndCallsAclOnlyOnce() {
         var calls = new AtomicInteger();
         var route = new ConsoleAuthorizationRoute(authorizer(validClaims()),
