@@ -67,26 +67,6 @@ data "aws_iam_policy_document" "console" {
     actions   = ["dynamodb:GetItem", "dynamodb:Query"]
     resources = [var.registry_table_arn]
   }
-
-  dynamic "statement" {
-    for_each = var.environment == "test" && var.test_history != null ? [1] : []
-    content {
-      sid       = "TestHistoryReadPasses"
-      effect    = "Allow"
-      actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"]
-      resources = [var.test_history.connections_table_arn]
-      condition {
-        test     = "ForAllValues:StringEquals"
-        variable = "dynamodb:LeadingKeys"
-        values   = ["READPASS#test"]
-      }
-      condition {
-        test     = "Null"
-        variable = "dynamodb:LeadingKeys"
-        values   = ["false"]
-      }
-    }
-  }
 }
 
 resource "aws_iam_role_policy" "console" {
@@ -133,20 +113,6 @@ resource "aws_iam_role_policy_attachment" "test_acl_identity" {
   policy_arn = aws_iam_policy.test_acl_identity[0].arn
 }
 
-resource "aws_iam_role_policy" "cursor" {
-  count = var.environment == "test" ? 1 : 0
-  name  = "read-history-cursor"
-  role  = aws_iam_role.console.id
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow"
-      Action   = "secretsmanager:GetSecretValue"
-      Resource = var.test_history.cursor_secret_arn
-    }]
-  })
-}
-
 resource "aws_lambda_function" "console" {
   function_name     = "${var.name_prefix}-console-api"
   description       = "Console HTTP API for the synthetic acquiring simulator"
@@ -172,13 +138,8 @@ resource "aws_lambda_function" "console" {
       SSM_PARAMETER_STORE_TTL                = "0"
       SSM_PARAMETER_STORE_TIMEOUT_MILLIS     = "1500"
       PARAMETERS_SECRETS_EXTENSION_LOG_LEVEL = "ERROR"
-      } : {}, var.environment == "test" && var.test_history != null ? {
-      CONNECTIONS_TABLE         = var.test_history.connections_table_name
-      CONNECTIONS_TTL_ATTRIBUTE = var.test_history.ttl_attribute
-      WS_API_AUDIENCE           = var.test_history.ws_audience
-      HISTORY_CURSOR_KEY_ID     = var.test_history.cursor_key_id
-      HISTORY_CURSOR_SECRET_ARN = var.test_history.cursor_secret_arn
-      SECRETS_MANAGER_TTL       = "0"
+      } : {}, var.environment == "test" && var.test_ws_audience != null ? {
+      WS_API_AUDIENCE = var.test_ws_audience
       } : {}, {
       ENVIRONMENT                = var.environment
       JOURNAL_TABLE              = var.journal_table_name
@@ -200,20 +161,17 @@ resource "aws_lambda_function" "console" {
   lifecycle {
     precondition {
       condition = var.environment != "test" || try(
-        can(regex("^[A-Za-z][A-Za-z0-9_]{0,63}$", var.test_history.ttl_attribute)) &&
-        length(trimspace(var.test_history.cursor_key_id)) > 0 &&
-        var.test_acl_identity != null &&
-        startswith(var.test_history.cursor_secret_arn, "arn:aws:secretsmanager:${var.test_acl_identity.region}:${var.test_acl_identity.account_id}:") &&
-        var.test_history.ws_audience != var.api_audience,
+        var.test_acl_identity != null && length(trimspace(var.test_ws_audience)) > 0 &&
+        var.test_ws_audience != var.api_audience,
         false
       )
-      error_message = "Test requires a read-pass TTL, a cursor key and a separate observation audience."
+      error_message = "Test requires an ACL identity and a separate observation audience."
     }
   }
 
   tags = var.tags
 
-  depends_on = [aws_cloudwatch_log_group.console, aws_iam_role_policy_attachment.test_acl_identity, aws_iam_role_policy.cursor]
+  depends_on = [aws_cloudwatch_log_group.console, aws_iam_role_policy_attachment.test_acl_identity]
 }
 
 resource "aws_apigatewayv2_api" "console" {

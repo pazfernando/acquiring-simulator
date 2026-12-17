@@ -28,7 +28,7 @@ def reviewed_storage(test):
     key = tuple(BACKEND[k] for k in ("account", "role", "state_bucket", "state_key"))
     review = dict(history=["fixture-historical-state"], region="us-east-1", valid_until=4102444800,
                   active_backend=True, complete_history=True, recovery_denied=True, transport_enforced=True,
-                  state_equivalent_access=True, isolated_plan_permissions=True, exclusive_prefix=True,
+                  state_equivalent_access=True, encrypted_runner_scratch=True, isolated_plan_permissions=True, exclusive_prefix=True,
                   no_removal_barriers=True)
     test.enterContext(patch.dict(stack.BACKEND_REVIEWS, {key: review}))
     return review
@@ -183,11 +183,11 @@ class ProductGate(unittest.TestCase):
         guard, checkout, resolve = caller["jobs"]["candidate"]["steps"]
         for target, operation, status in (("test", "PLAN", 0), ("test", "APPLY", 0), ("production", "APPLY", 1),
                                           ("TEST", "PLAN", 1), ("test", "apply", 1), ("test", "", 1)):
-            result = subprocess.run(["bash", "-c", guard["run"]], env={"TARGET": target, "OPERATION": operation},
+            result = subprocess.run(["bash", "-c", guard["run"]], env={"TRUSTED": "true", "TARGET": target, "OPERATION": operation},
                                     capture_output=True)
             self.assertEqual(result.returncode, status)
         for step in (checkout, resolve):
-            self.assertEqual(step["if"], "inputs.operation == 'APPLY'")
+            self.assertNotIn("if", step)
         self.assertNotIn("if", caller["jobs"]["infrastructure"])
         for job, delta in [
             ("infrastructure", {"if": "needs.candidate.outputs.candidate != ''"}),
@@ -227,9 +227,10 @@ class ProductGate(unittest.TestCase):
     def test_caller_requires_terminal_product_success(self):
         infra, _ = policy.load(policy.DEFAULT_TERRAFORM)
         script = infra["jobs"]["result"]["steps"][0]["run"]
-        for values in (("success", "unchanged", "success", "skipped", ""),
-                       ("success", "changed", "skipped", "success", "success")):
-            env = dict(zip(("PLAN", "OUTCOME", "PLAN_PRODUCT", "APPLY", "APPLY_PRODUCT"), values))
+        for values in (("PLAN", "success", "inspected", "skipped", "skipped", ""),
+                       ("APPLY", "success", "unchanged", "success", "skipped", ""),
+                       ("APPLY", "success", "changed", "skipped", "success", "success")):
+            env = dict(zip(("OPERATION", "PLAN", "OUTCOME", "PLAN_PRODUCT", "APPLY", "APPLY_PRODUCT"), values))
             self.assertEqual(subprocess.run(["bash", "-c", script], env=env).returncode, 0)
             for key in env:
                 for value in ("failure", "cancelled", "skipped", "", "success"):
@@ -357,7 +358,7 @@ class ProductGate(unittest.TestCase):
 
     def test_full_route_never_uses_foundation_or_manual_inputs(self):
         env = environment()
-        with self.assertRaisesRegex(ReleaseRefused, "extension"):
+        with self.assertRaisesRegex(ReleaseRefused, "protected revision.*issuer enrollment.*extension"):
             stack.configure(env, BACKEND.copy())
         for delta in ({"CANDIDATE": ""}, {"CANDIDATE": "invalid"}, {"GITHUB_WORKFLOW_REF": "terraform.yml"}):
             with self.assertRaises((ReleaseRefused, tf.PlanError)):
@@ -375,6 +376,14 @@ class ProductGate(unittest.TestCase):
         self.assertEqual(binding["product"], env["CANDIDATE"])
         self.assertNotIn("preview", binding)
         self.assertEqual(inputs["test_service_subjects"], profile["test_service_subjects"])
+        self.assertEqual(profile["issuer"], f"https://{inputs['auth_fqdn']}/realms/acq-test")
+        self.assertEqual(profile["claims"], {key: inputs[key] for key in tf.IDENTITY})
+        with self.assertRaisesRegex(ReleaseRefused, "registered claims") as error:
+            stack.configure(env | {"BASE_DOMAIN": "private.example"}, BACKEND.copy())
+        self.assertNotIn("private.example", str(error.exception))
+        with patch.dict(profile, claims=tf.IDENTITY | {"acl_audience": "other"}), \
+                self.assertRaisesRegex(ReleaseRefused, "registered claims"):
+            stack.configure(env, BACKEND.copy())
         for name in tf.BACKENDS:
             self.assertTrue(inputs[name + "_backend_lambda_invoke_arn"].endswith(f"{name}:test/invocations"))
         for delta in (dict(issuer="foreign"), dict(claims={}), dict(valid_until=0), dict(trust={}),
@@ -475,7 +484,7 @@ class ProductGate(unittest.TestCase):
                 mock(stack, "candidate_run", return_value="101")
                 mock(stack, "require_current_main")
                 mock(stack, "observe_backend", return_value=state | {"serial": 3} if failure == "state" else state)
-                mock(product, "stage", return_value=package | {"run": "101", "artifact_id": "105"})
+                publication = mock(product, "stage", return_value=package | {"run": "101", "artifact_id": "105"})
                 marker = mock(stack, "put_once", return_value={"ChecksumSHA256": "verified"},
                               side_effect=stack.put_once if failure == "reservation" else None)
                 mock(product, "install", side_effect=install)
@@ -494,6 +503,7 @@ class ProductGate(unittest.TestCase):
                     self.assertEqual(marker.call_count, 0 if early else 1)
                 else:
                     product.deploy(*args)
+                    self.assertIs(publication.call_args.kwargs["publish"], False)
                     self.assertEqual(events, sequence)
                     self.assertTrue(marker.call_args.args[2].endswith("/success"))
                     start = marker.call_args_list[0].args[2]

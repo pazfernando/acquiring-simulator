@@ -73,7 +73,7 @@ import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
  *
  * <p>These tests prove local transactional and read behaviour only. AWS strong-consistency across
  * replicas, IAM, encryption, throttling, TTL timing, API Gateway, CloudFront and WAF stay unverified.
- * The cursor key here is a synthetic test key, not a deployment secret.</p>
+ * Synthetic events only.</p>
  */
 class ConsoleHistoryRouteDynamoIntegrationTest {
 
@@ -100,7 +100,6 @@ class ConsoleHistoryRouteDynamoIntegrationTest {
     static DynamoDbClient db;
     String table;
     DynamoEventStore store;
-    ConsoleHistoryCursorCodec codec;
     ConsoleHistoryRoute route;
 
     @BeforeAll static void connect() throws Exception {
@@ -145,10 +144,8 @@ class ConsoleHistoryRouteDynamoIntegrationTest {
         db.waiter().waitUntilTableExists(b -> b.tableName(table));
         store = new DynamoEventStore(db, table, MANIFEST, new EventValidator(),
                 Clock.fixed(NOW, ZoneOffset.UTC), CriticalWriteComposer.NONE);
-        codec = new ConsoleHistoryCursorCodec("cursor-key-1",
-                "synthetic-cursor-signing-key-0123456789".getBytes(StandardCharsets.UTF_8));
         route = new ConsoleHistoryRoute(authorizer(), (principal, environment) -> MANDATE, store,
-                new DynamoEventHistoryReader(db, table), codec, ENVIRONMENT, 900,
+                new DynamoEventHistoryReader(db, table), ENVIRONMENT,
                 Clock.fixed(NOW, ZoneOffset.UTC));
     }
 
@@ -162,7 +159,7 @@ class ConsoleHistoryRouteDynamoIntegrationTest {
         append(2);
         append(3);
 
-        ConsoleHttpResponse response = route.handle(get(Map.of("snapshot", List.of("new"))));
+        ConsoleHttpResponse response = route.handle(get(Map.of()));
 
         assertThat(response.status()).isEqualTo(200);
         JsonNode body = body(response);
@@ -176,52 +173,47 @@ class ConsoleHistoryRouteDynamoIntegrationTest {
                 .isEqualTo("TASK_BEST_EFFORT");
         assertThat(body.get("coveredThrough").asLong()).isEqualTo(3);
         assertThat(body.get("completeThroughSnapshot").asBoolean()).isTrue();
-        assertThat(body.get("nextCursor").isNull()).isTrue();
+        assertThat(body.has("nextCursor")).isFalse();
         assertThat(body.get("expiredRanges")).isEmpty();
         assertThat(body.get("gapRanges")).isEmpty();
     }
 
     @Test
-    void paginationKeepsTheFrozenHeadWhenTheSourceGrows() {
+    void paginationReadsTheCurrentHeadWhenTheSourceGrows() {
         for (int sequence = 1; sequence <= 101; sequence++) {
             append(sequence);
         }
 
-        ConsoleHttpResponse first = route.handle(get(Map.of("snapshot", List.of("new"))));
+        ConsoleHttpResponse first = route.handle(get(Map.of()));
         assertThat(first.status()).isEqualTo(200);
         JsonNode firstBody = body(first);
         assertThat(firstBody.get("snapshotHead").asLong()).isEqualTo(101);
-        assertThat(firstBody.get("events")).hasSize(100);
-        assertThat(firstBody.get("coveredThrough").asLong()).isEqualTo(100);
+        assertThat(firstBody.get("events")).hasSize(50);
+        assertThat(firstBody.get("coveredThrough").asLong()).isEqualTo(50);
         assertThat(firstBody.get("completeThroughSnapshot").asBoolean()).isFalse();
-        String nextCursor = firstBody.get("nextCursor").asText();
-        assertThat(nextCursor).isNotBlank();
 
-        // A later append must not extend the frozen page.
         append(102);
 
         ConsoleHttpResponse continuation = route.handle(
-                get(Map.of("cursor", List.of(nextCursor))));
+                get(Map.of("after", List.of("50"), "limit", List.of("100"))));
         assertThat(continuation.status()).isEqualTo(200);
         JsonNode continuationBody = body(continuation);
-        assertThat(continuationBody.get("snapshotHead").asLong()).isEqualTo(101);
-        assertThat(continuationBody.get("events")).hasSize(1);
+        assertThat(continuationBody.get("snapshotHead").asLong()).isEqualTo(102);
+        assertThat(continuationBody.get("events")).hasSize(52);
         assertThat(continuationBody.get("events").get(0).get("sourceSequence").asLong())
-                .isEqualTo(101);
-        assertThat(continuationBody.get("coveredThrough").asLong()).isEqualTo(101);
+                .isEqualTo(51);
+        assertThat(continuationBody.get("coveredThrough").asLong()).isEqualTo(102);
         assertThat(continuationBody.get("completeThroughSnapshot").asBoolean()).isTrue();
-        assertThat(continuationBody.get("nextCursor").isNull()).isTrue();
+        assertThat(continuationBody.has("nextCursor")).isFalse();
     }
 
     @Test
-    void changedRetentionRevisionAgainstTheRealHeadForcesFourTen() {
+    void changedRetentionRevisionBetweenRequestsIsAllowed() {
         for (int sequence = 1; sequence <= 101; sequence++) {
             append(sequence);
         }
-        ConsoleHttpResponse first = route.handle(get(Map.of("snapshot", List.of("new"))));
+        ConsoleHttpResponse first = route.handle(get(Map.of()));
         assertThat(first.status()).isEqualTo(200);
-        String cursor = body(first).path("nextCursor").asText();
-        assertThat(cursor).isNotBlank();
 
         db.updateItem(b -> b.tableName(table)
                 .key(Map.of("pk", text(EventTableKeys.eventPartition(CONTEXT)),
@@ -229,13 +221,10 @@ class ConsoleHistoryRouteDynamoIntegrationTest {
                 .updateExpression("SET expiryRevision = :revision")
                 .expressionAttributeValues(Map.of(":revision", numeric(1))));
 
-        ConsoleHttpResponse response = route.handle(get(Map.of("cursor", List.of(cursor))));
+        ConsoleHttpResponse response = route.handle(get(Map.of("after", List.of("50"))));
 
-        assertThat(response.status()).isEqualTo(410);
-        JsonNode body = body(response);
-        assertThat(body.get("error").asText()).isEqualTo("RESYNC_REQUIRED");
-        assertThat(body.get("action").asText()).isEqualTo("RESYNC_REQUIRED");
-        assertThat(body.toString()).doesNotContain("\"events\"");
+        assertThat(response.status()).isEqualTo(200);
+        assertThat(body(response).path("expiryRevision").asLong()).isEqualTo(1);
     }
 
     @Test
@@ -247,7 +236,7 @@ class ConsoleHistoryRouteDynamoIntegrationTest {
                 "pk", text(EventTableKeys.eventPartition(CONTEXT)),
                 "sk", text(EventTableKeys.eventSortKey(2)))));
 
-        ConsoleHttpResponse response = route.handle(get(Map.of("snapshot", List.of("new"))));
+        ConsoleHttpResponse response = route.handle(get(Map.of()));
 
         assertThat(response.status()).isEqualTo(200);
         JsonNode body = body(response);
@@ -259,7 +248,7 @@ class ConsoleHistoryRouteDynamoIntegrationTest {
         assertThat(body.get("gapRanges").get(0).get(0).asLong()).isEqualTo(2);
         assertThat(body.get("gapRanges").get(0).get(1).asLong()).isEqualTo(2);
         assertThat(body.get("completeThroughSnapshot").asBoolean()).isFalse();
-        assertThat(body.get("nextCursor").isNull()).isTrue();
+        assertThat(body.has("nextCursor")).isFalse();
     }
 
     @Test
@@ -287,8 +276,8 @@ class ConsoleHistoryRouteDynamoIntegrationTest {
         ConsoleHistoryRoute history = new ConsoleHistoryRoute((header, now) -> {
             credentialChecks.incrementAndGet();
             return authorizer.authorize(header, now);
-        }, (principal, environment) -> MANDATE, store, new DynamoEventHistoryReader(db, table), codec,
-                ENVIRONMENT, 900, clock);
+        }, (principal, environment) -> MANDATE, store, new DynamoEventHistoryReader(db, table),
+                ENVIRONMENT, clock);
 
         String edgeValue = "SYNTHETIC-HISTORY-EDGE-0123456789abcdef";
         ConsoleIntegrationEntryPoint entry = new ConsoleIntegrationEntryPoint(
@@ -298,9 +287,9 @@ class ConsoleHistoryRouteDynamoIntegrationTest {
                         return ConsoleHttpResponse.empty(500);
                     }
                     ConsoleHttpResponse response = history.handle(request);
-                    if (response.status() == 200 && request.path().equals(PATH + "?snapshot=new&after=0")) {
+                    if (response.status() == 200 && request.path().equals(PATH + "?after=0&limit=100")) {
                         // Test-side source changes after the first page has already been built.
-                        // Append does not extend the cursor; a retention revision invalidates it.
+                        // Later reads see appends and new retention boundaries.
                         switch (freshPages.incrementAndGet()) {
                             case 1 -> append(102);
                             case 2 -> advanceFixtureRetention();
@@ -359,7 +348,7 @@ class ConsoleHistoryRouteDynamoIntegrationTest {
                 ConsoleOriginVerificationGate.configured(edge), issuer, keys, (principal, environment) -> {
                     mandateChecks.incrementAndGet();
                     return expected.equals(principal) && ENVIRONMENT.equals(environment) ? current.get() : null;
-                }, store, new DynamoEventHistoryReader(db, table), codec, ENVIRONMENT,
+                }, store, new DynamoEventHistoryReader(db, table), ENVIRONMENT,
                 denial -> { }, Clock.systemUTC(), "k1-h1-browser-fixture");
 
         AtomicInteger paymentRequests = new AtomicInteger();
@@ -445,8 +434,8 @@ class ConsoleHistoryRouteDynamoIntegrationTest {
     private void append(EventContext context, int sequence) {
         store.append(new EventSubmission(context,
                 payload(context, context.transactionId() + "-EVENT-" + sequence),
-                EventDurability.TASK_BEST_EFFORT, null, null, "2026-11-23T12:00:00Z",
-                "2026-11-23T12:00:01Z", null));
+                EventDurability.TASK_BEST_EFFORT, null, null, Instant.now().toString(),
+                Instant.now().toString(), null));
     }
 
     private static CanonicalEvent payload(EventContext context, String eventId) {
@@ -472,7 +461,7 @@ class ConsoleHistoryRouteDynamoIntegrationTest {
                         ConsoleAuthenticationException.Reason.MISSING_TOKEN);
             }
             return new ConsolePrincipal(ISSUER, "demo-user", "console-demo", "console-api",
-                    Set.of("console.history"));
+                    Set.of("console.history"), Instant.MAX);
         };
     }
 

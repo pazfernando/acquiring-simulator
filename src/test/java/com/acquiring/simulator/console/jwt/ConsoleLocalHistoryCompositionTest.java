@@ -10,7 +10,6 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.acquiring.simulator.console.ConsoleAuthorizationRoute;
-import com.acquiring.simulator.console.ConsoleHistoryCursorCodec;
 import com.acquiring.simulator.console.ConsoleHistoryMandateRegistry;
 import com.acquiring.simulator.console.ConsoleHistoryMandateRegistry.Mandate;
 import com.acquiring.simulator.console.ConsoleHistoryRoute;
@@ -47,7 +46,7 @@ class ConsoleLocalHistoryCompositionTest {
     private static final String KID = "synthetic-k1-key";
     private static final String ORIGIN = "synthetic-k1-origin-0123456789abcdef";
     private static final String ENVIRONMENT = "LOCAL-SYNTHETIC";
-    private static final String PATH = "/console/v1/transactions/TX-K1/events?snapshot=new&after=0";
+    private static final String PATH = "/console/v1/transactions/TX-K1/events?after=0&limit=100";
     private static final ConsolePrincipal PRINCIPAL = new ConsolePrincipal(
             JwtTestSupport.ISSUER, JwtTestSupport.SUBJECT, JwtTestSupport.CLIENT,
             JwtTestSupport.AUDIENCE, Set.of(JwtTestSupport.SCOPE));
@@ -64,9 +63,7 @@ class ConsoleLocalHistoryCompositionTest {
     private final List<ConsoleOriginDenial> denials = new ArrayList<>();
     private final ConsoleIntegrationEntryPoint entry = ConsoleIntegrationEntryPoint.forLocalHistory(
             ConsoleOriginVerificationGate.configured(ORIGIN), JwtTestSupport.configuration(),
-            keys, mandates, store, reader, new ConsoleHistoryCursorCodec("fixture-cursor-key",
-                    "synthetic-k1-cursor-key-0123456789".getBytes(StandardCharsets.US_ASCII)),
-            ENVIRONMENT, denials::add, CLOCK, "local-k1-test");
+            keys, mandates, store, reader, ENVIRONMENT, denials::add, CLOCK, "local-k1-test");
 
     @Test
     void originRefusalPrecedesKeyLookupAndMandateResolution() {
@@ -210,10 +207,10 @@ class ConsoleLocalHistoryCompositionTest {
     private void stubHistory() {
         when(store.head(CONTEXT)).thenReturn(Optional.of(new EventHead(CONTEXT, 1, 1, 0, null, null)));
         EventSourceWrapper wrapper = new EventSourceWrapper(EventDurability.TASK_BEST_EFFORT,
-                "synthetic-k1-event-hash", null, null, CLOCK.instant().toString(), 1,
+                "15ed92eb7c00bd80a70611dfdf0b6eabdb0102f195d5a8268151204bde7db400", null, null, CLOCK.instant().toString(), 1,
                 CLOCK.instant().toString(), null);
         when(reader.readRange(CONTEXT, 0, 1, ConsoleHistoryRoute.MAX_EVENTS_PER_PAGE))
-                .thenReturn(List.of(new RecordedEvent(wrapper, "{\"eventId\":\"K1-EVENT\"}")));
+                .thenReturn(List.of(new RecordedEvent(wrapper, "{\"eventId\":\"K1-EVENT\",\"producerId\":\"P\",\"transactionId\":\"TX-K1\",\"acquirerRef\":\"ACQ-A\",\"merchantRef\":\"MERCHANT-A\"}")));
     }
 
     private void verifyOnlyHistoryReads() {

@@ -11,15 +11,15 @@ from terraform_test_plan import DOMAINS, stack_inputs
 
 
 class PreviewChecks(unittest.TestCase):
-    def test_diagnostic_release_bucket_is_reserved_before_identity(self):
+    def test_full_release_bucket_is_reserved_before_identity(self):
         env = {key: value for key, value in enrolled().items() if key in {"BASE_DOMAIN", "DNS_ZONE_ID"}}
         env.update(OPERATION="PLAN", GITHUB_JOB="plan")
         bucket = "acq-sim-test-releases-123456789012-us-east-2"
         retired = {"PRIVATE_BUCKET": bucket, "LEGACY_STATE_BUCKET_NAMES": json.dumps([bucket]),
                    "ACL_FQDN": "acl.production.example.org", "HISTORY_CURSOR": "ignored"}
-        self.assertEqual(preview.bind(env | retired, BACKEND), preview.bind(env, BACKEND))
+        self.assertEqual(preview.basic_inputs(env | retired, BACKEND), preview.basic_inputs(env, BACKEND))
         with self.assertRaises(preview.PlanError):
-            preview.bind(env | retired, BACKEND | {"state_bucket": bucket})
+            preview.basic_inputs(env | retired, BACKEND | {"state_bucket": bucket})
 
     def test_manual_cursor_alias_and_mixed_certificates_are_refused(self):
         env = enrolled()
@@ -40,6 +40,13 @@ class PreviewChecks(unittest.TestCase):
             root = materialize(Path(directory))
             self.assertEqual((root / "main.tf").read_text().count("local.test_certificate_arn"), 5)
             self.assertEqual((root / "main.tf").read_text().count("local.viewer_certificate_arn"), 1)
+            api = root.parents[1] / "modules/api"
+            graph = "\n".join(f.read_text() for folder in (root, api) for f in folder.glob("*.tf"))
+            for retired in ("history_cursor", "HISTORY_CURSOR", "READPASS#", "TestHistoryReadPasses",
+                            '"cursor"', '"aws_secretsmanager_secret"', '"aws_secretsmanager_secret_version"'):
+                self.assertNotIn(retired, graph)
+            for required in ("WS_API_AUDIENCE", "test_acl_identity", "EDGE_ORIGIN_VERIFY", "origin_verify"):
+                self.assertIn(required, graph)
             self.assertNotIn("test_history_cursor", (root / "variables_inputs.tf").read_text())
             self.assertIn("allow_overwrite = false", (root / "certificate.tf").read_text())
         with self.assertRaisesRegex(preview.PlanError, "legacy cursor"):
@@ -68,6 +75,10 @@ class PreviewChecks(unittest.TestCase):
                 self.assertEqual(read.call_args_list[4].args[-2:], ("--starting-token", replies[0]["NextToken"]))
             return selected
 
+        with self.assertRaisesRegex(preview.PlanError, "missing reused ACM challenge"):
+            select()
+        cert["DomainValidationOptions"] = [dict(DomainName="*.test.example", ValidationStatus="SUCCESS",
+            ResourceRecord=dict(Name="_proof.test.example.", Type="CNAME", Value="_value.example."))]
         apex = cert | dict(DomainName="test.example", SubjectAlternativeNames=["test.example", "*.test.example"])
         summary = dict(DomainName="test.example", CertificateArn=arn,
                        SubjectAlternativeNameSummaries=apex["SubjectAlternativeNames"],
@@ -97,14 +108,13 @@ class PreviewChecks(unittest.TestCase):
                 select()
             del records[key]
         with self.assertRaisesRegex(preview.PlanError, "challenge"):
-            select({"zones": ["us-east-2a", "us-east-2b"], "certs": [arn]})
+            select({"zones": ["us-east-2a", "us-east-2b"], "certs": [arn]},
+                   [{"CertificateSummaryList": [cert]}, {"Certificate": cert | dict(DomainValidationOptions=[])}])
         with self.assertRaisesRegex(preview.PlanError, "managed wildcard"):
             select({"zones": ["us-east-2a", "us-east-2b"], "certs": [arn]},
                    [{"CertificateSummaryList": [summary]}, {"Certificate": apex}])
         state = {"zones": ["us-east-2a", "us-east-2b"], "certs": [arn],
                  "challenges": [["_proof.test.example", "_value.example"]]}
-        cert["DomainValidationOptions"] = [dict(DomainName="*.test.example", ValidationStatus="SUCCESS",
-            ResourceRecord=dict(Name="_proof.test.example.", Type="CNAME", Value="_value.example."))]
         records["ResourceRecordSets"].append(dict(Name="_proof.test.example.", Type="CNAME",
                                                   ResourceRecords=[dict(Value="_value.example.")]))
         self.assertIsNone(select(state))
@@ -136,9 +146,9 @@ class PreviewChecks(unittest.TestCase):
         ohio, viewer = map(certificate, ("us-east-2", "us-east-1"))
         record = dict(Name=challenge["Name"], Type="CNAME", ResourceRecords=[dict(Value=challenge["Value"])])
 
-        def run(regional, edge, state=None):
+        def run(regional, edge, state=None, missing=False):
             replies = [{"HostedZone": dict(Id="ZTEST", Name="test.example.", Config={"PrivateZone": False})},
-                       dict(IsTruncated=False, ResourceRecordSets=[record]), {"AvailabilityZones": zones}]
+                       dict(IsTruncated=False, ResourceRecordSets=[] if missing else [record]), {"AvailabilityZones": zones}]
             for group in (regional, edge):
                 replies.append({"CertificateSummaryList": group})
                 replies.extend({"Certificate": cert} for cert in group)
@@ -154,6 +164,15 @@ class PreviewChecks(unittest.TestCase):
             self.assertEqual(selected["viewer_certificate"], viewer["CertificateArn"] if edge else None)
             self.assertEqual(selected["external_validation"], None if regional and edge else
                              ["_proof.test.example", "_expected.example"])
+        for regional, edge in (([ohio], []), ([], [viewer])):
+            selected = run(regional, edge, missing=True)
+            self.assertIsNone(selected["external_validation"])
+            self.assertEqual(selected["reused_challenge"], ["_proof.test.example", "CNAME", "_expected.example"])
+        option = ohio["DomainValidationOptions"][0]
+        for options in ([], [option, option], [option | dict(ValidationStatus="FAILED")],
+                        [option | dict(ResourceRecord=challenge | dict(Type="TXT"))]):
+            with self.assertRaisesRegex(preview.PlanError, "challenge"):
+                run([ohio | dict(DomainValidationOptions=options)], [], missing=True)
         state = dict(zones=[z["ZoneName"] for z in zones], certs=[ohio["CertificateArn"], viewer["CertificateArn"]],
                      challenges=[["_proof.test.example", "_expected.example"]])
         self.assertIsNone(run([ohio], [viewer], state)["external_validation"])
@@ -166,29 +185,3 @@ class PreviewChecks(unittest.TestCase):
             run([ohio], [viewer], state)
         with self.assertRaises(preview.PlanError):
             run([], [viewer])
-
-    def test_diagnostic_rejects_unsafe_changes_and_incomplete_streams(self):
-        for event in [{"type": "resource_drift"}, {"type": "planned_change", "change": {"action": "replace"}},
-                      {"type": "planned_change", "change": {"action": "delete"}},
-                      {"type": "planned_change", "change": {"action": "create"}}]:
-            with self.assertRaises(preview.PlanError):
-                preview.validate_events(json.dumps(event), False, 2)
-
-    def test_matching_totals_cannot_hide_migration(self):
-        def validate(action, metadata=None, **overrides):
-            updates = int(action == "update")
-            changes = {"operation": "plan", "add": 0, "change": updates, "remove": 0, "import": 0} | overrides
-            events = [{"type": "change_summary", "changes": changes}]
-            if action:
-                events.insert(0, {"type": "planned_change", "change": {"action": action} | (metadata or {})})
-            return preview.validate_events("\n".join(map(json.dumps, events)), False, 2 if updates else 0)
-
-        self.assertEqual(validate("update")["change"], 1)
-        self.assertEqual(validate(None)["change"], 0)
-        for action in ("update", "no-op", "read"):
-            for marker in ("previous_resource", "previous_address", "importing"):
-                with self.assertRaisesRegex(preview.PlanError, "migration"):
-                    validate(action, {marker: {"addr": "terraform_data.old"}})
-        for delta in ({"import": 1}, {"forget": 1}, {"operation": "apply"}, {"operation": None}):
-            with self.assertRaisesRegex(preview.PlanError, "summary"):
-                validate("update", **delta)

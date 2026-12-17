@@ -78,6 +78,30 @@ class InitialZip(unittest.TestCase):
             staging.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
         self.assertFalse(self.calls)
 
+    def test_conditional_conflict_or_changed_history_never_retries(self):
+        for conflict in ("put-object", "list-object-versions"):
+            self.calls.clear()
+
+            def race(service, action, *args):
+                response = self.store(service, action, *args)
+                if action == conflict and "put-object" in self.calls:
+                    if action == "put-object":
+                        raise plan.PlanError("conditional conflict")
+                    response["Versions"][0]["VersionId"] = "competing-version"
+                return response
+
+            with self.subTest(conflict=conflict), self.assertRaises((ReleaseRefused, plan.PlanError)):
+                staging.stage(race, self.work, ACCOUNT, "a"*40, self.coords)
+            self.assertEqual(self.calls.count("put-object"), 1)
+            self.assertNotIn("head-object", self.calls)
+
+    def test_existing_different_bytes_are_not_replaced(self):
+        staging.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
+        self.path.write_bytes(b"changed candidate")
+        with self.assertRaisesRegex(ReleaseRefused, "differs"):
+            staging.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
+        self.assertEqual(self.calls.count("put-object"), 1)
+
     def test_apply_never_republishes(self):
         with self.assertRaises(ReleaseRefused):
             staging.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords, publish=False)

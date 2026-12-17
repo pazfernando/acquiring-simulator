@@ -92,7 +92,7 @@ public final class DemoConsoleAuthorizer implements ConsoleAuthorizer {
             throw refused(ConsoleAuthenticationException.Reason.NOT_YET_VALID);
         }
         return new ConsolePrincipal(claims.issuer(), claims.subject(),
-                claims.authorizedParty(), audience, Set.copyOf(claims.scopes()));
+                claims.authorizedParty(), audience, Set.copyOf(claims.scopes()), claims.expiresAt());
     }
 
     private ConsoleTokenClaims decode(String token, Instant now) {

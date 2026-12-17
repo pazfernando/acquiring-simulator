@@ -11,23 +11,29 @@ export function mountServerHistory(tokenClient, apiBasePath = "") {
   let credential = null;
   let selectedTarget = target.value.trim();
   let pending = null;
-  let cursor = null;
-  let snapshot = null;
-  let snapshotAfter = 0;
+  let more = false;
+  let bytes = 0;
+  let scopeKey = null;
+  const seen = new Map();
+  const sequences = new Map();
+  let initialAfter = 0;
   let coveredThrough = 0;
   let resumeAfter = 0;
 
   function updateButtons() {
     read.disabled = !credential || Boolean(pending);
-    next.disabled = read.disabled || !cursor;
+    next.disabled = read.disabled || !more;
   }
 
   function reset(message, after = 0) {
     pending?.abort();
     pending = null;
-    cursor = null;
-    snapshot = null;
-    snapshotAfter = after;
+    more = false;
+    bytes = 0;
+    scopeKey = null;
+    seen.clear();
+    sequences.clear();
+    initialAfter = after;
     coveredThrough = after;
     resumeAfter = after;
     status.textContent = message;
@@ -39,33 +45,36 @@ export function mountServerHistory(tokenClient, apiBasePath = "") {
   function credentialChanged(token) {
     if (token === credential) return;
     credential = token;
-    reset(token ? "No snapshot loaded." : "Acquire a credential to read history.");
+    reset(token ? "No history loaded." : "Acquire a credential to read history.");
   }
 
   function targetChanged() {
     const id = target.value.trim();
     if (id === selectedTarget) return;
     selectedTarget = id;
-    reset("No snapshot loaded.");
+    reset("No history loaded.");
   }
 
   async function load(continuing) {
     credentialChanged(tokenClient.token());
     targetChanged();
     const id = selectedTarget;
-    if (!credential || pending || (continuing && !cursor)) return;
+    if (!credential || pending || (continuing && !more)) return;
     if (!/^[A-Za-z0-9._:-]{1,64}$/.test(id) || id === "." || id === "..") {
       reset("Enter a synthetic transaction ID.");
       return;
     }
-    if (!continuing) reset("Reading snapshot…", resumeAfter);
+    const after = continuing ? coveredThrough : resumeAfter;
+    if (after > 0 && tokenClient.expiresAtMillis?.() - Date.now() <= 5000) {
+      status.textContent = "Last observed history. Sign in again before reading another page.";
+      return;
+    }
+    if (!continuing) reset("Reading history…", resumeAfter);
     const request = new AbortController();
     pending = request;
     updateButtons();
 
-    const query = continuing
-      ? `cursor=${encodeURIComponent(cursor)}`
-      : `snapshot=new&after=${snapshotAfter}`;
+    const query = `after=${after}&limit=100`;
     try {
       const response = await fetch(`${apiBasePath}/console/v1/transactions/${encodeURIComponent(id)}/events?${query}`, {
         method: "GET",
@@ -75,64 +84,102 @@ export function mountServerHistory(tokenClient, apiBasePath = "") {
         redirect: "error",
         signal: request.signal
       });
-      const page = await response.json();
+      const page = response.ok ? await response.json() : null;
       credentialChanged(tokenClient.token());
       targetChanged();
       if (pending !== request) return;
       if (!response.ok) {
-        if (response.status === 401) {
+        if (response.status === 401 || response.status === 403) {
           tokenClient.clear();
           credentialChanged(null);
+          status.textContent = `History read refused (HTTP ${response.status}).`;
           return;
         }
         if (response.status === 410) {
-          reset("Snapshot no longer available. Read a new snapshot.", coveredThrough);
+          reset("Retention changed. Read history again.", coveredThrough);
+        } else if (response.status >= 500) {
+          status.textContent = "History unavailable. Last observed data only; retry explicitly.";
         } else {
           reset(`History read refused (HTTP ${response.status}).`);
         }
         return;
       }
-      const bounds = [page.snapshotHead, page.expiryRevision, page.firstRetainedSequence].join("/");
-      if (page.version !== 1 || page.transactionId !== id || (continuing && snapshot !== bounds)) {
-        reset("Unexpected history response. Read a new snapshot.");
+      if (page?.version !== 1 || page.transactionId !== id || !Array.isArray(page.events)
+          || page.events.length > 100 || !Number.isSafeInteger(page.snapshotHead)
+          || !Array.isArray(page.gapRanges) || !Array.isArray(page.expiredRanges)
+          || ![...page.expiredRanges, ...page.gapRanges].every((range) =>
+            Array.isArray(range) && range.length === 2 && range.every(Number.isSafeInteger)
+            && range[0] > 0 && range[1] >= range[0] && range[1] <= page.snapshotHead)) {
+        reset("Unexpected history response. Read history again.");
         return;
       }
-
-      const verifiedThrough = contiguousThrough(page, coveredThrough);
-      if (!Number.isSafeInteger(page.snapshotHead) || verifiedThrough > page.snapshotHead
-          || verifiedThrough !== page.coveredThrough
-          || page.events.some((entry) => entry.sourceSequence > verifiedThrough)) {
-        reset("Unexpected history coverage. Read a new snapshot.", coveredThrough);
+      const verifiedThrough = contiguousThrough(page, after);
+      const size = new TextEncoder().encode(JSON.stringify(page)).length;
+      if (verifiedThrough > page.snapshotHead || verifiedThrough !== page.coveredThrough
+          || size > 256 * 1024 || page.events.some(({ sourceSequence: n }, i) =>
+            !Number.isSafeInteger(n) || n > verifiedThrough || n < 1
+            || (i && n < page.events[i - 1].sourceSequence)
+            || page.expiredRanges.some(([a, b]) => a <= n && n <= b))) {
+        reset("Unexpected history coverage. Read history again.");
         return;
       }
-      const rows = page.events.map((entry) => {
+      if (bytes + size > 1024 * 1024 || sequences.size + page.events.length > 1000) {
+        more = false;
+        resumeAfter = after;
+        status.textContent = "Partial coverage. Read history again to resync.";
+        return;
+      }
+      for (const [n, observation] of sequences) {
+        if (page.expiredRanges.some(([a, b]) => a <= n && n <= b)) observation.row.remove();
+      }
+      const rows = [];
+      for (const entry of page.events) {
+        const { sourceSequence: n, event, eventSha256: hash } = entry;
+        const key = JSON.stringify([event.producerId, event.eventId]);
+        const scope = JSON.stringify([event.acquirerRef, event.merchantRef]);
+        if (event.transactionId !== id || !event.producerId || !event.eventId || !hash
+            || (scopeKey && scopeKey !== scope)) {
+          reset("History context changed. Read history again.");
+          return;
+        }
+        scopeKey = scope;
+        if (sequences.has(n) || seen.has(key) || n <= after) {
+          if (sequences.get(n)?.hash === hash && seen.get(key) === n) continue;
+          more = false;
+          resumeAfter = 0;
+          coverage.textContent = `Coverage incomplete. Integrity gap at ${n}.`;
+          status.textContent = "Last observed history. Read again to resync.";
+          return;
+        }
         const row = document.createElement("li");
-        row.textContent = `${entry.sourceSequence} · ${JSON.stringify(entry.event)}`;
-        return row;
-      });
+        sequences.set(n, { hash, row });
+        seen.set(key, n);
+        row.textContent = `${n} · ${JSON.stringify(event)}`;
+        rows.push(row);
+      }
+      bytes += size;
       const gaps = rangeLabel(page.gapRanges);
       const expired = rangeLabel(page.expiredRanges);
       const complete = page.completeThroughSnapshot === true
         && verifiedThrough === page.snapshotHead && !gaps;
-      snapshot = bounds;
       coveredThrough = verifiedThrough;
-      cursor = complete || gaps ? null : page.nextCursor;
-      resumeAfter = !cursor && !complete ? coveredThrough : 0;
+      more = !gaps && verifiedThrough > after && verifiedThrough < page.snapshotHead;
+      resumeAfter = !more && !complete ? coveredThrough : 0;
       events.append(...rows);
-      status.textContent = `Fixed snapshot ${page.snapshotHead} loaded via HTTP.`;
-      const scope = snapshotAfter > 0 ? `Resumed after ${snapshotAfter}. ` : "";
+      status.textContent = `History through head ${page.snapshotHead} read via HTTP.`;
+      const scope = initialAfter > 0 ? `Resumed after ${initialAfter}. ` : "";
       coverage.textContent = scope + `Covered through ${coveredThrough} of ${page.snapshotHead}. `
-        + (complete ? "Coverage accounted for through snapshot." : "Coverage incomplete.")
+        + (complete ? "Requested interval covered." : "Coverage incomplete.")
         + (gaps ? ` Source gaps: ${gaps}.` : "")
         + (expired ? ` Expired ranges: ${expired}.` : "");
     } catch {
-      // Keep the last successful page and cursor for an explicit HTTP retry only.
+      // Keep the last successful page and position for an explicit HTTP retry only.
       credentialChanged(tokenClient.token());
       targetChanged();
       if (pending === request) {
         status.textContent = continuing
-          ? "History read interrupted. Read the next page again to retry."
-          : "History read interrupted. Read a new snapshot to retry.";
+          ? "History read interrupted. Last observed data only. Read the next page again to retry."
+          : "History read interrupted. Read history again to retry.";
       }
     } finally {
       if (pending === request) {
@@ -142,6 +189,7 @@ export function mountServerHistory(tokenClient, apiBasePath = "") {
     }
   }
 
+  globalThis.addEventListener?.("pagehide", () => credentialChanged(null));
   target.addEventListener("input", targetChanged);
   read.addEventListener("click", () => load(false));
   next.addEventListener("click", () => load(true));

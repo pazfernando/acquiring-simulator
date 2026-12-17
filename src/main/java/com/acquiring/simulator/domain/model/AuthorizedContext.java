@@ -7,8 +7,7 @@ import java.util.Set;
  * purchase request, so a caller cannot assert its own acquirer or permissions.
  *
  * <p>{@code terminalRef} is optional: it is present when the trusted registry scopes the caller to
- * a specific terminal, and {@code null} when the context is not terminal-specific. The console
- * history cursor binds it when present (D-6 target-specific context).</p>
+ * a specific terminal, and {@code null} when the context is not terminal-specific.</p>
  */
 public record AuthorizedContext(
         String acquirerRef,

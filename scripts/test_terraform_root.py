@@ -11,27 +11,26 @@ OIDC_TYPE = "aws_iam_openid_connect_provider"
 TEST_EXTENSION_ARN = None
 
 
-def materialize(destination, *, omit_recovery_input=False, diagnostic=False):
+def materialize(destination):
     root = destination / "envs/stack"
     root.mkdir(parents=True)
     source = SOURCE / root.relative_to(destination)
     for path in (*source.glob("*.tf"), source / ".terraform.lock.hcl"):
-        if diagnostic and path.name not in {"backend.tf", "versions.tf", "cursor.tf", ".terraform.lock.hcl"}:
-            continue
         shutil.copyfile(path, root / path.name)
     modules = destination / "modules"
     for path in (SOURCE / "modules").glob("*/*.tf"):
-        if diagnostic and path.parent.name not in {"network", "data"}:
-            continue
         if path.parent.name == "identity" and path.name not in {"runtime.tf", "variables.tf"}:
             continue
         target = modules / path.relative_to(SOURCE / "modules")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, target)
-    if diagnostic:
-        for path in (SOURCE / "test-diagnostic").glob("*.tftpl"):
-            shutil.copyfile(path, root / path.with_suffix(".tf").name)
-        return root
+    # TEST always includes the Keycloak ALB. Its ARN suffix is unknown
+    # until creation; keep both alarm addresses at [0] on the first plan.
+    alarms = modules / "observability/main.tf"
+    condition = "count = var.alb_arn_suffix == null ? 0 : 1"
+    if alarms.read_text().count(condition) != 2:
+        raise ValueError("unexpected test alarm wiring")
+    alarms.write_text(alarms.read_text().replace(condition, "count = 1"))
     shutil.copyfile(SOURCE / "modules/identity/test/outputs.tftpl",
                     modules / "identity/outputs.tf")
     # Never transpose another region's publisher. An empty allowlist denies
@@ -43,18 +42,6 @@ def materialize(destination, *, omit_recovery_input=False, diagnostic=False):
     if count != 1:
         raise ValueError("unexpected extension validation")
     api.write_text(text)
-    if omit_recovery_input:
-        # The deployment policy that consumes this set is absent in test.
-        # Remove its unused wiring rather than asserting an empty inventory.
-        for path, pattern in (
-            (root / "main.tf", r"^  legacy_state_bucket_names += var\.legacy_state_bucket_names\n"),
-            *((directory / "variables.tf", r'^variable "legacy_state_bucket_names" \{.*?^\}\n')
-              for directory in (root, modules / "identity")),
-        ):
-            text, count = re.subn(pattern, "", path.read_text(), flags=re.M | re.S)
-            if count != 1 or "legacy_state_bucket_names" in text:
-                raise ValueError("unexpected recovery input wiring")
-            path.write_text(text)
     records = re.findall(r'^resource "aws_route53_record" "(\w+)" \{$', (root / "dns.tf").read_text(), re.M)
     if len(set(records)) != 7:
         raise ValueError("unexpected test DNS records")
@@ -118,11 +105,24 @@ def deployment_identity(resource, role, values):
     )
 
 
-def guard_resource(resource, values, role, bucket, error):
-    if resource["type"] == "aws_lambda_function":
+def guard_legacy_history(resource, values, error):
+    """Do not reconcile retired resources or references through a normal Test run."""
+    kind = resource["type"]
+    names = {resource.get("name"), resource.get("address", "").split(".")[-1].split("[")[0]}
+    message = "legacy cursor state requires private reconciliation"
+    if (kind in ("aws_secretsmanager_secret", "aws_secretsmanager_secret_version")
+            or "history_cursor" in names or ("cursor" in names and kind in ("random_password", "aws_iam_role_policy"))
+            or (kind.startswith("aws_iam_") and (values.get("name") == "read-history-cursor"
+                or any(marker in (values.get("policy") or "") for marker in ("history-cursor", "READPASS#test"))))):
+        raise error(message)
+    if kind == "aws_lambda_function":
         for environment in values.get("environment") or []:
-            if "HISTORY_CURSOR_KEY_B64" in (environment.get("variables") or {}):
-                raise error("legacy cursor material requires private reconciliation")
+            if any(key.startswith("HISTORY_CURSOR_") for key in environment.get("variables") or {}):
+                raise error(message)
+
+
+def guard_resource(resource, values, role, bucket, error):
+    guard_legacy_history(resource, values, error)
     if deployment_identity(resource, role, values):
         raise error("test cannot manage a deployment identity")
     if bucket and resource["type"].startswith("aws_s3"):
@@ -133,57 +133,14 @@ def guard_resource(resource, values, role, bucket, error):
                 raise error("test cannot manage its state backend")
 
 
-def guard_cursor(resources, account, error):
-    """Only the root count[0] pair in cursor.tf may supply runtime references."""
-    secret = "aws_secretsmanager_secret"
-    version = secret + "_version"
-    pair = {}
-    references = []
-    message = "incompatible cursor state requires private reconciliation"
-    for resource in resources:
-        kind = resource["type"]
-        if kind == "random_password" and resource.get("name") == "cursor":
-            raise error(message)
-        if kind == "aws_lambda_function":
-            for instance in resource["instances"]:
-                for environment in instance["attributes"].get("environment") or []:
-                    variables = environment.get("variables") or {}
-                    if "HISTORY_CURSOR_SECRET_ARN" in variables or "HISTORY_CURSOR_KEY_ID" in variables:
-                        references.append((variables.get("HISTORY_CURSOR_SECRET_ARN"),
-                                           variables.get("HISTORY_CURSOR_KEY_ID")))
-        if kind not in (secret, version) and resource.get("name") != "history_cursor":
-            continue
-        instances = resource.get("instances")
-        if (kind not in (secret, version) or kind in pair or resource.get("module") is not None
-                or resource.get("name") != "history_cursor" or resource["mode"] != "managed"
-                or not isinstance(instances, list) or len(instances) != 1):
-            raise error(message)
-        index = instances[0].get("index_key")
-        attrs = instances[0].get("attributes")
-        if (type(index) is not int or index != 0 or not isinstance(attrs, dict)
-                or any(attrs.get(k) is not None for k in ("secret_string", "secret_binary", "secret_string_wo"))):
-            raise error(message)
-        pair[kind] = attrs
-    if not pair and not references:
-        return
-    metadata, current = pair.get(secret, {}), pair.get(version, {})
-    name = "/acq-sim/test/history-cursor"
-    arn, key = metadata.get("arn"), current.get("version_id")
-    marker = current.get("secret_string_wo_version")
-    if (metadata.get("name") != name or not isinstance(arn, str)
-            or not re.fullmatch(rf"arn:aws:secretsmanager:us-east-2:{account}:secret:{name}-[A-Za-z0-9]{{6}}", arn)
-            or metadata.get("id") != arn or current.get("secret_id") != arn or current.get("arn") != arn
-            or not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9-]{32,64}", key)
-            or current.get("id") != f"{arn}|{key}" or current.get("version_stages") != ["AWSCURRENT"]
-            or type(marker) is not int or marker != 1 or any(ref != (arn, key) for ref in references)):
-        raise error(message)
-
-
 def guard_state(state, role, error, bucket=None):
     journal = []
     account = role.split(":")[4]
-    guard_cursor(state["resources"], account, error)
     for resource in state["resources"]:
+        if resource["mode"] != "managed":
+            guard_legacy_history(resource, {}, error)
+            for instance in resource.get("instances", []):
+                guard_legacy_history(resource, instance["attributes"], error)
         if bucket and (resource["mode"] not in ("managed", "data")
                        or not isinstance(resource.get("instances"), list)):
             raise error("invalid test state resource")
@@ -216,12 +173,16 @@ def guard_plan(plan, role, error, bucket=None):
         for resource in module.get("resources", []):
             if resource["mode"] == "managed":
                 guard_resource(resource, resource["values"], role, bucket, error)
+            else:
+                guard_legacy_history(resource, resource.get("values") or {}, error)
         for child in module.get("child_modules", []):
             prior(child)
 
     prior((plan.get("prior_state") or {}).get("values", {}).get("root_module", {}))
     for resource in plan.get("resource_changes", []):
         if resource["mode"] != "managed":
+            for side in ("before", "after"):
+                guard_legacy_history(resource, resource["change"].get(side) or {}, error)
             continue
         change = resource["change"]
         if bucket and resource["type"] == "aws_iam_role" and not (change.get("after") or {}).get("name"):
@@ -232,5 +193,6 @@ def guard_plan(plan, role, error, bucket=None):
 
 if __name__ == "__main__":
     destination = Path(sys.argv[1])
-    materialize(destination, diagnostic=sys.argv[2:] == ["--diagnostic"],
-                omit_recovery_input=sys.argv[2:] == ["--omit-recovery-input"])
+    if len(sys.argv) != 2:
+        sys.exit("expected only the isolated Test destination")
+    materialize(destination)

@@ -23,12 +23,12 @@ import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
  * projected into a second table or interpreted as financial authority. The partition is derived from
  * the environment-bound {@link EventContext}; the caller cannot address a foreign partition.</p>
  *
- * <p>Consistent reads are deliberate: a catch-up binds a fixed snapshot head, so an eventually
+ * <p>Consistent reads are deliberate: each GET reads through its own head, so an eventually
  * consistent read could silently omit an already-retained event. Pagination is by source sequence,
  * not by the table's last-evaluated key, so the returned rows always end on a resumable boundary.</p>
  *
  * <p>Out of scope: HEAD resolution (the existing {@code EventStore.head} is the strong head read),
- * retention/expiry mutation, cursor signing, notification and dashboard authority labelling.</p>
+ * retention/expiry mutation, notification and dashboard authority labelling.</p>
  */
 public final class DynamoEventHistoryReader implements EventHistoryReader {
 

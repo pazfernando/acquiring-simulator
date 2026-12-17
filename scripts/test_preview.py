@@ -1,21 +1,15 @@
-"""Read-only discovery for the unsaved test infrastructure diagnostic."""
+"""Read-only discovery for full Test planning."""
 import time
 from datetime import datetime
 
 from terraform_test_plan import (
-    DOMAINS, REGION, UUID, PlanError, console_bucket, derived_inputs, matches, release_bucket, strict_json,
+    DOMAINS, REGION, UUID, PlanError, console_bucket, derived_inputs, matches, release_bucket,
 )
 
 
 def check(ok, message):
     if not ok:
         raise PlanError(message)
-
-
-def bind(env, binding):
-    check(env["OPERATION"] == "PLAN" and env["GITHUB_JOB"] == "plan",
-          "verified release and private custody required for APPLY")
-    return basic_inputs(env, binding)
 
 
 def basic_inputs(env, binding):
@@ -135,10 +129,18 @@ def discover(read, inputs, state):
           "two usable stable test zones required")
     owned = state["certs"] if state else []
     shared = []
-    selected = {}
+    selected, evidence = {}, {}
     for region, key in ((REGION, "existing_certificate"), ("us-east-1", "viewer_certificate")):
         managed = [arn for arn in owned if arn.split(":")[3] == region]
-        selected[key] = select_certificate(read, inputs, region, managed, challenges, shared)
+        selected[key], evidence[key] = select_certificate(read, inputs, region, managed, challenges, shared)
+    # A reused certificate's challenge is evidence even when DNS is missing.
+    reused = None
+    reused_keys = [key for key, arn in selected.items() if arn is not None]
+    if len(reused_keys) == 1:
+        challenge = evidence[reused_keys[0]]
+        check(challenge, "missing reused ACM challenge")
+        name, value = challenge
+        reused = [name, "CNAME", value]
     external = None
     if None in selected.values() and not challenges:
         for challenge in shared:
@@ -151,12 +153,14 @@ def discover(read, inputs, state):
                       "conflicting shared validation record")
                 external = challenge
         check(not owned or external, "missing validation ownership")
-    return inputs | selected | {"availability_zones": chosen, "external_validation": external}
+    return inputs | selected | {"availability_zones": chosen, "external_validation": external,
+                                "reused_challenge": reused}
 
 
 def select_certificate(read, inputs, region, owned, challenges, shared):
     base = inputs["base_domain"]
     candidates = []
+    challenge = None
     wildcard = "*." + base
     for summary in certificate_summaries(read, region):
         primary = summary["DomainName"].lower()
@@ -184,46 +188,15 @@ def select_certificate(read, inputs, region, owned, challenges, shared):
         candidates.append(arn)
         if arn in owned:
             check(primary == wildcard, "unexpected managed wildcard identity")
-        validation = [v["ResourceRecord"] for v in cert.get("DomainValidationOptions", [])
-                      if v["DomainName"].lower() == wildcard and v["ValidationStatus"] == "SUCCESS"
-                      and "ResourceRecord" in v]
-        if validation or arn in owned:
-            check(len(validation) == 1 and validation[0]["Type"] == "CNAME", "unverified ACM challenge")
-            challenge = [validation[0]["Name"].lower().rstrip("."), validation[0]["Value"].rstrip(".")]
+        options = [v for v in cert.get("DomainValidationOptions", []) if v["DomainName"].lower() == wildcard]
+        if any("ResourceRecord" in option for option in options) or arn in owned:
+            check(len(options) == 1 and options[0]["ValidationStatus"] == "SUCCESS"
+                  and options[0].get("ResourceRecord", {}).get("Type") == "CNAME", "unverified ACM challenge")
+            record = options[0]["ResourceRecord"]
+            challenge = [record["Name"].lower().removesuffix("."), record["Value"].removesuffix(".")]
             check(challenge[0].startswith("_") and challenge[0].partition(".")[2] == base
                   and (not challenges or challenges == [challenge]) and (not shared or challenge == shared[0]),
                   "unverified ACM challenge")
             shared.append(challenge)
     check(len(candidates) <= 1 and (not owned or owned == candidates), "ambiguous wildcard ownership")
-    return candidates[0] if candidates and not owned else None
-
-
-def validate_events(raw, fresh, status):
-    counts = {"add": 0, "change": 0, "remove": 0}
-    summaries = []
-    for line in raw.splitlines():
-        event = strict_json(line)
-        kind = event["type"]
-        check(kind not in ("resource_drift", "deferred_change", "action_invocation")
-              and event.get("@level") != "error", "unsafe diagnostic result")
-        if kind == "planned_change":
-            change = event["change"]
-            markers = {"previous_resource", "previous_address", "importing"}
-            check(markers.isdisjoint(change) and markers.isdisjoint(event),
-                  "diagnostic migration refused")
-            action = change["action"]
-            check(action in ("create", "read") or (not fresh and action == "update"),
-                  "unsafe diagnostic action")
-            if action != "read":
-                counts["add" if action == "create" else "change"] += 1
-        if kind == "change_summary":
-            summary = event["changes"]
-            check(summary.get("operation") == "plan"
-                  and all(type(value) is int and value == 0 for key, value in summary.items()
-                          if key not in counts and key != "operation"), "unsafe diagnostic summary")
-            summaries.append(summary)
-    check(len(summaries) == 1 and all(type(summaries[0].get(key)) is int and summaries[0][key] == n
-                                    for key, n in counts.items())
-          and status == (2 if any(counts.values()) else 0) and (not fresh or counts["add"]),
-          "incomplete diagnostic result")
-    return counts
+    return (candidates[0] if candidates and not owned else None), challenge

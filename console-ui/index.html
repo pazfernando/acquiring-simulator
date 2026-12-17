@@ -208,15 +208,15 @@
       <h2 id="server-history-title">5. Synthetic transaction events</h2>
       <span class="badge badge-neutral">HTTP only · no live connection</span>
     </div>
-    <p class="lede">Read a fixed snapshot of retained observations. Reading history never submits
+    <p class="lede">Each page reads current retained observations. Reading history never submits
       an authorization or confirms a payment outcome.</p>
     <div class="row">
       <label for="history-transaction">Transaction ID</label>
       <input id="history-transaction" type="text" maxlength="64" autocomplete="off" spellcheck="false">
-      <button id="history-read" type="button" class="button button-primary">Read new snapshot</button>
+      <button id="history-read" type="button" class="button button-primary">Read history</button>
       <button id="history-next" type="button" class="button button-ghost" disabled>Read next page</button>
     </div>
-    <p id="history-read-status" role="status">No snapshot loaded.</p>
+    <p id="history-read-status" role="status">No history loaded.</p>
     <p id="history-coverage"></p>
     <ol id="history-events"></ol>
     <div id="live-trace" hidden>

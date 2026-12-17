@@ -42,8 +42,8 @@ jobs:
             echo "::error::Terraform requires manual test dispatch on protected main in the canonical repository."
             exit 1
           fi
-          if [[ ( "$OPERATION" == PLAN && -n "$CANDIDATE" ) || ( "$OPERATION" == APPLY && -z "$CANDIDATE" ) ]]; then
-            echo "::error::A CI candidate is required only for APPLY."
+          if [[ ! "$CANDIDATE" =~ ^[1-9][0-9]*:[1-9][0-9]*:[a-f0-9]{64}$ ]]; then
+            echo "::error::Expected a verified CI candidate for the full Test plan."
             exit 1
           fi
       - &checkout
@@ -191,20 +191,21 @@ jobs:
 
   result:
     needs: [plan, apply]
-    if: ${{ !cancelled() && inputs.operation == 'APPLY' }}
+    if: ${{ !cancelled() }}
     permissions: {}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require successful product completion on the correct branch
+      - name: Require full inspection or successful product completion
         env:
+          OPERATION: ${{ inputs.operation }}
           PLAN: ${{ needs.plan.result }}
           OUTCOME: ${{ needs.plan.outputs.outcome }}
           PLAN_PRODUCT: ${{ needs.plan.outputs.product }}
           APPLY: ${{ needs.apply.result }}
           APPLY_PRODUCT: ${{ needs.apply.outputs.product }}
         run: |
-          case "$PLAN:$OUTCOME:$PLAN_PRODUCT:$APPLY:$APPLY_PRODUCT" in
-            success:unchanged:success:skipped:|success:changed:skipped:success:success) exit 0 ;;
+          case "$OPERATION:$PLAN:$OUTCOME:$PLAN_PRODUCT:$APPLY:$APPLY_PRODUCT" in
+            PLAN:success:inspected:skipped:skipped:|APPLY:success:unchanged:success:skipped:|APPLY:success:changed:skipped:success:success) exit 0 ;;
             *) exit 1 ;;
           esac

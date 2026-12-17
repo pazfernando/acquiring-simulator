@@ -145,12 +145,12 @@ public final class ConsoleHandler implements RequestStreamHandler {
             return query;
         }
         if (raw.length() > 4096) {
-            throw new IllegalArgumentException("query target exceeds the accepted bound");
+            return invalidQuery(event);
         }
         for (String pair : raw.split("&", -1)) {
             if (pair.isEmpty()) {
                 // An empty pair is malformed input the route refuses; keep it visible.
-                throw new IllegalArgumentException("empty query pair");
+                return invalidQuery(event);
             }
             int equals = pair.indexOf('=');
             String name = equals < 0 ? pair : pair.substring(0, equals);
@@ -158,6 +158,16 @@ public final class ConsoleHandler implements RequestStreamHandler {
             query.computeIfAbsent(name, ignored -> new ArrayList<>()).add(value);
         }
         return query;
+    }
+
+    private static Map<String, List<String>> invalidQuery(JsonNode event) {
+        // Let history enforce login before syntax, without forwarding an oversized target.
+        String path = event.path("rawPath").asText("");
+        if (path.startsWith("/api/")) path = path.substring(4);
+        if (com.acquiring.simulator.console.ConsoleHistoryRoute.transactionIdOf(path) != null) {
+            return Map.of("", List.of(""));
+        }
+        throw new IllegalArgumentException("invalid query");
     }
 
     private static ConsoleRequestIdentity identityOf(JsonNode event) {

@@ -71,9 +71,9 @@ GitHub Required reviewers on `test` alone governs approval and self-review for b
 The `console`, `auth`, `ws`, `api`, `acl` and `processor` hosts are derived
 from the validated base domain. The workflow
 materializes a private root using the pinned backend and providers from `envs/stack`.
-The seven-input diagnostic uses `test-diagnostic/` with the same network, data and cursor
-addresses, without hosted workloads or deployment trust. It is not an applyable bootstrap.
-Both TEST roots use one wildcard name. They discover or request the CloudFront
+Both operations use the same complete TEST root and verified protected-main bundle.
+Standalone PLAN needs the existing immutable Lambda ZIP and never stages one.
+The TEST root uses one wildcard name. It discovers or requests the CloudFront
 certificate in `us-east-1` and the regional certificate in `us-east-2`. Identical
 challenges share one CNAME; DNS overwrite is forbidden. No test
 extension ARN is trusted until the exact regional version is verified.
@@ -100,9 +100,9 @@ ETag and verify empty history before mutation. No environment input
 can attest historical safety or effective permissions. Full custody evidence
 is absent. Standalone PLAN independently checks the owner-bound location,
 private storage, current state, writer and incident metadata, and compatible
-TEST identity before init and after planning. It requires no archived lock
-pairs or policy template and cannot certify transport or recovery denies.
-It cannot establish historical exclusions or publish a plan. Expiry never
+TEST identity before init and after planning. Both paths require reviewed
+historical exclusions, recovery isolation and encrypted private runner scratch.
+Standalone PLAN discards its local copy without remote custody. Expiry never
 authorizes deleting a replacement version. See the [manual procedure](../../docs/aws-operation-a.md#manual-test-terraform).
 A missing state bucket, ambiguous history,
 active lock or changed state stops the run. `APPLY` consumes only a privately
@@ -111,7 +111,7 @@ saved plan approved separately after PLAN. Both jobs use the selected
 authorizes product steps after verified full no-change. With changes, only
 independent APPLY approval covers those steps, after successful exact APPLY.
 The terminal job must complete Terraform validation and cleanup first.
-Enablement requires verified provider enforcement. Standalone runs are unsaved diagnostics only.
+Enablement requires verified provider enforcement.
 
 State is environment-separated by key and locked with S3-native `use_lockfile`.
 State, `.tflock` and `.test-release` writes must explicitly request `AES256`.
@@ -144,7 +144,7 @@ These are shared root inputs, not a list of GitHub variables. The isolated TEST 
 | Domains/DNS | `console_fqdn`, `api_fqdn`, `auth_fqdn`, `ws_fqdn`, `acl_fqdn`, `processor_fqdn`, `dns_zone_id`, `console_bucket_name` |
 | Certificates | `console_certificate_arn` (us-east-1), `api_certificate_arn`, `auth_certificate_arn`, `ws_certificate_arn`, `acl_certificate_arn`, `processor_certificate_arn` (us-east-2) |
 | State and publication isolation | `state_bucket_arn`, `state_key`, `release_artifact_bucket_name`; `legacy_state_bucket_names` (internally reviewed exclusions for TEST custody, never a TEST operator input; empty only with affirmative evidence) |
-| Connections and history | Test uses `expiresAt` and a version-pinned Secrets Manager reference. Never supply cursor key material through variables or GitHub secrets. |
+| Connections and history | WebSocket connections use `expiresAt`. HTTP event history uses `after` and `limit` with current login and mandate checks. Legacy cursor state stops controlled Test operations for separate private reconciliation; leave resources intact. |
 | Deployment identity | Test: the GitHub `test` Environment's existing `AWS_ROLE_ARN` and same-account `AWS_ACCOUNT_ID`. Base production root: `github_oidc_subject`, `create_oidc_provider`, `existing_oidc_provider_arn`. |
 | Audiences/identity | `console_audience`, `acl_audience`, `simulator_audience`, `ws_audience`, `demo_subject` |
 | Test live trace | `enable_test_live_trace` defaults to `false`. Only an approved opt-in requires `test_live_demo_context`. Both modes require `test_service_subjects` and `test_acl_identity`, including the pinned regional ARM64 extension and versioned service identity. |
@@ -342,7 +342,7 @@ protection).
    deployment input for reproducibility.
 ## TEST product delivery
 
-Only `deploy-product.yml` invokes the full TEST route. See the [operator guide](../../docs/aws-operation-a.md#manual-test-terraform) for exact PLAN/APPLY gates, outputs and current blockers. CI and the unsaved diagnostic cannot deploy. The external backend, deployment trust and production root remain outside the private TEST configuration.
+Only `deploy-product.yml` invokes the full TEST route. See the [operator guide](../../docs/aws-operation-a.md#manual-test-terraform) for exact PLAN/APPLY gates, outputs and current blockers. CI and standalone PLAN cannot deploy. The external backend, deployment trust and production root remain outside the private TEST configuration.
 
 Terraform owns the five infrastructure functions, API integrations and console infrastructure. Full PLAN can conditionally stage their verified CI ZIP in the existing release bucket. The private root targets stable `acq-sim-test-{acl,processor}:test` aliases and exposes the actual API IDs. Product code owns those two functions, published versions, aliases and invoke grants. A prior Terraform-owned grant would require deletion: stop for reconciliation, never migrate it automatically. Product execution checks the deployed resource IDs and exact state version again before writing, stages console bytes and runs smoke without invoking Terraform. Public activation remains blocked.
 

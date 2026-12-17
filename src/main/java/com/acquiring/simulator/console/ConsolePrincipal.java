@@ -1,5 +1,6 @@
 package com.acquiring.simulator.console;
 
+import java.time.Instant;
 import java.util.Objects;
 
 /**
@@ -8,16 +9,25 @@ import java.util.Objects;
  * <p>Only the authorizer seam produces this value. Nothing in the HTTP request body,
  * and no caller-supplied header, can create one. There is exactly one demo subject in
  * the approved exposure model, so this type is deliberately not a role or permission
- * model: it records which issuer, subject, client and audience class the token proved. The
- * issuer is carried so the history cursor can bind it (D-6) rather than trusting the cursor for
- * identity.</p>
+ * model: it records which issuer, subject, client and audience class the token proved.</p>
  */
 public record ConsolePrincipal(
         String issuer,
         String subject,
         String authorizedParty,
         String audience,
-        java.util.Set<String> scopes) {
+        java.util.Set<String> scopes,
+        Instant expiresAt) {
+
+    public ConsolePrincipal(String issuer, String subject, String authorizedParty, String audience,
+            java.util.Set<String> scopes) {
+        this(issuer, subject, authorizedParty, audience, scopes, null);
+    }
+
+    /** Mandates identify the caller, not a particular login lifetime. */
+    ConsolePrincipal identity() {
+        return new ConsolePrincipal(issuer, subject, authorizedParty, audience, scopes);
+    }
 
     public ConsolePrincipal {
         Objects.requireNonNull(issuer, "issuer");

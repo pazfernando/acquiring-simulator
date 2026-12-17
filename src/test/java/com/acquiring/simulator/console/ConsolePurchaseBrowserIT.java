@@ -141,9 +141,7 @@ class ConsolePurchaseBrowserIT {
         var history = new ConsoleHistoryRoute(authorizer,
                 (caller, env) -> principal.equals(caller) && ENVIRONMENT.equals(env) ? mandate : null,
                 store, new DynamoEventHistoryReader(db, events),
-                new ConsoleHistoryCursorCodec("fixture-cursor",
-                        "synthetic-purchase-cursor-key-0123456789".getBytes(StandardCharsets.UTF_8)),
-                ENVIRONMENT, ConsoleHistoryRoute.MAX_CURSOR_TTL_SECONDS, CLOCK);
+                ENVIRONMENT, CLOCK);
         var posts = new AtomicInteger();
         String edge = "SYNTHETIC-PURCHASE-EDGE-0123456789abcdef";
         var entry = new ConsoleIntegrationEntryPoint(ConsoleOriginVerificationGate.configured(edge),

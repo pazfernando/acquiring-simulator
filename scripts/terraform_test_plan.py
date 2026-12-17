@@ -251,14 +251,17 @@ def console_bucket(binding):
     return f"acq-sim-test-console-{binding['account']}-{REGION}"
 
 
-def derived_inputs(environ, binding):
-    base = environ.get("BASE_DOMAIN", "")
+def derived_hosts(base):
     if not base:
         raise PlanError("missing BASE_DOMAIN")
     if (not matches(FQDN, base) or len(base) + len("processor.") > 253
             or base.split(".")[-1].isdigit() or "execute-api" in base):
         raise PlanError("invalid BASE_DOMAIN")
-    values = {f"{name}_fqdn": f"{name}.{base}" for name in DOMAINS}
+    return {f"{name}_fqdn": f"{name}.{base}" for name in DOMAINS}
+
+
+def derived_inputs(environ, binding):
+    values = derived_hosts(environ.get("BASE_DOMAIN", ""))
     values.update(IDENTITY, console_bucket_name=console_bucket(binding),
                   connections_ttl_attribute="expiresAt")
     return values
@@ -494,7 +497,8 @@ def verify_bucket(read, bucket_args, region, error, *, backend=False, located=Fa
     if not located and bucket_region(read, bucket_args, error) != region:
         raise error("unexpected test bucket region")
     if not backend and read("s3api", "get-bucket-versioning", *bucket_args).get("Status") != "Enabled":
-        raise error("test bucket requires enabled versioning")
+        raise error("test bucket requires enabled versioning for exact asset identity; "
+                    "the external state exception does not apply")
     encryption = read("s3api", "get-bucket-encryption", *bucket_args)
     if not sse_s3_default(encryption):
         role = "backend" if backend else "release"
@@ -562,7 +566,7 @@ def read_state(env, binding, work):
         result = {"version": identity, "lineage": snapshot["lineage"], "serial": snapshot["serial"]}
         if binding.get("release_outputs"):
             return result | {"resources": release_outputs(snapshot, binding)}
-        if binding.get("preview") or binding.get("discover_network"):
+        if binding.get("discover_network"):
             from test_preview import existing
             return result | existing(snapshot, binding)
         return result

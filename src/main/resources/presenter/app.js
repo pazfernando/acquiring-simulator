@@ -37,9 +37,9 @@
     reconnectDelaysMs: [1000, 2000, 5000, 10000, 30000],
     pageEvents: 100,
     passEvents: 1000,
-    passBytes: 1000 * 1000,
+    passBytes: 1024 * 1024,
     bufferEvents: 1000,
-    bufferBytes: 1000 * 1000,
+    bufferBytes: 1024 * 1024,
     maxPages: 10,
     maxTimeline: 1000,
   });
@@ -136,6 +136,7 @@
     lastSyncSentAt: null,
     lastSyncOkAt: null,
     resyncRequired: false,
+    resumeAfter: 0,
     integrityGap: false,
     closing: false,
   };
@@ -1051,6 +1052,7 @@
     live.outOfOrder.clear();
     live.followTransactionId = null;
     live.resyncRequired = false;
+    live.resumeAfter = 0;
     live.integrityGap = false;
     live.covered = 0;
     live.events = [];
@@ -1256,6 +1258,7 @@
     live.pending = null;
     live.active = null;
     live.covered = 0;
+    live.resumeAfter = 0;
     live.events = [];
     live.seen.clear();
     live.sequenceHash.clear();
@@ -1335,7 +1338,7 @@
         return;
       }
       const bufferedBytes = live.buffered.reduce((total, item) => total + byteLength(JSON.stringify(item)), 0);
-      if (live.buffered.length >= LIMITS.bufferEvents || bufferedBytes > LIMITS.bufferBytes) {
+      if (live.buffered.length >= LIMITS.bufferEvents || bufferedBytes + byteLength(JSON.stringify(frame)) > LIMITS.bufferBytes) {
         live.resyncRequired = true;
         setLiveAlert("El búfer previo al ACK superó el límite. Se requiere una nueva instantánea retenida.");
         renderLiveMeta();
@@ -1371,7 +1374,7 @@
       return;
     }
 
-    const key = `${producerId}:${eventId}`;
+    const key = JSON.stringify([producerId, eventId]);
     const knownHash = live.seen.get(key);
     if (knownHash !== undefined) {
       if (knownHash === eventSha256) state.counters.framesDuplicate += 1;
@@ -1435,17 +1438,36 @@
     }, 250);
   }
 
+  function bufferFuture(item) {
+    const prior = live.outOfOrder.get(item.sourceSequence);
+    if (prior) {
+      if (prior.eventSha256 !== item.eventSha256 || prior.eventId !== item.eventId
+          || prior.producerId !== item.producerId) {
+        live.integrityGap = true;
+        handleResyncRequired({});
+      }
+      return;
+    }
+    let bytes = byteLength(JSON.stringify(item));
+    for (const event of live.outOfOrder.values()) bytes += byteLength(JSON.stringify(event));
+    if (live.outOfOrder.size >= LIMITS.bufferEvents || bytes > LIMITS.bufferBytes) {
+      handleResyncRequired({});
+      return;
+    }
+    live.outOfOrder.set(item.sourceSequence, item);
+  }
+
   function applyLiveEvent(item) {
     if (!item || typeof item.sourceSequence !== "number") return false;
     if (item.sourceSequence <= live.covered) {
       return false;
     }
     if (item.sourceSequence > live.covered + 1) {
-      if (live.outOfOrder.size < LIMITS.bufferEvents) live.outOfOrder.set(item.sourceSequence, item);
+      bufferFuture(item);
       return false;
     }
 
-    const key = `${item.producerId}:${item.eventId}`;
+    const key = JSON.stringify([item.producerId, item.eventId]);
     if (live.seen.has(key)) {
       const previous = live.seen.get(key);
       if (previous === item.eventSha256) {
@@ -1470,6 +1492,7 @@
     }
     live.covered = item.sourceSequence;
     state.counters.framesApplied += 1;
+    if (live.catchingUp) return true; // Render the bounded batch once in catchUp's finally.
     renderCounters();
     renderTimeline();
     renderLiveMeta();
@@ -1497,9 +1520,9 @@
     if (!hasInventory) {
       // A sync frame without a subscription inventory is a source revalidation request, not a
       // statement that the subscription vanished. Re-ask the retained source from the covered
-      // cursor: the relay either extends the view or answers 410, which surfaces an explicit
+      // position: the relay either extends the view or answers 410, which surfaces an explicit
       // resync. Nothing is skipped, invented or resubmitted here.
-      setLiveNote("Sincronización sin inventario: se revalida el cursor contra la fuente retenida (no inicia ningún pago).");
+      setLiveNote("Sincronización sin inventario: se revalida la posición contra la fuente retenida (no inicia ningún pago).");
       catchUp({ after: live.covered, generation: live.active.generation, reason: "sync-revalidate" });
       return;
     }
@@ -1513,10 +1536,8 @@
     const head = asCounter(match.headSequence);
     const expiryRevision = asCounter(match.expiryRevision);
     if (head !== null) live.snapshotHead = Math.max(live.snapshotHead, head);
-    if (expiryRevision !== null && live.expiryRevision !== 0 && expiryRevision !== live.expiryRevision) {
-      live.resyncRequired = true;
-      setLiveAlert("Cambió la revisión de expiración retenida. Se requiere una nueva instantánea (410/RESYNC_REQUIRED).");
-      show(nodes["resync-button"], true);
+    if (expiryRevision !== null && expiryRevision !== live.expiryRevision) {
+      requestCatchUpSoon("Cambió la retención. Se consulta de nuevo la fuente por HTTP.");
     }
     if (head !== null && head > live.covered) {
       requestCatchUpSoon("La cabeza avanzó más allá de lo cubierto; recuperando por HTTP.");
@@ -1527,6 +1548,7 @@
   function subscribeToTransaction(transactionId, options = {}) {
     if (!state.session) return;
     if (!live.ws || live.ws.readyState !== WebSocket.OPEN || !live.epoch) {
+      if (options.reset) stopFollowingState();
       live.followTransactionId = transactionId;
       connectLive();
       return;
@@ -1599,12 +1621,13 @@
   }
 
   function stopFollowingState() {
+    live.resumeAfter = 0;
     live.pending = null;
     live.active = null;
     live.buffered = [];
     live.outOfOrder.clear();
     live.events = [];
-    live.seen.clear();
+    live.seen = new Map();
     live.sequenceHash.clear();
     live.covered = 0;
     live.snapshotHead = 0;
@@ -1650,22 +1673,25 @@
   /* ------------------------------------------------------------------ */
 
   async function catchUp(options) {
-    if (!state.session || !live.active) return;
-    if (!live.pending && !live.active) return;
+    const transactionId = live.active?.transactionId ?? state.activeTransactionId;
+    if (!state.session || !transactionId) return;
     if (live.catchingUp) {
       live.catchUpAgain = true;
       return;
     }
     live.catchingUp = true;
+    live.completeThroughSnapshot = false;
     live.catchUpAgain = false;
     setLiveNote("Recuperando la instantánea retenida por HTTP (no inicia ningún pago).");
 
     let after = typeof options.after === "number" ? options.after : live.covered;
-    let cursor = null;
+    const session = state.session;
+    const active = live.active;
+    const observations = live.seen;
     let pages = 0;
     let events = 0;
     let bytes = 0;
-    const generation = options.generation ?? live.active.generation;
+    const generation = options.generation ?? active?.generation;
 
     try {
       while (pages < LIMITS.maxPages && events < LIMITS.passEvents && bytes < LIMITS.passBytes) {
@@ -1673,14 +1699,16 @@
         state.counters.catchups += 1;
         renderCounters();
 
-        const query = new URLSearchParams({
-          snapshot: "new",
-          after: String(after),
-          generation: String(generation),
-        });
-        if (cursor) query.set("cursor", cursor);
-
-        const response = await api(`${API.events(live.active.transactionId)}?${query.toString()}`);
+        if (after > 0 && Date.parse(session.expiresAt) - Date.now() <= 5000) {
+          handleResyncRequired({}, after);
+          setLiveAlert("Cobertura parcial. Inicie sesión de nuevo para continuar.");
+          return;
+        }
+        const query = new URLSearchParams({ after: String(after), limit: "100" });
+        const response = await api(`${API.events(transactionId)}?${query.toString()}`);
+        if (state.session !== session || observations !== live.seen
+            || active !== live.active || generation !== active?.generation
+            || transactionId !== (live.active?.transactionId ?? state.activeTransactionId)) return;
         if (response.status === 401) {
           expireSession("La sesión local expiró durante la recuperación.");
           return;
@@ -1689,7 +1717,12 @@
           setLiveAlert("No se pudo contactar el relay durante la recuperación. La vista conserva lo ya observado.");
           return;
         }
-        if (response.status === 404 || response.status === 501) {
+        if (response.status === 404) {
+          stopFollowingState();
+          setLiveAlert("No se encontró la transacción en el contexto actual.");
+          return;
+        }
+        if (response.status === 501) {
           setLiveAlert("El relay local no expone todavía la recuperación de eventos. Use el historial cuando esté disponible.");
           return;
         }
@@ -1697,10 +1730,14 @@
           handleResyncRequired(response.payload);
           return;
         }
-        if (response.status === 403 || response.status === 400) {
+        if (response.status === 403) {
+          expireSession("Acceso al historial revocado.");
+          return;
+        }
+        if (response.status === 400) {
           const code = isObject(response.payload) && typeof response.payload.code === "string"
             ? response.payload.code : `HTTP ${response.status}`;
-          setLiveAlert(`La recuperación fue rechazada (${code}). No se reinicia el cursor silenciosamente.`);
+          setLiveAlert(`La recuperación fue rechazada (${code}). No se reinicia la posición silenciosamente.`);
           return;
         }
         if (response.status !== 200 || !isObject(response.payload)) {
@@ -1710,16 +1747,23 @@
 
         const payload = response.payload;
         if (payload.version !== 1
-          || payload.transactionId !== live.active.transactionId
+          || payload.transactionId !== transactionId
           || asCounter(payload.snapshotHead) === null
           || asCounter(payload.expiryRevision) === null
           || asCounter(payload.firstRetainedSequence) === null
-          || !Array.isArray(payload.events)) {
+          || !Array.isArray(payload.events) || payload.events.length > LIMITS.pageEvents
+          || payload.events.some(row => !isObject(row?.event)
+            || (row.event.transactionId && row.event.transactionId !== transactionId)
+            || ((row.event.acquirerRef || row.event.merchantRef) && !contextMatches(row.event, session.context)))) {
           setLiveAlert("La respuesta de recuperación no cumple el esquema O6. No se aplica.");
           return;
         }
 
         bytes += byteLength(response.text);
+        if (bytes > LIMITS.passBytes || events + payload.events.length > LIMITS.passEvents) {
+          handleResyncRequired(payload, after);
+          return;
+        }
 
         live.snapshotHead = Math.max(live.snapshotHead, payload.snapshotHead);
         live.expiryRevision = payload.expiryRevision;
@@ -1728,6 +1772,12 @@
         live.gapRanges = Array.isArray(payload.gapRanges) ? payload.gapRanges : [];
         live.retentionTruncated = payload.retentionTruncated === true;
 
+        const advanceExpired = () => {
+          for (const [start, end] of live.expiredRanges) {
+            if (start <= live.covered + 1 && end > live.covered) live.covered = end;
+          }
+        };
+        advanceExpired();
         for (const raw of payload.events) {
           const item = normaliseHistoryEvent(raw);
           if (!item) {
@@ -1746,37 +1796,36 @@
             continue;
           }
           if (item.sourceSequence > live.covered + 1) {
-            if (live.outOfOrder.size < LIMITS.bufferEvents) live.outOfOrder.set(item.sourceSequence, item);
+            bufferFuture(item);
             continue;
           }
           applyLiveEvent(item);
+          advanceExpired();
           drainOutOfOrder();
         }
 
         const coveredThrough = asCounter(payload.coveredThrough);
-        if (coveredThrough !== null && coveredThrough >= after) after = coveredThrough;
-        if (payload.expiryRevision !== null && asCounter(payload.expiryRevision) === null) {
-          setLiveAlert("Revisión de expiración ilegible en la recuperación. No se afirma cobertura completa.");
+        live.completeThroughSnapshot = payload.completeThroughSnapshot === true
+          && coveredThrough === payload.snapshotHead;
+        if (live.integrityGap || live.gapRanges.length || coveredThrough === null
+            || coveredThrough > live.covered || coveredThrough > payload.snapshotHead
+            || coveredThrough < after || (!live.completeThroughSnapshot && coveredThrough === after)) {
+          live.completeThroughSnapshot = false;
+          handleResyncRequired(payload);
           return;
         }
-        if (payload.retentionTruncated === true) {
-          setLiveNote("La recuperación indica truncamiento por retención; los rangos perdidos se muestran como brechas explícitas.");
-        }
-        const complete = payload.completeThroughSnapshot === true;
-        live.completeThroughSnapshot = complete;
-        cursor = asString(payload.nextCursor, 4096);
+        after = coveredThrough;
+        live.resumeAfter = after;
         renderLiveMeta();
-        if (complete || !cursor) break;
+        if (live.completeThroughSnapshot) break;
       }
 
-      if (events >= LIMITS.passEvents || bytes >= LIMITS.passBytes) {
-        live.resyncRequired = true;
-        setLiveAlert("La pasada de recuperación alcanzó el límite acotado (1000 eventos/1 MiB). Se requiere una nueva instantánea.");
-        show(nodes["resync-button"], true);
+      if (!live.completeThroughSnapshot) {
+        handleResyncRequired({}, after);
       } else if (live.outOfOrder.size > 0) {
-        setLiveNote("Quedaron secuencias no contiguas; se solicitará otra recuperación desde la fuente retenida.");
-        requestCatchUpSoon(null);
+        handleResyncRequired({});
       } else {
+        live.resumeAfter = 0;
         setLiveNote("Instantánea retenida aplicada. La cronología se actualiza solo desde eventos registrados.");
       }
     } finally {
@@ -1784,14 +1833,16 @@
       renderCounters();
       renderLiveMeta();
       renderTimeline();
-      if (live.catchUpAgain) {
+      updateResultCaveatConnection();
+      if (live.catchUpAgain && !live.resyncRequired) {
         live.catchUpAgain = false;
         if (live.active) requestCatchUpSoon(null);
       }
     }
   }
 
-  function handleResyncRequired(payload) {
+  function handleResyncRequired(payload, after = 0) {
+    live.resumeAfter = after;
     live.resyncRequired = true;
     show(nodes["resync-button"], true);
     const details = isObject(payload) ? payload : {};
@@ -1801,13 +1852,15 @@
     if (Array.isArray(details.expiredRanges)) live.expiredRanges = details.expiredRanges;
     if (Array.isArray(details.gapRanges)) live.gapRanges = details.gapRanges;
     const code = typeof details.code === "string" ? details.code : "RESYNC_REQUIRED";
-    setLiveAlert(`La instantánea ya no es válida (${code}). No se salta al evento más nuevo: use "Resincronizar" para una instantánea nueva.`);
+    setLiveAlert(after > 0
+      ? `Cobertura parcial hasta ${after} (${code}). Use "Resincronizar" para continuar.`
+      : `La instantánea ya no es válida (${code}). No se salta al evento más nuevo: use "Resincronizar" para una instantánea nueva.`);
     renderLiveMeta();
   }
 
   function normaliseHistoryEvent(raw) {
     if (!isObject(raw)) return null;
-    const record = isObject(raw.record) ? raw.record : (isObject(raw.payload) ? raw.payload : null);
+    const record = isObject(raw.event) ? raw.event : null;
     const sourceSequence = asCounter(raw.sourceSequence);
     const eventSha256 = asString(raw.eventSha256, 64);
     if (sourceSequence === null || !eventSha256 || !record) return null;
@@ -1836,8 +1889,13 @@
   }
 
   function resyncFromSource() {
-    if (!live.active) return;
-    live.covered = 0;
+    if (!state.session || !state.activeTransactionId || live.catchingUp) return;
+    const after = live.integrityGap ? 0 : live.resumeAfter;
+    if (after > 0 && Date.parse(state.session.expiresAt) - Date.now() <= 5000) {
+      setLiveAlert("Cobertura parcial. Inicie sesión de nuevo para continuar.");
+      return;
+    }
+    live.covered = after;
     live.events = [];
     live.seen.clear();
     live.sequenceHash.clear();
@@ -1855,7 +1913,7 @@
     setLiveAlert("");
     renderTimeline();
     renderLiveMeta();
-    catchUp({ after: 0, generation: live.active.generation, reason: "resync" });
+    catchUp({ after, reason: "resync" });
   }
 
   /* ------------------------------------------------------------------ */
@@ -1956,7 +2014,8 @@
     if (rangeParts.length > 0) {
       nodes["live-ranges"].textContent = rangeParts.join(" · ");
     }
-    if (!live.resyncRequired) show(nodes["resync-button"], false);
+    show(nodes["resync-button"], Boolean(state.session && state.activeTransactionId));
+    nodes["resync-button"].disabled = live.catchingUp;
   }
 
   function updateResultCaveatConnection() {

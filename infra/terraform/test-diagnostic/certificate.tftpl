@@ -1,8 +1,9 @@
-# Shared by the diagnostic and both delivery paths.
+# Shared by both full Test operations.
 variable "base_domain" { type = string }
 variable "existing_certificate" { type = string }
 variable "viewer_certificate" { type = string }
 variable "external_validation" { type = tuple([string, string]) }
+variable "reused_challenge" { type = tuple([string, string, string]) }
 
 resource "aws_acm_certificate" "test" {
   count             = var.existing_certificate == null ? 1 : 0
@@ -20,10 +21,22 @@ resource "aws_acm_certificate" "viewer" {
 }
 
 locals {
-  challenges = [for cert in concat(aws_acm_certificate.test, aws_acm_certificate.viewer) : [
-    lower(trimsuffix(one(cert.domain_validation_options).resource_record_name, ".")),
-    trimsuffix(one(cert.domain_validation_options).resource_record_value, ".")
+  options = [for cert in concat(aws_acm_certificate.test, aws_acm_certificate.viewer) : one(cert.domain_validation_options)]
+  challenges = [for option in local.options : [
+    lower(trimsuffix(option.resource_record_name, ".")),
+    trimsuffix(option.resource_record_value, ".")
   ]]
+  valid_challenges = alltrue([for i, option in local.options :
+    option.domain_name == "*.${var.base_domain}" &&
+    option.resource_record_type == "CNAME" &&
+    can(regex("^_[a-f0-9]{32}\\.", local.challenges[i][0])) &&
+    substr(local.challenges[i][0], 34, -1) == var.base_domain &&
+    can(regex("^_[a-f0-9]{32}(\\.[a-z0-9-]+)*\\.acm-validations\\.aws$", local.challenges[i][1]))
+  ])
+  reused_match = length(local.challenges) == 1 ? (
+    var.reused_challenge == [local.challenges[0][0], local.options[0].resource_record_type, local.challenges[0][1]]
+  ) : var.reused_challenge == null
+  external_match   = var.external_validation == null ? true : local.valid_challenges && local.reused_match && alltrue([for challenge in local.challenges : challenge == var.external_validation])
   validation_names = var.external_validation == null ? aws_route53_record.validation[*].fqdn : [var.external_validation[0]]
 }
 
@@ -38,7 +51,7 @@ resource "aws_route53_record" "validation" {
   lifecycle {
     prevent_destroy = true
     precondition {
-      condition     = length(distinct(local.challenges)) == 1
+      condition     = local.valid_challenges && length(distinct(local.challenges)) == 1 && local.reused_match
       error_message = "Regional wildcard challenges disagree."
     }
   }
@@ -50,7 +63,7 @@ resource "aws_acm_certificate_validation" "test" {
   validation_record_fqdns = local.validation_names
   lifecycle {
     precondition {
-      condition     = var.external_validation == null || alltrue([for challenge in local.challenges : challenge == var.external_validation])
+      condition     = local.external_match
       error_message = "External validation must match the exact ACM challenge."
     }
   }
@@ -63,7 +76,7 @@ resource "aws_acm_certificate_validation" "viewer" {
   validation_record_fqdns = local.validation_names
   lifecycle {
     precondition {
-      condition     = var.external_validation == null || alltrue([for challenge in local.challenges : challenge == var.external_validation])
+      condition     = local.external_match
       error_message = "External validation must match the exact ACM challenge."
     }
   }

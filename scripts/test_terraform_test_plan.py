@@ -178,7 +178,7 @@ class InputTests(unittest.TestCase):
             with self.assertRaises(plan.PlanError):
                 plan.stack_inputs(env | {"ACL_BACKEND_LAMBDA_INVOKE_ARN": bad}, BACKEND)
 
-    def test_only_manual_diagnostic_can_omit_recovery_input(self):
+    def test_absent_history_does_not_prove_bucket_separation(self):
         env = enrolled()
         del env["LEGACY_STATE_BUCKET_NAMES"]
         inputs = plan.stack_inputs(env, BACKEND)
@@ -281,7 +281,8 @@ class WorkflowTests(unittest.TestCase):
             "GITHUB_REPOSITORY_ID": "1464183820", "REPOSITORY_OWNER_ID": "819418",
             "GITHUB_REF": "refs/heads/main", "REF_PROTECTED": "true", "TARGET": "test", "GITHUB_RUN_ATTEMPT": "1", "OPERATION": "PLAN",
         }
-        for operation, candidate, status in (("PLAN", "", 0), ("APPLY", "101:105:" + "a"*64, 0),
+        good["CANDIDATE"] = "101:105:" + "a"*64
+        for operation, candidate, status in (("PLAN", "", 1), ("PLAN", good["CANDIDATE"], 0), ("APPLY", good["CANDIDATE"], 0),
                                              ("PLAN", "unexpected", 1), ("APPLY", "", 1)):
             result = subprocess.run(["bash", "-c", script], env=good | {"OPERATION": operation, "CANDIDATE": candidate},
                                     capture_output=True)
