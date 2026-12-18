@@ -86,15 +86,6 @@ OPTIONAL_FIXTURE = {
     "legacy_state_bucket_names": ["fixture-historical-state"],
     "bootstrap_admin_secret_arn": f"arn:aws:secretsmanager:us-east-2:{ACCOUNT}:secret:fixture-admin",
     "alarm_topic_arn": f"arn:aws:sns:us-east-2:{ACCOUNT}:fixture-alarms",
-    "test_service_subjects": {"console": "fixture-console", "acl": "fixture-acl"},
-    "test_acl_identity": {
-        "parameter_name": "/test/fixture-identity",
-        "parameter_version": 3,
-        "kms_key_arn": f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}",
-        "extension_arn": ("arn:aws:lambda:us-east-2:590474943231:"
-                          "layer:AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:1"),
-        "assertion_key_id": "fixture-key",
-    },
     "enable_test_live_trace": False,
     "test_live_demo_context": {
         "acquirerRef": "fixture-acquirer", "merchantRef": "fixture-merchant",
@@ -230,6 +221,8 @@ class InputTests(unittest.TestCase):
             declared.update(re.findall(r'^variable "([^"]+)"', path.read_text(), re.MULTILINE))
         inputs = plan.stack_inputs(enrolled(), BACKEND)
         shared_only = {f"{name}_truststore_{suffix}" for name in plan.BACKENDS for suffix in ("uri", "version")}
+        shared_only.update({"test_acl_identity", "test_service_subjects", "mtls_authorizer_artifact",
+                            "acl_audience", "simulator_audience"})
         self.assertEqual(declared - shared_only - {"github_oidc_subject", "create_oidc_provider", "existing_oidc_provider_arn"},
                          set(inputs) | plan.HCL_DEFAULTS | plan.OPTIONAL)
         self.assertEqual(plan.OPTIONAL, set(OPTIONAL_FIXTURE))

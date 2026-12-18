@@ -3,7 +3,6 @@ package com.acquiring.simulator.adapter.aws;
 import com.acquiring.simulator.channel.C4EvidenceAttestation;
 import com.acquiring.simulator.channel.C4P6BindingDecision;
 import com.acquiring.simulator.channel.C4VerifiedAttestation;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventSourceWrapper;
 import com.acquiring.simulator.domain.event.EventSubmission;
 import com.acquiring.simulator.domain.event.ProcessorEvidenceReceipt;
@@ -22,7 +21,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
  *
  * <p>This is a thin composition wrapper, not a second late path. It delegates the confirmed business
  * record, its explicitly advanced committed journal version, the late receipt metadata, the
- * immutable critical result event, the EVENT HEAD, dedupe metadata and the optional critical slot to
+ * immutable critical result event, the EVENT HEAD, dedupe metadata to
  * the existing {@link LateEvidenceCriticalComposer}, and appends the normalized processor evidence
  * receipt from the existing {@link EvidenceReceiptCriticalComposer}. Both writes still travel in
  * ONE {@code TransactWriteItems} call: a failed condition commits nothing.</p>
@@ -38,7 +37,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
  * receipt id, evidence time, delivery time and deadline, while the canonical event remains the
  * approved {@code BUSINESS_PERSIST}/{@code SUCCEEDED}/{@code VALID} transition at journal version 3.
  * An exact redelivery is classified as {@code EXACT_REPLAY} by the store before any write, so the
- * receipt, committed version, event, HEAD and slot are preserved.</p>
+ * receipt, committed version, event, HEAD are preserved.</p>
  *
  * <p>Deliberately absent: HTTP/service caller, runtime wiring, key custody, conflict/replay policy
  * beyond the conditional guards, and any downstream call or resend. This class is not referenced by
@@ -50,12 +49,11 @@ public final class LateSignedEvidenceReceiptComposer implements CriticalWriteCom
     private final ProcessorEvidenceReceipt receipt;
     private final String journalTable;
 
-    private LateSignedEvidenceReceiptComposer(String journalTable, String eventTable,
+    private LateSignedEvidenceReceiptComposer(String journalTable,
             AuthorizationRecord intent, C4VerifiedAttestation verified,
             C4EvidenceAttestation signed, C4P6BindingDecision decision, Instant deadline,
-            Instant deliveredAt, String deliveryReceiptId, CriticalCapacity capacity) {
+            Instant deliveredAt, String deliveryReceiptId) {
         this.journalTable = requireText(journalTable, "journalTable");
-        String event = requireText(eventTable, "eventTable");
         AuthorizationRecord record = Objects.requireNonNull(intent, "intent");
         C4VerifiedAttestation verifiedEvidence = Objects.requireNonNull(verified, "verified");
         C4EvidenceAttestation signedEvidence = Objects.requireNonNull(signed, "signed");
@@ -70,30 +68,15 @@ public final class LateSignedEvidenceReceiptComposer implements CriticalWriteCom
         IssuerDecision issuerDecision = issuerDecision(boundDecision.result());
         DownstreamReply reply = new DownstreamReply(signedEvidence.correlationId(), issuerDecision,
                 Instant.parse(signedEvidence.availableAt()));
-        this.lateComposer = capacity == null
-                ? LateEvidenceCriticalComposer.withoutSlotAccounting(this.journalTable, event,
-                        record, reply, evidenceDeadline, evidenceDeliveredAt, receiptId)
-                : LateEvidenceCriticalComposer.withSlotAccounting(this.journalTable, event,
-                        record, reply, evidenceDeadline, evidenceDeliveredAt, receiptId, capacity);
+        this.lateComposer = LateEvidenceCriticalComposer.create(this.journalTable,
+                        record, reply, evidenceDeadline, evidenceDeliveredAt, receiptId);
     }
 
-    /** Late signed receipt without slot accounting; no capacity value is implied. */
-    public static LateSignedEvidenceReceiptComposer withoutSlotAccounting(String journalTable,
-            String eventTable, AuthorizationRecord intent, C4VerifiedAttestation verified,
+    public static LateSignedEvidenceReceiptComposer create(String journalTable, AuthorizationRecord intent, C4VerifiedAttestation verified,
             C4EvidenceAttestation signed, C4P6BindingDecision decision, Instant deadline,
             Instant deliveredAt, String deliveryReceiptId) {
-        return new LateSignedEvidenceReceiptComposer(journalTable, eventTable, intent, verified,
-                signed, decision, deadline, deliveredAt, deliveryReceiptId, null);
-    }
-
-    /** Late signed receipt that reserves one critical slot against the explicit budget. */
-    public static LateSignedEvidenceReceiptComposer withSlotAccounting(String journalTable,
-            String eventTable, AuthorizationRecord intent, C4VerifiedAttestation verified,
-            C4EvidenceAttestation signed, C4P6BindingDecision decision, Instant deadline,
-            Instant deliveredAt, String deliveryReceiptId, CriticalCapacity capacity) {
-        return new LateSignedEvidenceReceiptComposer(journalTable, eventTable, intent, verified,
-                signed, decision, deadline, deliveredAt, deliveryReceiptId,
-                Objects.requireNonNull(capacity, "capacity"));
+        return new LateSignedEvidenceReceiptComposer(journalTable, intent, verified,
+                signed, decision, deadline, deliveredAt, deliveryReceiptId);
     }
 
     /** Fixed late submission; identity, version, times and state come from the approved path. */

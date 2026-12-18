@@ -37,7 +37,7 @@ import software.amazon.awssdk.services.dynamodb.model.*;
 
 /**
  * Atomic initial-claim composition against DynamoDB Local: business record + business head +
- * critical event + EVENT head + dedupe metadata (+ optional slot reservation) must commit or abort
+ * critical event + EVENT head + dedupe metadata must commit or abort
  * as one transaction. Local emulator behavior only; AWS throttling, Streams, IAM, encryption and TTL
  * timing remain unverified.
  */
@@ -50,9 +50,7 @@ class DynamoCriticalClaimIntegrationTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Path VECTORS =
             Path.of("docs/ai-sdlc/work-items/WI-ACQ-OBS-001/vectors/event-vectors.json");
-    /** Test-only example capacity; owner approval of O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext("SIM", "ACQ-A", "MERCHANT-A", "TX-001");
     private static final String BUSINESS_KEY = "ACQ-A|MERCHANT-A|TX-001";
@@ -96,12 +94,12 @@ class DynamoCriticalClaimIntegrationTest {
         db.deleteTable(b -> b.tableName(journalTable));
     }
 
-    @Test void claimCommitsBusinessHeadEventHeadDedupeAndSlotInOneTransaction() {
+    @Test void claimCommitsBusinessHeadEventHeadDedupeInOneTransaction() {
         AuthorizationRecord claim = claim();
         EventSubmission submission = claimSubmission(claim);
 
         EventAppendResult result = store.append(submission,
-                ClaimCriticalComposer.withSlotAccounting(journalTable, eventTable, claim, CAPACITY));
+                ClaimCriticalComposer.create(journalTable, claim));
 
         assertThat(result.decision()).isEqualTo(EventDeduplication.Decision.NEW);
         assertThat(result.sourceSequence()).isEqualTo(1);
@@ -117,10 +115,6 @@ class DynamoCriticalClaimIntegrationTest {
         assertThat(head.lastSequence()).isEqualTo(1);
         assertThat(store.find(submission.dedupeKey()).orElseThrow().sourceSequence()).isEqualTo(1);
         assertThat(eventRows()).hasSize(1);
-
-        // Slot accounting was reserved inside the same transaction.
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("1");
-        assertThat(slotRow().get("slotBudget").n()).isEqualTo("8");
     }
 
     @Test void claimPersistsCommittedVersionOneBesideUnchangedCasZero() {
@@ -128,7 +122,7 @@ class DynamoCriticalClaimIntegrationTest {
         EventSubmission submission = claimSubmission(claim);
 
         store.append(submission,
-                ClaimCriticalComposer.withSlotAccounting(journalTable, eventTable, claim, CAPACITY));
+                ClaimCriticalComposer.create(journalTable, claim));
 
         // Two distinct persisted facts: CAS base stays 0, public committed version is 1.
         Map<String, AttributeValue> record =
@@ -166,7 +160,7 @@ class DynamoCriticalClaimIntegrationTest {
         assertThat(evidence.agreesWith(0L, 1L)).isFalse();
     }
 
-    @Test void failedBusinessPreconditionLeavesNoEventHeadDedupeSlotOrBusinessRow() {
+    @Test void failedBusinessPreconditionLeavesNoEventHeadDedupeOrBusinessRow() {
         db.putItem(PutItemRequest.builder().tableName(journalTable)
                 .item(Map.of(
                         "pk", text("AUTH#" + AUTHORIZATION_ID),
@@ -178,32 +172,20 @@ class DynamoCriticalClaimIntegrationTest {
         EventSubmission submission = claimSubmission(claim);
 
         assertThatThrownBy(() -> store.append(submission,
-                ClaimCriticalComposer.withSlotAccounting(journalTable, eventTable, claim, CAPACITY)))
+                ClaimCriticalComposer.create(journalTable, claim)))
                 .isInstanceOf(TransactionCanceledException.class);
 
         assertThat(eventRows()).isEmpty();
         assertThat(store.head(CONTEXT)).isEmpty();
         assertThat(store.find(submission.dedupeKey())).isEmpty();
-        assertThat(slotRow()).isEmpty();
         assertThat(repository.findLatestByBusinessKey(BUSINESS_KEY)).isEmpty();
     }
 
-    @Test void exhaustedSlotBudgetAbortsTheWholeClaim() {
-        db.putItem(PutItemRequest.builder().tableName(eventTable)
-                .item(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey()),
-                        "usedSlots", AttributeValue.builder().n("1").build(),
-                        "slotBudget", AttributeValue.builder().n("1").build()))
-                .build());
-        AuthorizationRecord claim = claim();
+    @Test void missingPreviousGenerationAbortsEveryRequiredWrite() {
+        AuthorizationRecord claim = claim(2);
         EventSubmission submission = claimSubmission(claim);
-
-        assertThatThrownBy(() -> store.append(submission,
-                ClaimCriticalComposer.withSlotAccounting(journalTable, eventTable, claim,
-                        new CriticalCapacity(1, 1))))
+        assertThatThrownBy(() -> store.append(submission, ClaimCriticalComposer.create(journalTable, claim)))
                 .isInstanceOf(TransactionCanceledException.class);
-
         assertThat(eventRows()).isEmpty();
         assertThat(store.head(CONTEXT)).isEmpty();
         assertThat(store.find(submission.dedupeKey())).isEmpty();
@@ -211,11 +193,11 @@ class DynamoCriticalClaimIntegrationTest {
         assertThat(repository.findLatestByBusinessKey(BUSINESS_KEY)).isEmpty();
     }
 
-    @Test void replayedClaimWritesNoSecondBusinessRowOrSlotReservation() {
+    @Test void replayedClaimWritesNoSecondBusinessRow() {
         AuthorizationRecord claim = claim();
         EventSubmission submission = claimSubmission(claim);
         ClaimCriticalComposer composer =
-                ClaimCriticalComposer.withSlotAccounting(journalTable, eventTable, claim, CAPACITY);
+                ClaimCriticalComposer.create(journalTable, claim);
 
         store.append(submission, composer);
         EventAppendResult replay = store.append(submission, composer);
@@ -224,7 +206,6 @@ class DynamoCriticalClaimIntegrationTest {
         assertThat(replay.sourceSequence()).isEqualTo(1);
         assertThat(eventRows()).hasSize(1);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(1);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("1");
         assertThat(rawJournalItem("AUTH#" + AUTHORIZATION_ID, "META").get("version").n())
                 .isEqualTo("0");
     }
@@ -237,7 +218,7 @@ class DynamoCriticalClaimIntegrationTest {
                 "POSSIBLE_SEND");
 
         assertThatThrownBy(() -> store.append(mislabelled,
-                ClaimCriticalComposer.withoutSlotAccounting(journalTable, eventTable, claim)))
+                ClaimCriticalComposer.create(journalTable, claim)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("journal version");
 
@@ -246,18 +227,11 @@ class DynamoCriticalClaimIntegrationTest {
         assertThat(repository.findById(AUTHORIZATION_ID)).isEmpty();
     }
 
-    @Test void compositionWithoutExplicitCapacityWritesNoSlotRow() {
-        AuthorizationRecord claim = claim();
-
-        store.append(claimSubmission(claim),
-                ClaimCriticalComposer.withoutSlotAccounting(journalTable, eventTable, claim));
-
-        assertThat(slotRow()).isEmpty();
-        assertThat(repository.findById(AUTHORIZATION_ID)).contains(claim);
-        assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(1);
+    private AuthorizationRecord claim() {
+        return claim(1);
     }
 
-    private AuthorizationRecord claim() {
+    private AuthorizationRecord claim(int generation) {
         return new AuthorizationRecord(
                 AUTHORIZATION_ID,
                 BUSINESS_KEY,
@@ -274,7 +248,7 @@ class DynamoCriticalClaimIntegrationTest {
                 RiskIndicator.PASS,
                 Route.DOMESTIC,
                 "fingerprint-001",
-                1,
+                generation,
                 AuthorizationState.AWAITING,
                 DecisionSource.NONE,
                 null,
@@ -325,15 +299,6 @@ class DynamoCriticalClaimIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private Map<String, AttributeValue> rawJournalItem(String pk, String sk) {

@@ -12,7 +12,7 @@ import subprocess
 from tempfile import TemporaryFile
 
 from test_aws_binding import BindingError, scope_digest, target_identity, test_identity
-from test_terraform_root import guard_state
+from test_terraform_root import guard_state, check_issuer_state
 
 REGION = "us-east-2"
 SESSION = "terraform-test-plan"
@@ -36,14 +36,12 @@ BACKEND_VARIABLES = {
 TEST_VARIABLES = frozenset(BACKEND_VARIABLES) | {"DNS_ZONE_ID", "BASE_DOMAIN"}
 
 DOMAINS = ("console", "auth", "ws", "api", "acl", "processor")
-AUDIENCES = ("console", "acl", "simulator", "ws")
-ARTIFACTS = ("console_api", "mtls_authorizer", "ws_authorizer", "ws_notifier")
+AUDIENCES = ("console", "ws")
+ARTIFACTS = ("console_api", "ws_authorizer", "ws_notifier")
 BACKENDS = ("acl", "processor")
 IDENTITY = {
     "console_audience": "acq-test-console",
     "ws_audience": "acq-test-observation",
-    "acl_audience": "acq-test-acl",
-    "simulator_audience": "acq-test-simulator",
     "demo_subject": "acq-test-console-demo",
 }
 DERIVED = {"console_bucket_name", "connections_ttl_attribute", *IDENTITY, *(f"{name}_fqdn" for name in DOMAINS)}
@@ -59,7 +57,7 @@ SUPPLIED = {
 OPTIONAL = {
     "legacy_state_bucket_names",
     "bootstrap_admin_secret_arn", "alarm_topic_arn",
-    "test_service_subjects", "test_acl_identity", "enable_test_live_trace",
+    "enable_test_live_trace",
     "test_live_demo_context", "test_console_release_sha256",
 }
 # Deliberately use this revision's HCL defaults for these inputs.
@@ -214,19 +212,7 @@ def fields(value, validators):
 
 
 def live_trace_validators(account):
-    account = re.escape(account)
     return {
-        "test_service_subjects": lambda v: fields(v, {"console": text, "acl": text}),
-        "test_acl_identity": lambda v: fields(v, {
-            "parameter_name": lambda name: matches(r"/test(?:/[A-Za-z0-9_.-]+)+", name),
-            "parameter_version": lambda version: type(version) is int and version > 0,
-            "kms_key_arn": lambda arn: matches(rf"arn:aws:kms:{REGION}:{account}:key/{UUID}", arn),
-            # Syntax only. The product release check owns publisher and version.
-            "extension_arn": lambda arn: matches(
-                rf"arn:aws:lambda:{REGION}:[0-9]{{12}}:"
-                r"layer:AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:[1-9][0-9]*", arn),
-            "assertion_key_id": lambda key: matches(r"[A-Za-z0-9_.-]{1,128}", key),
-        }),
         "test_live_demo_context": lambda v: fields(v, {
             "acquirerRef": text, "merchantRef": text, "terminalRef": text, "currency": text,
         }),
@@ -380,8 +366,8 @@ READBACK_LABELS = {
         "s3api get-bucket-policy", "s3api get-bucket-policy-status",
         "s3api get-bucket-versioning", "s3api get-object", "s3api get-public-access-block",
         "s3api head-object", "s3api list-object-versions", "s3api put-object",
-        "ssm get-parameter", "ssm describe-parameters", "kms describe-key",
-        "sts get-caller-identity", "lambda get-layer-version-by-arn", "ecr describe-images",
+        "ssm get-parameter", "kms describe-key", "kms get-key-policy", "kms list-grants", "iam get-role-policy",
+        "sts get-caller-identity", "kms get-public-key", "ecr describe-images",
     )
 }
 
@@ -425,8 +411,7 @@ def check_parameter_result(result):
 
 @contextmanager
 def parameter_check(label, *, recheck=None):
-    if label not in ("registration", "enrollment", "svc-console", "svc-acl",
-                     "evidence-issuer", "evidence-network", "legacy identity"):
+    if label != "enrollment":
         raise PlanError("invalid parameter check")
     try:
         yield
@@ -440,10 +425,7 @@ def parameter_check(label, *, recheck=None):
         reason = "malformed response"
     action = "Check TEST scope, approved record/version and read access; stop on drift."
     if reason in ("not found", "version absent"):
-        action = {
-            "registration": "Verify the independent public registration for the current key versions.",
-            "enrollment": "Verify independent enrollment and invocation review for the running TEST task.",
-        }.get(label, "Verify the registered SecureString version with the key custodian; do not rotate.")
+        action = "Verify independent enrollment and invocation review for the running TEST task."
     elif reason == "access denied":
         action = "Verify protected TEST read scope; do not expand permissions."
     phase = "" if recheck is None else (" Revalidation." if recheck else " Initial discovery.")
@@ -638,19 +620,33 @@ def read_state(env, binding, work):
                 or not isinstance(snapshot.get("resources"), list)):
             raise PlanError("invalid test state structure or lineage")
         guard_state(snapshot, binding["role"], PlanError, binding["state_bucket"])
+        if binding.get("product") or binding.get("release_outputs"):
+            check_issuer_state(snapshot, binding["account"], PlanError)
         if isinstance(identity, dict):
             identity = identity | {"sha256": hashlib.sha256(raw).hexdigest()}
         result = {"version": identity, "lineage": snapshot["lineage"], "serial": snapshot["serial"]}
         if binding.get("release_outputs"):
-            return result | {"resources": release_outputs(snapshot, binding)}
+            resources = release_outputs(snapshot, binding, writer_base=env.get("BASE_DOMAIN"))
+            from installation import verify_issuer_key
+            issuer = next(r for r in snapshot["resources"] if r["mode"] == "managed" and r["type"] == "aws_kms_key")
+            arn = issuer["instances"][0]["attributes"]["arn"]
+            public = verify_issuer_key(lambda *args: aws_json(env, "TEST issuer readback", *args),
+                                       binding["account"], arn)
+            return result | {"resources": resources, "issuer_public_sha256": public}
         if binding.get("discover_network"):
             from test_preview import existing
             return result | existing(snapshot, binding)
         return result
 
 
-def release_outputs(snapshot, binding):
+def release_outputs(snapshot, binding, *, writer_base=None):
     """Validate non-sensitive outputs against the same version's managed instances."""
+    # Provisioning binds the base before sanitizing env; the writer retains the protected setting.
+    base = binding.get("base_domain", writer_base)
+    if writer_base is not None and writer_base != base:
+        raise PlanError("conflicting TEST base domain")
+    hosts = derived_hosts(base)
+
     def public_string(key):
         # Raw v4 state omits false. Do not apply this to CLI output JSON.
         output = snapshot["outputs"][key]
@@ -672,6 +668,24 @@ def release_outputs(snapshot, binding):
             raise PlanError("unexpected TEST instance")
         return instance["attributes"]
 
+    # Check the whole REST inventory, including rows outside the expected modules.
+    routes = {"rest_api": "this", "resource": "proxy", "method": "proxy_any",
+              "integration": "proxy", "stage": "this", "deployment": "this",
+              "base_path_mapping": "this", "domain_name": "this"}
+    for row in snapshot["resources"]:
+        if row["mode"] != "managed" or not row["type"].startswith("aws_api_gateway_"):
+            continue
+        kind = row["type"].removeprefix("aws_api_gateway_")
+        if kind == "authorizer":
+            raise PlanError("unexpected TEST authorizer")
+        if kind not in routes:
+            continue
+        if (row["name"] == "version" and kind in {"resource", "method", "integration"}
+                and (row.get("module") == "module.mtls_acl" or
+                     row.get("module") == "module.mtls_processor" and row["instances"] == [])):
+            continue
+        if row.get("module") not in {"module.mtls_acl", "module.mtls_processor"} or row["name"] != routes[kind]:
+            raise PlanError("unexpected TEST REST route")
     result = {}
     for key, module, kind, name, pattern in (
         ("acl_api_id", "mtls_acl", "aws_api_gateway_rest_api", "this", "[a-z0-9]{10}"),
@@ -685,6 +699,19 @@ def release_outputs(snapshot, binding):
             raise PlanError("invalid TEST resource output")
         if kind == "aws_api_gateway_rest_api":
             backend = module.removeprefix("mtls_")
+            stage = managed(module, "aws_api_gateway_stage", "this")
+            deployment = managed(module, "aws_api_gateway_deployment", "this")
+            mapping = managed(module, "aws_api_gateway_base_path_mapping", "this")
+            domain = managed(module, "aws_api_gateway_domain_name", "this")
+            host = hosts[backend + "_fqdn"]
+            if domain.get("domain_name") != host or mapping.get("domain_name") != host:
+                raise PlanError("unexpected TEST REST domain")
+            if (stage.get("stage_name") != "v1" or stage.get("rest_api_id") != value
+                    or deployment.get("rest_api_id") != value or not deployment.get("id")
+                    or stage.get("deployment_id") != deployment["id"] or stage.get("canary_settings")
+                    or mapping.get("api_id") != value or mapping.get("stage_name") != "v1"
+                    or mapping.get("base_path") not in (None, "")):
+                raise PlanError("unexpected TEST REST stage")
             role = f"arn:aws:iam::{binding['account']}:role/acq-sim-test-{backend}"
             producer = "issuer" if backend == "acl" else "network"
             if (managed(module, "aws_iam_role", "backend")["arn"] != role
@@ -701,8 +728,11 @@ def release_outputs(snapshot, binding):
                 arn = f"arn:aws:execute-api:{REGION}:{binding['account']}:{value}/v1/GET/version"
                 if (public_string("version_read_arn") != arn
                         or any(item["rest_api_id"] != value for item in (route, get, target))
-                        or route["path_part"] != "version" or route["parent_id"] != primary["root_resource_id"]
-                        or get["authorization"] != "AWS_IAM" or target["type"] != "AWS_PROXY"
+                        or route["path_part"] != "version" or route.get("path") != "/version"
+                        or route["parent_id"] != primary["root_resource_id"]
+                        or not matches("[a-z0-9]+", route["id"]) or route["id"] == primary["root_resource_id"]
+                        or get["authorization"] != "AWS_IAM" or get.get("authorizer_id") not in (None, "")
+                        or get.get("request_parameters") or target["type"] != "AWS_PROXY"
                         or target["integration_http_method"] != "POST"
                         or target["uri"] != backend_uri(binding["account"], backend)
                         or any(item["resource_id"] != route["id"] or item["http_method"] != "GET"
@@ -710,31 +740,36 @@ def release_outputs(snapshot, binding):
                     raise PlanError("unexpected protected version route")
             proxy = managed(module, "aws_api_gateway_resource", "proxy")
             method = managed(module, "aws_api_gateway_method", "proxy_any")
-            auth = managed(module, "aws_api_gateway_authorizer", "mtls")
             attributes = managed(module, "aws_api_gateway_integration", "proxy")
-            authorizer = backend_uri(binding["account"], backend).replace(":test/invocations",
-                                                                          "-mtls-authorizer/invocations")
             if (primary["name"] != f"acq-sim-test-{backend}-mtls"
                     or primary["disable_execute_api_endpoint"] is not True
-                    or any(item["rest_api_id"] != value for item in (proxy, method, auth, attributes))
-                    or not all(matches("[a-z0-9]+", item) for item in (primary["root_resource_id"], proxy["id"], auth["id"]))
+                    or any(item["rest_api_id"] != value for item in (proxy, method, attributes))
+                    or not all(matches("[a-z0-9]+", item) for item in (primary["root_resource_id"], proxy["id"]))
                     or proxy["parent_id"] != primary["root_resource_id"] or proxy["id"] == proxy["parent_id"]
-                    or proxy["path_part"] != "{proxy+}" or method["resource_id"] != proxy["id"]
-                    or method["http_method"] != "ANY" or method["authorization"] != "CUSTOM"
-                    or method["authorizer_id"] != auth["id"] or auth["type"] != "REQUEST"
-                    or method["request_parameters"].keys() != {"method.request.header.Authorization"}
-                    or method["request_parameters"]["method.request.header.Authorization"] is not True
-                    or auth["identity_source"] != "method.request.header.Authorization"
-                    or auth["authorizer_uri"] != authorizer or auth["name"] != "mtls-oauth"
-                    or type(auth["authorizer_result_ttl_in_seconds"]) is not int
-                    or auth["authorizer_result_ttl_in_seconds"] != 0
-                    or attributes["resource_id"] != proxy["id"] or attributes["http_method"] != "ANY"
+                    or proxy["path_part"] != "{proxy+}" or proxy.get("path") != "/{proxy+}"
+                    or method["resource_id"] != proxy["id"]
+                    or method["http_method"] != "POST" or method["authorization"] != "AWS_IAM"
+                    or (backend == "acl" and proxy["id"] == route["id"])
+                    or method.get("authorizer_id") not in (None, "") or method.get("request_parameters")
+                    or attributes["resource_id"] != proxy["id"] or attributes["http_method"] != "POST"
                     or attributes["integration_http_method"] != "POST" or attributes["type"] != "AWS_PROXY"
                     or attributes["uri"] != backend_uri(binding["account"], backend)):
                 raise PlanError("unexpected TEST integration")
         # The derived bucket embeds the masked account. Bind it, never export it.
         if key != "console_bucket_name":
             result[key] = value
+    keys = [r for r in snapshot["resources"] if r["mode"] == "managed" and r["type"] == "aws_kms_key"]
+    if len(keys) != 1 or keys[0].get("module") or keys[0]["name"] != "issuer":
+        raise PlanError("unexpected TEST signing inventory")
+    instance, = keys[0]["instances"]
+    key = instance["attributes"]
+    arn = key["arn"]
+    if ({"deposed", "status", "index_key"} & instance.keys() or key["key_usage"] != "SIGN_VERIFY"
+            or key["customer_master_key_spec"] != "ECC_NIST_EDWARDS25519" or key["is_enabled"] is not True
+            or key["multi_region"] is not False or not matches(f"arn:aws:kms:{REGION}:{binding['account']}:key/{UUID}", arn)
+            or public_string("issuer_key_sha256") != hashlib.sha256(arn.encode()).hexdigest()):
+        raise PlanError("unverified TEST signing resource")
+    result["issuer_key_sha256"] = public_string("issuer_key_sha256")
     if result["acl_api_id"] == result["processor_api_id"]:
         raise PlanError("ambiguous TEST API outputs")
     return result

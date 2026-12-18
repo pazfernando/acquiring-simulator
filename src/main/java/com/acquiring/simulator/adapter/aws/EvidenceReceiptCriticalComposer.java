@@ -4,7 +4,6 @@ import com.acquiring.simulator.channel.BusinessCurrencyProjection;
 import com.acquiring.simulator.channel.C4EvidenceAttestation;
 import com.acquiring.simulator.channel.C4P6BindingDecision;
 import com.acquiring.simulator.channel.C4VerifiedAttestation;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventSourceWrapper;
 import com.acquiring.simulator.domain.event.EventSubmission;
 import com.acquiring.simulator.domain.event.ProcessorEvidenceReceipt;
@@ -29,7 +28,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
  *
  * <p>One {@code TransactWriteItems} call carries the confirmed business record, its explicitly
  * advanced committed journal version, the immutable critical result event, the EVENT HEAD and dedupe
- * metadata (from {@link DynamoEventStore}), the optional critical slot reservation and the
+ * metadata (from {@link DynamoEventStore}) and the
  * normalized processor evidence receipt. The receipt is never written in a separate transaction
  * before or after the business result.</p>
  *
@@ -47,7 +46,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
  * a different content hash for an existing identity cancels the whole transaction instead of
  * overwriting the first receipt. An exact redelivery never reaches composition: the event store
  * classifies the stable result identity as {@code EXACT_REPLAY} before any write, so the receipt,
- * committed version, event, HEAD and slot are all preserved.</p>
+ * committed version, event, HEAD are all preserved.</p>
  *
  * <p>Deliberately absent: HTTP/service caller, late-delivery envelope, duplicate/conflict policy
  * beyond the conditional identity guard, key custody/rotation, TLS/IAM principal mapping, runtime
@@ -69,11 +68,10 @@ public final class EvidenceReceiptCriticalComposer implements CriticalWriteCompo
     private final ResultCriticalComposer resultComposer;
     private final ProcessorEvidenceReceipt receipt;
 
-    private EvidenceReceiptCriticalComposer(String journalTable, String eventTable,
+    private EvidenceReceiptCriticalComposer(String journalTable,
             AuthorizationRecord intent, C4VerifiedAttestation verified,
-            C4EvidenceAttestation signed, C4P6BindingDecision decision, CriticalCapacity capacity) {
+            C4EvidenceAttestation signed, C4P6BindingDecision decision) {
         String journal = requireText(journalTable, "journalTable");
-        String event = requireText(eventTable, "eventTable");
         this.journalTable = journal;
         AuthorizationRecord record = Objects.requireNonNull(intent, "intent");
         C4VerifiedAttestation verifiedEvidence = Objects.requireNonNull(verified, "verified");
@@ -85,9 +83,7 @@ public final class EvidenceReceiptCriticalComposer implements CriticalWriteCompo
         Instant availableAt = Instant.parse(signedEvidence.availableAt());
         DownstreamReply reply = new DownstreamReply(signedEvidence.correlationId(),
                 issuerDecision(boundDecision.result()), availableAt);
-        this.resultComposer = capacity == null
-                ? ResultCriticalComposer.withoutSlotAccounting(journal, event, record, reply)
-                : ResultCriticalComposer.withSlotAccounting(journal, event, record, reply, capacity);
+        this.resultComposer = ResultCriticalComposer.create(journal, record, reply);
     }
 
     /**
@@ -119,20 +115,10 @@ public final class EvidenceReceiptCriticalComposer implements CriticalWriteCompo
                 availableAt);
     }
 
-    /** Receipt composition without slot accounting; no capacity value is implied. */
-    public static EvidenceReceiptCriticalComposer withoutSlotAccounting(String journalTable,
-            String eventTable, AuthorizationRecord intent, C4VerifiedAttestation verified,
+    public static EvidenceReceiptCriticalComposer create(String journalTable, AuthorizationRecord intent, C4VerifiedAttestation verified,
             C4EvidenceAttestation signed, C4P6BindingDecision decision) {
-        return new EvidenceReceiptCriticalComposer(journalTable, eventTable, intent, verified,
-                signed, decision, null);
-    }
-
-    /** Receipt composition that reserves one critical slot against the explicit budget. */
-    public static EvidenceReceiptCriticalComposer withSlotAccounting(String journalTable,
-            String eventTable, AuthorizationRecord intent, C4VerifiedAttestation verified,
-            C4EvidenceAttestation signed, C4P6BindingDecision decision, CriticalCapacity capacity) {
-        return new EvidenceReceiptCriticalComposer(journalTable, eventTable, intent, verified,
-                signed, decision, Objects.requireNonNull(capacity, "capacity"));
+        return new EvidenceReceiptCriticalComposer(journalTable, intent, verified,
+                signed, decision);
     }
 
     /** Journal key of one receipt identity; shared with the read seam so the scheme cannot drift. */

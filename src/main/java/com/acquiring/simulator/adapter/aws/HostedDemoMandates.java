@@ -9,6 +9,7 @@ import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 /** Read current authority from the registry, with no stale or default grant. */
 record HostedDemoMandates(DynamoDbClient db, String table, String issuer, String subject)
         implements ConsoleHistoryMandateRegistry {
+    @Override public boolean supportsTerminalOwnership() { return true; }
     @Override
     public Mandate currentMandate(ConsolePrincipal principal, String environment) {
         if (!issuer.equals(principal.issuer()) || !subject.equals(principal.subject())
@@ -21,7 +22,9 @@ record HostedDemoMandates(DynamoDbClient db, String table, String issuer, String
         if (item.isEmpty() || !AttributeValue.fromS("ACTIVE").equals(item.get("status"))) {
             return null;
         }
-        String terminal = item.containsKey("terminalRef") ? text(item, "terminalRef") : null;
+        if (!"test".equals(environment) || !item.containsKey("terminalRef") || item.get("registryVersion") == null
+                || Long.parseLong(item.get("registryVersion").n()) <= 0) return null;
+        String terminal = text(item, "terminalRef");
         return new Mandate(text(item, "mandateId"), Long.parseLong(item.get("registryVersion").n()),
                 text(item, "acquirerRef"), text(item, "merchantRef"), terminal);
     }

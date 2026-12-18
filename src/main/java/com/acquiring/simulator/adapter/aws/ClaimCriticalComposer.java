@@ -1,13 +1,10 @@
 package com.acquiring.simulator.adapter.aws;
 
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventSourceWrapper;
 import com.acquiring.simulator.domain.event.EventSubmission;
-import com.acquiring.simulator.domain.event.EventTableKeys;
 import com.acquiring.simulator.domain.model.AuthorizationRecord;
 import com.acquiring.simulator.domain.model.AuthorizationState;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -15,24 +12,19 @@ import java.util.Objects;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.Put;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
-import software.amazon.awssdk.services.dynamodb.model.Update;
 
 /**
  * Atomic INITIAL CLAIM composition (observation contract O3, transition CLAIMED_NOT_SENT).
  *
  * <p>The claim business record, its business head, the critical claim event, the EVENT head and the
  * dedupe metadata all travel in ONE {@code TransactWriteItems} call: event-table rows from
- * {@link DynamoEventStore}, business rows and the optional slot reservation from here. There is no
+ * {@link DynamoEventStore}, business rows from here. There is no
  * business-write-then-event dual write: if any condition fails, DynamoDB commits nothing and the
  * source sequence does not advance.
  *
  * <p>Scope is deliberately narrow: this composes the initial claim only. POSSIBLE_SEND, result and
  * ambiguous-send paths are not wired, and this class is not called by {@code AuthorizationService}
  * yet, so it is not production-wired.
- *
- * <p>Slot accounting is opt-in via {@link #withSlotAccounting}. There is NO implicit capacity: the
- * O8 numbers remain PROPOSED and unapproved, so a caller that has not injected an explicit
- * {@link CriticalCapacity} gets no slot write rather than a silently active budget.
  *
  * <p>Claim metadata is checked against the approved state vocabulary: the event must declare the
  * first journal version and the CLAIMED_NOT_SENT state, and the record must still be an
@@ -51,29 +43,16 @@ public final class ClaimCriticalComposer implements CriticalWriteComposer {
     public static final long CLAIM_JOURNAL_VERSION = 1L;
 
     private final String journalTable;
-    private final String eventTable;
     private final AuthorizationRecord claim;
-    private final CriticalCapacity capacity;
 
-    private ClaimCriticalComposer(String journalTable, String eventTable, AuthorizationRecord claim,
-            CriticalCapacity capacity) {
+    private ClaimCriticalComposer(String journalTable, AuthorizationRecord claim) {
         this.journalTable = Objects.requireNonNull(journalTable, "journalTable");
-        this.eventTable = Objects.requireNonNull(eventTable, "eventTable");
         this.claim = Objects.requireNonNull(claim, "claim");
-        this.capacity = capacity;
     }
 
-    /** Claim composition without slot accounting; no capacity value is implied. */
-    public static ClaimCriticalComposer withoutSlotAccounting(String journalTable, String eventTable,
+    public static ClaimCriticalComposer create(String journalTable,
             AuthorizationRecord claim) {
-        return new ClaimCriticalComposer(journalTable, eventTable, claim, null);
-    }
-
-    /** Claim composition that reserves one critical slot against the explicitly supplied budget. */
-    public static ClaimCriticalComposer withSlotAccounting(String journalTable, String eventTable,
-            AuthorizationRecord claim, CriticalCapacity capacity) {
-        return new ClaimCriticalComposer(journalTable, eventTable, claim,
-                Objects.requireNonNull(capacity, "capacity"));
+        return new ClaimCriticalComposer(journalTable, claim);
     }
 
     @Override
@@ -81,14 +60,8 @@ public final class ClaimCriticalComposer implements CriticalWriteComposer {
             EventSourceWrapper wrapper) {
         requireInitialClaimSubmission(submission, wrapper);
 
-        List<TransactWriteItem> items = new ArrayList<>(3);
-        items.add(TransactWriteItem.builder().put(recordPut()).build());
-        items.add(TransactWriteItem.builder().put(headPut()).build());
-        if (capacity != null) {
-            items.add(TransactWriteItem.builder()
-                    .update(slotUpdate(submission.context(), submission.storedAt())).build());
-        }
-        return List.copyOf(items);
+        return List.of(TransactWriteItem.builder().put(recordPut(submission)).build(),
+                TransactWriteItem.builder().put(headPut()).build());
     }
 
     /**
@@ -125,10 +98,13 @@ public final class ClaimCriticalComposer implements CriticalWriteComposer {
     }
 
     /** Business record, conditionally created; mirrors {@code claim()} plus the committed version. */
-    private Put recordPut() {
+    private Put recordPut(EventSubmission submission) {
         Map<String, AttributeValue> item = new HashMap<>(
                 DynamoAuthorizationRepository.recordKey(claim.id()));
         item.put("payload", DynamoAuthorizationRepository.text(WireJson.write(claim)));
+        if ("test".equals(submission.context().environment())) {
+            item.put("claimCorrelation", DynamoAuthorizationRepository.text(submission.event().correlationId()));
+        }
         // Internal CAS counter stays at its legacy base: unchanged, never used as the public version.
         item.put("version", AttributeValue.builder()
                 .n(Long.toString(DynamoAuthorizationRepository.INITIAL_VERSION)).build());
@@ -157,32 +133,4 @@ public final class ClaimCriticalComposer implements CriticalWriteComposer {
         return put.build();
     }
 
-    /**
-     * Reserve one critical slot in the same transaction. The first write is only admitted when the
-     * explicit budget is positive, so a zero budget cannot be overrun by creating the counter.
-     */
-    private Update slotUpdate(EventContext context, String storedAt) {
-        return Update.builder()
-                .tableName(eventTable)
-                .key(Map.of(
-                        "pk", DynamoAuthorizationRepository.text(
-                                EventTableKeys.capacityPartition(context)),
-                        "sk", DynamoAuthorizationRepository.text(
-                                EventTableKeys.capacitySortKey())))
-                .conditionExpression("(attribute_not_exists(#used) AND :budget > :zero)"
-                        + " OR #used < :budget")
-                .updateExpression("SET #budget = :budget, #updatedAt = :updated"
-                        + " ADD #used :one")
-                .expressionAttributeNames(Map.of(
-                        "#used", "usedSlots",
-                        "#budget", "slotBudget",
-                        "#updatedAt", "updatedAt"))
-                .expressionAttributeValues(Map.of(
-                        ":one", AttributeValue.builder().n("1").build(),
-                        ":zero", AttributeValue.builder().n("0").build(),
-                        ":budget", AttributeValue.builder()
-                                .n(Integer.toString(capacity.criticalSlotBudget())).build(),
-                        ":updated", DynamoAuthorizationRepository.text(storedAt)))
-                .build();
-    }
 }

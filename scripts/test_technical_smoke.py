@@ -9,7 +9,7 @@ from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS
 from staged_test_smoke import encoded, acceptance_status
 from technical_smoke import technical_runner
 from verify_test_release import ReleaseRefused
-from test_realm import CONTEXT, enrollment
+from test_realm import CONTEXT, realm_document
 
 
 class TechnicalSmoke(unittest.TestCase):
@@ -81,8 +81,8 @@ class TechnicalSmoke(unittest.TestCase):
         self.assertEqual(acceptance_status(False, None, None, None), "NOT_RUN")
         self.assertEqual(acceptance_status(True, None, None, None), "BLOCKED")
 
-    def test_shared_assertion_key_refused(self):
-        keys = {name: dict(kty="RSA", kid=name, alg="RS256", e="AQAB", n=c*342)
-                for name, c in (("console", "a"), ("acl", "b"))}
-        with self.assertRaises(ReleaseRefused):
-            enrollment("test.invalid", keys | {"acl": keys["console"]})
+    def test_no_service_clients(self):
+        realm = realm_document("test.invalid")
+        self.assertEqual([c["clientId"] for c in realm["clients"]], ["console-demo"])
+        self.assertFalse(realm["clients"][0]["serviceAccountsEnabled"])
+        self.assertEqual(realm["clients"][0]["attributes"]["pkce.code.challenge.method"], "S256")

@@ -10,7 +10,6 @@ import com.acquiring.simulator.adapter.aws.DynamoDispatchIntentGateway;
 import com.acquiring.simulator.adapter.aws.DynamoEventStore;
 import com.acquiring.simulator.adapter.aws.DynamoNetworkResultGateway;
 import com.acquiring.simulator.adapter.aws.NetworkRejectedCriticalComposer;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventManifest;
 import com.acquiring.simulator.domain.event.EventTableKeys;
@@ -83,9 +82,7 @@ class DynamoNetworkResultGatewayIntegrationTest {
     @Container static final GenericContainer<?> DYNAMO = new GenericContainer<>(
             DockerImageName.parse("amazon/dynamodb-local:2.6.1")).withExposedPorts(8000);
 
-    /** Test-only example capacity; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext("SIM", "ACQ-A", "MERCHANT-A", "TX-001");
     private static final String BUSINESS_KEY = "ACQ-A|MERCHANT-A|TX-001";
@@ -156,8 +153,6 @@ class DynamoNetworkResultGatewayIntegrationTest {
 
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
-        assertThat(slotRow().get("slotBudget").n()).isEqualTo("8");
 
         StoredEvent stored = store.find(NetworkRejectedCriticalComposer
                 .submission(intent, networkRejected(), "SIM", "BOOT-P1B5B").dedupeKey())
@@ -169,7 +164,7 @@ class DynamoNetworkResultGatewayIntegrationTest {
                 .isEqualTo("NETWORK_REJECTED-AUTH-001");
     }
 
-    @Test void exactReplayAddsNoSequenceEventOrSlot() {
+    @Test void exactReplayAddsNoSequenceEvent() {
         AuthorizationRecord intent = dispatchedIntent();
         DynamoNetworkResultGateway gateway = gateway(store);
 
@@ -186,7 +181,6 @@ class DynamoNetworkResultGatewayIntegrationTest {
 
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(rawJournalItem("AUTH#" + AUTHORIZATION_ID, "META").get("version").n())
                 .isEqualTo("2");
         assertThat(rawJournalItem("AUTH#" + AUTHORIZATION_ID, "META")
@@ -208,10 +202,9 @@ class DynamoNetworkResultGatewayIntegrationTest {
         assertThat(decision.evidence().agreesWith(2L, 3L)).isTrue();
         assertThat(decision.callerOutcome()).isEqualTo(Outcome.PROCESSOR_REJECTED);
 
-        // Exactly one committed rejection: one event, one HEAD advance and one slot.
+        // Exactly one committed rejection: one event, one HEAD advance.
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(eventRows()).filteredOn(row -> "NETWORK_REJECTED-AUTH-001"
                 .equals(row.get("eventId").s())).hasSize(1);
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
@@ -235,10 +228,9 @@ class DynamoNetworkResultGatewayIntegrationTest {
         assertThat(decision.evidence()).isNull();
         assertThat(decision.callerOutcome()).isEqualTo(Outcome.NOT_CONFIRMED);
 
-        // No partial rejection: the dispatch intent is untouched and no rejection row/slot exists.
+        // No partial rejection: the dispatch intent is untouched and no rejection row exists.
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.AWAITING);
         assertThat(persisted.decisionSource()).isEqualTo(DecisionSource.NONE);
@@ -263,7 +255,6 @@ class DynamoNetworkResultGatewayIntegrationTest {
         // The ambiguous write is unresolved, not proven absent: the attempt wrote nothing.
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().outcomeDeterminedAt())
                 .isNull();
     }
@@ -281,10 +272,9 @@ class DynamoNetworkResultGatewayIntegrationTest {
         assertThat(decision.recorded()).isFalse();
         assertThat(decision.callerOutcome()).isEqualTo(Outcome.NOT_CONFIRMED);
 
-        // The issuer decision is retained: no overwrite, no extra event, no extra slot.
+        // The issuer decision is retained: no overwrite, no extra event.
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.APPROVED);
         assertThat(persisted.decisionSource()).isEqualTo(DecisionSource.ISSUER);
@@ -301,27 +291,24 @@ class DynamoNetworkResultGatewayIntegrationTest {
 
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.AWAITING);
         assertThat(persisted.outcomeDeterminedAt()).isNull();
     }
 
     private DynamoNetworkResultGateway gateway(DynamoEventStore eventStore) {
-        return new DynamoNetworkResultGateway(eventStore, repository, journalTable, eventTable,
-                CAPACITY, "SIM", "BOOT-P1B5B");
+        return new DynamoNetworkResultGateway(eventStore, repository, journalTable, "SIM", "BOOT-P1B5B");
     }
 
     /** Claim, then commit the durable dispatch intent; returns the in-memory dispatched intent. */
     private AuthorizationRecord dispatchedIntent() {
         AuthorizationRecord claim = claim();
-        ClaimGateway.Decision claimed = new DynamoClaimGateway(store, repository, journalTable,
-                eventTable, CAPACITY, "SIM", "BOOT-P1B5B")
+        ClaimGateway.Decision claimed = new DynamoClaimGateway(store, repository, journalTable, "SIM", "BOOT-P1B5B")
                 .claim(claim, "CORR-CLAIM-001", CLAIMED_AT);
         assertThat(claimed.status()).isEqualTo(ClaimGateway.Status.CLAIMED);
 
         DispatchIntentGateway.Decision intent = new DynamoDispatchIntentGateway(store, repository,
-                journalTable, eventTable, CAPACITY, "SIM", "BOOT-P1B5B")
+                journalTable, "SIM", "BOOT-P1B5B")
                 .dispatchIntent(claim, DISPATCH_CORRELATION, DISPATCHED_AT);
         assertThat(intent.status()).isEqualTo(DispatchIntentGateway.Status.COMMITTED);
         assertThat(intent.evidence().agreesWith(1L, 2L)).isTrue();
@@ -351,15 +338,6 @@ class DynamoNetworkResultGatewayIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private Map<String, AttributeValue> rawJournalItem(String pk, String sk) {

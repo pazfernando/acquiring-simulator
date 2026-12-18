@@ -10,7 +10,6 @@ import com.acquiring.simulator.adapter.aws.DynamoEventStore;
 import com.acquiring.simulator.adapter.aws.LateEvidenceAdmissionGateway;
 import com.acquiring.simulator.adapter.aws.LateEvidenceCriticalComposer;
 import com.acquiring.simulator.adapter.aws.ResultCriticalComposer;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventAppendResult;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDeduplication;
@@ -62,7 +61,6 @@ import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.BillingMode;
 import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
 import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
-import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
 import software.amazon.awssdk.services.dynamodb.model.KeyType;
 import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
@@ -78,7 +76,7 @@ import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
  * {@link DownstreamReply} is injected through the gateway's explicit internal test seam, so a green
  * run is <strong>not</strong> evidence that a reply passed C4 sender/role/key/signature or P6
  * verification; no public endpoint, HTTP route or {@code AuthorizationService}/{@code AwsRuntime}
- * wiring is exercised. Capacity is an explicit test example; the O8 numbers remain PROPOSED.
+ * wiring is exercised.
  */
 @Testcontainers
 class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
@@ -86,9 +84,7 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
     @Container static final GenericContainer<?> DYNAMO = new GenericContainer<>(
             DockerImageName.parse("amazon/dynamodb-local:2.6.1")).withExposedPorts(8000);
 
-    /** Test-only example capacity; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext("SIM", "ACQ-A", "MERCHANT-A", "TX-001");
     private static final String AUTHORIZATION_ID = "AUTH-001";
@@ -151,7 +147,6 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
         assertThat(first.evidence().agreesWith(2L, 3L)).isTrue();
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(repository.readLateEvidenceReceipt(AUTHORIZATION_ID).orElseThrow()
                 .deliveryReceiptId()).isEqualTo(RECEIPT_ID);
 
@@ -166,10 +161,9 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
         assertThat(replay.evidence().agreesWith(2L, 3L)).isTrue();
         assertThat(replay.detail()).isNotNull();
 
-        // Replay allocated no sequence, wrote no second receipt and reserved no second slot.
+        // Replay allocated no sequence, wrote no second receipt.
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(repository.readLateEvidenceReceipt(AUTHORIZATION_ID).orElseThrow()
                 .deliveryReceiptId()).isEqualTo(RECEIPT_ID);
     }
@@ -183,7 +177,7 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
         LateEvidenceAdmissionGateway guarded = new LateEvidenceAdmissionGateway(recording,
                 (submission, composer) -> {
                     throw new AssertionError("a refused candidate must never be written");
-                }, repository, journalTable, eventTable, CAPACITY, "SIM", "BOOT-P1B6C");
+                }, repository, journalTable, "SIM", "BOOT-P1B6C");
 
         LateEvidenceAdmissionGateway.Decision malformed = guarded.admit(AUTHORIZATION_ID,
                 reply(IssuerDecision.MALFORMED, LATE_EVIDENCE_AT), DEADLINE, LATE_DELIVERED_AT,
@@ -213,7 +207,6 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
         assertThat(repository.readLateEvidenceReceipt(AUTHORIZATION_ID).orElseThrow()
                 .deliveryReceiptId()).isEqualTo(RECEIPT_ID);
         assertThat(eventRows()).hasSize(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
     }
 
     @Test void contradictoryTerminalEvidencePreservesTheOriginalResult() {
@@ -229,7 +222,7 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
         assertThat(conflict.confirmedState()).isNull();
         assertThat(conflict.detail()).isNotNull();
 
-        // The first terminal evidence is the retained one: no override, no extra event or slot.
+        // The first terminal evidence is the retained one: no override, no extra event.
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.APPROVED);
         assertThat(persisted.decisionSource()).isEqualTo(DecisionSource.ISSUER);
@@ -239,7 +232,6 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
                 .deliveryReceiptId()).isEqualTo(RECEIPT_ID);
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(eventRows()).filteredOn(row -> "DECLINED-AUTH-001"
                 .equals(row.get("eventId").s())).isEmpty();
     }
@@ -252,8 +244,8 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
         // origin. No data is deleted to create this precondition.
         EventAppendResult normal = store.append(
                 ResultCriticalComposer.submission(intent, approved(), "SIM", "BOOT-P1B4A"),
-                ResultCriticalComposer.withSlotAccounting(journalTable, eventTable, intent,
-                        approved(), CAPACITY));
+                ResultCriticalComposer.create(journalTable, intent,
+                        approved()));
         assertThat(normal.decision()).isEqualTo(EventDeduplication.Decision.NEW);
         assertThat(repository.readLateEvidenceReceipt(AUTHORIZATION_ID)).isEmpty();
 
@@ -268,7 +260,7 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
         assertThat(conflict.detail()).isNotBlank();
 
         // The earlier confirmed outcome and its version evidence are preserved; no receipt is
-        // invented and no second result, sequence or slot is written.
+        // invented and no second result, sequence is written.
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.APPROVED);
         assertThat(persisted.decisionSource()).isEqualTo(DecisionSource.ISSUER);
@@ -277,7 +269,6 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
         assertThat(repository.readLateEvidenceReceipt(AUTHORIZATION_ID)).isEmpty();
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
     }
 
     @Test void confirmedLateRecordWithMissingRetainedResultEventIsUnknownAndPreserved() {
@@ -287,7 +278,7 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
 
         // Isolated per-test seam: remove only the retained-result dedupe identity row, so the
         // gateway's strong retention lookup proves nothing is retained. The record, receipt,
-        // version evidence, event row, HEAD and slot accounting stay untouched.
+        // version evidence, event row, HEAD stay untouched.
         EventDedupeKey resultKey = new EventDedupeKey("SIM",
                 OperationAManifest.PRODUCER_PROCESSOR, "APPROVED-" + AUTHORIZATION_ID);
         db.deleteItem(DeleteItemRequest.builder().tableName(eventTable)
@@ -307,7 +298,7 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
         assertThat(unknown.detail()).contains("no retained result event");
 
         // Unknown is not "no result" and changes nothing: the confirmed outcome, receipt,
-        // committed version, event row, HEAD and slot accounting are all preserved.
+        // committed version, event row, HEAD are all preserved.
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.APPROVED);
         assertThat(persisted.decisionSource()).isEqualTo(DecisionSource.ISSUER);
@@ -317,7 +308,6 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
                 .deliveryReceiptId()).isEqualTo(RECEIPT_ID);
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
     }
 
     @Test void ambiguousCommitRecoversByOneLookupAndAnUnreadableRecordStaysUnknown() {
@@ -330,26 +320,25 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
             throw SdkClientException.create("simulated lost response after commit");
         };
         LateEvidenceAdmissionGateway ambiguous = new LateEvidenceAdmissionGateway(store,
-                lostResponse, repository, journalTable, eventTable, CAPACITY, "SIM", "BOOT-P1B6C");
+                lostResponse, repository, journalTable, "SIM", "BOOT-P1B6C");
 
         LateEvidenceAdmissionGateway.Decision recovered = ambiguous.admit(AUTHORIZATION_ID,
                 approved(), DEADLINE, LATE_DELIVERED_AT, RECEIPT_ID);
 
-        // Recovery is knowledge only: no resend, no retry, no second sequence or slot.
+        // Recovery is knowledge only: no resend, no retry, no second sequence.
         assertThat(recovered.status()).isEqualTo(LateEvidenceAdmissionGateway.Status.RECOVERED);
         assertThat(recovered.recorded()).isTrue();
         assertThat(recovered.confirmedState()).isEqualTo(AuthorizationState.APPROVED);
         assertThat(recovered.evidence().agreesWith(2L, 3L)).isTrue();
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(2L, 3L)).isTrue();
 
         // An unreadable journal is UNKNOWN, never "no result" and never a fabricated outcome.
         DynamoAuthorizationRepository unreadable = new DynamoAuthorizationRepository(db,
                 "missing-" + UUID.randomUUID());
         LateEvidenceAdmissionGateway unreadableGateway = new LateEvidenceAdmissionGateway(store,
-                store::append, unreadable, journalTable, eventTable, CAPACITY, "SIM",
+                store::append, unreadable, journalTable, "SIM",
                 "BOOT-P1B6C");
 
         LateEvidenceAdmissionGateway.Decision unknown = unreadableGateway.admit(AUTHORIZATION_ID,
@@ -381,7 +370,6 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
         // Nothing written and nothing declared lost by this gateway.
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().state())
                 .isEqualTo(AuthorizationState.AWAITING);
         assertThat(repository.readLateEvidenceReceipt(AUTHORIZATION_ID)).isEmpty();
@@ -389,8 +377,7 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
 
     /** Production-shaped binding with the store as the one atomic append seam. */
     private LateEvidenceAdmissionGateway gateway() {
-        return LateEvidenceAdmissionGateway.over(store, repository, journalTable, eventTable,
-                CAPACITY, "SIM", "BOOT-P1B6C");
+        return LateEvidenceAdmissionGateway.over(store, repository, journalTable, "SIM", "BOOT-P1B6C");
     }
 
     /** Claim, then commit the durable dispatch intent; returns the dispatched intent shape. */
@@ -398,13 +385,12 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
     /** Claim, then commit the durable dispatch intent; returns the dispatched intent shape. */
     private AuthorizationRecord dispatchedIntent() {
         AuthorizationRecord claim = claim();
-        ClaimGateway.Decision claimed = new DynamoClaimGateway(store, repository, journalTable,
-                eventTable, CAPACITY, "SIM", "BOOT-P1B6C")
+        ClaimGateway.Decision claimed = new DynamoClaimGateway(store, repository, journalTable, "SIM", "BOOT-P1B6C")
                 .claim(claim, "CORR-CLAIM-001", CLAIMED_AT);
         assertThat(claimed.status()).isEqualTo(ClaimGateway.Status.CLAIMED);
 
         DispatchIntentGateway.Decision intent = new DynamoDispatchIntentGateway(store, repository,
-                journalTable, eventTable, CAPACITY, "SIM", "BOOT-P1B6C")
+                journalTable, "SIM", "BOOT-P1B6C")
                 .dispatchIntent(claim, DISPATCH_CORRELATION, DISPATCHED_AT);
         assertThat(intent.status()).isEqualTo(DispatchIntentGateway.Status.COMMITTED);
         assertThat(intent.evidence().agreesWith(1L, 2L)).isTrue();
@@ -467,15 +453,6 @@ class DynamoLateEvidenceAdmissionGatewayIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private AuthorizationRecord claim() {

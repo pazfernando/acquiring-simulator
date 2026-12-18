@@ -13,7 +13,7 @@ import java.util.Objects;
  * <p>A caller invokes {@link #recordResult} <em>after</em> a durable dispatch intent exists and an
  * authenticated, correlated issuer reply is available. Implementations must commit the conditioned
  * business transition, the explicitly advanced committed journal version, the immutable critical
- * result event, the EVENT head, dedupe metadata and any slot reservation in ONE atomic transaction.
+ * result event, the EVENT head, dedupe metadata in ONE atomic transaction.
  * The call itself never invokes the downstream, never resends and never reverses.
  *
  * <p>The returned {@link Decision} is only a success when it is grounded in persistence: the

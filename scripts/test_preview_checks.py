@@ -45,22 +45,38 @@ class PreviewChecks(unittest.TestCase):
             for retired in ("history_cursor", "HISTORY_CURSOR", "READPASS#", "TestHistoryReadPasses",
                             '"cursor"', '"aws_secretsmanager_secret"', '"aws_secretsmanager_secret_version"'):
                 self.assertNotIn(retired, graph)
-            for required in ("WS_API_AUDIENCE", "test_acl_identity", "EDGE_ORIGIN_VERIFY", "origin_verify"):
+            for required in ("WS_API_AUDIENCE", "TEST_ACL_FQDN", "EDGE_ORIGIN_VERIFY", "origin_verify"):
                 self.assertIn(required, graph)
             self.assertNotIn("test_history_cursor", (root / "variables_inputs.tf").read_text())
             self.assertIn("allow_overwrite = false", (root / "certificate.tf").read_text())
             service = root.parents[1] / "modules/mtls"
             effective = graph + "".join(p.read_text() for p in service.glob("*.tf"))
-            for marker in ("mutual_tls_authentication", "truststore_", "ENV#test#TLS#", "MTLS_DOMAIN"):
+            for marker in ("mutual_tls_authentication", "truststore_", "ENV#test#TLS#", "MTLS_DOMAIN", "TEST_ACL_IDENTITY_PARAMETER", "AWS-Parameters-and-Secrets", "CUSTOM"):
                 self.assertNotIn(marker, effective)
-            for marker in ('authorization      = "CUSTOM"', 'security_policy          = "TLS_1_2"',
+            for marker in ('authorization = "AWS_IAM"', 'security_policy          = "TLS_1_2"',
                            "disable_execute_api_endpoint = true", "ENV#test#SERVICE#",
-                           "authorizer_result_ttl_in_seconds = 0"):
+                           "kms:Sign", "ECC_NIST_EDWARDS25519", "execute-api:Invoke"):
                 self.assertIn(marker, effective)
         with self.assertRaisesRegex(preview.PlanError, "legacy cursor"):
             guard_resource({"type": "aws_lambda_function"},
                            {"environment": [{"variables": {"HISTORY_CURSOR_KEY_B64": "never-print"}}]},
                            BACKEND["role"], BACKEND["state_bucket"], preview.PlanError)
+
+    def test_deny_retired_or_wrong_test_resources(self):
+        key = dict(key_usage="SIGN_VERIFY", customer_master_key_spec="ECC_NIST_EDWARDS25519",
+                   multi_region=False, is_enabled=True)
+        for kind, values in [
+            ("aws_lambda_function", {"layers": ["legacy"]}),
+            ("aws_api_gateway_authorizer", {}),
+            ("aws_api_gateway_method", dict(authorization="AWS_IAM", http_method="ANY")),
+            ("aws_api_gateway_method", dict(authorization="CUSTOM", http_method="POST")),
+            ("aws_kms_grant", {}),
+            ("aws_kms_key", key | dict(customer_master_key_spec="ECC_NIST_P256")),
+            ("aws_kms_key", key | dict(enable_key_rotation=True)),
+            ("aws_kms_key", key | dict(bypass_policy_lockout_safety_check=True)),
+        ]:
+            with self.subTest(kind=kind), self.assertRaises(preview.PlanError):
+                guard_resource({"type":kind}, values, BACKEND["role"], BACKEND["state_bucket"], preview.PlanError)
 
     def test_certificate_reuse_ownership_and_collision(self):
         arn = f"arn:aws:acm:us-east-2:{BACKEND['account']}:certificate/{KEY_ID}"

@@ -15,7 +15,6 @@ import com.acquiring.simulator.adapter.aws.PossibleSendCriticalComposer;
 import com.acquiring.simulator.adapter.aws.SignedEvidenceReceiptGateway;
 import com.acquiring.simulator.domain.event.CanonicalEvent;
 import com.acquiring.simulator.domain.event.CanonicalEventJson;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDurability;
 import com.acquiring.simulator.domain.event.EventManifest;
@@ -112,9 +111,7 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
     private static final Instant DISPATCHED_AT = Instant.parse("2026-11-18T12:00:01Z");
     private static final Instant EVIDENCE_AT = Instant.parse("2026-11-18T12:00:01Z");
 
-    /** Test-only example capacity; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext(ENV, "ACQ-A", "MERCHANT-A", TRANSACTION_ID);
 
@@ -165,7 +162,7 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
         db.deleteTable(b -> b.tableName(journalTable));
     }
 
-    @Test void approvedEd25519EvidenceCommitsReceiptResultEventHeadAndSlotInOneTransaction()
+    @Test void approvedEd25519EvidenceCommitsReceiptResultEventHeadInOneTransaction()
             throws Exception {
         Chain chain = awaitDispatchedIntent("EF:V02-approved-response", "V02-approved-response",
                 true);
@@ -193,7 +190,6 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
 
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(receiptRows()).hasSize(1);
         assertThat(dedupeRows()).hasSize(3);
     }
@@ -220,7 +216,6 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(repository.findById(authorizationId).orElseThrow().state())
                 .isEqualTo(AuthorizationState.DECLINED);
         assertThat(eventRows()).hasSize(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(receiptRows()).hasSize(1);
     }
 
@@ -244,17 +239,16 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(decision.evidence().agreesWith(2L, 3L)).isTrue();
         assertThat(decision.receipt()).isNotNull();
 
-        // Exactly one committed result: one event, one HEAD advance, one slot and one receipt.
+        // Exactly one committed result: one event, one HEAD advance and one receipt.
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(receiptRows()).hasSize(1);
         assertThat(eventRows()).filteredOn(row -> "APPROVED-AUTH-001"
                 .equals(row.get("eventId").s())).hasSize(1);
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(2L, 3L)).isTrue();
     }
 
-    @Test void freshGatewayExactCanonicalReplayReturnsStoredReceiptAndVersionWithoutExtraSlots()
+    @Test void freshGatewayExactCanonicalReplayReturnsStoredReceiptAndVersion()
             throws Exception {
         Chain chain = awaitDispatchedIntent("EF:V02-approved-response", "V02-approved-response",
                 true);
@@ -277,7 +271,6 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
 
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(receiptRows()).hasSize(1);
         assertThat(dedupeRows()).hasSize(3);
     }
@@ -296,7 +289,6 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(receiptRows()).isEmpty();
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         assertThat(dedupeRows()).hasSize(2);
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.AWAITING);
@@ -321,7 +313,6 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(receiptRows()).isEmpty();
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         assertThat(dedupeRows()).hasSize(2);
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.DECLINED);
@@ -371,7 +362,7 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(marker).doesNotContainKeys("payload", "signature", "proof", "original0100",
                 "response", "secret");
 
-        // The established receipt, state, version, events, HEAD and slots are untouched.
+        // The established receipt, state, version, events, HEAD are untouched.
         assertThat(repository.readEvidenceReceipt(ENV, ISSUER, "EVID-001"))
                 .contains(established);
         assertThat(receiptRows()).hasSize(1);
@@ -381,7 +372,6 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(2L, 3L)).isTrue();
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
     }
 
     @Test void differentEvidenceIdWithContradictorySignedDecisionIsQuarantinedAndPreservesConfirmation()
@@ -420,7 +410,7 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(marker).doesNotContainKeys("establishedCanonicalAttestationSha256",
                 "payload", "signature", "proof", "original0100", "response", "secret");
 
-        // The established confirmation survives: no DECLINED result, receipt, event or slot.
+        // The established confirmation survives: no DECLINED result, receipt, event.
         assertThat(repository.readEvidenceReceipt(ENV, ISSUER, "EVID-001"))
                 .contains(established);
         assertThat(repository.readEvidenceReceipt(ENV, ISSUER, "EVID-CONFLICT")).isEmpty();
@@ -433,7 +423,6 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(eventRows()).filteredOn(row -> "DECLINED-AUTH-001"
                 .equals(row.get("eventId").s())).isEmpty();
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
     }
 
     @Test void duplicateQuarantineFlagIsStableAndKeepsTheFirstConflictingWitness() throws Exception {
@@ -464,7 +453,6 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
                 .isEqualTo(AuthorizationState.APPROVED);
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
     }
 
     @Test void unauthorizedContextCannotWriteAQuarantineFlag() throws Exception {
@@ -479,7 +467,7 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
                 context -> {
                     throw new IllegalArgumentException("not an authorized transport principal");
                 },
-                journalTable, eventTable, CAPACITY, ENV, INSTANCE);
+                journalTable, ENV, INSTANCE);
 
         SignedEvidenceReceiptGateway.Decision refused = denying.admit(
                 changed.candidate(), changed.signed(), changed.context(), changed.registry(),
@@ -525,7 +513,6 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(2L, 3L)).isTrue();
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
     }
 
     @Test void unauthorizedContextWritesNothingAndCannotPoisonTheResultIdentity()
@@ -537,7 +524,7 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
                 context -> {
                     throw new IllegalArgumentException("not an authorized transport principal");
                 },
-                journalTable, eventTable, CAPACITY, ENV, INSTANCE);
+                journalTable, ENV, INSTANCE);
 
         SignedEvidenceReceiptGateway.Decision refused = denying.admit(
                 chain.candidate(), chain.signed(), chain.context(), chain.registry(),
@@ -546,7 +533,6 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(refused.status()).isEqualTo(SignedEvidenceReceiptGateway.Status.REFUSED);
         assertThat(receiptRows()).isEmpty();
         assertThat(eventRows()).hasSize(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         assertThat(dedupeRows()).hasSize(2);
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().state())
                 .isEqualTo(AuthorizationState.AWAITING);
@@ -582,7 +568,6 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
         // The commit happened but cannot be confirmed: UNKNOWN is not "nothing was sent".
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(receiptRows()).hasSize(1);
         assertThat(eventRows()).filteredOn(row -> "APPROVED-AUTH-001"
                 .equals(row.get("eventId").s())).hasSize(1);
@@ -606,7 +591,6 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(receiptRows()).isEmpty();
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         assertThat(dedupeRows()).hasSize(2);
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(1L, 2L)).isTrue();
     }
@@ -623,7 +607,6 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(decision.recorded()).isFalse();
         assertThat(receiptRows()).isEmpty();
         assertThat(eventRows()).hasSize(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().state())
                 .isEqualTo(AuthorizationState.AWAITING);
     }
@@ -647,7 +630,7 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
                         throw new IllegalArgumentException("unexpected transport context");
                     }
                 },
-                journalTable, eventTable, CAPACITY, ENV, INSTANCE);
+                journalTable, ENV, INSTANCE);
     }
 
     private SignedEvidenceReceiptGateway gateway(DynamoEventStore eventStore,
@@ -660,18 +643,18 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
                         throw new IllegalArgumentException("unexpected transport context");
                     }
                 },
-                journalTable, eventTable, CAPACITY, ENV, INSTANCE, recorder);
+                journalTable, ENV, INSTANCE, recorder);
     }
 
     private Chain awaitDispatchedIntent(String fixtureId, String packedResponseId,
             boolean persistOriginal) throws Exception {
         AuthorizationRecord claim = claim();
         store.append(claimSubmission(claim),
-                ClaimCriticalComposer.withSlotAccounting(journalTable, eventTable, claim, CAPACITY));
+                ClaimCriticalComposer.create(journalTable, claim));
         store.append(PossibleSendCriticalComposer.submission(claim, dispatchCorrelation, ENV,
                         INSTANCE, DISPATCHED_AT),
-                PossibleSendCriticalComposer.withSlotAccounting(journalTable, eventTable, claim,
-                        dispatchCorrelation, DISPATCHED_AT, CAPACITY));
+                PossibleSendCriticalComposer.create(journalTable, claim,
+                        dispatchCorrelation, DISPATCHED_AT));
         assertThat(repository.readVersionEvidence(authorizationId).agreesWith(1L, 2L)).isTrue();
 
         JsonNode evidence = evidence(fixtureId);
@@ -876,15 +859,6 @@ class SignedEvidenceReceiptGatewayIntegrationTest {
                         ":pk", text(EventTableKeys.dedupePartition(ENV))))
                 .build());
         return new ArrayList<>(page.items());
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(context)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private Map<String, AttributeValue> rawJournalItem(String pk, String sk) {

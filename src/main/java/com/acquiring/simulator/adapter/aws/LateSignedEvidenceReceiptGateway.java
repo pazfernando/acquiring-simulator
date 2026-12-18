@@ -12,7 +12,6 @@ import com.acquiring.simulator.channel.C4VerificationException;
 import com.acquiring.simulator.channel.C4VerifiedAttestation;
 import com.acquiring.simulator.domain.event.CanonicalEventCodec;
 import com.acquiring.simulator.domain.event.CommittedVersionEvidence;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventAppendResult;
 import com.acquiring.simulator.domain.event.EventDedupeKey;
 import com.acquiring.simulator.domain.event.EventDeduplication;
@@ -68,7 +67,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  * <p>Only {@link LateEvidenceCriticalComposer.Timing#LATE} evidence proceeds. A fresh receipt match
  * on the exact P5 identity and canonical hash is a {@link Status#REPLAY} even after the record has
  * reached a terminal state: the first receipt, its first {@code collectedAt}, the first late
- * metadata, the critical slot and the event sequence are all preserved and no second transaction is
+ * metadata and the event sequence are all preserved and no second transaction is
  * composed. A different content hash for an existing identity, or a different signed identity that
  * contradicts a determined record, writes one durable sanitized
  * {@link SignedEvidenceConflict} marker and preserves the established confirmation.</p>
@@ -76,9 +75,8 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  * <p>A first late admission composes through the existing
  * {@link LateSignedEvidenceReceiptComposer}, so the confirmed record, its explicitly advanced
  * committed version, the late receipt metadata, the immutable critical result event, EVENT HEAD,
- * dedupe metadata, the optional critical slot and the normalized processor receipt all travel in
- * ONE {@code TransactWriteItems}. Capacity is mandatory and explicit; the O8 numbers remain
- * PROPOSED, so no budget is defaulted.</p>
+ * dedupe metadata and the normalized processor receipt all travel in
+ * ONE {@code TransactWriteItems}.
  *
  * <p>An ambiguous SDK outcome is resolved by exactly one strongly consistent lookup of the receipt,
  * the retained result event and the business version/state. Only a mutually consistent triple is
@@ -173,17 +171,15 @@ public final class LateSignedEvidenceReceiptGateway {
     private final SignedEvidenceReceiptGateway.TrustedContextAuthorizer contextAuthorizer;
     private final SignedEvidenceReceiptGateway.ConflictRecorder conflictRecorder;
     private final String journalTable;
-    private final String eventTable;
-    private final CriticalCapacity capacity;
     private final String environment;
     private final String instanceId;
 
     public LateSignedEvidenceReceiptGateway(DynamoEventStore store,
             DynamoAuthorizationRepository repository, OriginalInstructionReader originals,
             SignedEvidenceReceiptGateway.TrustedContextAuthorizer contextAuthorizer,
-            String journalTable, String eventTable, CriticalCapacity capacity, String environment,
+            String journalTable, String environment,
             String instanceId) {
-        this(store, repository, originals, contextAuthorizer, journalTable, eventTable, capacity,
+        this(store, repository, originals, contextAuthorizer, journalTable,
                 environment, instanceId,
                 repository == null ? null : repository::recordEvidenceConflict);
     }
@@ -195,7 +191,7 @@ public final class LateSignedEvidenceReceiptGateway {
     public LateSignedEvidenceReceiptGateway(DynamoEventStore store,
             DynamoAuthorizationRepository repository, OriginalInstructionReader originals,
             SignedEvidenceReceiptGateway.TrustedContextAuthorizer contextAuthorizer,
-            String journalTable, String eventTable, CriticalCapacity capacity, String environment,
+            String journalTable, String environment,
             String instanceId, SignedEvidenceReceiptGateway.ConflictRecorder conflictRecorder) {
         this.store = Objects.requireNonNull(store, "store");
         this.repository = Objects.requireNonNull(repository, "repository");
@@ -203,8 +199,6 @@ public final class LateSignedEvidenceReceiptGateway {
         this.contextAuthorizer = Objects.requireNonNull(contextAuthorizer, "contextAuthorizer");
         this.conflictRecorder = Objects.requireNonNull(conflictRecorder, "conflictRecorder");
         this.journalTable = requireText(journalTable, "journalTable");
-        this.eventTable = requireText(eventTable, "eventTable");
-        this.capacity = Objects.requireNonNull(capacity, "capacity");
         this.environment = requireText(environment, "environment");
         this.instanceId = requireText(instanceId, "instanceId");
     }
@@ -225,6 +219,20 @@ public final class LateSignedEvidenceReceiptGateway {
             C4AuthenticatedTransportContext context, C4KeyRegistry registry,
             byte[] receivedResponse0110, Instant deadline, Instant deliveredAt,
             String deliveryReceiptId) {
+        return admit(candidate, signed, context, registry, receivedResponse0110, deadline, deliveredAt, deliveryReceiptId, false);
+    }
+
+    Decision admitTestNetwork(C4CarrierCandidate candidate, C4EvidenceAttestation signed,
+            C4AuthenticatedTransportContext context, C4KeyRegistry registry,
+            byte[] receivedResponse0110, Instant deadline, Instant deliveredAt,
+            String deliveryReceiptId) {
+        return admit(candidate, signed, context, registry, receivedResponse0110, deadline, deliveredAt, deliveryReceiptId, true);
+    }
+
+    private Decision admit(C4CarrierCandidate candidate, C4EvidenceAttestation signed,
+            C4AuthenticatedTransportContext context, C4KeyRegistry registry,
+            byte[] receivedResponse0110, Instant deadline, Instant deliveredAt,
+            String deliveryReceiptId, boolean testNetwork) {
         Objects.requireNonNull(candidate, "candidate");
         Objects.requireNonNull(signed, "signed");
         Objects.requireNonNull(context, "context");
@@ -240,7 +248,8 @@ public final class LateSignedEvidenceReceiptGateway {
         // 2. Real C4 verification: signature, key, principal, role, mandate, hashes.
         C4VerifiedAttestation verified;
         try {
-            verified = C4EvidenceVerifier.verify(candidate, context, registry);
+            verified = testNetwork ? C4EvidenceVerifier.verifyTestNetwork(candidate, context, registry)
+                    : C4EvidenceVerifier.verify(candidate, context, registry);
         } catch (C4VerificationException rejected) {
             return refused("C4 evidence verification was refused");
         }
@@ -403,9 +412,9 @@ public final class LateSignedEvidenceReceiptGateway {
                     signed.correlationId(), IssuerDecision.valueOf(decision.result()), availableAt);
             submission = LateSignedEvidenceReceiptComposer.submission(record, reply, environment,
                     instanceId);
-            composer = LateSignedEvidenceReceiptComposer.withSlotAccounting(
-                    journalTable, eventTable, record, verified, signed, decision, deadline,
-                    deliveredAt, deliveryReceiptId, capacity);
+            composer = LateSignedEvidenceReceiptComposer.create(
+                    journalTable, record, verified, signed, decision, deadline,
+                    deliveredAt, deliveryReceiptId);
         } catch (IllegalArgumentException inconsistent) {
             // The record was read strongly but the authenticated evidence does not describe it.
             return refused("signed evidence does not describe the persisted original");

@@ -2,7 +2,6 @@ package com.acquiring.simulator.adapter.aws;
 
 import com.acquiring.simulator.domain.event.CanonicalEventCodec;
 import com.acquiring.simulator.domain.event.CommittedVersionEvidence;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventAppendResult;
 import com.acquiring.simulator.domain.event.EventDeduplication;
 import com.acquiring.simulator.domain.event.EventSubmission;
@@ -34,12 +33,10 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  * lookup stays UNKNOWN and is never converted to "no result".
  *
  * <p>A competing determined outcome is retained: the composer's conditioned transition cancels the
- * whole transaction, so this adapter never overwrites it, never appends a second result event and
- * never reserves a second slot. It also never calls {@code updateOutcome},
+ * whole transaction, so this adapter never overwrites it or appends a second result event. It also never calls {@code updateOutcome},
  * {@code markDispatched}, a legacy event append, a resend or a reversal.
  *
- * <p>Capacity is mandatory and explicit: the O8 numbers remain PROPOSED, so no budget is defaulted
- * here. <strong>Not activated in {@code AwsRuntime}.</strong> Service result wiring, late-evidence
+ * <strong>Not activated in {@code AwsRuntime}.</strong> Service result wiring, late-evidence
  * variants and ambiguous-result disposition remain later slices.
  */
 public final class DynamoResultGateway implements ResultGateway {
@@ -50,19 +47,15 @@ public final class DynamoResultGateway implements ResultGateway {
     private final DynamoEventStore store;
     private final DynamoAuthorizationRepository repository;
     private final String journalTable;
-    private final String eventTable;
-    private final CriticalCapacity capacity;
     private final String environment;
     private final String instanceId;
 
     public DynamoResultGateway(DynamoEventStore store, DynamoAuthorizationRepository repository,
-            String journalTable, String eventTable, CriticalCapacity capacity, String environment,
+            String journalTable, String environment,
             String instanceId) {
         this.store = Objects.requireNonNull(store, "store");
         this.repository = Objects.requireNonNull(repository, "repository");
         this.journalTable = requireText(journalTable, "journalTable");
-        this.eventTable = requireText(eventTable, "eventTable");
-        this.capacity = Objects.requireNonNull(capacity, "capacity");
         this.environment = requireText(environment, "environment");
         this.instanceId = requireText(instanceId, "instanceId");
     }
@@ -76,8 +69,7 @@ public final class DynamoResultGateway implements ResultGateway {
         EventSubmission submission = ResultCriticalComposer.submission(intent, evidence, environment,
                 instanceId);
         AuthorizationState expected = expectedState(evidence);
-        ResultCriticalComposer composer = ResultCriticalComposer.withSlotAccounting(journalTable,
-                eventTable, intent, evidence, capacity);
+        ResultCriticalComposer composer = ResultCriticalComposer.create(journalTable, intent, evidence);
 
         try {
             EventAppendResult result = store.append(submission, composer);
@@ -88,7 +80,7 @@ public final class DynamoResultGateway implements ResultGateway {
                         "result identity exists with different content");
             };
         } catch (TransactionCanceledException aborted) {
-            // The conditioned transition failed: no result, no event, no HEAD advance, no slot.
+            // The conditioned transition failed: no result, no event, no HEAD advance.
             // A competing determined outcome is left exactly as stored.
             return new Decision(Status.NOT_COMMITTED, null, null, "transaction cancelled");
         } catch (SdkException ambiguous) {

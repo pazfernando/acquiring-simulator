@@ -63,6 +63,23 @@ public final class C4EvidenceVerifier {
         return verifyInternal(candidate, context, registry, true);
     }
 
+    /** Only for the processor's synchronous return from the pinned TEST network alias. */
+    public static C4VerifiedAttestation verifyTestNetwork(C4CarrierCandidate candidate,
+            C4AuthenticatedTransportContext context, C4KeyRegistry registry) {
+        if (candidate.senderBinding() != C4CarrierCandidate.SenderBinding.TEST_NETWORK_RETURN
+                || !"test".equals(context.environmentId())
+                || !C4RelayAttestation.PRINCIPAL.equals(context.authenticatedSender())
+                || candidate.envelope().mode() != C4CarrierEnvelope.Mode.DIRECT
+                || !"ISSUER-SIM".equals(candidate.envelope().attestation().signingPrincipal())) {
+            throw fail(C4VerificationViolation.AUTHENTICATED_SENDER, "testNetwork");
+        }
+        var verified = verifyInternal(candidate, context, registry, true);
+        if (verified.role() != C4PrincipalRole.ISSUER_SIM) {
+            throw fail(C4VerificationViolation.ROLE_NOT_PERMITTED, "issuerRole");
+        }
+        return verified;
+    }
+
     private static C4VerifiedAttestation verifyInternal(
             C4CarrierCandidate candidate,
             C4AuthenticatedTransportContext context,
@@ -145,8 +162,9 @@ public final class C4EvidenceVerifier {
                 attestation.instructionSha256(),
                 candidate.responseBodySha256(),
                 candidate.canonicalAttestationSha256(),
-                forwarded
-                        ? C4VerifiedAttestation.VerificationScope
+                forwarded && candidate.senderBinding() == C4CarrierCandidate.SenderBinding.TEST_NETWORK_RETURN
+                        ? C4VerifiedAttestation.VerificationScope.TEST_NETWORK_ISSUER_ED25519
+                        : forwarded ? C4VerifiedAttestation.VerificationScope
                                 .DIRECT_ED25519_AND_TRUST_BINDINGS_VERIFIED_VIA_AUTHORIZED_FORWARD
                         : C4VerifiedAttestation.VerificationScope
                                 .DIRECT_ED25519_AND_TRUST_BINDINGS_VERIFIED,

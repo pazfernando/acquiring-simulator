@@ -13,7 +13,7 @@ class EventSubmissionTest {
     private static final Path VECTORS =
             Path.of("docs/ai-sdlc/work-items/WI-ACQ-OBS-001/vectors/event-vectors.json");
     private static final EventManifest MANIFEST =
-            OperationAManifest.manifest(new CriticalCapacity(5, 8)); // test-only example capacity
+            OperationAManifest.manifest();
 
     private final CanonicalEvent event = fixture();
     private final EventContext context = new EventContext("SIM", "ACQ-A", "MERCHANT-A", "TX-001");

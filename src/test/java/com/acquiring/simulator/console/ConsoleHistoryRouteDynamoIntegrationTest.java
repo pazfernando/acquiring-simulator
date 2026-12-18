@@ -14,7 +14,6 @@ import com.acquiring.simulator.console.jwt.JwksSource;
 import com.acquiring.simulator.console.jwt.TrustedIssuerConfiguration;
 import com.acquiring.simulator.domain.event.CanonicalEvent;
 import com.acquiring.simulator.domain.event.CanonicalEventJson;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDurability;
 import com.acquiring.simulator.domain.event.EventManifest;
@@ -80,9 +79,8 @@ class ConsoleHistoryRouteDynamoIntegrationTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Path VECTORS =
             Path.of("docs/ai-sdlc/work-items/WI-ACQ-OBS-001/vectors/event-vectors.json");
-    /** Test-only example capacity; owner approval of O8 numbers is still pending. */
     private static final EventManifest MANIFEST =
-            OperationAManifest.manifest(new CriticalCapacity(5, 8));
+            OperationAManifest.manifest();
     private static final String ENVIRONMENT = "SIM";
     private static final String ACQUIRER = "ACQ-A";
     private static final String MERCHANT = "MERCHANT-A";

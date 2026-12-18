@@ -19,7 +19,6 @@ import com.acquiring.simulator.adapter.aws.SignedEvidenceAdmissionService;
 import com.acquiring.simulator.adapter.aws.SignedEvidenceReceiptGateway;
 import com.acquiring.simulator.domain.event.CanonicalEvent;
 import com.acquiring.simulator.domain.event.CanonicalEventJson;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventManifest;
 import com.acquiring.simulator.domain.event.EventSubmission;
@@ -118,9 +117,7 @@ class SignedEvidenceAdmissionServiceIntegrationTest {
     private static final Instant DEADLINE = Instant.parse("2026-11-18T12:00:03Z");
     private static final Instant LATE_DELIVERED_AT = Instant.parse("2026-11-18T12:00:20Z");
 
-    /** Test-only example capacity; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext(ENV, "ACQ-A", "MERCHANT-A", TRANSACTION_ID);
 
@@ -254,7 +251,6 @@ class SignedEvidenceAdmissionServiceIntegrationTest {
                 .doesNotContainKey("lateEvidence");
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(receiptRows()).hasSize(1);
     }
 
@@ -307,7 +303,6 @@ class SignedEvidenceAdmissionServiceIntegrationTest {
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(1L, 2L)).isTrue();
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
     }
 
     // --- Facade wiring and exact delivery envelope -----------------------------
@@ -319,13 +314,13 @@ class SignedEvidenceAdmissionServiceIntegrationTest {
     private SignedEvidenceReceiptGateway normalGateway() {
         return new SignedEvidenceReceiptGateway(store, repository, originals,
                 context -> requireSentByIssuer(context),
-                journalTable, eventTable, CAPACITY, ENV, INSTANCE);
+                journalTable, ENV, INSTANCE);
     }
 
     private LateSignedEvidenceReceiptGateway lateGateway() {
         return new LateSignedEvidenceReceiptGateway(store, repository, originals,
                 context -> requireSentByIssuer(context),
-                journalTable, eventTable, CAPACITY, ENV, INSTANCE);
+                journalTable, ENV, INSTANCE);
     }
 
     private static void requireSentByIssuer(C4AuthenticatedTransportContext context) {
@@ -362,11 +357,11 @@ class SignedEvidenceAdmissionServiceIntegrationTest {
             throws Exception {
         AuthorizationRecord claim = claim();
         store.append(claimSubmission(claim),
-                ClaimCriticalComposer.withSlotAccounting(journalTable, eventTable, claim, CAPACITY));
+                ClaimCriticalComposer.create(journalTable, claim));
         store.append(PossibleSendCriticalComposer.submission(claim, DISPATCH_CORRELATION, ENV,
                         INSTANCE, DISPATCHED_AT),
-                PossibleSendCriticalComposer.withSlotAccounting(journalTable, eventTable, claim,
-                        DISPATCH_CORRELATION, DISPATCHED_AT, CAPACITY));
+                PossibleSendCriticalComposer.create(journalTable, claim,
+                        DISPATCH_CORRELATION, DISPATCHED_AT));
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(1L, 2L)).isTrue();
 
         JsonNode evidence = evidence(fixtureId);
@@ -562,15 +557,6 @@ class SignedEvidenceAdmissionServiceIntegrationTest {
                         ":pk", text(EventTableKeys.dedupePartition(ENV))))
                 .build());
         return new ArrayList<>(page.items());
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private Map<String, AttributeValue> rawJournalItem(String pk, String sk) {

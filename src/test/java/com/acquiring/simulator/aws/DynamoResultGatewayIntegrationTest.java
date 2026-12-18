@@ -9,7 +9,6 @@ import com.acquiring.simulator.adapter.aws.DynamoDispatchIntentGateway;
 import com.acquiring.simulator.adapter.aws.DynamoEventStore;
 import com.acquiring.simulator.adapter.aws.DynamoResultGateway;
 import com.acquiring.simulator.adapter.aws.ResultCriticalComposer;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventManifest;
 import com.acquiring.simulator.domain.event.EventTableKeys;
@@ -79,9 +78,7 @@ class DynamoResultGatewayIntegrationTest {
     @Container static final GenericContainer<?> DYNAMO = new GenericContainer<>(
             DockerImageName.parse("amazon/dynamodb-local:2.6.1")).withExposedPorts(8000);
 
-    /** Test-only example capacity; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext("SIM", "ACQ-A", "MERCHANT-A", "TX-001");
     private static final String BUSINESS_KEY = "ACQ-A|MERCHANT-A|TX-001";
@@ -147,8 +144,6 @@ class DynamoResultGatewayIntegrationTest {
 
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
-        assertThat(slotRow().get("slotBudget").n()).isEqualTo("8");
 
         StoredEvent stored = store.find(
                 ResultCriticalComposer.submission(intent, approved(), "SIM", "BOOT-P1B4B")
@@ -171,10 +166,9 @@ class DynamoResultGatewayIntegrationTest {
         assertThat(decision.confirmedState()).isEqualTo(AuthorizationState.APPROVED);
         assertThat(decision.evidence().agreesWith(2L, 3L)).isTrue();
 
-        // Exactly one committed result: one event, one HEAD advance and one slot.
+        // Exactly one committed result: one event, one HEAD advance.
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(eventRows()).filteredOn(row -> "APPROVED-AUTH-001"
                 .equals(row.get("eventId").s())).hasSize(1);
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().state())
@@ -195,17 +189,16 @@ class DynamoResultGatewayIntegrationTest {
         assertThat(decision.confirmedState()).isNull();
         assertThat(decision.evidence()).isNull();
 
-        // No partial result: the dispatch intent is untouched and no result row/slot exists.
+        // No partial result: the dispatch intent is untouched and no result row exists.
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.AWAITING);
         assertThat(persisted.outcomeDeterminedAt()).isNull();
         assertThat(persisted.dispatchCorrelationId()).isEqualTo(DISPATCH_CORRELATION);
     }
 
-    @Test void exactReplayAddsNoVersionEventOrSlot() {
+    @Test void exactReplayAddsNoVersionEvent() {
         AuthorizationRecord intent = dispatchedIntent();
         DynamoResultGateway gateway = gateway(store);
 
@@ -220,7 +213,6 @@ class DynamoResultGatewayIntegrationTest {
 
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(rawJournalItem("AUTH#" + AUTHORIZATION_ID, "META").get("version").n())
                 .isEqualTo("2");
         assertThat(rawJournalItem("AUTH#" + AUTHORIZATION_ID, "META")
@@ -243,7 +235,6 @@ class DynamoResultGatewayIntegrationTest {
         // The ambiguous write is unresolved, not proven absent: the attempt wrote nothing.
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().outcomeDeterminedAt())
                 .isNull();
     }
@@ -259,10 +250,9 @@ class DynamoResultGatewayIntegrationTest {
         assertThat(decision.status()).isEqualTo(ResultGateway.Status.NOT_COMMITTED);
         assertThat(decision.recorded()).isFalse();
 
-        // The opposing terminal outcome is retained: no overwrite, no extra event, no extra slot.
+        // The opposing terminal outcome is retained: no overwrite, no extra event.
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.DECLINED);
         assertThat(persisted.decisionSource()).isEqualTo(DecisionSource.ISSUER);
@@ -271,20 +261,19 @@ class DynamoResultGatewayIntegrationTest {
     }
 
     private DynamoResultGateway gateway(DynamoEventStore eventStore) {
-        return new DynamoResultGateway(eventStore, repository, journalTable, eventTable, CAPACITY,
+        return new DynamoResultGateway(eventStore, repository, journalTable,
                 "SIM", "BOOT-P1B4B");
     }
 
     /** Claim, then commit the durable dispatch intent; returns the in-memory dispatched intent. */
     private AuthorizationRecord dispatchedIntent() {
         AuthorizationRecord claim = claim();
-        ClaimGateway.Decision claimed = new DynamoClaimGateway(store, repository, journalTable,
-                eventTable, CAPACITY, "SIM", "BOOT-P1B4B")
+        ClaimGateway.Decision claimed = new DynamoClaimGateway(store, repository, journalTable, "SIM", "BOOT-P1B4B")
                 .claim(claim, "CORR-CLAIM-001", CLAIMED_AT);
         assertThat(claimed.status()).isEqualTo(ClaimGateway.Status.CLAIMED);
 
         DispatchIntentGateway.Decision intent = new DynamoDispatchIntentGateway(store, repository,
-                journalTable, eventTable, CAPACITY, "SIM", "BOOT-P1B4B")
+                journalTable, "SIM", "BOOT-P1B4B")
                 .dispatchIntent(claim, DISPATCH_CORRELATION, DISPATCHED_AT);
         assertThat(intent.status()).isEqualTo(DispatchIntentGateway.Status.COMMITTED);
         assertThat(intent.evidence().agreesWith(1L, 2L)).isTrue();
@@ -313,15 +302,6 @@ class DynamoResultGatewayIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private Map<String, AttributeValue> rawJournalItem(String pk, String sk) {

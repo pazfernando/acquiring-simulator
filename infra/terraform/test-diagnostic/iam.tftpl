@@ -1,0 +1,91 @@
+locals {
+  function_prefix = "arn:aws:lambda:us-east-2:${var.aws_account_id}:function:acq-sim-test-"
+  account_root    = "arn:aws:iam::${var.aws_account_id}:root"
+}
+
+resource "aws_iam_role_policy" "console_dispatch" {
+  name = "test-console-dispatch"
+  role = module.api.console_role_name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "execute-api:Invoke"
+      Resource  = "${module.mtls_acl.execution_arn}/v1/POST/console/v1/authorizations"
+      Condition = { ArnEquals = { "lambda:SourceFunctionArn" = "${local.function_prefix}console-api" } }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "acl_authorize" {
+  name = "test-acl-authorize"
+  role = module.mtls_acl.backend_name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "execute-api:Invoke"
+      Resource  = "${module.mtls_processor.execution_arn}/v1/POST/internal/sim-iso87a/v1/authorizations"
+      Condition = { ArnEquals = { "lambda:SourceFunctionArn" = "${local.function_prefix}acl" } }
+    }]
+  })
+}
+
+resource "aws_kms_key" "issuer" {
+  depends_on               = [module.mtls_acl, module.mtls_processor]
+  description              = "TEST Operation A issuer decisions"
+  key_usage                = "SIGN_VERIFY"
+  customer_master_key_spec = "ECC_NIST_EDWARDS25519"
+  multi_region             = false
+  enable_key_rotation      = false
+  tags                     = local.common_tags
+  lifecycle {
+    prevent_destroy = true
+  }
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "ManageWithoutSigning"
+        Effect    = "Allow"
+        Principal = { AWS = local.account_root }
+        Action    = ["kms:DescribeKey", "kms:GetKeyPolicy", "kms:PutKeyPolicy", "kms:ListResourceTags", "kms:TagResource", "kms:UntagResource", "kms:GetPublicKey", "kms:ListGrants"]
+        Resource  = "*"
+      },
+      {
+        Sid       = "IssuerOnly"
+        Effect    = "Allow"
+        Principal = { AWS = "arn:aws:iam::${var.aws_account_id}:role/acq-sim-test-issuer" }
+        Action    = "kms:Sign"
+        Resource  = "*"
+        Condition = { StringEquals = { "kms:SigningAlgorithm" = "ED25519_SHA_512" } }
+      },
+      {
+        Sid       = "VerifyLocally"
+        Effect    = "Allow"
+        Principal = { AWS = "arn:aws:iam::${var.aws_account_id}:role/acq-sim-test-processor" }
+        Action    = "kms:GetPublicKey"
+        Resource  = "*"
+      }
+    ]
+  })
+}
+
+# SourceFunctionArn belongs on the execution role, not the KMS resource policy.
+resource "aws_iam_role_policy" "issuer_source" {
+  name = "test-issuer-source"
+  role = module.mtls_acl.producer_name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Deny"
+      Action    = "kms:Sign"
+      Resource  = aws_kms_key.issuer.arn
+      Condition = { ArnNotEquals = { "lambda:SourceFunctionArn" = "${local.function_prefix}issuer" } }
+    }]
+  })
+}
+
+output "issuer_key_sha256" {
+  value = sha256(aws_kms_key.issuer.arn)
+}

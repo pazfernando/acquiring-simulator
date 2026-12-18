@@ -10,7 +10,6 @@ import com.acquiring.simulator.adapter.aws.DynamoEventStore;
 import com.acquiring.simulator.adapter.aws.NetworkRejectedCriticalComposer;
 import com.acquiring.simulator.adapter.aws.PossibleSendCriticalComposer;
 import com.acquiring.simulator.domain.event.CommittedVersionEvidence;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventAppendResult;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDeduplication;
@@ -68,7 +67,7 @@ import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
 /**
  * P1b5a explicit NETWORK_REJECTED composer against DynamoDB Local: one conditioned business
  * transition to {@code NETWORK_REJECTED}/{@code NETWORK} provenance, the immutable critical
- * business-persist event and EVENT head/dedupe metadata, and the explicit slot reservation commit
+ * business-persist event and EVENT head/dedupe metadata commit
  * together — with no fabricated issuer task.
  *
  * <p>Approved rules this test grounds: guide NET-01 (report the network/processor rejection with
@@ -88,9 +87,7 @@ class DynamoNetworkRejectionTransitionIntegrationTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Path VECTORS =
             Path.of("docs/ai-sdlc/work-items/WI-ACQ-OBS-001/vectors/event-vectors.json");
-    /** Test-only example capacity; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext("SIM", "ACQ-A", "MERCHANT-A", "TX-001");
     private static final String BUSINESS_KEY = "ACQ-A|MERCHANT-A|TX-001";
@@ -160,8 +157,6 @@ class DynamoNetworkRejectionTransitionIntegrationTest {
         // One claim, one dispatch intent and one rejection event; HEAD advanced exactly once.
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
-        assertThat(slotRow().get("slotBudget").n()).isEqualTo("8");
 
         StoredEvent stored = store.find(rejectionSubmission(intent, networkRejected()).dedupeKey())
                 .orElseThrow();
@@ -196,8 +191,8 @@ class DynamoNetworkRejectionTransitionIntegrationTest {
     @Test void invalidEvidenceOrMissingDispatchIntentWritesNothing() {
         // Precondition: without a durable dispatch intent the rejection is refused before any write.
         AuthorizationRecord claim = claim();
-        store.append(claimSubmission(), ClaimCriticalComposer.withSlotAccounting(
-                journalTable, eventTable, claim, CAPACITY));
+        store.append(claimSubmission(), ClaimCriticalComposer.create(
+                journalTable, claim));
         AuthorizationRecord notDispatched = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThatThrownBy(() -> rejectionComposer(notDispatched, networkRejected()))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -205,15 +200,14 @@ class DynamoNetworkRejectionTransitionIntegrationTest {
 
         assertThat(eventRows()).hasSize(1);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(1);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("1");
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().outcomeDeterminedAt())
                 .isNull();
 
         // Now dispatch the intent; invalid evidence must still commit nothing.
         store.append(PossibleSendCriticalComposer.submission(claim, DISPATCH_CORRELATION, "SIM",
                         "BOOT-P1B5A", DISPATCHED_AT),
-                PossibleSendCriticalComposer.withSlotAccounting(journalTable, eventTable, claim,
-                        DISPATCH_CORRELATION, DISPATCHED_AT, CAPACITY));
+                PossibleSendCriticalComposer.create(journalTable, claim,
+                        DISPATCH_CORRELATION, DISPATCHED_AT));
         AuthorizationRecord intent = claim.withDispatch(DISPATCH_CORRELATION, DISPATCHED_AT);
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(1L, 2L)).isTrue();
 
@@ -234,7 +228,6 @@ class DynamoNetworkRejectionTransitionIntegrationTest {
 
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         AuthorizationRecord untouched = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(untouched.state()).isEqualTo(AuthorizationState.AWAITING);
         assertThat(untouched.decisionSource()).isEqualTo(DecisionSource.NONE);
@@ -247,21 +240,21 @@ class DynamoNetworkRejectionTransitionIntegrationTest {
 
     private AuthorizationRecord dispatchedIntent() {
         AuthorizationRecord claim = claim();
-        store.append(claimSubmission(), ClaimCriticalComposer.withSlotAccounting(
-                journalTable, eventTable, claim, CAPACITY));
+        store.append(claimSubmission(), ClaimCriticalComposer.create(
+                journalTable, claim));
         AuthorizationRecord intent = claim.withDispatch(DISPATCH_CORRELATION, DISPATCHED_AT);
         store.append(PossibleSendCriticalComposer.submission(claim, DISPATCH_CORRELATION, "SIM",
                         "BOOT-P1B5A", DISPATCHED_AT),
-                PossibleSendCriticalComposer.withSlotAccounting(journalTable, eventTable, claim,
-                        DISPATCH_CORRELATION, DISPATCHED_AT, CAPACITY));
+                PossibleSendCriticalComposer.create(journalTable, claim,
+                        DISPATCH_CORRELATION, DISPATCHED_AT));
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(1L, 2L)).isTrue();
         return intent;
     }
 
     private NetworkRejectedCriticalComposer rejectionComposer(AuthorizationRecord intent,
             DownstreamReply evidence) {
-        return NetworkRejectedCriticalComposer.withSlotAccounting(journalTable, eventTable, intent,
-                evidence, CAPACITY);
+        return NetworkRejectedCriticalComposer.create(journalTable, intent,
+                evidence);
     }
 
     private EventSubmission rejectionSubmission(AuthorizationRecord intent,
@@ -326,15 +319,6 @@ class DynamoNetworkRejectionTransitionIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private Map<String, AttributeValue> rawJournalItem(String pk, String sk) {

@@ -1,5 +1,9 @@
 # AWS Operation A update
 
+[TEST event recording](docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-event-recording-20261218.md) needs no allocation input at plan, enrollment, release or startup.
+
+For [hosted synthetic TEST](docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-iam-issuer-20261218.md), one presenter signs in with Keycloak and submits one POS purchase. IAM authenticates the service calls. Only the issuer signs the decision; the processor verifies and records it atomically. [Installation and independent browser acceptance](docs/test-installation.md) remain blocked.
+
 The current AWS adapter path uses API Gateway, Processor Lambda, separate Mastercard/Issuer Lambdas and DynamoDB. Operation A only; no reversal, inquiry or 3DS. Start with [AWS usage and verification](docs/aws-operation-a.md) and [architecture delta](docs/ai-sdlc/work-items/WI-ACQ-AUTH-001/aws-architecture-update.md). Legacy local SQL harness instructions below remain for regression tests, not the current AWS target.
 
 # acquiring-simulator

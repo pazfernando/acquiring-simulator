@@ -24,9 +24,9 @@ import org.junit.jupiter.api.Test;
  * <p>The approved channel contract C3 row for "readable POSSIBLE_SEND without confirmation
  * at/after normal deadline" returns {@code NOT_CONFIRMED} with "original IDs/version" and says
  * "COMPLETED means this exchange ended, not payment finality". It does not create a new state,
- * version, event, HEAD/dedupe row or slot. These tests therefore assert a pure boundary rule:
+ * version, event, HEAD/dedupe row. These tests therefore assert a pure boundary rule:
  * just-before/exact/after behaviour, confirmed precedence, repeated evaluation without a
- * transition or budget use, and no dispatch.
+ * transition and no dispatch.
  */
 class DeadlineDispositionTest {
 
@@ -101,7 +101,7 @@ class DeadlineDispositionTest {
     }
 
     @Test
-    void repeatedEvaluationCreatesNoTransitionNoSlotAndNoDispatch() {
+    void repeatedEvaluationCreatesNoTransitionAndNoDispatch() {
         List<DeadlineDisposition> evaluations = List.of(
                 evaluate(awaitingDispatched(), TIMEOUT),
                 evaluate(awaitingDispatched(), TIMEOUT),
@@ -113,7 +113,6 @@ class DeadlineDispositionTest {
         assertThat(evaluations).allMatch(e -> !e.persistsTransition());
         assertThat(evaluations).allMatch(e -> !e.advancesCommittedVersion());
         assertThat(evaluations).allMatch(e -> !e.appendsCriticalEvent());
-        assertThat(evaluations).allMatch(e -> !e.consumesCriticalSlot());
         assertThat(evaluations).allMatch(e -> !e.createsFinancialFinality());
         assertThat(evaluations).allMatch(e -> !e.permitsDispatch());
     }
@@ -204,7 +203,6 @@ class DeadlineDispositionTest {
         assertThat(disposition.persistsTransition()).isFalse();
         assertThat(disposition.advancesCommittedVersion()).isFalse();
         assertThat(disposition.appendsCriticalEvent()).isFalse();
-        assertThat(disposition.consumesCriticalSlot()).isFalse();
         assertThat(disposition.createsFinancialFinality()).isFalse();
         assertThat(disposition.permitsDispatch()).isFalse();
     }

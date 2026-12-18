@@ -16,7 +16,6 @@ import com.acquiring.simulator.adapter.aws.LateSignedEvidenceReceiptGateway;
 import com.acquiring.simulator.adapter.aws.PossibleSendCriticalComposer;
 import com.acquiring.simulator.domain.event.CanonicalEvent;
 import com.acquiring.simulator.domain.event.CanonicalEventJson;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventManifest;
 import com.acquiring.simulator.domain.event.EventSubmission;
 import com.acquiring.simulator.domain.event.EventTableKeys;
@@ -114,9 +113,7 @@ class LateSignedEvidenceReceiptGatewayIntegrationTest {
     private static final Instant LATE_EVIDENCE_AT = Instant.parse("2026-11-18T12:00:05Z");
     private static final Instant LATE_DELIVERED_AT = Instant.parse("2026-11-18T12:00:20Z");
 
-    /** Test-only example capacity; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext(ENV, "ACQ-A", "MERCHANT-A", TRANSACTION_ID);
 
@@ -159,7 +156,7 @@ class LateSignedEvidenceReceiptGatewayIntegrationTest {
         db.deleteTable(b -> b.tableName(journalTable));
     }
 
-    @Test void lateEd25519EvidenceCommitsReceiptRecordEventHeadSlotAndLateMetadataAtOnce()
+    @Test void lateEd25519EvidenceCommitsReceiptRecordEventHeadAndLateMetadataAtOnce()
             throws Exception {
         Chain chain = awaitDispatchedIntent("EF:V08-late-approval", "V08-late-approval");
 
@@ -192,7 +189,6 @@ class LateSignedEvidenceReceiptGatewayIntegrationTest {
 
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(dedupeRows()).hasSize(3);
 
         ProcessorEvidenceReceipt receipt = repository
@@ -208,7 +204,7 @@ class LateSignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(receiptRows()).hasSize(1);
     }
 
-    @Test void freshGatewayExactP5ReplayAfterTerminalStatePreservesFirstReceiptCollectedAtAndSlots()
+    @Test void freshGatewayExactP5ReplayAfterTerminalStatePreservesFirstReceiptCollectedAt()
             throws Exception {
         Chain chain = awaitDispatchedIntent("EF:V08-late-approval", "V08-late-approval");
         LateSignedEvidenceReceiptGateway.Decision first = gateway(store, repository).admit(
@@ -243,7 +239,6 @@ class LateSignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(eventRows()).isEqualTo(eventsBefore);
         assertThat(receiptRows()).isEqualTo(receiptsBefore);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(headBefore);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(receiptRows()).hasSize(1);
     }
 
@@ -296,7 +291,6 @@ class LateSignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(eventRows()).filteredOn(row -> "DECLINED-AUTH-001"
                 .equals(row.get("eventId").s())).isEmpty();
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
     }
 
     @Test void lostCommitResponseIsRecoveredOnceWithoutASecondLateResult() throws Exception {
@@ -321,10 +315,9 @@ class LateSignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(decision.receipt()).isNotNull();
         assertThat(decision.lateMetadata()).isNotNull();
 
-        // Exactly one committed result: one event, one HEAD advance, one slot and one receipt.
+        // Exactly one committed result: one event, one HEAD advance and one receipt.
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(receiptRows()).hasSize(1);
         assertThat(eventRows()).filteredOn(row -> "APPROVED-AUTH-001"
                 .equals(row.get("eventId").s())).hasSize(1);
@@ -383,7 +376,6 @@ class LateSignedEvidenceReceiptGatewayIntegrationTest {
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(1L, 2L)).isTrue();
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
     }
 
     // --- Verified/bound late evidence chain -----------------------------------
@@ -406,18 +398,18 @@ class LateSignedEvidenceReceiptGatewayIntegrationTest {
                         throw new IllegalArgumentException("unexpected transport context");
                     }
                 },
-                journalTable, eventTable, CAPACITY, ENV, INSTANCE);
+                journalTable, ENV, INSTANCE);
     }
 
     private Chain awaitDispatchedIntent(String fixtureId, String packedResponseId)
             throws Exception {
         AuthorizationRecord claim = claim();
         store.append(claimSubmission(claim),
-                ClaimCriticalComposer.withSlotAccounting(journalTable, eventTable, claim, CAPACITY));
+                ClaimCriticalComposer.create(journalTable, claim));
         store.append(PossibleSendCriticalComposer.submission(claim, DISPATCH_CORRELATION, ENV,
                         INSTANCE, DISPATCHED_AT),
-                PossibleSendCriticalComposer.withSlotAccounting(journalTable, eventTable, claim,
-                        DISPATCH_CORRELATION, DISPATCHED_AT, CAPACITY));
+                PossibleSendCriticalComposer.create(journalTable, claim,
+                        DISPATCH_CORRELATION, DISPATCHED_AT));
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(1L, 2L)).isTrue();
 
         JsonNode evidence = evidence(fixtureId);
@@ -622,15 +614,6 @@ class LateSignedEvidenceReceiptGatewayIntegrationTest {
                         ":pk", text(EventTableKeys.dedupePartition(ENV))))
                 .build());
         return new ArrayList<>(page.items());
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private Map<String, AttributeValue> rawJournalItem(String pk, String sk) {

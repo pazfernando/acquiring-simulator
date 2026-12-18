@@ -440,8 +440,7 @@ public final class C3ResponseBuilder {
 
     /** Positive-unsent causes allowed by the C3 row; never an issuer UNKNOWN. */
     public enum UnsentCause {
-        ADMISSION_UNAVAILABLE(ErrorCode.BUSINESS_ADMISSION_UNAVAILABLE),
-        CAPACITY(ErrorCode.EVENT_CAPACITY);
+        ADMISSION_UNAVAILABLE(ErrorCode.BUSINESS_ADMISSION_UNAVAILABLE);
 
         private final ErrorCode error;
 

@@ -12,10 +12,7 @@ import com.acquiring.simulator.adapter.aws.DynamoResultGateway;
 import com.acquiring.simulator.config.SimulatorProperties;
 import com.acquiring.simulator.domain.AuthorizationService;
 import com.acquiring.simulator.domain.IdentifierSource;
-import com.acquiring.simulator.domain.event.CommittedVersionEvidence;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
-import com.acquiring.simulator.domain.event.EventManifest;
 import com.acquiring.simulator.domain.event.EventTableKeys;
 import com.acquiring.simulator.domain.event.EventValidator;
 import com.acquiring.simulator.domain.event.OperationAManifest;
@@ -62,7 +59,6 @@ import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.BillingMode;
 import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
-import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
 import software.amazon.awssdk.services.dynamodb.model.KeyType;
 import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
@@ -81,13 +77,11 @@ import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
  *
  * <p>OBS-22(b): when the required atomic write before send cannot commit, the current invocation is
  * NOT_CONFIRMED, nothing is dispatched, no result evidence is invented and no resend occurs. The
- * failure is produced by the real composed transaction (an explicit test-only capacity budget the
- * send-intent slot reservation cannot satisfy), not by a stub gateway.
+ * failure is produced by the real transaction against a missing journal predecessor.
  *
  * <p>This is a local DynamoDB Local test. It does not activate {@code AwsRuntime}, performs no real
  * AWS call, and proves nothing about C4 cryptography or P5 IAM/JWT. The principal bound by the test
- * is the existing context-only seam. Capacity {@code (5,8)} / {@code (1,1)} are test examples, not
- * approved production values.
+ * is the existing context-only seam.
  */
 @Testcontainers
 class ObsAcceptanceAtomicChainIntegrationTest {
@@ -145,7 +139,7 @@ class ObsAcceptanceAtomicChainIntegrationTest {
         createTable(journalTable);
         createTable(eventTable);
         repository = new DynamoAuthorizationRepository(db, journalTable);
-        store = new DynamoEventStore(db, eventTable, manifest(capacity(5, 8)),
+        store = new DynamoEventStore(db, eventTable, OperationAManifest.manifest(),
                 new EventValidator(), Clock.fixed(NOW, ZoneOffset.UTC), CriticalWriteComposer.NONE);
         issuer = new StubIssuerSimulator();
         guarded = new NoLegacyWriteRepository(repository);
@@ -158,8 +152,7 @@ class ObsAcceptanceAtomicChainIntegrationTest {
 
     @Test
     void obs20OnePaymentAndCriticalEventsCommitAtomicallyAndApproveWithoutAsyncBackends() {
-        CriticalCapacity capacity = capacity(5, 8);
-        AuthorizationService service = service(capacity);
+        AuthorizationService service = service(journalTable);
 
         AuthorizationResult result = service.authorize(CALLER, request("SIM-APP-001"));
 
@@ -188,11 +181,8 @@ class ObsAcceptanceAtomicChainIntegrationTest {
                     .as("each canonical payload is stored once").isTrue();
         }
 
-        // Atomic single HEAD advance and slot accounting in the same transaction.
+        // Atomic single HEAD advance in the same transaction.
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        Map<String, AttributeValue> slots = slotRow();
-        assertThat(slots.get("usedSlots").n()).isEqualTo("3");
-        assertThat(slots.get("slotBudget").n()).isEqualTo("8");
 
         // No duplicate projection / outbox payload: the dedupe partition keeps identity metadata
         // only, one row per critical event, and each row binds the same hash as the event row.
@@ -216,11 +206,8 @@ class ObsAcceptanceAtomicChainIntegrationTest {
 
     @Test
     void obs22RequiredAtomicWriteFailureBeforeSendDoesNotDispatchOrResend() {
-        // Explicit test-only budget: the claim consumes the single slot, so the required
-        // POSSIBLE_SEND transaction cannot commit. This is the real composed write failing,
-        // not a gateway stub returning a fabricated status.
-        CriticalCapacity capacity = capacity(1, 1);
-        AuthorizationService service = service(capacity);
+        // A separate empty journal lacks the required claim: the real conditional write fails.
+        AuthorizationService service = service(eventTable);
 
         AuthorizationResult result = service.authorize(CALLER, request("SIM-APP-002"));
 
@@ -237,7 +224,6 @@ class ObsAcceptanceAtomicChainIntegrationTest {
         assertThat(events).hasSize(1);
         assertThat(events.get(0).get("sk").s()).isEqualTo("E#000000000001");
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(1);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("1");
         assertThat(rows(EventTableKeys.dedupePartition(ENVIRONMENT), "P#")).hasSize(1);
 
         // The business record stays unsent and undetermined; no result was invented.
@@ -252,24 +238,15 @@ class ObsAcceptanceAtomicChainIntegrationTest {
         assertThat(issuer.dispatchCount()).isZero();
     }
 
-    private AuthorizationService service(CriticalCapacity capacity) {
+    private AuthorizationService service(String intentJournal) {
         return new AuthorizationService(guarded, issuer, PROPERTIES,
                 Clock.fixed(NOW, ZoneOffset.UTC),
-                new DynamoClaimGateway(store, repository, journalTable, eventTable, capacity,
+                new DynamoClaimGateway(store, repository, journalTable,
                         ENVIRONMENT, INSTANCE),
-                new DynamoDispatchIntentGateway(store, repository, journalTable, eventTable,
-                        capacity, ENVIRONMENT, INSTANCE),
-                new DynamoResultGateway(store, repository, journalTable, eventTable, capacity,
+                new DynamoDispatchIntentGateway(store, repository, intentJournal, ENVIRONMENT, INSTANCE),
+                new DynamoResultGateway(store, repository, journalTable,
                         ENVIRONMENT, INSTANCE),
                 IdentifierSource.randomHex());
-    }
-
-    private static CriticalCapacity capacity(int reserved, int budget) {
-        return new CriticalCapacity(reserved, budget);
-    }
-
-    private static EventManifest manifest(CriticalCapacity capacity) {
-        return OperationAManifest.manifest(capacity);
     }
 
     private PurchaseRequest request(String credential) {
@@ -300,15 +277,6 @@ class ObsAcceptanceAtomicChainIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     /** Delegating repository that fails the test if a legacy claim or dispatch write occurs. */

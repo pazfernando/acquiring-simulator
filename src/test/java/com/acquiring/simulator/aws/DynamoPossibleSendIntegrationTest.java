@@ -9,7 +9,6 @@ import com.acquiring.simulator.adapter.aws.DynamoAuthorizationRepository;
 import com.acquiring.simulator.adapter.aws.DynamoEventStore;
 import com.acquiring.simulator.adapter.aws.PossibleSendCriticalComposer;
 import com.acquiring.simulator.domain.event.CommittedVersionEvidence;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventAppendResult;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDeduplication;
@@ -71,7 +70,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
 /**
  * P1b3a dispatch-intent (POSSIBLE_SEND) composer against DynamoDB Local: one conditioned business
  * transition, an explicitly advanced committed journal version, the immutable critical event and
- * EVENT head/dedupe metadata, and the explicit slot reservation commit or abort together.
+ * EVENT head/dedupe metadata commit or abort together.
  *
  * <p>No payment is sent, no result is coupled and the composer is not production-wired. The tests
  * prove local transaction mechanics only; service behaviour and real AWS effects are unverified.
@@ -85,9 +84,7 @@ class DynamoPossibleSendIntegrationTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Path VECTORS =
             Path.of("docs/ai-sdlc/work-items/WI-ACQ-OBS-001/vectors/event-vectors.json");
-    /** Test-only example capacity; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext("SIM", "ACQ-A", "MERCHANT-A", "TX-001");
     private static final String BUSINESS_KEY = "ACQ-A|MERCHANT-A|TX-001";
@@ -133,10 +130,10 @@ class DynamoPossibleSendIntegrationTest {
         db.deleteTable(b -> b.tableName(journalTable));
     }
 
-    @Test void dispatchIntentCommitsBusinessTransitionEventHeadDedupeAndSlotInOneTransaction() {
+    @Test void dispatchIntentCommitsBusinessTransitionEventHeadDedupeInOneTransaction() {
         AuthorizationRecord claim = committedClaim();
 
-        EventAppendResult result = store.append(sendSubmission(claim), sendComposer(claim, CAPACITY));
+        EventAppendResult result = store.append(sendSubmission(claim), sendComposer(claim));
 
         assertThat(result.decision()).isEqualTo(EventDeduplication.Decision.NEW);
         assertThat(result.sourceSequence()).isEqualTo(2);
@@ -154,8 +151,6 @@ class DynamoPossibleSendIntegrationTest {
         // One claim event plus one dispatch-intent event; HEAD advanced exactly once.
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
-        assertThat(slotRow().get("slotBudget").n()).isEqualTo("8");
 
         StoredEvent stored = store.find(sendSubmission(claim).dedupeKey()).orElseThrow();
         assertThat(stored.sourceSequence()).isEqualTo(2);
@@ -177,10 +172,10 @@ class DynamoPossibleSendIntegrationTest {
         assertThat(eventRows().get(1).get("stateAfter").s()).isEqualTo("POSSIBLE_SEND");
     }
 
-    @Test void replayedDispatchIntentDoesNotDuplicateSequenceSlotOrBusinessTransition() {
+    @Test void replayedDispatchIntentDoesNotDuplicateSequenceOrBusinessTransition() {
         AuthorizationRecord claim = committedClaim();
         EventSubmission submission = sendSubmission(claim);
-        PossibleSendCriticalComposer composer = sendComposer(claim, CAPACITY);
+        PossibleSendCriticalComposer composer = sendComposer(claim);
 
         store.append(submission, composer);
         EventAppendResult replay = store.append(submission, composer);
@@ -189,7 +184,6 @@ class DynamoPossibleSendIntegrationTest {
         assertThat(replay.sourceSequence()).isEqualTo(2);
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().dispatchedAt())
                 .isEqualTo(DISPATCHED_AT);
     }
@@ -197,7 +191,7 @@ class DynamoPossibleSendIntegrationTest {
     @Test void ambiguousTransportAfterCommitIsResolvedAsReplayNotASecondSendIntent() {
         AuthorizationRecord claim = committedClaim();
         EventSubmission submission = sendSubmission(claim);
-        PossibleSendCriticalComposer composer = sendComposer(claim, CAPACITY);
+        PossibleSendCriticalComposer composer = sendComposer(claim);
         DynamoEventStore ambiguousStore = new DynamoEventStore(ambiguousClient(true), eventTable,
                 MANIFEST, new EventValidator(), Clock.fixed(NOW, ZoneOffset.UTC),
                 CriticalWriteComposer.NONE);
@@ -213,24 +207,22 @@ class DynamoPossibleSendIntegrationTest {
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().dispatchedAt())
                 .isEqualTo(DISPATCHED_AT);
 
-        // Retrying the same stable transition is a replay, never another slot, sequence or intent.
+        // Retrying the same stable transition is a replay, never another sequence or intent.
         EventAppendResult replay = store.append(submission, composer);
         assertThat(replay.decision()).isEqualTo(EventDeduplication.Decision.EXACT_REPLAY);
         assertThat(replay.sourceSequence()).isEqualTo(2);
         assertThat(eventRows()).hasSize(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
     }
 
-    @Test void cancelledDispatchIntentLeavesNoPartialBusinessTransitionEventOrSlot() {
+    @Test void cancelledDispatchIntentLeavesNoPartialBusinessTransitionEvent() {
         AuthorizationRecord claim = claim();
 
         assertThatThrownBy(() -> store.append(sendSubmission(claim),
-                sendComposer(claim, CAPACITY)))
+                sendComposer(claim)))
                 .isInstanceOf(TransactionCanceledException.class);
 
         assertThat(eventRows()).isEmpty();
         assertThat(store.head(CONTEXT)).isEmpty();
-        assertThat(slotRow()).isEmpty();
         assertThat(repository.findById(AUTHORIZATION_ID)).isEmpty();
         assertThat(repository.findLatestByBusinessKey(BUSINESS_KEY)).isEmpty();
     }
@@ -241,11 +233,10 @@ class DynamoPossibleSendIntegrationTest {
         repository.claim(claim);
 
         assertThatThrownBy(() -> store.append(sendSubmission(claim),
-                sendComposer(claim, CAPACITY)))
+                sendComposer(claim)))
                 .isInstanceOf(TransactionCanceledException.class);
 
         assertThat(eventRows()).isEmpty();
-        assertThat(slotRow()).isEmpty();
         Map<String, AttributeValue> record =
                 rawJournalItem("AUTH#" + AUTHORIZATION_ID, "META");
         assertThat(record.get("version").n()).isEqualTo("0");
@@ -258,12 +249,11 @@ class DynamoPossibleSendIntegrationTest {
         repository.updateOutcome(AUTHORIZATION_ID, "DECLINED", "ISSUER", "TEST", NOW);
 
         assertThatThrownBy(() -> store.append(sendSubmission(claim),
-                sendComposer(claim, CAPACITY)))
+                sendComposer(claim)))
                 .isInstanceOf(TransactionCanceledException.class);
 
         assertThat(eventRows()).hasSize(1);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(1);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("1");
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.DECLINED);
         assertThat(persisted.dispatchedAt()).isNull();
@@ -271,7 +261,7 @@ class DynamoPossibleSendIntegrationTest {
 
     @Test void submissionLabelledWithAnotherStateOrVersionIsRejectedBeforeAnyWrite() {
         AuthorizationRecord claim = committedClaim();
-        PossibleSendCriticalComposer composer = sendComposer(claim, CAPACITY);
+        PossibleSendCriticalComposer composer = sendComposer(claim);
 
         EventSubmission wrongVersion = new EventSubmission(CONTEXT,
                 sendSubmission(claim).event(), EventDurability.CRITICAL_COMMITTED, 3L,
@@ -291,23 +281,21 @@ class DynamoPossibleSendIntegrationTest {
 
         assertThat(eventRows()).hasSize(1);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(1);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("1");
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().dispatchedAt()).isNull();
     }
 
     private AuthorizationRecord committedClaim() {
         AuthorizationRecord claim = claim();
-        store.append(claimSubmission(), ClaimCriticalComposer.withSlotAccounting(
-                journalTable, eventTable, claim, CAPACITY));
+        store.append(claimSubmission(), ClaimCriticalComposer.create(
+                journalTable, claim));
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID)
                 .agreesWith(0L, 1L)).isTrue();
         return claim;
     }
 
-    private PossibleSendCriticalComposer sendComposer(AuthorizationRecord claim,
-            CriticalCapacity capacity) {
-        return PossibleSendCriticalComposer.withSlotAccounting(journalTable, eventTable, claim,
-                DISPATCH_CORRELATION, DISPATCHED_AT, capacity);
+    private PossibleSendCriticalComposer sendComposer(AuthorizationRecord claim) {
+        return PossibleSendCriticalComposer.create(journalTable, claim,
+                DISPATCH_CORRELATION, DISPATCHED_AT);
     }
 
     private EventSubmission sendSubmission(AuthorizationRecord claim) {
@@ -358,15 +346,6 @@ class DynamoPossibleSendIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private Map<String, AttributeValue> rawJournalItem(String pk, String sk) {

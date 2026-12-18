@@ -5,20 +5,14 @@ import java.util.Set;
 
 /**
  * Versioned task manifest (observation contract O1). It declares which tasks exist, which producer
- * emits them, the actor role, conditional branches and the declared critical-transition budget.
- *
- * <p>The critical budget is supplied by an explicit {@link CriticalCapacity} policy at construction;
- * the O8 figures remain PROPOSED and are not a runtime default. The budget is configuration, never
- * owner-approved capacity.
+ * emits them, the actor role and conditional branches.
  */
 public record EventManifest(
         String manifestVersion,
         String capability,
         List<TaskDeclaration> tasks,
         List<ProducerDeclaration> producers,
-        Set<EventReason> allowedReasons,
-        int maxCriticalEventsPerOperation,
-        int criticalSlotBudget) {
+        Set<EventReason> allowedReasons) {
 
     public EventManifest {
         requireText(manifestVersion, "manifestVersion");
@@ -28,9 +22,6 @@ public record EventManifest(
         allowedReasons = Set.copyOf(allowedReasons);
         if (tasks.isEmpty() || producers.isEmpty() || allowedReasons.isEmpty()) {
             throw new IllegalArgumentException("manifest must declare tasks, producers and reasons");
-        }
-        if (maxCriticalEventsPerOperation < 0 || criticalSlotBudget < maxCriticalEventsPerOperation) {
-            throw new IllegalArgumentException("critical budget must cover the declared transitions");
         }
         for (int i = 0; i < tasks.size(); i++) {
             for (int j = i + 1; j < tasks.size(); j++) {

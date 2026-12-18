@@ -40,6 +40,7 @@ public record C4VerifiedAttestation(
 
     /** Exactly what this slice established. */
     public enum VerificationScope {
+        TEST_NETWORK_ISSUER_ED25519,
         DIRECT_ED25519_AND_TRUST_BINDINGS_VERIFIED,
         RELAY_ED25519_AND_TRUST_BINDINGS_VERIFIED,
         /**
@@ -103,7 +104,7 @@ public record C4VerifiedAttestation(
                 "canonicalAttestationSha256", canonicalAttestationSha256);
         Objects.requireNonNull(verificationScope, "verificationScope");
         switch (verificationScope) {
-            case DIRECT_ED25519_AND_TRUST_BINDINGS_VERIFIED,
+            case TEST_NETWORK_ISSUER_ED25519, DIRECT_ED25519_AND_TRUST_BINDINGS_VERIFIED,
                     DIRECT_ED25519_AND_TRUST_BINDINGS_VERIFIED_VIA_AUTHORIZED_FORWARD -> {
                 if (relayBinding != null) {
                     throw C4CarrierException.of(

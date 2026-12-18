@@ -13,7 +13,7 @@ from zipfile import ZipFile
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS, PROVENANCE, ROOT, files, handlers
 from package_candidate import TEST_BACKEND_HANDLERS, PRIVATE_HANDLERS
 from terraform_test_plan import (
-    BACKENDS, IDENTITY, REGION, derived_hosts, input_name, live_trace_validators, object_version, valid_state_key,
+    BACKENDS, IDENTITY, REGION, UUID, derived_hosts, input_name, live_trace_validators, object_version, valid_state_key,
 )
 from test_aws_binding import test_identity, valid_role
 import test_terraform_root
@@ -26,17 +26,12 @@ RELEASE_FUNCTIONS = {
     "module.api.aws_lambda_function.console": "console_api_artifact",
     "module.ws.aws_lambda_function.authorizer": "ws_authorizer_artifact",
     "module.ws.aws_lambda_function.notifier": "ws_notifier_artifact",
-    "module.mtls_acl.aws_lambda_function.authorizer": "mtls_authorizer_artifact",
-    "module.mtls_processor.aws_lambda_function.authorizer": "mtls_authorizer_artifact",
 }
 RELEASE_FUNCTION_NAMES = dict(zip(RELEASE_FUNCTIONS, (
     "acq-sim-test-console-api", "acq-sim-test-ws-authorizer", "acq-sim-test-ws-notifier",
-    "acq-sim-test-acl-mtls-authorizer", "acq-sim-test-processor-mtls-authorizer",
 ), strict=True))
 CONSOLE_SWITCH = "module.console.aws_cloudfront_function.spa_fallback"
 RUNTIME_CREATES = {
-    'module.api.aws_iam_policy.test_acl_identity[0]',
-    'module.api.aws_iam_role_policy_attachment.test_acl_identity[0]',
     'module.ws.aws_sfn_state_machine.idle[0]',
     'module.ws.aws_cloudwatch_event_rule.idle[0]',
     'module.ws.aws_cloudwatch_event_target.idle[0]',
@@ -49,7 +44,7 @@ CONSOLE_API = "module.api.aws_lambda_function.console"
 CODE_FIELDS = {"s3_bucket": "bucket", "s3_key": "key",
                "s3_object_version": "version", "source_code_hash": "sha256_b64"}
 CODE_COMPUTED = {"code_sha256", "last_modified", "source_code_size"}
-ACL_CONFIGURATION_FIELDS = {"environment", "layers"}
+ACL_CONFIGURATION_FIELDS = {"environment"}
 
 
 class ReleaseRefused(ValueError):
@@ -103,6 +98,9 @@ def state_version(read, bucket, key):
 
 def require_live_trace_inputs(inputs, account):
     require("bootstrap_admin_secret_arn" not in inputs, "omit bootstrap_admin_secret_arn")
+    require(not inputs.keys() & {"test_service_subjects", "test_acl_identity", "mtls_authorizer_artifact",
+                                 "acl_audience", "simulator_audience"},
+            "retired TEST identity inputs")
     enabled = inputs.get("enable_test_live_trace", False)
     require(type(enabled) is bool, "invalid enable_test_live_trace")
     for key, validate in live_trace_validators(account).items():
@@ -116,23 +114,19 @@ bootstrap_scope = ContextVar("test_federated_readback", default=None)
 
 def bootstrap_evidence(section):
     load = bootstrap_scope.get()
-    require(load is not None, "missing federated bootstrap evidence: storage, Keycloak and Ohio Arm64 extension")
+    require(load is not None, "missing federated bootstrap evidence: storage and Keycloak")
     return load()[section]
 
 
 def plan_configuration(inputs):
     """Proposed identity bindings only. No pre-creation claim of registration."""
-    pin = test_terraform_root.extension_pin()
     profile = bootstrap_evidence("identity")
     evidence = {
         "account": "account binding", "region": "region binding",
         "keycloak_image_digest": "Keycloak image digest",
         "issuer": "issuer target", "claims": "proposed audiences and demo subject",
-        "test_acl_identity": "ACL assertion, SSM version and KMS binding",
     }
     missing = [label for key, label in evidence.items() if not profile.get(key)]
-    if not pin:
-        missing.append("verified Ohio Arm64 extension version")
     require(not missing, "missing reviewed TEST evidence in protected revision (not workflow settings): "
             + ", ".join(missing))
     require(profile.keys() == evidence.keys()
@@ -141,10 +135,7 @@ def plan_configuration(inputs):
     issuer = f"https://{derived_hosts(inputs['base_domain'])['auth_fqdn']}/realms/acq-test"
     require(profile["issuer"] == issuer and profile["claims"] == IDENTITY,
             "verify TEST issuer enrollment and registered claims against derived hosts and identities")
-    require(live_trace_validators(profile["account"])["test_acl_identity"](profile["test_acl_identity"])
-            and profile["test_acl_identity"]["extension_arn"] == pin, "unverified TEST assertion reference")
     settings = {"KEYCLOAK_IMAGE_DIGEST": profile["keycloak_image_digest"]}
-    settings[input_name("test_acl_identity")] = json.dumps(profile["test_acl_identity"], sort_keys=True)
     if test_terraform_root.supply()["live"]:
         from test_realm import CONTEXT
         settings["ENABLE_LIVE_TRACE"] = "true"
@@ -188,65 +179,38 @@ def backend_settings(inputs):
     account = inputs["aws_account_id"]
     profile = bootstrap_evidence("identity")
     settings = bootstrap_evidence("services")
-    require(settings.keys() == {"processor_identity", "evidence",
-                                "critical_max", "critical_slots", "release_role"}
+    require(settings.keys() == {"issuer_key_arn", "release_role"}
             and valid_role(account, settings["release_role"])
             and settings["release_role"] == inputs["release_role"]
-            and settings["evidence"].keys() == PRIVATE_HANDLERS.keys()
-            and all(type(settings[k]) is int for k in ("critical_max", "critical_slots"))
-            and 0 < settings["critical_max"] <= settings["critical_slots"] <= 2147483647,
+            and re.fullmatch(f"arn:aws:kms:{REGION}:{account}:key/" + UUID, settings["issuer_key_arn"]),
             "invalid TEST service runtime binding")
-    identity = settings["processor_identity"]
-    other = profile["test_acl_identity"]
-    require(live_trace_validators(account)["test_acl_identity"](identity)
-            and identity["extension_arn"] == other["extension_arn"]
-            and all(identity[k] != other[k] for k in ("parameter_name", "assertion_key_id")),
-            "unverified or overlapping TEST service key references")
+    from test_realm import subjects as service_roles
     subjects = bootstrap_evidence("subjects")
-    require(subjects.keys() == {"console", "acl"} and len(set(subjects.values()) | {IDENTITY["demo_subject"]}) == 3
-            and all(re.fullmatch("[A-Za-z0-9_.:-]{1,128}", s) for s in subjects.values()),
-            "invalid service subject")
-    common = dict(ENVIRONMENT="test", REGISTRY_TABLE="acq-sim-test-registry", JOURNAL_TABLE="acq-sim-test-journal",
+    require(subjects == service_roles(account), "invalid service subject")
+    common = dict(ENVIRONMENT="test", TEST_ACCOUNT=account, REGISTRY_TABLE="acq-sim-test-registry", JOURNAL_TABLE="acq-sim-test-journal",
                   EVENT_TABLE="acq-sim-test-events", DEMO_SUBJECT=IDENTITY["demo_subject"],
-                  CONSOLE_SUBJECT=subjects["console"], ACL_SUBJECT=subjects["acl"], OIDC_ISSUER_URL=profile["issuer"],
-                  CRITICAL_MAX_EVENTS_PER_OPERATION=str(settings["critical_max"]),
-                  CRITICAL_SLOT_BUDGET=str(settings["critical_slots"]))
+                  CONSOLE_SUBJECT=subjects["console"], ACL_SUBJECT=subjects["acl"], OIDC_ISSUER_URL=profile["issuer"])
     hosts = derived_hosts(inputs["base_domain"])
     result = {}
-    for name, subject, audience, other_audience in (("acl", "console", "acl", "simulator"),
-                                                    ("processor", "acl", "simulator", "acl")):
+    prefix = f"arn:aws:lambda:{REGION}:{account}:function:acq-sim-test-"
+    for name in BACKENDS:
         boundary = "acq-sim-test-" + name
+        api = inputs[name + "_api_id"]
+        require(re.fullmatch("[a-z0-9]{10}", api), "invalid service API")
         env = common | dict(BOUNDARY=boundary, BOOT_INSTANCE_ID=boundary, SERVICE_DOMAIN=hosts[name+"_fqdn"],
-                            EXPECTED_AUDIENCE=IDENTITY[audience+"_audience"], REQUIRED_SCOPE=DEPENDENCIES[name],
-                            SERVICE_CLIENT="svc-" + subject, OTHER_SERVICE_AUDIENCE=IDENTITY[other_audience+"_audience"])
+                            SERVICE_API_ID=api)
         result[name] = dict(Environment={"Variables": env})
         if name == "acl":
             role = settings["release_role"].split("/")[-1]
             env.update(VERSION_READER=f"arn:aws:sts::{account}:assumed-role/{role}/test-release",
-                       TEST_ACL_FQDN=hosts["processor_fqdn"], TEST_ACL_IDENTITY_PARAMETER=identity["parameter_name"],
-                       TEST_ACL_IDENTITY_VERSION=str(identity["parameter_version"]),
-                       TEST_ACL_ASSERTION_KEY_ID=identity["assertion_key_id"], SSM_PARAMETER_STORE_TTL="0",
-                       PARAMETERS_SECRETS_EXTENSION_LOG_LEVEL="ERROR")
-            result[name]["Layers"] = [identity["extension_arn"]]
+                       TEST_ACL_FQDN=hosts["processor_fqdn"],
+                       ENABLE_LIVE_TRACE=str(test_terraform_root.supply()["live"]).lower())
         else:
-            env["MASTERCARD_FUNCTION"] = (f"arn:aws:lambda:{REGION}:{account}:function:"
-                                          "acq-sim-test-network:test")
-    for name, ref in settings["evidence"].items():
-        require(live_trace_validators(account)["test_acl_identity"](ref)
-                and ref["parameter_name"] == "/test/acq/evidence-" + name
-                and ref["extension_arn"] == identity["extension_arn"]
-                and ref["parameter_name"] not in (identity["parameter_name"], other["parameter_name"]),
-                "invalid TEST evidence custody")
-        env = dict(ENVIRONMENT="test", TEST_ACL_IDENTITY_PARAMETER=ref["parameter_name"],
-                   TEST_ACL_IDENTITY_VERSION=str(ref["parameter_version"]),
-                   TEST_ACL_ASSERTION_KEY_ID=ref["assertion_key_id"], SSM_PARAMETER_STORE_TTL="0",
-                   PARAMETERS_SECRETS_EXTENSION_LOG_LEVEL="ERROR")
-        if name == "issuer":
-            env["ISSUER_TRUTH_TABLE"] = "acq-sim-test-issuer-truth"
-        else:
-            env.update(REGISTRY_TABLE=common["REGISTRY_TABLE"],
-                       ISSUER_FUNCTION=f"arn:aws:lambda:{REGION}:{account}:function:acq-sim-test-issuer:test")
-        result[name] = dict(Environment={"Variables": env}, Layers=[ref["extension_arn"]])
+            env.update(MASTERCARD_FUNCTION=prefix + "network:test", ISSUER_KEY_ARN=settings["issuer_key_arn"])
+    result["issuer"] = dict(Environment={"Variables": dict(ENVIRONMENT="test", TEST_ACCOUNT=account,
+        ISSUER_KEY_ARN=settings["issuer_key_arn"], ISSUER_TRUTH_TABLE="acq-sim-test-issuer-truth")})
+    result["network"] = dict(Environment={"Variables": dict(ENVIRONMENT="test", TEST_ACCOUNT=account,
+        ISSUER_FUNCTION=prefix + "issuer:test")})
     return result
 
 

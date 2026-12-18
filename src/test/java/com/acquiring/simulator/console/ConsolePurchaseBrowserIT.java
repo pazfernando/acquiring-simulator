@@ -22,7 +22,6 @@ import com.acquiring.simulator.console.jwt.JwksSource;
 import com.acquiring.simulator.console.jwt.TrustedIssuerConfiguration;
 import com.acquiring.simulator.domain.AuthorizationService;
 import com.acquiring.simulator.domain.IdentifierSource;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventValidator;
 import com.acquiring.simulator.domain.event.OperationAManifest;
@@ -68,7 +67,6 @@ class ConsolePurchaseBrowserIT {
     private static final String TERMINAL = "TERM-SIM-001";
     private static final String ISSUER = "https://auth.example.invalid/realms/acq-DEMO";
     private static final String BOOT = "BOOT-PURCHASE";
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
     private static final Clock CLOCK = Clock.systemUTC();
 
     @Test
@@ -94,13 +92,13 @@ class ConsolePurchaseBrowserIT {
 
     private void exercise(DynamoDbClient db, String journal, String events) throws Exception {
         var repo = new DynamoAuthorizationRepository(db, journal);
-        var store = new DynamoEventStore(db, events, OperationAManifest.manifest(CAPACITY),
+        var store = new DynamoEventStore(db, events, OperationAManifest.manifest(),
                 new EventValidator(), CLOCK, CriticalWriteComposer.NONE);
         var simulator = new DevIssuerSimulator();
         var claims = new AtomicInteger();
         var dispatches = new AtomicInteger();
-        var claimsGateway = new DynamoClaimGateway(store, repo, journal, events, CAPACITY, ENVIRONMENT, BOOT);
-        var dispatchGateway = new DynamoDispatchIntentGateway(store, repo, journal, events, CAPACITY,
+        var claimsGateway = new DynamoClaimGateway(store, repo, journal, ENVIRONMENT, BOOT);
+        var dispatchGateway = new DynamoDispatchIntentGateway(store, repo, journal,
                 ENVIRONMENT, BOOT, new SyntheticInstructionMaterializer());
         // Same claim, possible-send and verified-result composition as ConsoleDevHarness.
         var service = new AuthorizationService(repo, simulator, properties(), CLOCK,
@@ -112,7 +110,7 @@ class ConsolePurchaseBrowserIT {
                     dispatches.incrementAndGet();
                     return dispatchGateway.dispatchIntent(record, correlation, time);
                 },
-                new DynamoResultGateway(store, repo, journal, events, CAPACITY, ENVIRONMENT, BOOT),
+                new DynamoResultGateway(store, repo, journal, ENVIRONMENT, BOOT),
                 IdentifierSource.randomHex());
 
         var config = ConsoleDevConfig.fromArgs(new String[] {

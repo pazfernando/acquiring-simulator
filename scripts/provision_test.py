@@ -20,13 +20,13 @@ import installation
 from tempfile import mkdtemp, TemporaryDirectory
 from zipfile import BadZipFile
 
-from deploy_test_release import TEST_REPOSITORY, provenance_env, require_current_main, resolve_smoke_runner, verify_acl_identity
+from deploy_test_release import TEST_REPOSITORY, provenance_env, require_current_main, resolve_smoke_runner
 from terraform_test_plan import (
     BACKENDS, BUCKET, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, NoBucketPolicy, PlanError, REGION, SESSION, check_scope,
     aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, read_state, stack_inputs, strict_json,
     PLAN_PREFIX, TEST_VARIABLES, backend_args, verify_bucket, current_matches, object_selector, SESSION_SECONDS, AWS_TIMEOUT,
 )
-from test_terraform_root import guard_plan, materialize
+from test_terraform_root import guard_plan, materialize, check_issuer_plan
 from verify_test_release import (
     CODE_FIELDS, CONSOLE_SWITCH, RELEASE_FUNCTIONS, ReleaseRefused, product_release, require,
     bootstrap_evidence, bootstrap_scope, history, plan_configuration, sha256, state_version, validate_builds, verify_bundle,
@@ -269,18 +269,6 @@ def verify_artifact(read, path, artifact, account):
 
 def verify_runtime_pins(read, inputs):
     """Verify existing supply-chain inputs, never look up future registrations."""
-    services = bootstrap_evidence("services")
-    account = inputs["aws_account_id"]
-    verify_acl_identity({"test_acl_identity": services["processor_identity"]}, account, read, "svc-acl")
-    for name in ("issuer", "network"):
-        verify_acl_identity({"test_acl_identity": services["evidence"][name]}, account, read, "evidence-" + name)
-    layer = bootstrap_evidence("extension")
-    arn = inputs["test_acl_identity"]["extension_arn"]
-    require(arn == layer["arn"], "different Ohio layer pin")
-    result = read("lambda", "get-layer-version-by-arn", "--arn", arn,
-                  "--query", "{arn:LayerVersionArn,arch:CompatibleArchitectures,digest:Content.CodeSha256}")
-    require(result == dict(arn=arn, arch=["arm64"], digest=layer["sha256_b64"]),
-            "Ohio layer bytes or architecture differ")
     image = inputs["keycloak_image_digest"]
     registry = f"{inputs['aws_account_id']}.dkr.ecr.{REGION}.amazonaws.com/"
     require(image.startswith(registry), "expected private Ohio Keycloak mirror")
@@ -297,7 +285,7 @@ def verify_runtime_pins(read, inputs):
 def expansions(inputs):
     """Closed set of loops in this Test revision, independent of plan JSON."""
     tables = ("journal", "events", "issuer_truth", "registry", "connections", "assertion_replay")
-    functions = ("console-api", "ws-authorizer", "ws-notifier", "acl-mtls-authorizer", "processor-mtls-authorizer")
+    functions = ("console-api", "ws-authorizer", "ws-notifier")
     zones = range(len(inputs["availability_zones"]))
     regional = inputs["existing_certificate"] is None
     viewer = inputs["viewer_certificate"] is None
@@ -323,7 +311,6 @@ def expansions(inputs):
         "1": (0,),
         "var.ecs_cluster_name == null || var.ecs_service_name == null ? 0 : 1": (0,),
         'var.environment == "test" ? 1 : 0': (0,),
-        'var.environment == "test" && var.test_acl_identity != null ? 1 : 0': (0,),
         "var.test_oidc == null ? 0 : 1": (0,),
         "var.existing_certificate == null ? 1 : 0": range(regional),
         "var.viewer_certificate == null ? 1 : 0": range(viewer),
@@ -451,7 +438,7 @@ def breakdown(plan, root, inputs):
 
 # Includes the certificate predicates, provider aliases/account restrictions,
 # attachment references and overrides. Re-review before changing the pin.
-ACM_ROOT = "8e132e26bc03e6eea678ac600a22f366231ea022bd4926d1beec154e666df6ac"
+ACM_ROOT = "8eaf9ce48336e04547629c6ba2e1de179308198227a3a53665ee61e9788a2c0b"
 
 
 def root_identity(root):
@@ -613,6 +600,7 @@ def check_plan(plan, binding, inputs, fresh, read, env):
                 and {"console_bucket_name", "console_distribution_id", "acl_api_id", "processor_api_id"}
                 <= plan["output_changes"].keys(), "missing full Test outputs")
     guard_plan(plan, binding["role"], PlanError, binding["state_bucket"])
+    check_issuer_plan(plan, binding["account"], fresh, PlanError)
     changes, dns, installs = {}, set(), []
     for item in plan["resource_changes"]:
         address, change = item["address"], item["change"]
@@ -628,6 +616,16 @@ def check_plan(plan, binding, inputs, fresh, read, env):
             (create and before is None) or
             (not fresh and isinstance(before, dict) and actions in (["no-op"], ["update"]))
         ), "unsupported managed change or existing resource in fresh plan")
+        if item["type"] == "aws_kms_key":
+            require(address == "aws_kms_key.issuer" and actions in (["create"], ["no-op"])
+                    and after.get("customer_master_key_spec") == "ECC_NIST_EDWARDS25519"
+                    and after.get("key_usage") == "SIGN_VERIFY" and after.get("multi_region") is False
+                    and after.get("enable_key_rotation") is False and after.get("is_enabled") is True,
+                    "unsafe TEST issuer key change")
+        if item["type"] == "aws_api_gateway_method":
+            require(after.get("authorization") == "AWS_IAM" and not after.get("authorizer_id")
+                    and after.get("http_method") == ("GET" if address.endswith(".version[0]") else "POST"),
+                    "unsafe TEST REST method")
         changes[address] = actions
         if item["type"].startswith("aws_s3"):
             # Console settings reference the bucket ID, unknown on creation.
@@ -1016,7 +1014,6 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             from stage_initial_zip import stage
             if not standalone:
                 check_plan_prefix(read, private, saved_key if approval else None)
-            verify_acl_identity(inputs, account, read, "svc-console")
             verify_runtime_pins(read, inputs)
             run, artifact_id, manifest = product.split(":")
             require(run == candidate_run(environ["GITHUB_SHA"]) and run != plan_run, "CI run changed")

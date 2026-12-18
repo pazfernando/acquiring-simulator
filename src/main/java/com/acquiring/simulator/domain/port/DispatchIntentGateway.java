@@ -11,8 +11,7 @@ import java.util.Objects;
  *
  * <p>A caller invokes {@link #dispatchIntent} <em>before</em> any physical send. Implementations
  * must commit the conditioned business transition, the explicitly advanced committed journal
- * version, the immutable critical event, the EVENT head and dedupe metadata, and any slot
- * reservation in ONE atomic transaction. The call itself never invokes the downstream and never
+ * version, the immutable critical event, the EVENT head and dedupe metadata in ONE atomic transaction. The call itself never invokes the downstream and never
  * sends a financial request.
  *
  * <p><strong>Send permission is not the same as recovered knowledge.</strong> Only {@link

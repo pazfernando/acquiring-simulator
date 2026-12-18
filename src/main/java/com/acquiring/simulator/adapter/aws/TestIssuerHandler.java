@@ -6,8 +6,6 @@ import com.acquiring.simulator.protocol.iso8583.*;
 import com.amazonaws.services.lambda.runtime.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
-import java.security.*;
-import java.security.spec.PKCS8EncodedKeySpec;
 import java.time.*;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -37,22 +35,8 @@ public final class TestIssuerHandler implements RequestStreamHandler {
         }
     }
 
-    static PrivateKey signingKey(String name) throws Exception {
-        check(env("ENVIRONMENT").equals("test")
-                && env("TEST_ACL_IDENTITY_PARAMETER").equals("/test/acq/evidence-" + name));
-        var raw = Base64.getDecoder().decode(TestAclTransport.identity(System::getenv).assertionPkcs8B64());
-        try {
-            return KeyFactory.getInstance("Ed25519").generatePrivate(new PKCS8EncodedKeySpec(raw));
-        } finally {
-            Arrays.fill(raw, (byte) 0);
-        }
-    }
-
-    static byte[] sign(PrivateKey key, byte[] content) throws GeneralSecurityException {
-        var signer = Signature.getInstance("Ed25519");
-        signer.initSign(key);
-        signer.update(content);
-        return signer.sign();
+    @FunctionalInterface interface Signer {
+        byte[] sign(byte[] canonical) throws Exception;
     }
 
     static TestPurchase.Carrier carrier(C4CarrierEnvelope envelope, byte[] body) {
@@ -60,8 +44,8 @@ public final class TestIssuerHandler implements RequestStreamHandler {
                 Base64.getEncoder().encodeToString(body));
     }
 
-    static TestPurchase.Carrier issue(Instruction request, Instant slot, String kid, PrivateKey key)
-            throws GeneralSecurityException {
+    static TestPurchase.Carrier issue(Instruction request, Instant slot, String kid, Signer key)
+            throws Exception {
         var f = request.validate();
         check(slot.getNano() == 0 && !slot.isBefore(request.decision().dispatchedAt()));
         if (request.decision().credentialDecision() == CredentialDecision.TIMEOUT) return null;
@@ -83,14 +67,14 @@ public final class TestIssuerHandler implements RequestStreamHandler {
                 fields.get(49), fields.get(11), fields.get(37), fields.get(7), f.value("sent"),
                 "ISSUER", "ISSUER_REPLIED", code, result, reason, null, slot.toString(), ISSUER, kid, hash(body));
         return carrier(new C4CarrierEnvelope(C4CarrierEnvelope.VERSION, C4CarrierEnvelope.Mode.DIRECT,
-                proof, kid, sign(key, proof.toCanonicalBytes()), null), body);
+                proof, kid, key.sign(proof.toCanonicalBytes()), null), body);
     }
 
     @Override public void handleRequest(InputStream in, OutputStream out, Context context) throws IOException {
         try {
             var request = TestRest.strict(in.readNBytes(131073), Instruction.class);
             request.validate();
-            var signer = signingKey("issuer");
+            var signer = TestIssuerKey.hosted();
             // Schedule a new fixture on the next UTC tick. No existing timestamp is converted.
             var now = Instant.now();
             check(!now.isBefore(request.decision().dispatchedAt()));
@@ -99,7 +83,7 @@ public final class TestIssuerHandler implements RequestStreamHandler {
                 Thread.sleep(Duration.between(now, slot));
                 now = Instant.now();
             }
-            var answer = issue(request, slot, env("TEST_ACL_ASSERTION_KEY_ID"), signer);
+            var answer = issue(request, slot, signer.id(), signer::sign);
             var key = key("ISSUER#" + request.decision().authorizationId(), "DECISION");
             var item = new HashMap<>(key);
             item.put("request", text(hash(WireJson.write(request).getBytes(StandardCharsets.UTF_8))));

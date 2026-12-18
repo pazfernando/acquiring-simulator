@@ -16,7 +16,6 @@ import com.acquiring.simulator.console.DemoConsoleAuthorizer;
 import com.acquiring.simulator.console.StandardStreamOriginDenialSink;
 import com.acquiring.simulator.domain.AuthorizationService;
 import com.acquiring.simulator.domain.IdentifierSource;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventManifest;
 import com.acquiring.simulator.domain.event.EventValidator;
 import com.acquiring.simulator.domain.event.OperationAManifest;
@@ -64,13 +63,10 @@ import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
  * This local composition uses explicit development values for its own version label; it is not a
  * deployment.</p>
  *
- * <p>The critical-capacity figures below are the O8 <em>proposed</em> values already used by the
- * repository's tests. They are local development configuration, not owner-approved capacity.</p>
  */
 public final class ConsoleDevHarness {
 
     private static final String INSTANCE = "BOOT-CONSOLE-DEV";
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
     private static final String CALLER_ID = "SUB-DEMO";
 
     /** Local-only version label for the denial record; not a deployed artifact version. */
@@ -100,7 +96,7 @@ public final class ConsoleDevHarness {
             ensureTable(db, config.journalTable());
             ensureTable(db, config.eventTable());
 
-            EventManifest manifest = OperationAManifest.manifest(CAPACITY);
+            EventManifest manifest = OperationAManifest.manifest();
             DynamoAuthorizationRepository repository =
                     new DynamoAuthorizationRepository(db, config.journalTable());
             DynamoEventStore store = new DynamoEventStore(db, config.eventTable(), manifest,
@@ -127,13 +123,10 @@ public final class ConsoleDevHarness {
 
             AuthorizationService service = new AuthorizationService(repository, issuerSimulator,
                     properties, clock,
-                    new DynamoClaimGateway(store, repository, config.journalTable(),
-                            config.eventTable(), CAPACITY, config.environmentId(), INSTANCE),
-                    new DynamoDispatchIntentGateway(store, repository, config.journalTable(),
-                            config.eventTable(), CAPACITY, config.environmentId(), INSTANCE,
+                    new DynamoClaimGateway(store, repository, config.journalTable(), config.environmentId(), INSTANCE),
+                    new DynamoDispatchIntentGateway(store, repository, config.journalTable(), config.environmentId(), INSTANCE,
                             new SyntheticInstructionMaterializer()),
-                    new DynamoResultGateway(store, repository, config.journalTable(),
-                            config.eventTable(), CAPACITY, config.environmentId(), INSTANCE),
+                    new DynamoResultGateway(store, repository, config.journalTable(), config.environmentId(), INSTANCE),
                     IdentifierSource.randomHex());
 
             DevStubTokenIssuer tokenIssuer = new DevStubTokenIssuer(config.issuer(),

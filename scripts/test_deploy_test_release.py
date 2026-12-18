@@ -276,14 +276,7 @@ class TestReleaseInputs(unittest.TestCase):
             "enable_test_live_trace": True,
             "test_live_demo_context": {"acquirerRef": "fixture-acquirer", "merchantRef": "fixture-merchant",
                                        "terminalRef": "fixture-terminal", "currency": "USD"},
-            "test_service_subjects": {"console": "fixture-console", "acl": "fixture-acl"},
             **{f"{domain}_fqdn": f"{domain}.test.example" for domain in DOMAINS},
-            "test_acl_identity": {
-                "parameter_name": "/test/fixture", "parameter_version": 1,
-                "kms_key_arn": ACL_KEY, "assertion_key_id": "fixture",
-                "extension_arn": "arn:aws:lambda:us-east-2:590474943231:layer:"
-                                 "AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:1",
-            },
         }
         dependencies = {}
         for name, scope in DEPENDENCIES.items():
@@ -440,8 +433,7 @@ class TestReleaseInputs(unittest.TestCase):
             ({"state_kms_key_arn": sentinel}, "obsolete test state CMK"),
             ({"acl_backend_lambda_invoke_arn": sentinel}, "different synthetic dependency"),
             ({"test_console_release_sha256": sentinel}, "release coordinates"),
-            ({"test_acl_identity": good["test_acl_identity"] | {"parameter_name": [sentinel]}},
-             "missing or invalid test_acl_identity"),
+            ({"test_acl_identity": {"parameter_name": [sentinel]}}, "retired TEST identity"),
         ):
             with self.subTest(reason=reason):
                 private.write_text(json.dumps(good | delta), encoding="utf-8")
@@ -462,18 +454,15 @@ class TestReleaseInputs(unittest.TestCase):
         invalid = (
             ("enable_test_live_trace", "true"),
             ("test_live_demo_context", {"acquirerRef": "fixture-acquirer"}),
-            ("test_service_subjects", good["test_service_subjects"] | {"acl": ""}),
-            ("test_acl_identity", good["test_acl_identity"] | {"parameter_version": True}),
-            ("test_acl_identity", good["test_acl_identity"] | {"parameter_name": ["/test/fixture"]}),
-            ("test_acl_identity", good["test_acl_identity"] | {"kms_key_arn": ACL_KEY.replace(ACCOUNT, "000000000000")}),
+            ("test_service_subjects", {"acl":"old"}),
+            ("test_acl_identity", {"parameter_version":1}),
         )
         off = {k: v for k, v in good.items() if k not in ("enable_test_live_trace", "test_live_demo_context")}
         cases = [(None, good), (None, off), (None, off | {"enable_test_live_trace": False}),
-                 ("test_acl_identity", {k: v for k, v in off.items() if k != "test_acl_identity"})]
-        cases.extend((key, {k: v for k, v in good.items() if k != key}) for key in (
-            "test_live_demo_context", "test_service_subjects", "test_acl_identity",
-        ))
-        cases.extend((key, good | {key: value}) for key, value in invalid)
+                 ("retired TEST identity", off | {"test_acl_identity": {}})]
+        cases.append(("test_live_demo_context", {k: v for k, v in good.items() if k != "test_live_demo_context"}))
+        cases.extend(("retired TEST identity" if key in ("test_service_subjects", "test_acl_identity") else key,
+                      good | {key: value}) for key, value in invalid)
         for key, inputs in cases:
             with self.subTest(key=key, missing=key not in inputs):
                 raw = json.dumps(inputs) + "\r\n"
@@ -745,7 +734,7 @@ class TestDeployRelease(unittest.TestCase):
                     archive.writestr(name, f"synthetic {name}")
             inventory = {"account_id": ACCOUNT, "region": "us-east-2", "apply_role_arn": ROLE,
                          "backend": BACKEND, "dependencies": {}}
-            inputs = {"test_acl_identity": {"parameter_name": "/test/fixture", "parameter_version": 1}}
+            inputs = {}
             cutover_time = 1000 + SMOKE_WINDOW_SECONDS if adapter.fault == "expired smoke" else 1001
             with patch.dict(os.environ, {"GITHUB_SHA": COMMIT, "GITHUB_RUN_ID": "1",
                                          "GITHUB_REPOSITORY": "synthetic/repository", **IDENTITY}, clear=True), \

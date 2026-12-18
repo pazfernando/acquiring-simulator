@@ -8,10 +8,6 @@ import java.util.Set;
  * Operation A manifest, version A-1. The task list is the one approved in observation contract O1;
  * producer wiring mirrors the components that exist today. Network and issuer tasks are marked
  * conditional because that branch is only instrumented where actually observed.
- *
- * <p>Critical capacity is NOT part of the fixed manifest: it is injected as an explicit
- * {@link CriticalCapacity} policy. The owner has not approved the O8 proposed numbers, so there is
- * no implicit production default and no silently active budget in runtime code.
  */
 public final class OperationAManifest {
 
@@ -53,17 +49,8 @@ public final class OperationAManifest {
     private OperationAManifest() {
     }
 
-    /**
-     * Build the Operation A manifest with an explicit capacity policy. No capacity decision is
-     * implied by the task contract; callers must supply approved or test-only values.
-     */
-    public static EventManifest manifest(CriticalCapacity capacity) {
-        if (capacity == null) {
-            throw new IllegalArgumentException("critical capacity policy is required");
-        }
+    public static EventManifest manifest() {
         return new EventManifest(MANIFEST_VERSION, CAPABILITY, TASKS, PRODUCERS,
-                EnumSet.allOf(EventReason.class),
-                capacity.maxCriticalEventsPerOperation(),
-                capacity.criticalSlotBudget());
+                EnumSet.allOf(EventReason.class));
     }
 }

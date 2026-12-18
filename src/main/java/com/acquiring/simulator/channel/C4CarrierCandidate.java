@@ -35,6 +35,7 @@ public record C4CarrierCandidate(
 
     /** Which authenticated-sender equality was established by transport identity. */
     public enum SenderBinding {
+        TEST_NETWORK_RETURN,
         DIRECT_SENDER_MATCHED,
         RELAY_SENDER_MATCHED,
         /**

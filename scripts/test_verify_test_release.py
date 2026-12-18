@@ -103,8 +103,6 @@ class TestReleasePreflight(unittest.TestCase):
             "api.aws_lambda_function.console": "console_api_artifact",
             "ws.aws_lambda_function.authorizer": "ws_authorizer_artifact",
             "ws.aws_lambda_function.notifier": "ws_notifier_artifact",
-            "mtls_acl.aws_lambda_function.authorizer": "mtls_authorizer_artifact",
-            "mtls_processor.aws_lambda_function.authorizer": "mtls_authorizer_artifact",
         }
         after = {"s3_bucket": deploy["bucket"], "s3_key": deploy["key"],
                  "s3_object_version": deploy["version"], "source_code_hash": deploy["sha256_b64"],
@@ -144,8 +142,9 @@ class TestReleasePreflight(unittest.TestCase):
                                               inputs, digest)
         addition = {"address": sorted(RUNTIME_CREATES)[0], "mode": "managed",
                     "change": {"actions": ["create"], "before": None, "after": {"fixture": True}}}
-        changes[0]["change"]["after"]["layers"] = ["approved-fixture-layer"]
-        runtime = {"creates": [addition], "console_api": {"layers": [None, ["approved-fixture-layer"]]}}
+        environment = [{"variables": {"TEST_ACL_FQDN": "acl.test.invalid"}}]
+        changes[0]["change"]["after"]["environment"] = environment
+        runtime = {"creates": [addition], "console_api": {"environment": [None, environment]}}
         runtime_sha = hashlib.sha256(json.dumps(runtime, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         code_phase = {**plan, "resource_changes": [*changes, addition]}
         check_lambda_release_plan(code_phase, inputs, runtime_plan_sha256=runtime_sha)
@@ -153,7 +152,11 @@ class TestReleasePreflight(unittest.TestCase):
             check_lambda_release_plan(code_phase, inputs, runtime_plan_sha256="0" * 64)
         with self.assertRaisesRegex(ValueError, "unapproved resource"):
             check_lambda_release_plan(code_phase, inputs)
+        changes[0]["change"]["after"]["layers"] = ["retired-layer"]
+        with self.assertRaisesRegex(ValueError, "restricted"):
+            check_lambda_release_plan(code_phase, inputs, runtime_plan_sha256=runtime_sha)
         del changes[0]["change"]["after"]["layers"]
+        del changes[0]["change"]["after"]["environment"]
         changes[0]["change"]["after"]["handler"] = "DifferentHandler::handleRequest"
         with self.assertRaisesRegex(ValueError, "restricted"):
             check_lambda_release_plan(plan, inputs, digest)

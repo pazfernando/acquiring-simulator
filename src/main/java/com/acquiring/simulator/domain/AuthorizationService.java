@@ -116,6 +116,7 @@ public class AuthorizationService {
      * cannot be mistaken for payment data by the event sanitizer.
      */
     private final IdentifierSource identifiers;
+    private final java.util.function.Consumer<RejectionReason> rejectionObserver;
 
     /** Spring/local harness wiring: no atomic claim port, legacy claim path retained. */
     @Autowired
@@ -205,6 +206,16 @@ public class AuthorizationService {
             NetworkResultGateway networkResultGateway,
             LateEvidenceGateway lateEvidenceGateway,
             IdentifierSource identifiers) {
+        this(repository, issuerSimulator, properties, clock, claimGateway, dispatchIntentGateway,
+                resultGateway, networkResultGateway, lateEvidenceGateway, identifiers, ignored -> {});
+    }
+
+    public AuthorizationService(AuthorizationRepository repository, IssuerSimulator issuerSimulator,
+            SimulatorProperties properties, Clock clock, ClaimGateway claimGateway,
+            DispatchIntentGateway dispatchIntentGateway, ResultGateway resultGateway,
+            NetworkResultGateway networkResultGateway, LateEvidenceGateway lateEvidenceGateway,
+            IdentifierSource identifiers, java.util.function.Consumer<RejectionReason> rejectionObserver) {
+        this.rejectionObserver = rejectionObserver;
         if (dispatchIntentGateway != null && claimGateway == null) {
             throw new IllegalArgumentException(
                     "a dispatch-intent gateway requires the atomic claim gateway");
@@ -238,8 +249,17 @@ public class AuthorizationService {
     }
 
     public AuthorizationResult authorize(AuthorizedContext context, PurchaseRequest request) {
+        return authorize(context, request, false);
+    }
+
+    /** Hosted TEST P3a: resolve current fixture policy only for a new generation. */
+    public AuthorizationResult authorizePriorFirst(AuthorizedContext context, PurchaseRequest request) {
+        return authorize(context, request, true);
+    }
+
+    private AuthorizationResult authorize(AuthorizedContext context, PurchaseRequest request, boolean priorFirst) {
         Instant now = clock.instant();
-        Validation validation = validate(context, request, now);
+        Validation validation = validate(context, request, priorFirst);
         if (validation.reason() != null) {
             return reject(context, request, validation.reason(), now);
         }
@@ -249,7 +269,7 @@ public class AuthorizationService {
         if (priorReference != null && !priorReference.isBlank()) {
             return authorizeLinked(context, request, resolved, priorReference, now);
         }
-        return authorizeUnlinked(context, request, resolved, now);
+        return authorizeUnlinked(context, request, resolved, now, priorFirst);
     }
 
     /** Internal operator path for correlated late evidence; never caller-accessible. */
@@ -506,7 +526,7 @@ public class AuthorizationService {
     }
 
     private AuthorizationResult authorizeUnlinked(
-            AuthorizedContext context, PurchaseRequest request, Resolved resolved, Instant now) {
+            AuthorizedContext context, PurchaseRequest request, Resolved resolved, Instant now, boolean priorFirst) {
         Optional<AuthorizationRecord> latest = repository.findLatestByBusinessKey(resolved.businessKey());
         int generation = 1;
         if (latest.isPresent()) {
@@ -520,6 +540,11 @@ public class AuthorizationService {
             generation = prior.generation() + 1;
         }
 
+        if (priorFirst) {
+            var validation = resolveNew(context, request, resolved);
+            if (validation.reason() != null) return reject(context, request, validation.reason(), now);
+            resolved = validation.resolved();
+        }
         String authorizationId = "AUTH-" + randomId();
         AuthorizationRecord claimed = new AuthorizationRecord(
                 authorizationId,
@@ -565,8 +590,8 @@ public class AuthorizationService {
 
     /**
      * Claim path used when an atomic claim port is installed. Exactly one gateway call happens:
-     * the business record, business head, critical claim event, EVENT head and dedupe row (plus an
-     * optional slot reservation) commit together, or nothing does. No branch of this method calls
+     * the business record, business head, critical claim event, EVENT head and dedupe row
+     * commit together, or nothing does. No branch of this method calls
      * {@code repository.claim()}, retries the gateway or resends a request.
      */
     private AuthorizationResult authorizeAtomic(
@@ -897,10 +922,11 @@ public class AuthorizationService {
                 request == null ? null : request.channelPaymentReference(),
                 reason,
                 now.toEpochMilli()));
+        rejectionObserver.accept(reason);
         return AuthorizationResult.of(Outcome.PROCESSOR_REJECTED, null);
     }
 
-    private Validation validate(AuthorizedContext context, PurchaseRequest request, Instant now) {
+    private Validation validate(AuthorizedContext context, PurchaseRequest request, boolean priorFirst) {
         if (context == null || isBlank(context.acquirerRef()) || isBlank(context.merchantRef())
                 || isBlank(context.callerId()) || request == null) {
             return Validation.fail(RejectionReason.CALLER_NOT_AUTHORIZED);
@@ -929,6 +955,9 @@ public class AuthorizationService {
         if (isBlank(request.terminalRef())) {
             return Validation.fail(RejectionReason.MISSING_OR_INVALID_INPUT);
         }
+        if (priorFirst && !request.terminalRef().equals(context.terminalRef())) {
+            return Validation.fail(RejectionReason.CALLER_NOT_AUTHORIZED);
+        }
         if (isBlank(request.credentialRef())) {
             return Validation.fail(RejectionReason.UNKNOWN_CREDENTIAL);
         }
@@ -950,6 +979,15 @@ public class AuthorizationService {
         if (!terminal.get().merchant().equals(request.merchantRef())) {
             return Validation.fail(RejectionReason.TERMINAL_MERCHANT_MISMATCH);
         }
+        long minor = request.amount().setScale(2).movePointRight(2).longValueExact();
+        String key = context.acquirerRef() + "|" + request.merchantRef() + "|"
+                + request.channelPaymentReference().trim();
+        var purchase = new Resolved(null, null, risk, minor, key, fingerprint(minor, request));
+        return priorFirst ? Validation.ok(purchase) : resolveNew(context, request, purchase);
+    }
+
+    private Validation resolveNew(AuthorizedContext context, PurchaseRequest request, Resolved purchase) {
+        var acquirer = properties.profile().acquirer(context.acquirerRef());
         Optional<SimulatorProperties.CredentialRange> credential =
                 properties.profile().credential(request.credentialRef());
         if (credential.isEmpty()) {
@@ -959,16 +997,12 @@ public class AuthorizationService {
         if (!acquirer.get().routes().contains(route) || !context.permittedRoutes().contains(route)) {
             return Validation.fail(RejectionReason.ROUTE_NOT_PERMITTED);
         }
-        if (risk == RiskIndicator.REJECT) {
+        if (purchase.risk() == RiskIndicator.REJECT) {
             return Validation.fail(RejectionReason.RISK_REJECTED);
         }
 
-        long amountMinor = request.amount().setScale(2).movePointRight(2).longValueExact();
-        String businessKey = context.acquirerRef() + "|" + request.merchantRef() + "|"
-                + request.channelPaymentReference().trim();
-        String fingerprint = fingerprint(amountMinor, request);
-        return Validation.ok(new Resolved(
-                credential.get().decision(), route, risk, amountMinor, businessKey, fingerprint));
+        return Validation.ok(new Resolved(credential.get().decision(), route, purchase.risk(),
+                purchase.amountMinor(), purchase.businessKey(), purchase.fingerprint()));
     }
 
     private static boolean validAmount(BigDecimal amount) {

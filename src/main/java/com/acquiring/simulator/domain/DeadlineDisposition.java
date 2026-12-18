@@ -21,12 +21,12 @@ import java.util.Objects;
  * <p>Observation contract O3 likewise requires the post-send invocation to return a "conservative
  * {@code NOT_CONFIRMED} unless prior committed result readable" and forbids any automatic resend,
  * rollback, reversal or inquiry. O8 says repeated evidence or timers "duplicate no new transition",
- * and async vector A16 keeps the operation's own critical reserve for the later verified result.
+ * and TEST A16 records the verified late result and its event atomically without resending payment.
  * R07 requires confirmed state never to regress to uncertainty. The approved event vocabulary has no
  * timeout task or reason, so a synthetic critical {@code TIMEOUT} event would be invented evidence.
  *
  * <p>Consequence: a deadline evaluation never changes the persisted state, advances the committed
- * version, appends a critical event or HEAD/dedupe row, consumes a critical slot, declares financial
+ * version, appends a critical event or HEAD/dedupe row, declares financial
  * finality or permits a dispatch. A readable {@code POSSIBLE_SEND} stays readable at and after the
  * deadline; only the caller-visible outcome is the conservative {@code NOT_CONFIRMED}. The legacy
  * {@code NOT_CONFIRMED} state remains readable if an older local row already carries it, and is not
@@ -120,11 +120,6 @@ public record DeadlineDisposition(
 
     /** A deadline evaluation never appends a critical event. */
     public boolean appendsCriticalEvent() {
-        return false;
-    }
-
-    /** A deadline evaluation never consumes a reserved critical slot. */
-    public boolean consumesCriticalSlot() {
         return false;
     }
 

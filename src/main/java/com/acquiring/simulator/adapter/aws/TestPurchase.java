@@ -10,10 +10,10 @@ import com.acquiring.simulator.domain.port.ResultGateway;
 import com.acquiring.simulator.protocol.iso8583.*;
 import java.net.http.*;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyFactory;
-import java.security.spec.X509EncodedKeySpec;
 import java.time.*;
 import java.util.*;
+import software.amazon.awssdk.services.dynamodb.model.Put;
+import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import static com.acquiring.simulator.adapter.aws.TestMandates.check;
 import static com.acquiring.simulator.adapter.aws.AwsRuntime.*;
 
@@ -22,33 +22,53 @@ final class TestPurchase {
     private final AtomicConfig config = AtomicConfig.fromEnvironment();
     private final String journal = env("JOURNAL_TABLE");
     private final String registry = env("REGISTRY_TABLE");
-    private final Clock clock = Clock.systemUTC();
+    private final Clock clock;
     private final DynamoAuthorizationRepository records = new DynamoAuthorizationRepository(db(), journal);
     private final DynamoOriginalInstructionReader originals = new DynamoOriginalInstructionReader(db(), journal);
-    private final DynamoEventStore store = new DynamoEventStore(db(), config.eventTable(),
-            OperationAManifest.manifest(config.capacity()), new EventValidator(), clock, CriticalWriteComposer.NONE);
+    private DynamoEventStore store(java.util.function.Supplier<List<TransactWriteItem>> guards) {
+        return new DynamoEventStore(db(), config.eventTable(), OperationAManifest.manifest(),
+                new EventValidator(), clock, CriticalWriteComposer.NONE, request.binding().context(), guards);
+    }
     private final TestRest.Request request;
     private boolean dispatched;
+    private String refusedInitialKey;
+    private Evidence.PossibleSendStoreUnavailable possible;
+    private RejectionReason rejection;
     private ProcessorEvidenceReceipt receipt;
 
     record Dispatch(String reference, String digest, SimulatedDecisionRequest decision) {}
     record Carrier(String evidence, String body) {}
     record ProofRef(String principal, String evidenceId, String headerHash, String attestationHash) {}
 
-    private TestPurchase(TestRest.Request request) {
+    TestPurchase(TestRest.Request request, Clock clock) {
+        this.clock = clock;
         this.request = request;
         check("test".equals(config.environment()));
     }
 
     static TestRest.Reply authorize(TestRest.Request request) {
-        return new TestPurchase(request).submit(ChannelRequestValidator.validate(request.body()));
+        return new TestPurchase(request, Clock.systemUTC()).submit(ChannelRequestValidator.validate(request.body()));
     }
 
     static TestRest.Reply process(TestRest.Request request) {
-        return new TestPurchase(request).receive();
+        return new TestPurchase(request, Clock.systemUTC()).receive();
     }
 
     private TestRest.Reply submit(ChannelAuthorizationRequest c) {
+        try {
+            return evaluate(c);
+        } catch (SecurityException denied) {
+            throw denied;
+        } catch (RuntimeException unavailable) {
+            request.recheck().run();
+            return json(new Facts(Denial.NONE, null, false, possible != null ? possible :
+                    new Evidence.UnreadableStore(InvocationIdentifiers.none(c.correlationId())), Origin.SUBMISSION,
+                    new AttemptIdentifiers(null, c.correlationId()), clock.instant()));
+        }
+    }
+
+    private TestRest.Reply evaluate(ChannelAuthorizationRequest c) {
+        TestMandates.match(request.binding(), c, request.body());
         var profile = registry(db(), "CONFIG#ACTIVE", SimulatorProperties.Profile.class);
         var props = new SimulatorProperties(new SimulatorProperties.Authorization(Duration.ofHours(24),
                 ResponseTimeoutConfig.APPROVED_DEFAULT_RESPONSE_TIMEOUT), profile);
@@ -56,18 +76,64 @@ final class TestPurchase {
         var caller = caller("svc-console");
         check(m.acquirerRef().equals(caller.acquirerRef()) && m.merchantRef().equals(caller.merchantRef())
                 && m.terminalRef().equals(caller.terminalRef()) && env("CONSOLE_SUBJECT").equals(caller.callerId()));
+        var store = new DynamoEventStore(guardedDb(), config.eventTable(), OperationAManifest.manifest(),
+                new EventValidator(), clock, CriticalWriteComposer.NONE, m, submission -> {
+            var checks = TestMandates.conditions(registry, request.binding(), env("CONSOLE_SUBJECT"), env("ACL_SUBJECT"));
+            if (submission.journalVersion() == ClaimCriticalComposer.CLAIM_JOURNAL_VERSION) {
+                var item = new HashMap<>(DynamoAuthorizationRepository.key(
+                        "AUTH#" + submission.event().operationId(), "C1"));
+                item.put("assertion", DynamoAuthorizationRepository.text(assertionDigest(request.binding())));
+                checks.add(TransactWriteItem.builder().put(Put.builder().tableName(journal).item(item)
+                        .conditionExpression("attribute_not_exists(pk)").build()).build());
+            }
+            request.recheck().run();
+            return checks;
+        }, request.binding().validUntil());
+        var claims = new DynamoClaimGateway(store, records, journal,
+                "test", config.instanceId());
+        var intents = new DynamoDispatchIntentGateway(store, records, journal,
+                "test", config.instanceId(), new SyntheticInstructionMaterializer());
         var service = new AuthorizationService(records, this::send, props, clock,
-                new DynamoClaimGateway(store, records, journal, config.eventTable(), config.capacity(),
-                        "test", config.instanceId()),
-                new DynamoDispatchIntentGateway(store, records, journal, config.eventTable(), config.capacity(),
-                        "test", config.instanceId(), new SyntheticInstructionMaterializer()),
-                this::confirmed, IdentifierSource.randomHex());
+                (row, correlation, at) -> {
+                    request.recheck().run();
+                    var claim = claims.claim(row, correlation, at);
+                    if (claim.status() == com.acquiring.simulator.domain.port.ClaimGateway.Status.NOT_COMMITTED
+                            && row.generation() == 1 && c.priorAuthorizationId() == null) {
+                        refusedInitialKey = row.businessKey();
+                    }
+                    return claim;
+                }, (row, correlation, at) -> {
+                    request.recheck().run();
+                    var intent = intents.dispatchIntent(row, correlation, at);
+                    if (intent.permitsSend()) {
+                        possible = new Evidence.PossibleSendStoreUnavailable(intent.evidence().committedJournalVersion(),
+                                new Identifiers(row.id(), row.channelPaymentRef(),
+                                        SyntheticInstructionMaterializer.attemptId(row.id(), correlation),
+                                        c.correlationId(), correlation));
+                    }
+                    return intent;
+                }, this::confirmed, null, null, IdentifierSource.randomHex(), reason -> rejection = reason);
         request.recheck().run();
-        var result = service.authorize(caller, new PurchaseRequest(c.merchantRef(), c.terminalRef(), c.paymentRef(),
+        var result = service.authorizePriorFirst(caller, new PurchaseRequest(c.merchantRef(), c.terminalRef(), c.paymentRef(),
                 c.amount(), c.currency(), c.credentialFixtureRef(), c.entryMode(), c.cvm(), c.cryptogramPresent(),
                 c.risk(), c.priorAuthorizationId()));
         if (result.reference() == null) {
-            var failure = result.outcome() == Outcome.PROCESSOR_REJECTED ? PreAdmissionFailure.INVALID_INPUT : null;
+            // H21 needs positive no-send evidence. Ambiguous writes and unreadable heads
+            // must still follow the unavailable path; a concurrent winner takes precedence.
+            if (refusedInitialKey != null && result.outcome() == Outcome.NOT_CONFIRMED
+                    && !records.hasBusinessHead(refusedInitialKey)) {
+                request.recheck().run();
+                return json(new Facts(Denial.NONE, null, false,
+                        new Evidence.NoClaimUnsent(UnsentCause.ADMISSION_UNAVAILABLE), Origin.SUBMISSION,
+                        new AttemptIdentifiers(null, c.correlationId()), clock.instant()));
+            }
+            var failure = switch (rejection) {
+                case PAYMENT_DATA_CONFLICT -> PreAdmissionFailure.PAYLOAD_CONFLICT;
+                case INVALID_PRIOR_REFERENCE, FOREIGN_PRIOR_REFERENCE, INCOMPATIBLE_LINKED_RETRY ->
+                        PreAdmissionFailure.INVALID_REFERENCE;
+                case null -> null;
+                default -> PreAdmissionFailure.INVALID_INPUT;
+            };
             return json(new Facts(Denial.NONE, failure, false,
                     new Evidence.UnreadableStore(InvocationIdentifiers.none(c.correlationId())), Origin.SUBMISSION,
                     new AttemptIdentifiers(null, c.correlationId()), clock.instant()));
@@ -76,13 +142,27 @@ final class TestPurchase {
         var row = records.findById(result.reference()).orElseThrow();
         check(row.acquirerRef().equals(c.acquirerRef()) && row.merchantRef().equals(c.merchantRef())
                 && row.terminalRef().equals(c.terminalRef()) && row.channelPaymentRef().equals(c.paymentRef()));
-        long version = records.readVersionEvidence(row.id()).committedJournalVersion();
+        var versions = records.readVersionEvidence(row.id());
+        long version = versions.committedJournalVersion();
+        if (possible == null && versions.agreesWith(0, 1) && row.state() == AuthorizationState.AWAITING
+                && row.decisionSource() == DecisionSource.NONE && row.dispatchedAt() == null
+                && row.dispatchCorrelationId() == null && row.outcomeDeterminedAt() == null) {
+            String original = records.claimCorrelation(row.id());
+            check(row.equals(records.findById(row.id()).orElseThrow()));
+            request.recheck().run();
+            return TestRest.Reply.json(503, new C3ResponseEnvelope("1", row.id(), row.channelPaymentRef(),
+                    "ATT-" + row.id(), c.correlationId(), original, null, C3ResponseEnvelope.Disposition.NOT_DISPATCHED,
+                    version, clock.instant(), C3ResponseEnvelope.Observation.PARTIAL,
+                    C3ResponseEnvelope.ServerFreshness.CURRENT, C3ResponseEnvelope.ErrorCode.RESERVED_UNSENT).toCanonicalJson());
+        }
         check(row.equals(records.findById(row.id()).orElseThrow()));
         var original = originals.readPersistedOriginal0100(row.id()).orElseThrow();
         var fields = validate(original, clock.instant(), Iso8583AdmissionMode.AUTHORIZED_HISTORICAL_REPLAY);
         String attempt = dispatched ? fields.value("att") : UUID.randomUUID().toString();
         var ids = new Identifiers(row.id(), fields.value("tid"), attempt, c.correlationId(), row.dispatchCorrelationId());
-        var health = AsyncHealth.healthy().withoutLiveNotifications();
+        // No observed delivery failure on this path. Configuration is not evidence of client delivery.
+        var health = "false".equals(System.getenv("ENABLE_LIVE_TRACE"))
+                ? AsyncHealth.healthy().withoutLiveNotifications() : AsyncHealth.healthy();
         var now = clock.instant();
         Evidence evidence = switch (row.state()) {
             case APPROVED, DECLINED -> {
@@ -124,15 +204,14 @@ final class TestPurchase {
         try {
             var body = originals.readPersistedOriginal0100(decision.authorizationId()).orElseThrow();
             var client = TestAclTransport.from(System::getenv, env("OIDC_ISSUER_URL"), clock, true);
-            var post = client.post("svc-acl", "sim.iso87a.authorize")
-                    .header("Content-Type", HttpApiV2RequestDecoder.MEDIA_TYPE)
-                    .header("Accept", HttpApiV2RequestDecoder.MEDIA_TYPE)
-                    .header("X-Simulator-Profile", HttpApiV2RequestDecoder.PROFILE)
-                    .header(TestMandates.HEADER, request.binding().mandateRef())
-                    .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
+            var post = client.post(body, Map.of("Content-Type", HttpApiV2RequestDecoder.MEDIA_TYPE,
+                    "Accept", HttpApiV2RequestDecoder.MEDIA_TYPE, "X-Simulator-Profile", HttpApiV2RequestDecoder.PROFILE,
+                    TestMandates.HEADER, request.binding().mandateRef()));
             request.recheck().run();
             TestMandates.create(db(), registry, "C2#" + decision.authorizationId(),
                     new Dispatch(request.binding().mandateRef(), TestMandates.hash(body), decision));
+            request.recheck().run();
+            check(clock.instant().isBefore(decision.dispatchedAt().plus(decision.responseTimeout())));
             var response = client.acl().send(post, HttpResponse.BodyHandlers.ofInputStream());
             try (var stream = response.body()) {
                 var bytes = stream.readNBytes(C4CarrierParser.MAX_BODY_BYTES + 1);
@@ -184,37 +263,57 @@ final class TestPurchase {
         return Iso8583RequestValidationPipeline.evaluate(ascii, now, mode).extension();
     }
 
+    static String assertionDigest(TestMandates.Binding binding) {
+        return TestMandates.hash(WireJson.write(binding).getBytes(StandardCharsets.UTF_8));
+    }
+
     static void bind(TestRest.Request request, Dispatch dispatch, AuthorizationRecord row,
-            byte[] original, Instant now) {
+            byte[] original, Instant now, String claimedAssertion) {
+        check(assertionDigest(request.binding()).equals(claimedAssertion));
         var fields = validate(request.body(), now, Iso8583AdmissionMode.NEW_FIRST_DISPATCH);
         var m = request.binding().context();
         var d = dispatch.decision();
+        check(ResponseTimeoutConfig.APPROVED_DEFAULT_RESPONSE_TIMEOUT.equals(d.responseTimeout())
+                && TestMandates.purchase(request.binding().correlationId(), row.channelPaymentRef(),
+                        row.amountMinor(), row.currency(), row.credentialRef(), row.entryMode(), row.cvmIndicator(),
+                        row.cryptogramPresent(), row.riskIndicator(), null).equals(request.binding().purchaseSha256()));
         check(dispatch.reference().equals(request.binding().mandateRef())
                 && dispatch.digest().equals(TestMandates.hash(request.body()))
                 && Arrays.equals(request.body(), original)
                 && row.id().equals(fields.value("aid")) && row.id().equals(d.authorizationId())
                 && row.state() == AuthorizationState.AWAITING && row.dispatchCorrelationId().equals(d.correlationId())
                 && row.dispatchedAt().equals(d.dispatchedAt()) && row.route() == d.route()
-                && now.isBefore(d.dispatchedAt().plus(d.responseTimeout()))
+                && !d.dispatchedAt().isBefore(request.binding().verifiedAt())
+                && !now.isBefore(d.dispatchedAt()) && now.isBefore(d.dispatchedAt().plus(d.responseTimeout()))
                 && m.acquirerRef().equals(row.acquirerRef()) && m.merchantRef().equals(row.merchantRef())
                 && m.terminalRef().equals(row.terminalRef())
                 && Arrays.equals(original, new SyntheticInstructionMaterializer()
                         .materialize(row, d.correlationId(), d.dispatchedAt())));
     }
 
-    private TestRest.Reply receive() {
+    TestRest.Reply receive() {
         String id = validate(request.body(), clock.instant(), Iso8583AdmissionMode.NEW_FIRST_DISPATCH).value("aid");
         var item = TestMandates.hosted().read().apply("ENV#test#C2#" + id, "BINDING");
         var dispatch = WireJson.read(item.get("payload").s(), Dispatch.class);
+        var claimed = db().getItem(b -> b.tableName(journal).consistentRead(true)
+                .key(DynamoAuthorizationRepository.key("AUTH#" + id, "C1"))).item().get("assertion");
+        check(claimed != null);
         bind(request, dispatch, records.findById(id).orElseThrow(),
-                originals.readPersistedOriginal0100(id).orElseThrow(), clock.instant());
+                originals.readPersistedOriginal0100(id).orElseThrow(), clock.instant(), claimed.s());
+        var deadline = dispatch.decision().dispatchedAt().plus(dispatch.decision().responseTimeout());
+        var instruction = new TestIssuerHandler.Instruction(
+                dispatch.decision(), Base64.getEncoder().encodeToString(request.body()));
         request.recheck().run();
         // A lost/ambiguous invoke cannot be resumed by replaying the same REST request.
         TestMandates.create(db(), registry, "SEND#" + id, dispatch.digest());
+        TestMandates.create(db(), registry, "SEND#C1#" + dispatch.reference(), id);
         request.recheck().run();
-        var carrier = TestNetworkHandler.invoke("MASTERCARD_FUNCTION", new TestIssuerHandler.Instruction(
-                dispatch.decision(), Base64.getEncoder().encodeToString(request.body())));
+        var now = clock.instant();
+        check(now.isBefore(deadline) && !now.isBefore(request.binding().verifiedAt())
+                && now.isBefore(request.binding().validUntil()));
+        var returned = TestNetworkHandler.invoke("MASTERCARD_FUNCTION", instruction);
         var arrival = clock.instant();
+        var carrier = returned.carrier();
         if (carrier == null) throw new IllegalStateException("no issuer response");
         byte[] bytes = Base64.getDecoder().decode(carrier.body());
         check(Base64.getEncoder().encodeToString(bytes).equals(carrier.body()));
@@ -223,22 +322,21 @@ final class TestPurchase {
         var candidate = networkEvidence(dispatch, carrier.evidence(), bytes);
         var signed = candidate.envelope().attestation();
         var peer = new C4AuthenticatedTransportContext("test", C4RelayAttestation.PRINCIPAL);
-        var relay = candidate.envelope().relay();
-        var deadline = dispatch.decision().dispatchedAt().plus(dispatch.decision().responseTimeout());
-        check(!Instant.parse(relay.deliveredAt()).isAfter(arrival)
-                && !Instant.parse(relay.deliveredAt()).isBefore(Instant.parse(signed.availableAt()))
+
+        check(!Instant.parse(signed.availableAt()).isAfter(arrival)
                 && !Instant.parse(signed.availableAt()).isBefore(dispatch.decision().dispatchedAt()));
         ProcessorEvidenceReceipt recorded;
+        var store = store(() -> List.of(relayAudit(journal, id, returned, arrival, signed.canonicalSha256())));
         if (Instant.parse(signed.availableAt()).isAfter(deadline)) {
             var late = new LateSignedEvidenceReceiptGateway(store, records, originals, ctx -> check(peer.equals(ctx)),
-                    journal, config.eventTable(), config.capacity(), "test", config.instanceId());
-            var result = late.admit(candidate, signed, peer, TestPurchase::key, bytes, deadline, arrival, relay.receiptId());
+                    journal, "test", config.instanceId());
+            var result = late.admitTestNetwork(candidate, signed, peer, TestPurchase::key, bytes, deadline, arrival, returned.requestId());
             check(result.recorded());
             recorded = result.receipt();
         } else {
             var admission = new SignedEvidenceReceiptGateway(store, records, originals, ctx -> check(peer.equals(ctx)),
-                    journal, config.eventTable(), config.capacity(), "test", config.instanceId());
-            var result = admission.admit(candidate, signed, peer, TestPurchase::key, bytes);
+                    journal, "test", config.instanceId());
+            var result = admission.admitTestNetwork(candidate, signed, peer, TestPurchase::key, bytes);
             check(result.recorded());
             recorded = result.receipt();
         }
@@ -248,20 +346,23 @@ final class TestPurchase {
         return new TestRest.Reply(200, headers, Base64.getEncoder().encodeToString(bytes), true);
     }
 
+    static TransactWriteItem relayAudit(String journal, String id, TestNetworkHandler.Return returned,
+            Instant arrival, String attestationHash) {
+        var item = new HashMap<>(EvidenceReceiptCriticalComposer.receiptKey("test", TestIssuerHandler.ISSUER, id));
+        item.put("sk", DynamoAuthorizationRepository.text("NETWORK_RETURN"));
+        item.put("payload", DynamoAuthorizationRepository.text(WireJson.write(Map.of(
+                "peer", C4RelayAttestation.PRINCIPAL, "requestId", returned.requestId(),
+                "executedVersion", returned.version(), "receivedAt", arrival,
+                "canonicalAttestationSha256", attestationHash))));
+        return TransactWriteItem.builder().put(Put.builder().tableName(journal).item(item)
+                .conditionExpression("attribute_not_exists(pk)").build()).build();
+    }
+
     static Optional<C4TrustedPrincipalKey> key(String environment, String principal, String kid) {
-        check("test".equals(environment));
-        var item = db().getItem(b -> b.tableName(env("REGISTRY_TABLE")).consistentRead(true)
-                .key(DynamoAuthorizationRepository.key("ENV#test#EVIDENCE#" + principal, kid))).item();
-        check("ACTIVE".equals(item.get("status").s()) && principal.equals(item.get("principal").s())
-                && kid.equals(item.get("keyId").s()));
-        try {
-            var encoded = Base64.getDecoder().decode(item.get("publicKey").s());
-            return Optional.of(new C4TrustedPrincipalKey(environment, principal, kid,
-                    C4PrincipalRole.valueOf(item.get("role").s()), Set.of(item.get("acquirerRef").s()),
-                    KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(encoded))));
-        } catch (java.security.GeneralSecurityException refused) {
-            return Optional.empty();
-        }
+        var key = TestIssuerKey.hosted();
+        check("test".equals(environment) && TestIssuerHandler.ISSUER.equals(principal) && key.id().equals(kid));
+        return Optional.of(new C4TrustedPrincipalKey(environment, principal, kid, C4PrincipalRole.ISSUER_SIM,
+                Set.of("ACQ-SIM-001"), key.publicKey()));
     }
 
     static C4CarrierCandidate parseCarrier(String sender, String evidence, byte[] bytes) {
@@ -269,14 +370,17 @@ final class TestPurchase {
                 C4CarrierParser.HEADER_NAME, List.of(evidence));
         int total = headers.entrySet().stream().mapToInt(e -> e.getValue().stream()
                 .mapToInt(v -> e.getKey().length() + v.length() + 4).sum()).sum();
-        return C4CarrierParser.parse(new C4TransportResponse(200, headers, bytes, sender, total));
+        var transport = new C4TransportResponse(200, headers, bytes, sender, total);
+        return C4RelayAttestation.PRINCIPAL.equals(sender) ? C4CarrierParser.parseTestNetwork(transport)
+                : C4CarrierParser.parse(transport);
     }
 
     static C4CarrierCandidate networkEvidence(Dispatch dispatch, String evidence, byte[] bytes) {
         var candidate = parseCarrier(C4RelayAttestation.PRINCIPAL, evidence, bytes);
         var signed = candidate.envelope().attestation();
         var decision = dispatch.decision();
-        check(candidate.envelope().mode() == C4CarrierEnvelope.Mode.RELAY
+        check(candidate.envelope().mode() == C4CarrierEnvelope.Mode.DIRECT
+                && decision.authorizationId().equals(signed.evidenceId())
                 && decision.correlationId().equals(signed.correlationId())
                 && decision.authorizationId().equals(signed.authorizationId())
                 && signed.instructionSha256().equals(dispatch.digest())

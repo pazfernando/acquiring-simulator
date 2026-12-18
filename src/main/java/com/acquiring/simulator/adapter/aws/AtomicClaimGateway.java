@@ -1,7 +1,6 @@
 package com.acquiring.simulator.adapter.aws;
 
 import com.acquiring.simulator.domain.event.CanonicalEventCodec;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventAppendResult;
 import com.acquiring.simulator.domain.event.EventDeduplication;
 import com.acquiring.simulator.domain.event.EventSubmission;
@@ -17,7 +16,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  *
  * <p>This adapter is the seam a service would call <em>instead of</em> {@code repository.claim()}
  * followed by an event append: the business record, business head, critical claim event, EVENT head,
- * dedupe metadata and (only when an explicit capacity is supplied) the slot reservation travel in
+ * dedupe metadata travel in
  * exactly ONE {@code TransactWriteItems} call through {@link DynamoEventStore}. This class never
  * calls {@code claim()} itself, so a caller cannot claim first and append later.
  *
@@ -32,8 +31,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  * not reference this class. The public {@code journalVersion}/internal {@code version} relation is
  * implemented as an additive persistence mapping (claim stores committed version 1 beside CAS 0 and
  * recovery reads the stored committed value); it is not a spec amendment and this slice still only
- * proves the transaction and recovery mechanics. Capacity is mandatory and explicit: there is no
- * default budget.
+ * proves the transaction and recovery mechanics.
  */
 public final class AtomicClaimGateway {
 
@@ -43,7 +41,7 @@ public final class AtomicClaimGateway {
         COMMITTED,
         /** The write outcome was ambiguous, but a consistent lookup proved the commit happened. */
         RECOVERED,
-        /** The same claim event was already stored; no second business write or slot reservation. */
+        /** The same claim event was already stored; no second business write. */
         REPLAY,
         /** The stable identity exists with different immutable content; never overwritten. */
         CONTENT_CONFLICT,
@@ -80,15 +78,9 @@ public final class AtomicClaimGateway {
         this.composer = Objects.requireNonNull(composer, "composer");
     }
 
-    /**
-     * Claim gateway for one initial claim with an explicit critical-slot budget. Capacity is never
-     * defaulted: the O8 numbers remain PROPOSED, so a caller must supply the approved policy.
-     */
-    public static AtomicClaimGateway forClaim(DynamoEventStore store, String journalTable,
-            String eventTable, AuthorizationRecord claim, CriticalCapacity capacity) {
-        Objects.requireNonNull(capacity, "capacity");
+    public static AtomicClaimGateway forClaim(DynamoEventStore store, String journalTable, AuthorizationRecord claim) {
         return new AtomicClaimGateway(store,
-                ClaimCriticalComposer.withSlotAccounting(journalTable, eventTable, claim, capacity));
+                ClaimCriticalComposer.create(journalTable, claim));
     }
 
     /**
@@ -100,7 +92,7 @@ public final class AtomicClaimGateway {
         try {
             return classify(store.append(submission, composer));
         } catch (TransactionCanceledException aborted) {
-            // DynamoDB cancelled the transaction: no business row, event, HEAD, dedupe or slot is
+            // DynamoDB cancelled the transaction: no business row, event, HEAD, dedupe is
             // committed. This is NOT ambiguous and must not be retried as a fresh claim.
             return new ClaimCommit(Outcome.NOT_COMMITTED, null, null, "transaction cancelled");
         } catch (SdkException ambiguous) {

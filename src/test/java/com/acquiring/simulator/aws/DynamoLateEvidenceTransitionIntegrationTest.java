@@ -9,7 +9,6 @@ import com.acquiring.simulator.adapter.aws.DynamoClaimGateway;
 import com.acquiring.simulator.adapter.aws.DynamoDispatchIntentGateway;
 import com.acquiring.simulator.adapter.aws.DynamoEventStore;
 import com.acquiring.simulator.adapter.aws.LateEvidenceCriticalComposer;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventAppendResult;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDeduplication;
@@ -79,9 +78,7 @@ class DynamoLateEvidenceTransitionIntegrationTest {
     @Container static final GenericContainer<?> DYNAMO = new GenericContainer<>(
             DockerImageName.parse("amazon/dynamodb-local:2.6.1")).withExposedPorts(8000);
 
-    /** Test-only example capacity; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext("SIM", "ACQ-A", "MERCHANT-A", "TX-001");
     private static final String BUSINESS_KEY = "ACQ-A|MERCHANT-A|TX-001";
@@ -153,7 +150,6 @@ class DynamoLateEvidenceTransitionIntegrationTest {
 
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(eventRows().get(2).get("eventId").s()).isEqualTo("APPROVED-AUTH-001");
 
         // The late distinction lives in receipt metadata, not in a new event task or reason.
@@ -181,11 +177,10 @@ class DynamoLateEvidenceTransitionIntegrationTest {
         assertThat(persisted.outcomeDeterminedAt()).isEqualTo(LATE_EVIDENCE_AT);
 
         assertThat(eventRows()).hasSize(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(eventRows().get(2).get("eventId").s()).isEqualTo("DECLINED-AUTH-001");
     }
 
-    @Test void exactReplayOfIdenticalLateEvidenceAddsNoVersionEventOrSlot() {
+    @Test void exactReplayOfIdenticalLateEvidenceAddsNoVersionEvent() {
         AuthorizationRecord intent = dispatchedIntent();
         store.append(LateEvidenceCriticalComposer.submission(intent, approved(), "SIM",
                 "BOOT-P1B6B"), lateApproval(intent));
@@ -197,10 +192,9 @@ class DynamoLateEvidenceTransitionIntegrationTest {
         assertThat(replay.decision()).isEqualTo(EventDeduplication.Decision.EXACT_REPLAY);
         assertThat(replay.sourceSequence()).isEqualTo(3L);
 
-        // Applied once: one result event, one HEAD advance, one slot, one committed version.
+        // Applied once: one result event, one HEAD advance, one committed version.
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(2L, 3L)).isTrue();
         assertThat(recordItem().get("evidenceReceiptId").s()).isEqualTo(RECEIPT_ID);
     }
@@ -223,7 +217,6 @@ class DynamoLateEvidenceTransitionIntegrationTest {
         assertThat(persisted.outcomeDeterminedAt()).isEqualTo(LATE_EVIDENCE_AT);
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(2L, 3L)).isTrue();
         assertThat(eventRows()).filteredOn(row -> "APPROVED-AUTH-001"
                 .equals(row.get("eventId").s())).hasSize(1);
@@ -252,7 +245,6 @@ class DynamoLateEvidenceTransitionIntegrationTest {
         assertThat(persisted.outcomeDeterminedAt()).isNull();
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
     }
 
     @Test void boundaryIsStrictlyAfterTheDeadline() {
@@ -270,19 +262,19 @@ class DynamoLateEvidenceTransitionIntegrationTest {
                 DEADLINE.plusMillis(1), DEADLINE.plusMillis(1), DEADLINE))
                 .isEqualTo(LateEvidenceCriticalComposer.Timing.LATE);
 
-        assertThatThrownBy(() -> LateEvidenceCriticalComposer.withoutSlotAccounting(
-                journalTable, eventTable, intent,
+        assertThatThrownBy(() -> LateEvidenceCriticalComposer.create(
+                journalTable, intent,
                 reply(IssuerDecision.APPROVED, DEADLINE.minusMillis(1)),
                 DEADLINE, DEADLINE.plusSeconds(5), RECEIPT_ID))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("not late evidence");
-        assertThatThrownBy(() -> LateEvidenceCriticalComposer.withoutSlotAccounting(
-                journalTable, eventTable, intent, reply(IssuerDecision.APPROVED, DEADLINE),
+        assertThatThrownBy(() -> LateEvidenceCriticalComposer.create(
+                journalTable, intent, reply(IssuerDecision.APPROVED, DEADLINE),
                 DEADLINE, DEADLINE, RECEIPT_ID))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("not late evidence");
-        assertThat(LateEvidenceCriticalComposer.withoutSlotAccounting(
-                journalTable, eventTable, intent,
+        assertThat(LateEvidenceCriticalComposer.create(
+                journalTable, intent,
                 reply(IssuerDecision.APPROVED, DEADLINE.plusMillis(1)),
                 DEADLINE, DEADLINE.plusMillis(1), RECEIPT_ID).timing())
                 .isEqualTo(LateEvidenceCriticalComposer.Timing.LATE);
@@ -297,8 +289,8 @@ class DynamoLateEvidenceTransitionIntegrationTest {
         assertThat(timing).isEqualTo(LateEvidenceCriticalComposer.Timing.DELIVERY_DELAY);
 
         // Even a long delivery delay cannot relabel on-time evidence as late evidence.
-        assertThatThrownBy(() -> LateEvidenceCriticalComposer.withoutSlotAccounting(
-                journalTable, eventTable, intent,
+        assertThatThrownBy(() -> LateEvidenceCriticalComposer.create(
+                journalTable, intent,
                 reply(IssuerDecision.APPROVED, evidenceAt),
                 DEADLINE, LATE_DELIVERED_AT, RECEIPT_ID))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -312,8 +304,8 @@ class DynamoLateEvidenceTransitionIntegrationTest {
                 LATE_EVIDENCE_AT, LATE_EVIDENCE_AT.minusSeconds(1), DEADLINE))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("delivery cannot precede");
-        assertThatThrownBy(() -> LateEvidenceCriticalComposer.withoutSlotAccounting(
-                journalTable, eventTable, intent, approved(), DEADLINE,
+        assertThatThrownBy(() -> LateEvidenceCriticalComposer.create(
+                journalTable, intent, approved(), DEADLINE,
                 LATE_EVIDENCE_AT.minusSeconds(1), RECEIPT_ID))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("delivery cannot precede");
@@ -322,46 +314,45 @@ class DynamoLateEvidenceTransitionIntegrationTest {
     @Test void nonConfirmedOrUncorrelatedEvidenceIsRefusedBeforeAdmission() {
         AuthorizationRecord intent = dispatchedIntent();
 
-        assertThatThrownBy(() -> LateEvidenceCriticalComposer.withoutSlotAccounting(
-                journalTable, eventTable, intent,
+        assertThatThrownBy(() -> LateEvidenceCriticalComposer.create(
+                journalTable, intent,
                 reply(IssuerDecision.MALFORMED, LATE_EVIDENCE_AT),
                 DEADLINE, LATE_DELIVERED_AT, RECEIPT_ID))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("APPROVED or DECLINED");
-        assertThatThrownBy(() -> LateEvidenceCriticalComposer.withoutSlotAccounting(
-                journalTable, eventTable, intent,
+        assertThatThrownBy(() -> LateEvidenceCriticalComposer.create(
+                journalTable, intent,
                 reply(IssuerDecision.NO_RESPONSE, LATE_EVIDENCE_AT),
                 DEADLINE, LATE_DELIVERED_AT, RECEIPT_ID))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("APPROVED or DECLINED");
-        assertThatThrownBy(() -> LateEvidenceCriticalComposer.withoutSlotAccounting(
-                journalTable, eventTable, intent,
+        assertThatThrownBy(() -> LateEvidenceCriticalComposer.create(
+                journalTable, intent,
                 new DownstreamReply("CORR-FOREIGN", IssuerDecision.APPROVED, LATE_EVIDENCE_AT),
                 DEADLINE, LATE_DELIVERED_AT, RECEIPT_ID))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("correlation");
-        assertThatThrownBy(() -> LateEvidenceCriticalComposer.withoutSlotAccounting(
-                journalTable, eventTable, intent,
+        assertThatThrownBy(() -> LateEvidenceCriticalComposer.create(
+                journalTable, intent,
                 reply(IssuerDecision.APPROVED, DISPATCHED_AT.minusSeconds(1)),
                 DEADLINE, LATE_DELIVERED_AT, RECEIPT_ID))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("predate the durable dispatch");
-        assertThatThrownBy(() -> LateEvidenceCriticalComposer.withoutSlotAccounting(
-                journalTable, eventTable, intent, approved(), DEADLINE, LATE_DELIVERED_AT, ""))
+        assertThatThrownBy(() -> LateEvidenceCriticalComposer.create(
+                journalTable, intent, approved(), DEADLINE, LATE_DELIVERED_AT, ""))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("deliveryReceiptId");
 
         // Nothing was composed for any rejected candidate.
         assertThat(eventRows()).hasSize(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
     }
 
     @Test void aPersistedLegacyUncertaintyRowIsNotTransitioned() {
         AuthorizationRecord legacy = dispatchedIntent().withOutcome(
                 AuthorizationState.NOT_CONFIRMED, DecisionSource.NONE, null, DISPATCHED_AT);
 
-        assertThatThrownBy(() -> LateEvidenceCriticalComposer.withoutSlotAccounting(
-                journalTable, eventTable, legacy, approved(), DEADLINE, LATE_DELIVERED_AT,
+        assertThatThrownBy(() -> LateEvidenceCriticalComposer.create(
+                journalTable, legacy, approved(), DEADLINE, LATE_DELIVERED_AT,
                 RECEIPT_ID))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("legacy uncertainty");
@@ -372,33 +363,32 @@ class DynamoLateEvidenceTransitionIntegrationTest {
         AuthorizationRecord confirmed = intent.withOutcome(AuthorizationState.DECLINED,
                 DecisionSource.ISSUER, null, DEADLINE);
 
-        assertThatThrownBy(() -> LateEvidenceCriticalComposer.withoutSlotAccounting(
-                journalTable, eventTable, confirmed, approved(), DEADLINE, LATE_DELIVERED_AT,
+        assertThatThrownBy(() -> LateEvidenceCriticalComposer.create(
+                journalTable, confirmed, approved(), DEADLINE, LATE_DELIVERED_AT,
                 RECEIPT_ID))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("never overrides");
     }
 
     private LateEvidenceCriticalComposer lateApproval(AuthorizationRecord intent) {
-        return LateEvidenceCriticalComposer.withSlotAccounting(journalTable, eventTable, intent,
-                approved(), DEADLINE, LATE_DELIVERED_AT, RECEIPT_ID, CAPACITY);
+        return LateEvidenceCriticalComposer.create(journalTable, intent,
+                approved(), DEADLINE, LATE_DELIVERED_AT, RECEIPT_ID);
     }
 
     private LateEvidenceCriticalComposer lateDeclined(AuthorizationRecord intent) {
-        return LateEvidenceCriticalComposer.withSlotAccounting(journalTable, eventTable, intent,
-                declined(), DEADLINE, LATE_DELIVERED_AT, RECEIPT_ID, CAPACITY);
+        return LateEvidenceCriticalComposer.create(journalTable, intent,
+                declined(), DEADLINE, LATE_DELIVERED_AT, RECEIPT_ID);
     }
 
     /** Claim, then commit the durable dispatch intent; returns the in-memory dispatched intent. */
     private AuthorizationRecord dispatchedIntent() {
         AuthorizationRecord claim = claim();
-        ClaimGateway.Decision claimed = new DynamoClaimGateway(store, repository, journalTable,
-                eventTable, CAPACITY, "SIM", "BOOT-P1B6B")
+        ClaimGateway.Decision claimed = new DynamoClaimGateway(store, repository, journalTable, "SIM", "BOOT-P1B6B")
                 .claim(claim, "CORR-CLAIM-001", CLAIMED_AT);
         assertThat(claimed.status()).isEqualTo(ClaimGateway.Status.CLAIMED);
 
         DispatchIntentGateway.Decision intent = new DynamoDispatchIntentGateway(store, repository,
-                journalTable, eventTable, CAPACITY, "SIM", "BOOT-P1B6B")
+                journalTable, "SIM", "BOOT-P1B6B")
                 .dispatchIntent(claim, DISPATCH_CORRELATION, DISPATCHED_AT);
         assertThat(intent.status()).isEqualTo(DispatchIntentGateway.Status.COMMITTED);
         assertThat(intent.evidence().agreesWith(1L, 2L)).isTrue();
@@ -436,15 +426,6 @@ class DynamoLateEvidenceTransitionIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private Map<String, AttributeValue> recordItem() {
