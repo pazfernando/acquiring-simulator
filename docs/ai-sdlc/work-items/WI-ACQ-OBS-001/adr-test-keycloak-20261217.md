@@ -1,5 +1,7 @@
 # ADR — Keycloak configuration for TEST Operation A
 
+> **Historical TEST setup clauses superseded, 18 December 2026.** For hosted Operation A use the [first-install decision](../WI-ACQ-DELIVERY/adr-test-first-install-20261218.md) for access, storage and approval sequencing. Earlier conflicting prerequisites are not installation steps.
+
 **Accepted by Fernando Paz, 2026-12-17.** Scope: WI-ACQ-DELIVERY, TEST Operation A only.
 
 ## Context and decision
@@ -12,12 +14,4 @@ Do not perform the comparison. No substitute check, job, identity, attestation o
 
 The single-presenter demo uses native `acq-test` realm import. A separate administrative path would add access and coordination solely to compare configuration. The installation therefore provides no independent confirmation that the live realm matches the template.
 
-Keep real presenter and service identities, HTTPS, PKCE, separate `private_key_jwt` clients, runtime JWT validation, current mandates and context isolation. Retain least privilege, independent Lambda invocation IAM review, key and release integrity checks, technical smoke and separate same-candidate functional acceptance. The critical event reservation decision remains open. This decision does not authorize installation or change any other environment.
-
-## Implementation gap in v7
-
-Both `initialize` and `readback` in [private_test_install.py](../../../../scripts/private_test_install.py) call `register(admin(options["admin_token"]), document, False)` via the loopback Admin API. `register` compares configuration and returns the generated `svc-console` and `svc-acl` subject UUIDs. `bind_rows` needs those subjects for caller and grant records. Only then does the script write the expiring `/enrollment` record. Its `registration_sha256` hashes the expected document and evidence keys, not the observed realm.
-
-[installation.py](../../../../scripts/installation.py) requires that record during release discovery. [verify_test_release.py](../../../../scripts/verify_test_release.py) uses its subjects for `CONSOLE_SUBJECT` and `ACL_SUBJECT`; [deploy_product.py](../../../../scripts/deploy_product.py) rereads the same version for `private_authority` and checks `invocation_review`.
-
-Implementation must decouple actual subject binding, conditional row writes and release inputs from the administrative comparison and token. Preserve the real distinct subjects, revocation protections, record freshness and independent IAM evidence. Skipping the call alone loses the subjects; fabricated IDs or evidence cannot fill the gap. This is a code change outstanding, not an operator action.
+Keep real presenter login, HTTPS, PKCE, separate HTTP and observation JWTs and exact server-side context isolation. The [IAM and issuer decision](../WI-ACQ-DELIVERY/adr-test-iam-issuer-20261218.md) identifies service callers by role. Verify the pinned running task again before release writes. Keep technical smoke and same-candidate functional acceptance separate. This decision does not authorize installation or change any other environment.

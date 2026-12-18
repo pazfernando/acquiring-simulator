@@ -5,11 +5,10 @@ import json
 import subprocess
 from contextlib import contextmanager
 from functools import cache
-from time import time
 
 from terraform_test_plan import (IDENTITY, REGION, SESSION, PlanError, backend_args, UUID,
-                                 matches, parameter_check, strict_json)
-from test_terraform_root import supply, issuer_policies, policy_matches
+                                 matches)
+from test_terraform_root import supply, keycloak_image, issuer_policies, policy_matches
 from verify_test_release import ReleaseRefused, require
 
 
@@ -43,67 +42,9 @@ def verify_issuer_key(read, account, arn):
     return hashlib.sha256(der).hexdigest()
 
 
-def check_access_review(installed, apis):
-    """Match independently observed effective access to this deployment."""
-    target = installed["target"]
-    account = target["account"]
-    review = installed["access_review"]
-    root = f"arn:aws:execute-api:{REGION}:{account}:"
-    role = f"arn:aws:iam::{account}:role/acq-sim-test-"
-    require(isinstance(review, dict) and review.keys() == {
-                "target_sha256", "evidence_sha256", "valid_until", "routes", "key", "denied"}
-            and review["target_sha256"] == digest(target)
-            and matches("[a-f0-9]{64}", review["evidence_sha256"])
-            and type(review["valid_until"]) is int and time() < review["valid_until"] <= time()+3600
-            and review["routes"] == {
-                root + apis["acl_api_id"] + "/v1/POST/console/v1/authorizations": role+"console-api",
-                root + apis["processor_api_id"] + "/v1/POST/internal/sim-iso87a/v1/authorizations": role+"acl",
-                root + apis["acl_api_id"] + "/v1/GET/version": target["role"]}
-            and review["key"] == dict(arn=installed["issuer_key_arn"], public_sha256=installed["public_sha256"],
-                                      signer=role+"issuer", verifier=role+"processor", algorithm="ED25519_SHA_512")
-            and review["denied"] == ["other_routes_or_callers", "missing_or_wrong_source", "direct_ingress",
-                                     "function_urls", "alternate_integrations", "role_bypass", "other_signers",
-                                     "runtime_key_administration", "grant_bypass"],
-            "missing effective TEST ingress or signing evidence")
-
-
-def check_invocation_review(review, target):
-    """Independent effective-access evidence, not derived from the desired role policies."""
-    account = target["account"]
-    prefix = f"arn:aws:lambda:{REGION}:{account}:function:acq-sim-test-"
-    expected = {prefix + receiver + ":test": {
-        "role": f"arn:aws:iam::{account}:role/acq-sim-test-{caller}", "source": prefix + caller}
-        for caller, receiver in (("processor", "network"), ("network", "issuer"))}
-    require(isinstance(review, dict) and review.keys() == {
-                "only_allowed", "denied", "target_sha256", "evidence_sha256", "valid_until"}
-            and review["target_sha256"] == digest(target) and review["only_allowed"] == expected
-            and review["denied"] == ["other_principals", "missing_or_wrong_source", "other_aliases",
-                                     "versions", "unqualified"]
-            and matches("[a-f0-9]{64}", review["evidence_sha256"])
-            and type(review["valid_until"]) is int and time() < review["valid_until"] <= time()+3600,
-            "missing effective private invocation evidence")
-
-
 def scope(binding, domain, zone):
     return {k: binding[k] for k in ("account", "role", "state_bucket", "state_key")} | dict(
         region=REGION, domain=domain, zone=zone)
-
-
-def parameter(read, target, label, *, recheck=None):
-    require(label == "enrollment", "unexpected TEST record")
-    name = "/test/acq/" + digest(target) + "/" + label
-    with parameter_check(label, recheck=recheck):
-        result = read("ssm", "get-parameter", "--name", name, "--no-with-decryption")
-        item = result["Parameter"]
-        require(result.keys() == {"Parameter"}
-                and item.keys() <= {"ARN", "Name", "Type", "Version", "Value", "LastModifiedDate", "DataType"}
-                and item["Name"] == name and item.get("DataType", "text") == "text"
-                and item["ARN"] == f"arn:aws:ssm:{REGION}:{target['account']}:parameter{name}"
-                and item["Type"] == "String" and type(item["Version"]) is int and item["Version"] > 0
-                and isinstance(item["Value"], str), "unexpected TEST record")
-        value = strict_json(item["Value"])
-        require(isinstance(value, dict), "invalid TEST record")
-        return value, item["Version"]
 
 
 @contextmanager
@@ -135,7 +76,7 @@ def discovery(read, target, release=False):
         pins = supply()
         from test_realm import realm_document, subjects
         realm = realm_document(domain)
-        image = f"{account}.dkr.ecr.{REGION}.amazonaws.com/keycloak@" + pins["keycloak"]["linux_amd64"]
+        image = keycloak_image()
         identity = dict(account=account, region=REGION, issuer=f"https://auth.{domain}/realms/acq-test",
                         claims=IDENTITY.copy(),
                         keycloak_image_digest=image)
@@ -145,22 +86,8 @@ def discovery(read, target, release=False):
         result = dict(identity=identity, realm=realm, services=services,
                       storage=[target | dict(backend_region=location["backend_region"], dependencies=dependencies)])
         if release:
-            with prerequisite("verify one running pinned Keycloak task before independent enrollment."):
-                task = verify_task(read, account, image)
-            installed, revision = parameter(read, target, "enrollment")
-            require(installed.keys() == {"target", "subjects", "issuer_key_arn",
-                                         "expires", "realm_sha256", "task", "invocation_review", "public_sha256",
-                                         "access_review"}
-                    and installed["target"] == target and installed["task"] == task
-                    and installed["realm_sha256"] == digest(realm)
-                    and type(installed["expires"]) is int and time() + 1200 < installed["expires"] <= time() + 3600
-                    and installed["subjects"] == subjects(account), "missing or stale private enrollment")
-            arn = installed["issuer_key_arn"]
-            require(installed["public_sha256"] == verify_issuer_key(read, account, arn), "issuer key changed")
-            services["issuer_key_arn"] = arn
-            check_invocation_review(installed["invocation_review"], target)
-            result["enrollment"] = (installed, revision)
-            result["subjects"] = installed["subjects"]
+            with prerequisite("verify one running pinned Keycloak task before release."):
+                result["task"] = verify_task(read, account, image)
         return result
     return load
 
@@ -178,6 +105,7 @@ def verify_task(read, account, image):
     require(not result.get("failures") and task["taskArn"] == arn and task["clusterArn"] == cluster
             and task["lastStatus"] == task["desiredStatus"] == container["lastStatus"] == "RUNNING"
             and task["group"] == "service:" + name and container["name"] == "keycloak"
-            and container["image"] == image and container["imageDigest"] == image.split("@")[1],
-            "running TEST issuer differs from the pinned mirror")
+            and task["launchType"] == "FARGATE" and task["platformFamily"] == "Linux"
+            and container["image"] == image == keycloak_image() and container["imageDigest"] == image.split("@")[1],
+            "running TEST issuer differs from the approved Linux amd64 image")
     return arn

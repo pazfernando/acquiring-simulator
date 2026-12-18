@@ -36,25 +36,6 @@ data "aws_iam_policy_document" "authorizer" {
     resources = ["${aws_cloudwatch_log_group.authorizer.arn}:*"]
   }
 
-  dynamic "statement" {
-    for_each = var.test_authority == null ? [] : [var.test_authority.registry_arn]
-    content {
-      sid       = "ReadTestDemoMandate"
-      effect    = "Allow"
-      actions   = ["dynamodb:GetItem"]
-      resources = [statement.value]
-      condition {
-        test     = "ForAllValues:StringEquals"
-        variable = "dynamodb:LeadingKeys"
-        values   = ["ENV#test#DEMO"]
-      }
-      condition {
-        test     = "Null"
-        variable = "dynamodb:LeadingKeys"
-        values   = ["false"]
-      }
-    }
-  }
 }
 
 resource "aws_iam_role_policy" "authorizer" {
@@ -91,7 +72,6 @@ resource "aws_lambda_function" "authorizer" {
       ENVIRONMENT            = "test"
       OIDC_ISSUER_URL        = var.test_authority.issuer_url
       OAUTH_AUDIENCE_CONSOLE = var.test_authority.console_audience
-      REGISTRY_TABLE         = var.test_authority.registry_name
     })
   }
 
@@ -161,24 +141,6 @@ data "aws_iam_policy_document" "notifier" {
     }
   }
 
-  dynamic "statement" {
-    for_each = var.test_live == null ? [] : [var.test_authority.registry_arn]
-    content {
-      sid       = "ReauthorizeTestDemo"
-      actions   = ["dynamodb:GetItem"]
-      resources = [statement.value]
-      condition {
-        test     = "ForAllValues:StringEquals"
-        variable = "dynamodb:LeadingKeys"
-        values   = ["ENV#test#DEMO"]
-      }
-      condition {
-        test     = "Null"
-        variable = "dynamodb:LeadingKeys"
-        values   = ["false"]
-      }
-    }
-  }
 }
 
 resource "aws_iam_role_policy" "notifier" {
@@ -218,7 +180,6 @@ resource "aws_lambda_function" "notifier" {
       SUBPROTOCOL_NAME          = var.subprotocol_name
       EVENT_TABLE               = var.test_live.event_table
       EVENT_STREAM_ARN          = var.test_live.event_stream
-      REGISTRY_TABLE            = var.test_authority.registry_name
       OIDC_ISSUER_URL           = var.test_authority.issuer_url
       DEMO_SUBJECT              = var.demo_subject
     })

@@ -1,5 +1,7 @@
 # ADR — Remove the SSM custody record from delivery
 
+> **Historical TEST setup clauses superseded, 18 December 2026.** For hosted Operation A use the [first-install decision](../WI-ACQ-DELIVERY/adr-test-first-install-20261218.md) for access, storage and approval sequencing. Earlier conflicting prerequisites are not installation steps.
+
 **Owner decision, 2026-12-17 · Fernando Paz · WI-ACQ-DELIVERY AC-01/04/05/08.**
 The owner agreed to remove the record dependency in both TEST and production.
 This supersedes only the record requirement in the [TEST access decision](../WI-ACQ-OBS-001/adr-test-operation-a-access-20261217.md)
@@ -11,9 +13,9 @@ It grants no execution or promotion authority.
 Neither route reads or writes a custody parameter. No replacement assertion,
 setting, role or manual step is required. TEST keeps seven settings. Bind the
 actual caller and target, backend location, supply pins, layer digest, key and
-KMS references, and public registration contents and generation. Rediscover
+KMS references and protected realm inputs. Rediscover
 after planning and compare across approval and the separate release session.
-Registration, enrollment, invocation review and receipt checks remain independent.
+Check deployed invocation policies and the release receipt independently.
 
 Reject known bucket collisions and conflicting observations. In isolated TEST,
 `legacy_state_bucket_names` carries known exclusions only. An empty set means
@@ -46,4 +48,4 @@ effective IAM or transport enforcement, recovery denial, scratch encryption,
 exclusive permissions or absence of unseen removal barriers. State loss,
 disclosure and retention of sensitive plans remain possible. Keep known adverse
 evidence and stop on conflicts. [Fresh installation](../../../test-installation.md)
-remains blocked independently, including enrollment and effective invocation evidence.
+requires hosted validation of storage, effective IAM and presenter readiness.

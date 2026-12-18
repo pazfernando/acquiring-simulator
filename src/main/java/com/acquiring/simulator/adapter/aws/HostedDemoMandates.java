@@ -1,39 +1,37 @@
 package com.acquiring.simulator.adapter.aws;
 
+import com.acquiring.simulator.config.SimulatorProperties.*;
 import com.acquiring.simulator.console.ConsoleHistoryMandateRegistry;
 import com.acquiring.simulator.console.ConsolePrincipal;
-import java.util.Map;
-import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
-import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import com.acquiring.simulator.domain.model.*;
+import java.util.List;
 
-/** Read current authority from the registry, with no stale or default grant. */
-record HostedDemoMandates(DynamoDbClient db, String table, String issuer, String subject)
-        implements ConsoleHistoryMandateRegistry {
+/** Scope of an already authenticated TEST presenter. Owner coordinates are not credentials. */
+record HostedDemoMandates(String issuer, String subject, Purpose purpose) implements ConsoleHistoryMandateRegistry {
+    enum Purpose { HTTP, OBSERVATION }
+    static final String PRESENTER = "acq-test-console-demo";
+    static final Mandate OWNER = new Mandate("test-pos-a", 1,
+            "ACQ-SIM-001", "MERCH-SIM-001", "TERM-SIM-001");
+    static Profile profile() { return PROFILE; }
+    private static final Profile PROFILE = new Profile(
+            List.of(new AcquirerFixture(OWNER.acquirerRef(), List.of(Route.DOMESTIC, Route.INTERNATIONAL))),
+            List.of(new MerchantFixture(OWNER.merchantRef(), OWNER.acquirerRef())),
+            List.of(new TerminalFixture(OWNER.terminalRef(), OWNER.merchantRef())),
+            List.of(new CredentialRange("SIM-APP-", CredentialDecision.APPROVE, Route.DOMESTIC),
+                    new CredentialRange("SIM-DEC-", CredentialDecision.DECLINE, Route.DOMESTIC),
+                    new CredentialRange("SIM-TMO-", CredentialDecision.TIMEOUT, Route.DOMESTIC)));
+
     @Override public boolean supportsTerminalOwnership() { return true; }
-    @Override
-    public Mandate currentMandate(ConsolePrincipal principal, String environment) {
-        if (!issuer.equals(principal.issuer()) || !subject.equals(principal.subject())
-                || !"console-demo".equals(principal.authorizedParty())) {
-            return null;
-        }
-        var item = db.getItem(b -> b.tableName(table).consistentRead(true).key(Map.of(
-                "pk", AttributeValue.fromS("ENV#" + environment + "#DEMO"),
-                "sk", AttributeValue.fromS(subject)))).item();
-        if (item.isEmpty() || !AttributeValue.fromS("ACTIVE").equals(item.get("status"))) {
-            return null;
-        }
-        if (!"test".equals(environment) || !item.containsKey("terminalRef") || item.get("registryVersion") == null
-                || Long.parseLong(item.get("registryVersion").n()) <= 0) return null;
-        String terminal = text(item, "terminalRef");
-        return new Mandate(text(item, "mandateId"), Long.parseLong(item.get("registryVersion").n()),
-                text(item, "acquirerRef"), text(item, "merchantRef"), terminal);
-    }
 
-    private static String text(Map<String, AttributeValue> item, String name) {
-        var attribute = item.get(name);
-        if (attribute == null || attribute.s() == null || attribute.s().isBlank()) {
-            throw new IllegalStateException("invalid mandate attribute " + name);
-        }
-        return attribute.s();
+    @Override public Mandate currentMandate(ConsolePrincipal principal, String environment) {
+        if (principal == null || !"test".equals(environment) || !PRESENTER.equals(subject)
+                || !subject.equals(principal.subject()) || !"console-demo".equals(principal.authorizedParty())
+                || issuer == null || !issuer.matches("https://[a-z0-9.-]+/realms/acq-test")
+                || !issuer.equals(principal.issuer())) return null;
+        boolean http = principal.scopes().contains("console.demo");
+        boolean ws = principal.scopes().contains("ws.observe");
+        if (purpose == Purpose.HTTP && http && !ws && "acq-test-console".equals(principal.audience())) return OWNER;
+        if (purpose == Purpose.OBSERVATION && ws && !http && "acq-test-observation".equals(principal.audience())) return OWNER;
+        return null;
     }
 }

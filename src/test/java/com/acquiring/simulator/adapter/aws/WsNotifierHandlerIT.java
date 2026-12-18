@@ -127,7 +127,7 @@ class WsNotifierHandlerIT {
             fixture.frames.clear();
             fixture.tick();
             assertThat(fixture.closed).isEmpty();
-            fixture.registry("REVOKED");
+            fixture.revoked = true;
             fixture.now.set(CLOCK.instant().plusSeconds(15));
             fixture.failClose.set(CONNECTION);
             assertThatThrownBy(fixture::tick).isInstanceOf(IllegalStateException.class)
@@ -136,7 +136,7 @@ class WsNotifierHandlerIT {
             fixture.append(TARGET, 2);
             fixture.deliver(TARGET, 2);
             // Even restoring the registry can't revive an epoch already marked closing.
-            fixture.registry("ACTIVE");
+            fixture.revoked = false;
             fixture.deliver(TARGET, 2);
             fixture.now.set(CLOCK.instant().plusSeconds(29));
             fixture.failClose.set(null);
@@ -196,8 +196,7 @@ class WsNotifierHandlerIT {
         try (var db = connect()) {
             var fixture = new Fixture(db);
             fixture.open();
-            db.deleteTable(b -> b.tableName(fixture.registry));
-            db.waiter().waitUntilTableNotExists(b -> b.tableName(fixture.registry));
+            fixture.unavailable = true;
             fixture.now.set(CLOCK.instant().plusSeconds(15));
             fixture.tick();
             assertThat(fixture.closed).containsExactly(CONNECTION);
@@ -229,7 +228,8 @@ class WsNotifierHandlerIT {
 
     private static final class Fixture {
         final DynamoDbClient db;
-        final String registry;
+        boolean unavailable;
+        boolean revoked;
         final String events;
         final Mandate mandate = new Mandate("M-1", 1, "ACQ-A", "MERCHANT-A", "TERMINAL-A");
         final List<JsonNode> frames = Collections.synchronizedList(new ArrayList<>());
@@ -243,12 +243,18 @@ class WsNotifierHandlerIT {
 
         Fixture(DynamoDbClient db) {
             this.db = db;
-            registry = table(db);
             events = table(db);
             var validator = new EventValidator();
             store = new DynamoEventStore(db, events, manifest, validator, CLOCK, CriticalWriteComposer.NONE,
                     mandate, List::of);
-            handler = new WsNotifierHandler(clock(ZoneOffset.UTC), db, new HostedDemoMandates(db, registry, ISSUER, "synthetic"),
+            handler = new WsNotifierHandler(clock(ZoneOffset.UTC), db, new com.acquiring.simulator.console.ConsoleHistoryMandateRegistry() {
+                public boolean supportsTerminalOwnership() { return true; }
+                public Mandate currentMandate(ConsolePrincipal principal, String environment) {
+                    if (unavailable) throw new IllegalStateException("authorization unavailable");
+                    return !revoked && "test".equals(environment) && "synthetic".equals(principal.subject())
+                            ? mandate : null;
+                }
+            },
                     (connection, bytes) -> {
                         assertThat(connection).isIn(CONNECTION, OTHER_CONNECTION);
                         frames.add(WireJson.tree(new String(bytes, StandardCharsets.UTF_8)));
@@ -268,23 +274,11 @@ class WsNotifierHandlerIT {
             };
         }
 
-        void registry(String status) {
-            db.putItem(b -> b.tableName(registry).item(Map.of(
-                    "pk", AttributeValue.fromS("ENV#test#DEMO"), "sk", AttributeValue.fromS("synthetic"),
-                    "status", AttributeValue.fromS(status),
-                    "mandateId", AttributeValue.fromS(mandate.registryMandateId()),
-                    "registryVersion", AttributeValue.fromN("1"),
-                    "terminalRef", AttributeValue.fromS(mandate.terminalRef()),
-                    "acquirerRef", AttributeValue.fromS(mandate.acquirerRef()),
-                    "merchantRef", AttributeValue.fromS(mandate.merchantRef()))));
-        }
-
         void open() throws IOException {
             open(CONNECTION);
         }
 
         void open(String connection) throws IOException {
-            registry("ACTIVE");
             var principal = new ConsolePrincipal(ISSUER, "synthetic", "console-demo", "ws-api", Set.of("ws.observe"));
             var lease = new WsNotifierHandler.Lease(principal, mandate, CLOCK.instant().getEpochSecond() + 60,
                     "EPOCH-1", null, null, false);

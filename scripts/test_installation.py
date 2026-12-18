@@ -27,45 +27,56 @@ from verify_test_release import ReleaseRefused, backend_settings, bootstrap_scop
 
 ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
 
-def invocation_fixture(target):
-    prefix = f"arn:aws:lambda:us-east-2:{target['account']}:function:acq-sim-test-"
-    return dict(target_sha256=installation.digest(target), evidence_sha256="a"*64, valid_until=int(time())+2500,
-                only_allowed={prefix+name+":test": dict(source=prefix+source,
-                    role=f"arn:aws:iam::{target['account']}:role/acq-sim-test-{source}")
-                    for name, source in (("issuer", "network"), ("network", "processor"))},
-                denied=["other_principals", "missing_or_wrong_source", "other_aliases", "versions", "unqualified"])
-
-
 class Installation(unittest.TestCase):
-    def test_release_discovery_requires_exact_current_enrollment(self):
-        from test_realm import realm_document, subjects
-        target = installation.scope(BACKEND, "test.example", "ZFIXTURE")
-        key = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}"
-        record = dict(target=target, subjects=subjects(ACCOUNT), issuer_key_arn=key,
-                      task="task-a", realm_sha256=installation.digest(realm_document(target["domain"])),
-                      expires=int(time())+2400, invocation_review=invocation_fixture(target),
-                      access_review={"evidence_sha256":"b"*64}, public_sha256="c"*64)
+    def test_task_readback_requires_platform_manifest_and_exact_origin(self):
+        image = "quay.io/keycloak/keycloak@sha256:95de2c5998d1992acdaea863aa4c71054cce7ee2e07db80936c8785564308c4e"
+        name = "acq-sim-test-keycloak"
+        prefix = f"arn:aws:ecs:us-east-2:{ACCOUNT}:"
+        arn = prefix + "task/" + name + "/fixture"
+        container = dict(name="keycloak", lastStatus="RUNNING", image=image, imageDigest=image.split("@")[1])
+        task = dict(taskArn=arn, clusterArn=prefix+"cluster/"+name, group="service:"+name,
+                    lastStatus="RUNNING", desiredStatus="RUNNING", launchType="FARGATE", platformFamily="Linux")
         def read(service, action, *args):
-            if (service, action) == ("sts", "get-caller-identity"):
-                return dict(Account=ACCOUNT, Arn=f"arn:aws:sts::{ACCOUNT}:assumed-role/{target['role'].split('/')[-1]}/test-release")
-            self.assertEqual((service, action), ("ssm", "get-parameter"))
-            name = "/test/acq/" + installation.digest(target) + "/enrollment"
-            self.assertEqual(args, ("--name", name, "--no-with-decryption"))
-            return dict(Parameter=dict(Name=name, Type="String", Version=7, Value=json.dumps(candidate),
-                        ARN=f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{name}"))
+            self.assertEqual(service, "ecs")
+            return {"list-tasks": dict(taskArns=[arn]), "describe-tasks": dict(tasks=[task])}[action]
+        task["containers"] = [container]
+        self.assertEqual(installation.verify_task(read, ACCOUNT, image), arn)
+        for bad in (dict(image=image.replace("quay.io", "foreign.invalid")), dict(imageDigest=supply()["keycloak"]["index"]),
+                    dict(imageDigest="sha256:"+"a"*64), dict(image="quay.io/keycloak/keycloak:26.8.3")):
+            task["containers"] = [container | bad]
+            with self.assertRaises(ReleaseRefused):
+                installation.verify_task(read, ACCOUNT, image)
+
+    def test_supply_and_topology_tampering_stop_materialization(self):
+        import test_terraform_root as config
+        original = Path.read_bytes
+        with TemporaryDirectory() as tmp:
+            for field, value in (("source", "foreign.invalid/keycloak:26.8.3"),
+                                 ("linux_amd64", supply()["keycloak"]["index"])):
+                altered = supply()
+                altered["keycloak"][field] = value
+                with patch.object(Path, "read_bytes", lambda p: json.dumps(altered).encode()
+                                  if p.name == "supply.json" else original(p)), self.assertRaises(ReleaseRefused):
+                    config.keycloak_image()
+            read = Path.read_text
+            with patch.object(Path, "read_text", lambda p: read(p).replace(
+                    "referenced_security_group_id = aws_security_group.alb.id", 'cidr_ipv4 = "0.0.0.0/0"')), \
+                    self.assertRaisesRegex(ValueError, "unreviewed TEST network"):
+                config.materialize(Path(tmp))
+
+    def test_release_discovers_running_task_without_prior_records(self):
+        target = installation.scope(BACKEND, "test.example", "ZFIXTURE")
+        def read(service, action, *args):
+            self.assertEqual((service, action), ("sts", "get-caller-identity"))
+            return dict(Account=ACCOUNT, Arn=f"arn:aws:sts::{ACCOUNT}:assumed-role/{target['role'].split('/')[-1]}/test-release")
         with (patch.object(installation, "backend_args", lambda _, b: b.update(backend_region="us-east-2")),
-              patch.object(installation, "verify_task", return_value="task-a"),
-              patch.object(installation, "verify_issuer_key", return_value="c"*64)):
-            candidate = record
+              patch.object(installation, "verify_task", return_value="task-a") as verify):
             loaded = installation.discovery(read, target, release=True)()
-            self.assertEqual(loaded["services"], dict(release_role=target["role"], issuer_key_arn=key))
-            self.assertEqual(loaded["enrollment"], (record, 7))
-            for candidate in (record | {"critical_slots":8, "critical_max":5}, record | {"extra":1},
-                              record | {"task":"old"}, record | {"expires":0}, record | {"subjects":{}},
-                              record | {"public_sha256":"f"*64}, record | {"invocation_review":{}},
-                              *({k:v for k,v in record.items() if k != missing} for missing in record)):
-                with self.assertRaises(ReleaseRefused):
-                    installation.discovery(read, target, release=True)()
+            self.assertEqual(loaded["services"], dict(release_role=target["role"]))
+            self.assertEqual(loaded["task"], "task-a")
+            verify.side_effect = ReleaseRefused("task drift")
+            with self.assertRaises(ReleaseRefused):
+                installation.discovery(read, target, release=True)()
 
     def test_retired_foundation_has_no_provider_transport(self):
         with patch("subprocess.run") as process:
@@ -80,12 +91,34 @@ class Installation(unittest.TestCase):
             materialize(Path(tmp))
             self.check_event_writes(Path(tmp))
             module = (Path(tmp)/"modules/keycloak/main.tf").read_text()
+            self.check_topology(Path(tmp))
         service = module.split('resource "aws_ecs_service" "keycloak" {')[1].split("\n}")[0]
         dependencies = service.split("depends_on = [")[1].split("]")[0]
         self.assertEqual({item.strip() for item in dependencies.split(",") if item.strip()}, {
             "aws_lb_listener_rule.allowlisted_paths", "aws_rds_cluster_instance.keycloak",
-            "aws_iam_role_policy_attachment.execution_managed", "aws_iam_role_policy.execution_secrets",
+            "aws_iam_role_policy.execution_secrets",
         })
+
+    def check_topology(self, root):
+        text = "\n".join(p.read_text() for p in root.rglob("*.tf"))
+        self.assertNotRegex(text, r"(?i)\becr\b|AmazonECSTaskExecutionRolePolicy|app_to_regional_layers")
+        self.assertIn('actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]', text)
+        self.assertIn('resources = ["${aws_cloudwatch_log_group.keycloak.arn}:*"]', text)
+        self.assertIn("aws_rds_cluster.keycloak.master_user_secret[0].secret_arn", text)
+        self.assertIn("subnet_ids = var.private_subnet_ids", text)
+        self.assertIn("publicly_accessible = false", text)
+        self.assertIn("subnets          = var.public_subnet_ids", text)
+        self.assertEqual(text.count("assign_public_ip = true"), 1)
+        self.assertIn("map_public_ip_on_launch = false", text)
+        self.assertIn("gateway_id = aws_internet_gateway.this.id", text)
+        self.assertIn("create_nat_gateways     = false", text)
+        self.assertIn("create_waf                 = true", text)
+        outputs = (root/"modules/network/outputs.tf").read_text()
+        app = outputs.split('output "app_security_group_id"')[1].split("\n}")[0]
+        self.assertIn("aws_route_table_association.public,", app)
+        self.assertIn("aws_vpc_security_group_egress_rule.app_to_https,", app)
+        self.assertIn('var.task_cpu_architecture == "X86_64"', text)
+        self.assertIn(f'var.keycloak_image_digest == "{installation.keycloak_image()}"', text)
 
     def check_event_writes(self, root):
         services = (root/"modules/mtls/services.tf").read_text()
@@ -113,6 +146,7 @@ class Installation(unittest.TestCase):
             token = bootstrap_scope.set(load)
             try:
                 root = materialize(Path(tmp))
+                self.check_topology(Path(tmp))
                 self.assertEqual(load()["realm"],realm_document(target["domain"]))
                 text = "".join(path.read_text() for path in Path(tmp).rglob("*.tf"))
                 self.assertEqual(load()["services"], {"release_role":target["role"]})
@@ -173,7 +207,7 @@ class Installation(unittest.TestCase):
                 self.run_launcher(True, False, expected_status(case), case)
 
     def test_cli_unproven_reader_cannot_supply_contradictions(self):
-        for key in ("installed", "configuration", "mandate_current", "complete", "query_sha256"):
+        for key in ("installed", "configuration", "context_sha256", "complete", "query_sha256"):
             for ids, phase, label in (("111", "baseline", "journey"), ("112", "before", "before counts"),
                                       ("122", "final", "final counts")):
                 with self.subTest(key=key, phase=phase):
@@ -207,7 +241,7 @@ class Installation(unittest.TestCase):
                           installed=installed, staged=staged, config=config, run=run, expires=int(time())+1800))
         def reader(args, input, **kw):
             query = parse(input)
-            proof = dict(installed=installed, configuration=pin(runtime), mandate_current=True, query_sha256=pin(input))
+            proof = dict(installed=installed, configuration=pin(runtime), context_sha256=config["context_sha256"], query_sha256=pin(input))
             if "payment_ref" in query:
                 reads.append(query["transaction_sha256"])
                 if len(reads) == 3:
@@ -265,32 +299,6 @@ class Installation(unittest.TestCase):
             self.assertEqual(steps.count("purchase"), int(not baseline_stop))
             if not case or verdict == "PASSED":
                 self.assertEqual(steps, ["login", "purchase", "trace", "block", "recover"])
-
-    def test_grants_and_profiles_are_create_only_and_correlated(self):
-        rows = {}
-        def call(service, action, **args):
-            if action == "transact-write-items":
-                self.assertFalse(rows)
-                for item in args["TransactItems"]:
-                    put = item["Put"]
-                    self.assertEqual(put["ConditionExpression"], "attribute_not_exists(pk)")
-                    rows[put["Item"]["pk"]["S"]] = deepcopy(put["Item"])
-                return
-            self.assertTrue(args["ConsistentRead"])
-            return {"Item": rows[args["Key"]["pk"]["S"]]}
-        with patch.object(private, "aws", call):
-            from test_realm import subjects
-            private.bind_rows("demo", True, ACCOUNT)
-            self.assertEqual(len(rows), 5)
-            caller = parse(rows["CALLER#svc-console"]["payload"]["S"])
-            self.assertEqual(caller["terminalRef"], CONTEXT["terminalRef"])
-            self.assertEqual(caller["callerId"], subjects(ACCOUNT)["console"])
-            private.bind_rows("demo", False, ACCOUNT)
-            with self.assertRaises(ReleaseRefused):
-                private.bind_rows("demo", False, "000000000000")
-            rows["ENV#test#SERVICE#svc-acl"]["status"]["S"] = "REVOKED"
-            with self.assertRaises(ReleaseRefused):
-                private.bind_rows("demo", False, ACCOUNT)
 
     def test_release_storage_requires_distinct_operator_and_versioning(self):
         target = installation.scope(BACKEND, "test.invalid", "ZTEST")

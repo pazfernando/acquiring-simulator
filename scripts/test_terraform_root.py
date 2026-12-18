@@ -110,11 +110,16 @@ def check_issuer_state(snapshot, account, error):
 
 def supply():
     from verify_test_release import parse, require
-    pins = parse((SOURCE / "test-diagnostic/supply.json").read_bytes())
-    require(pins.keys() == {"live", "keycloak"} and type(pins["live"]) is bool
-            and all(re.fullmatch("sha256:[a-f0-9]{64}", pins["keycloak"][k])
-                    for k in ("index", "linux_amd64")), "invalid TEST supply pins")
-    return pins
+    raw = (SOURCE / "test-diagnostic/supply.json").read_bytes()
+    # Bind origin, release, index and platform together, independently of caller inputs.
+    require(hashlib.sha256(raw).hexdigest() == "6d0f6247a6a6f88d0a1631773ea7019dd20c6677b380afdb38b73388bf4197ae",
+            "unreviewed TEST supply pins")
+    return parse(raw)
+
+
+def keycloak_image():
+    pin = supply()["keycloak"]
+    return pin["source"].rsplit(":", 1)[0] + "@" + pin["linux_amd64"]
 
 
 def specialize_services(root, modules):
@@ -215,14 +220,7 @@ def specialize_services(root, modules):
     }
   }
 ''', 1)
-    replace(api, r'    actions   = \["dynamodb:GetItem", "dynamodb:Query"\]\n    resources = \[var.registry_table_arn\]',
-            '''    actions   = ["dynamodb:GetItem"]
-    resources = [var.registry_table_arn]
-    condition {
-      test     = "ForAllValues:StringEquals"
-      variable = "dynamodb:LeadingKeys"
-      values   = ["ENV#test#DEMO"]
-    }''', 1)
+    replace(api, r'\n  statement \{\n    sid       = "RegistryReadOnly".*?^  \}\n', "", 1)
     replace(service / "variables.tf", r'^variable "truststore_\w+" \{.*?^\}\n', "", 2)
     replace(service / "main.tf", r"^  mutual_tls_authentication \{.*?^  \}\n", "", 1)
     body = main.read_text()
@@ -234,7 +232,26 @@ def specialize_services(root, modules):
         if re.search(r"truststore|mutual_tls|#TLS#", path.read_text(), re.I):
             raise ValueError("retired TEST client identity dependency")
     keycloak = modules / "keycloak/main.tf"
-    startup = '      command   = ["start"]'
+    variables = modules / "keycloak/variables.tf"
+    replace(variables, r'^    condition     = can\(regex\("@sha256:.*?var.keycloak_image_digest\)\)$',
+            f'    condition     = var.keycloak_image_digest == "{keycloak_image()}"', 1)
+    replace(variables, r'^    condition     = contains\(\["X86_64", "ARM64"\], var.task_cpu_architecture\)$',
+            '    condition     = var.task_cpu_architecture == "X86_64"', 1)
+    replace(variables, 'must be X86_64 or ARM64', 'must be X86_64', 1)
+    replace(root / "main.tf", r'^  create_nat_gateways     = var.create_nat_gateways$',
+            '  create_nat_gateways     = false', 1)
+    replace(root / "main.tf", r'^  create_waf                 = var.create_keycloak_waf$',
+            '  create_waf                 = true', 1)
+    for path in (root / "variables_inputs.tf", modules / "network/variables.tf"):
+        replace(path, r'^  description = "(?:Create )?NAT gateways [^\n]+"$',
+                '  description = "NAT gateways are disabled for TEST."', 1)
+    # The inline policy already grants scoped log writes and secret reads.
+    replace(keycloak, r'^resource "aws_iam_role_policy_attachment" "execution_managed" \{.*?^\}\n\n', '', 1)
+    replace(keycloak, r'^    subnets          = var.private_subnet_ids$', '    subnets          = var.public_subnet_ids', 1)
+    replace(keycloak, r'^    assign_public_ip = false$', '    assign_public_ip = true', 1)
+    replace(keycloak, r'^resource "aws_rds_cluster_instance" "keycloak" \{$',
+            r'\g<0>\n  publicly_accessible = false\n', 1)
+    startup = '      command = ["start"]'
     if bootstrap_scope.get() is not None:
         # Only a locally constructed public realm reaches the task definition.
         # Pass as data, never interpolate the document in shell source.
@@ -244,29 +261,48 @@ def specialize_services(root, modules):
         command = """umask 077; mkdir -p /opt/keycloak/data/import; printf '%s' "$1" > /opt/keycloak/data/import/acq-test-realm.json; exec /opt/keycloak/bin/kc.sh start --import-realm"""
         startup = ('      entryPoint = ["/bin/bash", "-ec"]\n      command    = '
                    + json.dumps([command, "test-import", realm]))
-    replace(keycloak, r"^      image     = var.keycloak_image_digest$",
-            lambda _: '      image     = var.keycloak_image_digest\n' + startup, 1)
     replace(keycloak, r'"/realms/\*/', '"/realms/acq-test/', 3)
     # The forwarding rules associate the target group with the HTTPS listener.
     replace(keycloak, r'^resource "aws_ecs_service" "keycloak" \{$', r"""\g<0>
   depends_on = [
     aws_lb_listener_rule.allowlisted_paths,
     aws_rds_cluster_instance.keycloak,
-    aws_iam_role_policy_attachment.execution_managed,
     aws_iam_role_policy.execution_secrets,
   ]
 """, 1)
     network = modules / "network/main.tf"
+    replace(network, r'^    "ecr.api",\n    "ecr.dkr",\n', '', 1)
+    replace(modules / "network/outputs.tf", r'^  value = aws_security_group.app.id$', r'''\g<0>
+  depends_on = [
+    aws_route_table_association.public,
+    aws_vpc_security_group_egress_rule.app_to_https,
+    aws_vpc_security_group_egress_rule.app_to_db,
+    aws_vpc_security_group_ingress_rule.app_from_alb,
+    aws_vpc_security_group_ingress_rule.db_from_app,
+    aws_vpc_endpoint.interface,
+  ]''', 1)
     network.write_text(network.read_text() + '''
-resource "aws_vpc_security_group_egress_rule" "app_to_regional_layers" {
+resource "aws_vpc_security_group_egress_rule" "app_to_https" {
   security_group_id = aws_security_group.app.id
-  description       = "Regional S3 gateway for private ECR layer downloads"
-  prefix_list_id    = aws_vpc_endpoint.s3.prefix_list_id
+  description       = "TEST Keycloak registry and layer HTTPS"
+  cidr_ipv4         = "0.0.0.0/0"
   from_port         = 443
   to_port           = 443
   ip_protocol       = "tcp"
 }
 ''')
+    # Pin the complete static boundary before inserting domain-specific realm data.
+    if topology_identity(modules) != "92fe691f729136602f017da6d61dd94076ff6ed053a4ba67409403d13666aed4":
+        raise ValueError("unreviewed TEST network or Keycloak module")
+    replace(keycloak, r"^      image     = var.keycloak_image_digest\n      essential = true$",
+            lambda match: match[0] + '\n\n' + startup, 1)
+
+
+def topology_identity(modules):
+    files = {str(p.relative_to(modules)): hashlib.sha256(p.read_bytes()).hexdigest()
+             for name in ("network", "keycloak") for p in (modules / name).iterdir()
+             if p.name.endswith((".tf", ".tf.json"))}
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
 def materialize(destination):

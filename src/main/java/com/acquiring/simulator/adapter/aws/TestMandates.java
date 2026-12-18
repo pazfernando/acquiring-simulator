@@ -51,7 +51,7 @@ record TestMandates(String issuer, String demo, String console, String acl,
 
     static Binding issue(ConsolePrincipal principal, Mandate context, ChannelAuthorizationRequest request,
             byte[] body, Instant now) {
-        check(principal.expiresAt() != null && now.isBefore(principal.expiresAt())
+        check(HostedDemoMandates.PRESENTER.equals(principal.subject()) && principal.expiresAt() != null && now.isBefore(principal.expiresAt())
                 && "console-demo".equals(principal.authorizedParty())
                 && "acq-test-console".equals(principal.audience())
                 && principal.scopes().contains("console.demo") && !principal.scopes().contains("ws.observe"));
@@ -75,38 +75,16 @@ record TestMandates(String issuer, String demo, String console, String acl,
 
     static void match(Binding binding, ChannelAuthorizationRequest request, byte[] body) {
         Mandate m = binding.context();
-        check(purchase(request).equals(binding.purchaseSha256())
+        check(HostedDemoMandates.OWNER.equals(m) && purchase(request).equals(binding.purchaseSha256())
                 && binding.bodySha256().equals(hash(body)) && binding.correlationId().equals(request.correlationId())
                 && m.acquirerRef().equals(request.acquirerRef()) && m.merchantRef().equals(request.merchantRef())
                 && request.terminalRef().equals(m.terminalRef()));
     }
 
-    // Join the same generation checks to each ACL financial write, including HEAD retries.
-    static List<TransactWriteItem> conditions(String table, Binding b, String console, String acl) {
-        var m = b.context();
+    // Every ACL write, including HEAD retries, must still see the exact C1 assertion.
+    static List<TransactWriteItem> conditions(String table, Binding b) {
+        check(HostedDemoMandates.OWNER.equals(b.context()));
         var items = new ArrayList<TransactWriteItem>();
-        for (String client : List.of("DEMO", "svc-console", "svc-acl")) {
-            boolean demo = client.equals("DEMO");
-            boolean first = client.equals("svc-console");
-            var values = new HashMap<>(Map.of(":active", text("ACTIVE"), ":id", text(m.registryMandateId()),
-                    ":v", AttributeValue.fromN(Long.toString(m.registryVersion())), ":a", text(m.acquirerRef()),
-                    ":m", text(m.merchantRef()), ":t", text(m.terminalRef())));
-            String condition = "#s=:active AND mandateId=:id AND registryVersion=:v AND acquirerRef=:a"
-                    + " AND merchantRef=:m AND terminalRef=:t";
-            var names = new HashMap<>(Map.of("#s", "status"));
-            if (!demo) {
-                condition += " AND #subject=:subject AND clientId=:client AND #scope=:scope";
-                names.put("#subject", "subject");
-                names.put("#scope", "scope");
-                values.put(":subject", text(first ? console : acl));
-                values.put(":client", text(client));
-                values.put(":scope", text(first ? "console.dispatch" : "sim.iso87a.authorize"));
-            }
-            items.add(TransactWriteItem.builder().conditionCheck(ConditionCheck.builder().tableName(table)
-                    .key(key("ENV#test#" + (demo ? "DEMO" : "SERVICE#" + client), demo ? b.sub() : "CLIENT"))
-                    .conditionExpression(condition).expressionAttributeNames(names)
-                    .expressionAttributeValues(values).build()).build());
-        }
         items.add(TransactWriteItem.builder().conditionCheck(ConditionCheck.builder().tableName(table)
                 .key(key("ENV#test#MANDATE#" + b.mandateRef(), "BINDING"))
                 .conditionExpression("#p=:p").expressionAttributeNames(Map.of("#p","payload"))
@@ -122,25 +100,7 @@ record TestMandates(String issuer, String demo, String console, String acl,
                 && issuer.equals(b.issuer()) && demo.equals(b.sub()) && "console-demo".equals(b.azp())
                 && "test".equals(b.environment()) && "A".equals(b.operation())
                 && !now.isBefore(b.verifiedAt()) && now.isBefore(b.validUntil())
-                && b.context().registryVersion() > 0 && b.context().terminalRef() != null);
-        active(read.apply("ENV#test#DEMO", demo), b.context());
-        service(console, "svc-console", "console.dispatch", b.context());
-        service(acl, "svc-acl", "sim.iso87a.authorize", b.context());
+                && HostedDemoMandates.PRESENTER.equals(demo) && HostedDemoMandates.OWNER.equals(b.context()));
         return b;
-    }
-
-    private void service(String subject, String client, String scope, Mandate m) {
-        var row = read.apply("ENV#test#SERVICE#" + client, "CLIENT");
-        active(row, m);
-        check(text(subject).equals(row.get("subject")) && text(client).equals(row.get("clientId"))
-                && text(scope).equals(row.get("scope")));
-    }
-
-    private static void active(Map<String,AttributeValue> row, Mandate m) {
-        check(text("ACTIVE").equals(row.get("status")) && text(m.registryMandateId()).equals(row.get("mandateId"))
-                && Long.toString(m.registryVersion()).equals(row.get("registryVersion").n())
-                && text(m.acquirerRef()).equals(row.get("acquirerRef"))
-                && text(m.merchantRef()).equals(row.get("merchantRef"))
-                && text(m.terminalRef()).equals(row.get("terminalRef")));
     }
 }

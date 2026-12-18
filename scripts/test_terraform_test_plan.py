@@ -46,7 +46,7 @@ def workload_fixture():
         "release_artifact_bucket_name": "fixture-artifacts",
         "legacy_state_bucket_names": ["fixture-historical-state"],
         "demo_subject": "acq-test-console-demo",
-        "keycloak_image_digest": f"fixture.invalid/keycloak@sha256:{'a' * 64}",
+        "keycloak_image_digest": "quay.io/keycloak/keycloak@sha256:95de2c5998d1992acdaea863aa4c71054cce7ee2e07db80936c8785564308c4e",
     }
     for domain in plan.DOMAINS:
         region = "us-east-1" if domain == "console" else "us-east-2"
@@ -96,6 +96,15 @@ OPTIONAL_FIXTURE = {
 
 
 class InputTests(unittest.TestCase):
+    def test_only_reviewed_keycloak_platform_digest(self):
+        from test_terraform_root import supply
+        image = workload_fixture()["keycloak_image_digest"]
+        for value in (image.replace("quay.io", "other.invalid"), image.split("@")[0]+":26.8.3",
+                      image.split("@")[0]+"@"+supply()["keycloak"]["index"],
+                      image.split("@")[0]+"@sha256:"+"a"*64):
+            with self.subTest(value=value), self.assertRaises(plan.PlanError):
+                plan.stack_inputs(enrolled() | {"KEYCLOAK_IMAGE_DIGEST":value}, BACKEND)
+
     def test_derived_bindings_without_legacy_overrides(self):
         env = enrolled()
         for key in plan.DERIVED:
@@ -305,6 +314,11 @@ class WorkflowTests(unittest.TestCase):
             lambda doc: job(doc, "plan")["steps"][3]["env"].update(HISTORY_CURSOR="${{ secrets.HISTORY_CURSOR }}"),
             lambda doc: doc["jobs"].update(approval={"environment": "test"}),
             lambda doc: job(doc, "apply").update(environment="production"),
+            lambda doc: job(doc, "storage_apply").update({"if": "always()"}),
+            lambda doc: job(doc, "storage_apply")["env"].update(REVIEW_DIGEST="${{ inputs.candidate }}"),
+            lambda doc: job(doc, "propagation").update(permissions={"id-token": "write"}),
+            lambda doc: job(doc, "continued_plan").update(needs=["route"]),
+            lambda doc: job(doc, "apply")["env"].update(REVIEW_DIGEST="${{ needs.plan.outputs.review_digest }}"),
             lambda doc: job(doc, "apply").update(needs=["route"]),
             lambda doc: job(doc, "apply").update({"if": "always()"}),
             lambda doc: job(doc, "apply")["env"].update(REVIEW_DIGEST="${{ inputs.approval }}"),

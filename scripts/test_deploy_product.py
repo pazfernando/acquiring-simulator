@@ -28,18 +28,8 @@ ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
 IDS = dict(issuer_key_sha256=stack.hashlib.sha256(KEY.encode()).hexdigest(), acl_api_id="a123456789", processor_api_id="b123456789", console_distribution_id="E123456789")
 
 
-def effective_review(target):
-    api = f"arn:aws:execute-api:us-east-2:{ACCOUNT}:"
-    role = f"arn:aws:iam::{ACCOUNT}:role/acq-sim-test-"
-    return dict(target_sha256=product.binding_digest(target), valid_until=int(stack.installation.time())+1800,
-                evidence_sha256="c"*64, routes={
-                    api+IDS["acl_api_id"]+"/v1/GET/version": target["role"],
-                    api+IDS["acl_api_id"]+"/v1/POST/console/v1/authorizations":role+"console-api",
-                    api+IDS["processor_api_id"]+"/v1/POST/internal/sim-iso87a/v1/authorizations":role+"acl"},
-                key=dict(arn=KEY,public_sha256="b"*64,signer=role+"issuer",verifier=role+"processor",
-                         algorithm="ED25519_SHA_512"),
-                denied=["other_routes_or_callers", "missing_or_wrong_source", "direct_ingress", "function_urls",
-                        "alternate_integrations", "role_bypass", "other_signers", "runtime_key_administration", "grant_bypass"])
+def discovered(section):
+    return {"task": "original", "services": {"issuer_key_arn": KEY}, "issuer_public_sha256": "b"*64}[section]
 
 
 def observed_storage(test):
@@ -53,8 +43,7 @@ def profile_fixture(test):
     observed_storage(test)
     values = workload_fixture() | OPTIONAL_FIXTURE
     profile = deepcopy({k: values[k] for k in ("keycloak_image_digest",)})
-    test.enterContext(patch.object(root_config, "supply", return_value={"live": False}))
-    profile["keycloak_image_digest"] = f"{ACCOUNT}.dkr.ecr.us-east-2.amazonaws.com/keycloak@sha256:" + "b"*64
+    test.enterContext(patch.object(root_config, "supply", return_value=root_config.supply() | {"live": False}))
     profile.update(account=BACKEND["account"], region=tf.REGION, issuer="https://auth.test.example/realms/acq-test",
                    claims=tf.IDENTITY.copy())
     services = dict(issuer_key_arn=KEY, release_role=BACKEND["role"])
@@ -344,9 +333,12 @@ class ProductGate(unittest.TestCase):
         infra, _ = policy.load(policy.DEFAULT_TERRAFORM)
         script = infra["jobs"]["result"]["steps"][0]["run"]
         for values in (("PLAN", "success", "inspected", "skipped", "skipped", ""),
+                       ("PLAN", "success", "storage_inspected", "skipped", "skipped", ""),
+                       ("APPLY", "success", "storage_changed", "skipped", "success", "success"),
                        ("APPLY", "success", "unchanged", "success", "skipped", ""),
                        ("APPLY", "success", "changed", "skipped", "success", "success")):
             env = dict(zip(("OPERATION", "PLAN", "OUTCOME", "PLAN_PRODUCT", "APPLY", "APPLY_PRODUCT"), values))
+            env.update(dict.fromkeys(("STORAGE", "WAIT", "CONTINUED"), "success" if values[2] == "storage_changed" else "skipped"))
             self.assertEqual(subprocess.run(["bash", "-c", script], env=env).returncode, 0)
             for key in env:
                 for value in ("failure", "cancelled", "skipped", "", "success"):
@@ -371,8 +363,8 @@ class ProductGate(unittest.TestCase):
         env = environment()
         review = "c"*64
         state = {"resources": IDS, "serial": 1234, "lineage": "private", "version": "hidden"}
-        noop = product.receipt(env, state, "unchanged", "", {"version": "v1"})
-        applied = product.receipt(env, state, "applied", review, {"version": "v1"})
+        noop = product.receipt(env, state, "unchanged", "", {"version": "v1"}, "c"*64)
+        applied = product.receipt(env, state, "applied", review, {"version": "v1"}, "c"*64)
         fields = dict(STACK="success", READY="", REVIEW="")
         saved = env | dict(STACK="success", GITHUB_JOB="plan", OUTCOME="changed", RELEASE="",
                            READY="true", REVIEW=review)
@@ -422,19 +414,6 @@ class ProductGate(unittest.TestCase):
                           {"extra": "not allowed"}, {"acl_api_id": IDS["processor_api_id"]}):
                 with self.assertRaises(ReleaseRefused):
                     product.validate(case, json.dumps(json.loads(raw) | delta))
-
-    def test_effective_review_excludes_bypass_and_wrong_signer(self):
-        target = dict(account=ACCOUNT,role=BACKEND["role"])
-        review = effective_review(target)
-        installed = dict(target=target,access_review=review,issuer_key_arn=KEY,public_sha256="b"*64)
-        check = stack.installation.check_access_review
-        check(installed, IDS)
-        for delta in (dict(valid_until=0),dict(denied=review["denied"][:-1]),dict(routes=review["routes"]|{"*":"*"}),
-                      dict(key=review["key"]|dict(signer=review["key"]["verifier"])),dict(target_sha256="d"*64)):
-            with patch.dict(review,delta), self.assertRaises(ReleaseRefused):
-                check(installed,IDS)
-        with self.assertRaises(ReleaseRefused):
-            check(installed,IDS|dict(acl_api_id="z123456789"))
 
     def test_actual_outputs_only(self):
         binding = BACKEND | {"base_domain": "test.example"}
@@ -638,12 +617,7 @@ class ProductGate(unittest.TestCase):
             self.assertIn("module.mtls_acl.api_id", (root / "product.tf").read_text())
             self.assertNotIn('resource "aws_lambda_permission" "backend"', (Path(tmp)/"modules/mtls/main.tf").read_text())
 
-    def test_private_reuse_requires_effective_and_resource_policy_checks(self):
-        from test_installation import invocation_fixture
-        target = dict(account=ACCOUNT,role=BACKEND["role"])
-        review = invocation_fixture(target)
-        enrollment = dict(target=target, invocation_review=review, expires=review["valid_until"])
-        self.enterContext(patch.object(stack, "bootstrap_evidence", return_value=(enrollment, 1)))
+    def test_private_reuse_requires_resource_policy_checks(self):
         message = (b"An error occurred (ResourceNotFoundException) when calling the GetPolicy operation: "
                    b"The resource you requested does not exist.")
         package = dict(bucket="fixture", key="key", version="zip", sha256_b64="checksum")
@@ -655,16 +629,15 @@ class ProductGate(unittest.TestCase):
             writes = []
 
             def call(service, action, *args):
-                if action == "get-parameter":
-                    return dict(Parameter=dict(Name=args[1], ARN=f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{args[1]}",
-                                               Type="String", Version=1, Value=json.dumps(enrollment)))
                 if action == "get-policy":
                     reads.append(args[-1] if "--qualifier" in args else None)
                     if len(reads) == fail_at:
                         if isinstance(fault, bytes):
-                            raise subprocess.CalledProcessError(254, "fixture", stderr=fault)
+                            raise subprocess.CalledProcessError(254, "fixture", output=b"", stderr=fault)
+                        if isinstance(fault, subprocess.CalledProcessError):
+                            raise fault
                         return fault
-                    raise subprocess.CalledProcessError(254, "fixture", stderr=message)
+                    raise subprocess.CalledProcessError(254, "fixture", output=b"", stderr=absence)
                 if action in ("create-function", "create-alias"):
                     writes.append(action)
                     return {"Version": "1"}
@@ -677,107 +650,35 @@ class ProductGate(unittest.TestCase):
 
             def reuse():
                 return product.install(call, ACCOUNT, None, name, spec, package, lambda: None)
-            fail_at, reads = 0, []
-            self.assertEqual(reuse()["version"], "1")
-            self.assertEqual(reads, [None, "test", "1"]*2)
+            fail_at = 0
+            for absence in (message, b"aws: [ERROR]: " + message + b"\n"):
+                reads = []
+                self.assertEqual(reuse()["version"], "1")
+                self.assertEqual(reads, [None, "test", "1"]*2)
+                with patch.dict(spec, new=True):
+                    reads = []
+                    self.assertEqual(reuse()["version"], "1")
+                    self.assertEqual(writes, ["create-function", "create-alias"])
+                    writes.clear()
+                product.private_grants(call, arn, "1")
+                self.assertEqual(reads[-3:], [None, "test", "1"])
             for fail_at in range(1, 7):
                 for fault in ({}, {"Policy": '{"Statement":[{"Principal":"*","Effect":"Allow"}]}'},
-                              b"AccessDeniedException", message+b" ambiguous"):
+                              b"AccessDeniedException", message+b" ambiguous", absence+message,
+                              b"aws: [ERROR]: " + absence,
+                              subprocess.CalledProcessError(254, "fixture", output=b"x", stderr=absence),
+                              subprocess.CalledProcessError(255, "fixture", output=b"", stderr=absence)):
                     reads = []
                     with self.assertRaises(ReleaseRefused):
                         reuse()
                     self.assertEqual(len(reads), fail_at)
-            for grant in review["only_allowed"].values():
-                for change in (dict(source=""), dict(role=config["Role"]+"-other")):
-                    with patch.dict(grant, change), self.assertRaises(ReleaseRefused):
-                        reuse()
             self.assertFalse(writes)
             with patch.dict(spec, new=True):
-                with patch.dict(review, valid_until=0), self.assertRaises(ReleaseRefused):
-                    reuse()
-                self.assertFalse(writes)
                 fail_at, reads, fault = 3, [], {"Policy": '{"Statement":[{"Principal":"*"}]}'}
                 with self.assertRaises(ReleaseRefused):
                     reuse()
                 self.assertEqual(writes, ["create-function", "create-alias"])
                 self.assertEqual(reads, [None, "test", "1"])
-
-    def test_private_authority_at_code_and_alias_writes(self):
-        from test_installation import invocation_fixture
-        target = stack.installation.scope(BACKEND, "test.example", "ZFIXTURE")
-        package = dict(bucket="fixture", key="key", version="zip", sha256_b64="new")
-        absent = (b"An error occurred (ResourceNotFoundException) when calling the GetPolicy operation: "
-                  b"The resource you requested does not exist.")
-
-        def exercise(name, new, boundary, fault):
-            arn = f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:acq-sim-test-{name}"
-            config = dict(Role=f"arn:aws:iam::{ACCOUNT}:role/test-{name}", Handler=name, Runtime="java25")
-            spec = dict(new=new, configuration=config, version="1", revision="alias",
-                        previous_sha256_b64="old", sha256_b64="new")
-            review = invocation_fixture(target) | {"valid_until": 1005 if fault == "review" else 2000}
-            installed = dict(target=target, invocation_review=review, expires=1005 if fault == "expiry" else 3100)
-            writes = []
-            changed = False
-
-            def advance(step):
-                nonlocal changed
-                changed |= step == boundary
-
-            def call(service, action, *args):
-                if action == "get-parameter":
-                    self.assertEqual(args, ("--name", "/test/acq/"+stack.installation.digest(target)+"/enrollment",
-                                            "--no-with-decryption"))
-                    current = deepcopy(installed)
-                    if changed and fault == "target":
-                        current["target"]["domain"] = "other.invalid"
-                    if changed and fault == "evidence":
-                        current["invocation_review"]["evidence_sha256"] = "b"*64
-                    return dict(Parameter=dict(Name=args[1], ARN=f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{args[1]}",
-                                               Type="String", Version=2 if changed and fault == "generation" else 1,
-                                               Value=json.dumps(current)))
-                if action == "get-policy":
-                    raise subprocess.CalledProcessError(254, "fixture", stderr=absent)
-                if action == "get-alias":
-                    return dict(AliasArn=arn+":test", FunctionVersion="2" if len(writes) == 2 else "1",
-                                RevisionId="alias")
-                if action == "get-function-configuration":
-                    if "--qualifier" not in args:
-                        advance("preparation")
-                        return config | dict(FunctionArn=arn, State="Active", LastUpdateStatus="Successful",
-                                             CodeSha256="old", RevisionId="function")
-                    return config | dict(FunctionArn=arn+":"+args[-1], State="Active",
-                                         CodeSha256="new" if args[-1] == "2" else "old")
-                if action == "wait":
-                    advance("wait")
-                    return
-                self.assertIn(action, ("create-function", "update-function-code", "create-alias", "update-alias"))
-                writes.append(action)
-                return {"Version": "2"}
-
-            def clock():
-                return 1010 if changed else 1000
-
-            def install():
-                return product.install(call, ACCOUNT, None, name, spec, package, lambda: advance("refresh"))
-
-            with (patch.object(stack, "bootstrap_evidence", return_value=(installed, 1)),
-                  patch.object(product, "time", clock), patch.object(stack.installation, "time", clock)):
-                expected = ["create-function", "create-alias"] if new else ["update-function-code", "update-alias"]
-                if fault:
-                    with self.assertRaisesRegex(ReleaseRefused, "private enrollment changed|private invocation evidence"):
-                        install()
-                    self.assertEqual(writes, [] if boundary == "preparation" else expected[:1])
-                else:
-                    self.assertEqual(install()["version"], "2")
-                    self.assertEqual(writes, expected)
-                self.assertTrue(changed)
-
-        for name in ("issuer", "network"):
-            for new in (True, False):
-                for boundary in (("wait", "refresh") if new else ("preparation", "wait", "refresh")):
-                    for fault in ("generation", "target", "evidence", "review", "expiry", None):
-                        with self.subTest(name=name, new=new, boundary=boundary, fault=fault):
-                            exercise(name, new, boundary, fault)
 
     def test_backend_create_and_revision_guarded_update(self):
         account = BACKEND["account"]
@@ -821,7 +722,7 @@ class ProductGate(unittest.TestCase):
         env = environment()
         state = dict(resources=IDS, serial=2, lineage="fixture", version="one")
         package = {"version": "zip-version"}
-        env["RELEASE"] = product.receipt(env, state, "unchanged", "", package)
+        env["RELEASE"] = product.receipt(env, state, "unchanged", "", package, stack.fingerprint([[], {}]))
         data = product.validate(env, env["RELEASE"])
         runtime = {"backends": {"issuer": {}, "network": {}, "acl": {}, "processor": {}}}
 
@@ -833,6 +734,9 @@ class ProductGate(unittest.TestCase):
                                        ChecksumSHA256=args[-1]))
             if action == "get-bucket-location":
                 return json.dumps({"LocationConstraint": None})
+            if action == "list-object-versions":
+                return json.dumps(dict(Name=BACKEND["state_bucket"], Prefix=args[args.index("--prefix")+1],
+                                       IsTruncated=False, Versions=[]))
             if service == "sts":
                 return json.dumps({"Account": BACKEND["account"], "Arn":
                     f"arn:aws:sts::{BACKEND['account']}:assumed-role/FixtureWriter/test-release"})
@@ -842,7 +746,7 @@ class ProductGate(unittest.TestCase):
                 "DistributionConfig": {"Aliases": {"Items": ["console.test.example"]}}}})
 
         sequence = ["issuer", "network", "processor", "acl", "console", "serve", "smoke", "verified"]
-        for failure in [None, "state", "preflight", "reservation", "task", "access", *sequence]:
+        for failure in [None, "state", "preflight", "reservation", "task", "key", *sequence]:
             events = []
 
             def record(name):
@@ -861,20 +765,10 @@ class ProductGate(unittest.TestCase):
                     return mocks.enter_context(patch.object(module, name, **kwargs))
 
                 mock(product, "aws", side_effect=aws)
-                from test_installation import invocation_fixture
-                target = dict(account=ACCOUNT,role=BACKEND["role"])
-                enrollment = dict(target=target, access_review=effective_review(target), invocation_review=invocation_fixture(target), expires=product.time()+300,
-                                  issuer_key_arn=KEY, public_sha256="b"*64, task="original")
-                def task(*args):
-                    if failure == "access":
-                        enrollment["access_review"]["valid_until"] = 0
-                    return "replacement" if failure == "task" else "original"
-                mock(stack.installation, "verify_task", side_effect=task)
-                mock(stack, "bootstrap_evidence", return_value=(enrollment,1))
-                mock(product, "parameter", return_value=(enrollment,1))
-                mock(stack.installation, "verify_issuer_key", return_value="b"*64)
+                mock(stack.installation, "verify_task", return_value="replacement" if failure == "task" else "original")
+                mock(stack, "bootstrap_evidence", side_effect=discovered)
+                mock(stack.installation, "verify_issuer_key", return_value="c"*64 if failure == "key" else "b"*64)
                 mock(stack, "verify_private_bucket")
-                mock(stack, "check_attempts")
                 mock(stack, "candidate_run", return_value="101")
                 mock(stack, "require_current_main")
                 mock(stack, "observe_backend", return_value=state | {"serial": 3} if failure == "state" else state)
@@ -895,7 +789,7 @@ class ProductGate(unittest.TestCase):
                 if failure:
                     with self.assertRaises(ReleaseRefused):
                         product.deploy(*args)
-                    early = failure in ("state", "preflight", "task", "access")
+                    early = failure in ("state", "preflight", "task", "key")
                     self.assertEqual(events, [] if early or failure == "reservation" else sequence[:sequence.index(failure)+1])
                     self.assertEqual(marker.call_count, 0 if early else 1)
                 else:
@@ -906,8 +800,89 @@ class ProductGate(unittest.TestCase):
                     start = marker.call_args_list[0].args[2]
                     self.assertEqual(staged.call_args.args[0].reservation, stack.fingerprint([start, "verified"]))
 
+    def test_managed_attempt_loss_before_product_reservation(self):
+        env = environment()
+        package = {"version": "zip-version"}
+        bucket = BACKEND["state_bucket"]
+        prefix = f"first-test/{bucket}/"
+        review = "d"*64
+        writes = []
+        self.enterContext(patch.object(stack, "plan_retention", return_value="both"))
+        self.enterContext(patch.object(stack, "verify_private_bucket"))
+        self.enterContext(patch.object(stack, "require_current_main"))
+        self.enterContext(patch.object(stack, "candidate_run", return_value="101"))
+        self.enterContext(patch.object(stack, "bootstrap_evidence", side_effect=discovered))
+        self.enterContext(patch.object(stack.installation, "verify_task", return_value="original"))
+        self.enterContext(patch.object(stack.installation, "verify_issuer_key", return_value="b"*64))
+        self.enterContext(patch.object(product, "inspect_console", return_value={}))
+        self.enterContext(patch.object(product, "stage", side_effect=lambda *a, **kw:
+                                      package | dict(run="101", artifact_id="105")))
+
+        def read(service, action, *args):
+            if action == "get-bucket-location":
+                return {"LocationConstraint": None}
+            if service == "sts":
+                return json.loads(FakeAdapters().aws(service, action, *args))
+            if service == "cloudfront":
+                return {"Distribution": {"Id": args[-1], "Status": "Deployed",
+                        "DistributionConfig": {"Aliases": {"Items": ["console.test.example"]}}}}
+            if action == "list-object-versions":
+                scope = args[args.index("--prefix")+1]
+                return dict(Name=bucket, Prefix=scope, IsTruncated=False, Versions=[
+                    dict(Key=k, IsLatest=True, VersionId=version, ETag='"fixture"', Size=len(body),
+                         LastModified="2026-12-18T12:00:00+00:00")
+                    for k, body in objects.items() if k.startswith(scope)])
+            key = args[args.index("--key")+1]
+            if action == "head-object":
+                return dict(VersionId=version, ServerSideEncryption="AES256",
+                            ChecksumSHA256=stack.base64.b64encode(stack.hashlib.sha256(objects[key]).digest()).decode())
+            self.assertEqual(action, "put-object")
+            writes.append(key)
+            raise ReleaseRefused("reached reservation")
+
+        self.enterContext(patch.object(product, "aws", side_effect=lambda *args: json.dumps(read(*args))))
+        work = Path(self.enterContext(TemporaryDirectory()))
+        for version in ("ver1", "null"):
+            state = dict(resources=IDS, serial=3, lineage="test", version=version,
+                         managed_storage=True, storage_only=False)
+            storage = {prefix+"storage/attempts/101/"+k: b"storage" for k in ("start","success")}
+            stack_keys = {prefix+"stack/attempts/202/"+k: f"202:{review}".encode() for k in ("start","success")}
+            objects = storage | stack_keys
+            args = ("--bucket", bucket)
+            noop = stack.product_history(read, args, bucket, state, "203", "")
+            next_env = env | {"GITHUB_RUN_ID": "203"}
+            next_env["RELEASE"] = product.receipt(next_env, state, "unchanged", "", package, noop)
+            next_data = product.validate(next_env, next_env["RELEASE"])
+            writes.clear()
+            with patch.dict(objects, {BACKEND["state_key"]: b"state"}), patch.object(stack, "read_state", return_value=state):
+                with self.assertRaisesRegex(ReleaseRefused, "reached reservation"):
+                    product.deploy(next_env, BACKEND, next_data, {"backends": {}}, None, work)
+            self.assertEqual(writes, [prefix+"product/attempts/203/start"])
+            with self.assertRaisesRegex(ReleaseRefused, "does not match"):
+                stack.product_history(read, args, bucket, state, "202", "")
+            with patch.dict(objects, {prefix+"stack/attempts/202/start": b"changed"}):
+                with self.assertRaisesRegex(ReleaseRefused, "inconsistent stack"):
+                    stack.product_history(read, args, bucket, state, "203", "")
+            with self.assertRaisesRegex(ReleaseRefused, "storage receipt changed"):
+                stack.product_history(read, args, bucket, state, "202", review,
+                                      storage_proof=(prefix+"storage/attempts/101/success", b"prior"))
+            proof = stack.product_history(read, args, bucket, state, "202", review)
+            env["RELEASE"] = product.receipt(env, state, "applied", review, package, proof)
+            data = product.validate(env, env["RELEASE"])
+            for records in ({}, storage, stack_keys, storage | {k.replace("202","201"): v for k,v in stack_keys.items()},
+                            objects | {prefix+"stack/attempts/202/start": b"wrong"},
+                            objects | {prefix+"stack/attempts/202/success": b"wrong"},
+                            objects | {prefix+"storage/attempts/101/success": b"changed"},
+                            storage | {prefix+"stack/attempts/202/start": b"orphan"}, objects):
+                valid = records == storage | stack_keys
+                objects = {BACKEND["state_key"]: b"state"} | records
+                writes.clear()
+                with self.subTest(version=version, keys=list(records)), patch.object(stack, "read_state", return_value=state):
+                    with self.assertRaises(ReleaseRefused):
+                        product.deploy(env, BACKEND, data, {"backends": {}}, None, work)
+                    self.assertEqual(writes, [prefix+"product/attempts/202/start"] if valid else [])
+
     def test_expiry_at_effect_boundaries(self):
-        self.enterContext(patch.object(product, "private_authority"))
         self.enterContext(patch.object(product, "private_grants"))
         state = dict(resources=IDS, serial=2, lineage="fixture", version="one")
         config = dict(Role=f"arn:aws:iam::{ACCOUNT}:role/test", Handler="fixture", Runtime="java25")
@@ -916,15 +891,11 @@ class ProductGate(unittest.TestCase):
         runtime = {"backends": dict.fromkeys((*tf.BACKENDS,"issuer","network"), spec)}
         work = Path(self.enterContext(TemporaryDirectory()))
         clock = self.enterContext(patch.object(product, "time"))
-        from test_installation import invocation_fixture
-        target = dict(account=ACCOUNT,role=BACKEND["role"])
-        enrollment = dict(target=target, access_review=effective_review(target), invocation_review=invocation_fixture(target), expires=3000,
-                          issuer_key_arn=KEY, public_sha256="b"*64, task="original")
         running = self.enterContext(patch.object(stack.installation,"verify_task",return_value="original"))
-        self.enterContext(patch.object(stack,"bootstrap_evidence",return_value=(enrollment,1)))
-        self.enterContext(patch.object(product,"parameter",return_value=(enrollment,1)))
-        self.enterContext(patch.object(stack.installation,"verify_issuer_key",return_value="b"*64))
-        for name in ("verify_private_bucket", "check_attempts", "require_current_main"):
+        self.enterContext(patch.object(stack,"bootstrap_evidence",side_effect=discovered))
+        key = self.enterContext(patch.object(stack.installation,"verify_issuer_key",return_value="b"*64))
+        self.enterContext(patch.object(stack, "product_history", return_value="c"*64))
+        for name in ("verify_private_bucket", "require_current_main"):
             self.enterContext(patch.object(stack, name))
         self.enterContext(patch.object(stack, "candidate_run", return_value="101"))
         self.enterContext(patch.object(product, "stage", side_effect=lambda *a, **k:
@@ -959,8 +930,8 @@ class ProductGate(unittest.TestCase):
                 delay("wait")
                 if stop == "replace-task":
                     running.return_value = "replacement"
-                if stop == "expire-access":
-                    review_clock.return_value = enrollment["access_review"]["valid_until"]
+                if stop == "key-drift":
+                    key.return_value = "c"*64
                 return ""
             if action == "get-function-configuration":
                 if "--qualifier" not in args:
@@ -992,7 +963,7 @@ class ProductGate(unittest.TestCase):
         for outcome in ("unchanged", "applied"):
             clock.return_value = 1000
             env = environment()
-            env["RELEASE"] = product.receipt(env, state, outcome, "" if outcome == "unchanged" else "b"*64, package)
+            env["RELEASE"] = product.receipt(env, state, outcome, "" if outcome == "unchanged" else "b"*64, package, "c"*64)
             data = product.validate(env, env["RELEASE"])
             for stop, count in (("state", 0), ("after-start", 1), ("wait", 2), ("create-alias", 3),
                                 ("console", 12), ("verified", 13)):
@@ -1004,16 +975,14 @@ class ProductGate(unittest.TestCase):
                             checks.enter_context(self.assertRaisesRegex(ReleaseRefused, "stale"))
                         product.deploy(env, BACKEND, data, runtime, lambda *a: writes.append("smoke"), work)
                     self.assertEqual(writes, full if expiry == 2199 else full[:count])
-        for stop, reason in (("replace-task", "task or enrollment"), ("expire-access", "effective TEST ingress")):
+        for stop, reason in (("replace-task", "task changed"), ("key-drift", "issuer key changed")):
             writes, grant = [], {}
             running.return_value = "original"
             clock.return_value = 2199
-            with patch.object(stack.installation, "time", return_value=2000) as review_clock, \
-                    patch.dict(enrollment["access_review"], valid_until=2001), \
-                    patch.dict(enrollment["invocation_review"], valid_until=2200), \
-                    self.assertRaisesRegex(ReleaseRefused, reason):
+            with self.assertRaisesRegex(ReleaseRefused, reason):
                 product.deploy(env, BACKEND, data, runtime, None, work)
             self.assertEqual(writes, ["start", "create-function"])
+        key.return_value = "b"*64
         spec.update(new=False, version="1", revision="alias", previous_sha256_b64="previous")
         arn = f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:acq-sim-test-processor"
         grant = {arn: [dict(Sid="AllowBackendInvoke", Effect="Allow", Principal={"Service": "apigateway.amazonaws.com"},

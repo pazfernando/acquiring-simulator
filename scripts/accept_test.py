@@ -98,7 +98,7 @@ def launch(raw, approval, source, output):
         proof = parse(result.stdout)
         require(time() < job["expires"] and proof["installed"] == installed
                 and proof["configuration"] == config["browser_config_sha256"]
-                and proof["mandate_current"] is True and proof["complete"] is True
+                and proof["context_sha256"] == config["context_sha256"] and proof["complete"] is True
                 and proof["query_sha256"] == sha256(encoded(query)).hexdigest(),
                 "unproven current installation or financial evidence")
         return proof["counts"]
@@ -130,7 +130,8 @@ def launch(raw, approval, source, output):
     proof = parse(subprocess.run([str(source)], input=encoded(probe), capture_output=True, check=True,
                                  timeout=30).stdout)
     require(proof["query_sha256"] == sha256(encoded(probe)).hexdigest() and proof["installed"] == installed
-            and proof["configuration"] == config["browser_config_sha256"] and proof["mandate_current"] is True,
+            and proof["configuration"] == config["browser_config_sha256"]
+            and proof["context_sha256"] == config["context_sha256"],
             "deployment not verified")
     # A lost browser or missing final proof must never turn into an automatic retry.
     (output / (approval + ".started")).touch(exist_ok=False)

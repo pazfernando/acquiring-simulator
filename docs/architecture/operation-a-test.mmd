@@ -1,9 +1,9 @@
 flowchart TB
   UI["Presenter · demo interface"] -->|"Code + PKCE"| ID["Keycloak · acq-test"]
   UI -->|"HTTPS · console JWT"| EDGE["CloudFront · protected API origin"]
-  EDGE --> CON["Console · current mandate"]
-  CON -->|"IAM SigV4 · JSON + mandate"| ACL["ACL REST · current mandate"]
-  ACL -->|"IAM SigV4 · original 0100 + mandate"| PROC["Processor REST · bound instruction"]
+  EDGE --> CON["Console · exact TEST presenter and POS scope"]
+  CON -->|"IAM SigV4 · JSON + C1 reference"| ACL["ACL REST · verify scope and binding"]
+  ACL -->|"IAM SigV4 · original 0100 + C1 reference"| PROC["Processor REST · bound instruction"]
   PROC -->|"IAM invoke"| NET["network:test · restricted relay"]
   NET -->|"IAM invoke"| ISS["issuer:test · decision"]
   ISS -->|"Sign canonical bytes"| KMS["TEST KMS · one Ed25519 key"]
@@ -13,7 +13,7 @@ flowchart TB
   ISS --> TRUTH[("Private issuer truth")]
   PROC -->|"Atomic admission"| STORE[("Journal · receipts · critical events")]
   ACL <-->|"Claim, dispatch intent, receipt lookup"| STORE
-  CON -->|"Authorized HTTP history"| STORE
+  CON -->|"Owner check on each HTTP page"| STORE
   STORE -->|"Stream"| WS["Notifier · observation only"]
-  WS -->|"WSS · separate authority"| UI
+  WS -->|"WSS · observation JWT and owner check"| UI
   REL["Release session"] -->|"IAM · GET /version only"| ACL

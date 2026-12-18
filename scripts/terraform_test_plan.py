@@ -12,7 +12,7 @@ import subprocess
 from tempfile import TemporaryFile
 
 from test_aws_binding import BindingError, scope_digest, target_identity, test_identity
-from test_terraform_root import guard_state, check_issuer_state
+from test_terraform_root import guard_state, check_issuer_state, keycloak_image
 
 REGION = "us-east-2"
 SESSION = "terraform-test-plan"
@@ -268,7 +268,7 @@ def stack_inputs(environ, binding, *, discover_package=False, discover_network=F
     validators = {
         "dns_zone_id": lambda v: matches(r"Z[A-Z0-9]{1,32}", v),
         "console_bucket_name": lambda v: matches(BUCKET, v) and v != binding["state_bucket"],
-        "keycloak_image_digest": lambda v: matches(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}", v),
+        "keycloak_image_digest": lambda v: v == keycloak_image(),
         "bootstrap_admin_secret_arn": lambda v: False,
         "alarm_topic_arn": lambda v: matches(rf"arn:aws:sns:{REGION}:{account}:[A-Za-z0-9_.-]+", v),
         "test_console_release_sha256": lambda v: matches(r"[a-f0-9]{64}", v),
@@ -366,70 +366,33 @@ READBACK_LABELS = {
         "s3api get-bucket-policy", "s3api get-bucket-policy-status",
         "s3api get-bucket-versioning", "s3api get-object", "s3api get-public-access-block",
         "s3api head-object", "s3api list-object-versions", "s3api put-object",
-        "ssm get-parameter", "kms describe-key", "kms get-key-policy", "kms list-grants", "iam get-role-policy",
-        "sts get-caller-identity", "kms get-public-key", "ecr describe-images",
+        "kms describe-key", "kms get-key-policy", "kms list-grants", "iam get-role-policy",
+        "sts get-caller-identity", "kms get-public-key",
     )
 }
 
 
 POLICY_STATUS = ("s3api", "get-bucket-policy-status")
-GET_PARAMETER = ("ssm", "get-parameter")
 
 
-class ParameterFailure(PlanError):
-    pass
+class MissingBucket(PlanError):
+    """Only an exact location miss is eligible for fresh storage planning."""
 
 
-def check_parameter_result(result):
-    if result.returncode == 0 and result.stderr == b"":
-        return
-    reason = "unknown"
-    if result.returncode == 254 and result.stdout == b"" and isinstance(result.stderr, bytes):
-        record = re.fullmatch(
-            rb"(?:\r?\n)?(?:aws: \[ERROR\]: )?An error occurred "
-            rb"\((ParameterNotFound|ParameterVersionNotFound|AccessDeniedException|AccessDenied)\) "
-            rb"when calling the GetParameter operation:(?: ([!-~][ -~]{0,1023})| ?)(?:\r?\n){0,2}", result.stderr)
-        if record:
-            # Only corroborating detail can refine the generic failure. Never echo it.
-            code, detail = record.groups()
-            if code == b"ParameterNotFound":
-                if detail is None or re.fullmatch(
-                        rb"(?:The )?(?:specified )?parameter (?:not found|does not exist|could not be found)\.?",
-                        detail, re.I):
-                    reason = "not found"
-            elif code == b"ParameterVersionNotFound":
-                if detail and re.fullmatch(
-                        rb"(?:The )?(?:specified )?parameter version (?:not found|does not exist)\.?", detail, re.I):
-                    reason = "version absent"
-            elif detail and re.fullmatch(
-                    rb"(?:Access denied|User: arn:[\w:/+=,.@-]+ is not authorized to perform: ssm:GetParameter"
-                    rb" on resource: arn:[\w:/+=,.@-]+(?: because no identity-based policy allows the "
-                    rb"ssm:GetParameter action)?)\.?", detail, re.I):
-                reason = "access denied"
-    raise ParameterFailure(reason)
+def missing_bucket(result):
+    return result.returncode == 254 and result.stdout == b"" and isinstance(result.stderr, bytes) and re.fullmatch(
+        rb"(?:\r?\n)?(?:aws: \[ERROR\]: )?An error occurred \(NoSuchBucket\) when calling "
+        rb"the GetBucketLocation operation: The specified bucket does not exist(?:\r?\n)?", result.stderr)
 
 
-@contextmanager
-def parameter_check(label, *, recheck=None):
-    if label != "enrollment":
-        raise PlanError("invalid parameter check")
-    try:
-        yield
-        return
-    except ParameterFailure as failure:
-        reason = str(failure) if str(failure) in (
-            "not found", "version absent", "access denied", "malformed response") else "unknown"
-    except (PlanError, OSError, subprocess.SubprocessError):
-        reason = "unknown"
-    except (ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError, OverflowError):
-        reason = "malformed response"
-    action = "Check TEST scope, approved record/version and read access; stop on drift."
-    if reason in ("not found", "version absent"):
-        action = "Verify independent enrollment and invocation review for the running TEST task."
-    elif reason == "access denied":
-        action = "Verify protected TEST read scope; do not expand permissions."
-    phase = "" if recheck is None else (" Revalidation." if recheck else " Initial discovery.")
-    raise PlanError(f"Test provisioning readback (ssm get-parameter): {label}: {reason}. {action}{phase}") from None
+def absent_lifecycle(result, args):
+    if (len(args) != 6 or args[2] != "--bucket" or args[4] != "--expected-bucket-owner"
+            or not matches("[0-9]{12}", args[5]) or args[3] != release_bucket({"account": args[5]})):
+        return False
+    return result.returncode == 254 and result.stdout == b"" and isinstance(result.stderr, bytes) and re.fullmatch(
+        rb"(?:\r?\n)?(?:aws: \[ERROR\]: )?An error occurred \(NoSuchLifecycleConfiguration\) when calling "
+        rb"the GetBucketLifecycleConfiguration operation: The lifecycle configuration does not exist(?:\r?\n)?",
+        result.stderr)
 
 
 class NoBucketPolicy(PlanError):
@@ -457,12 +420,13 @@ def check_policy_result(result, stage):
 
 def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
     policy = args[:2] == POLICY_STATUS
-    parameter = args[:2] == GET_PARAMETER
     versioning = args[:2] == ("s3api", "get-bucket-versioning")
+    location = args[:2] == ("s3api", "get-bucket-location")
+    lifecycle = args[:2] == ("s3api", "get-bucket-lifecycle-configuration")
     result = subprocess.run(
         ["aws", *([] if "--region" in args else ["--region", REGION]), "--output", "json", *args],
         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE if policy or parameter or versioning else subprocess.DEVNULL,
+        stderr=subprocess.PIPE if policy or versioning or lifecycle or location else subprocess.DEVNULL,
         timeout=timeout, check=False, pass_fds=pass_fds,
     )
     readback = stage == "Test provisioning readback"
@@ -470,16 +434,12 @@ def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
         stage = f"{stage} ({READBACK_LABELS.get(args[:2], 'unknown operation')})"
     if policy:
         check_policy_result(result, stage)
-    if parameter:
-        check_parameter_result(result)
-        try:
-            metadata = strict_json(result.stdout)
-        except (ValueError, TypeError, RecursionError, OverflowError):
-            raise ParameterFailure("malformed response") from None
-        if not isinstance(metadata, dict):
-            raise ParameterFailure("malformed response")
-        return metadata
-    if result.returncode or (versioning and result.stderr):
+    if location and missing_bucket(result):
+        raise MissingBucket("missing TEST bucket")
+    if lifecycle and absent_lifecycle(result, args):
+        from release_storage import NO_LIFECYCLE
+        return NO_LIFECYCLE
+    if result.returncode or ((versioning or lifecycle or location) and result.stderr):
         raise PlanError(f"{stage} request failed")
     if readback and not result.stdout.strip() and (
             args[:2] == ("s3api", "get-bucket-versioning")
@@ -619,12 +579,20 @@ def read_state(env, binding, work):
                 or type(snapshot.get("serial")) is not int or snapshot["serial"] < 0
                 or not isinstance(snapshot.get("resources"), list)):
             raise PlanError("invalid test state structure or lineage")
-        guard_state(snapshot, binding["role"], PlanError, binding["state_bucket"])
-        if binding.get("product") or binding.get("release_outputs"):
+        from release_storage import state as storage_state
+        storage = storage_state(snapshot, binding) if binding.get("product") or binding.get("release_outputs") else {}
+        only = storage.get("storage_only", False)
+        if not only:
+            guard_state(snapshot, binding["role"], PlanError, binding["state_bucket"])
+        if not only and (binding.get("product") or binding.get("release_outputs")):
             check_issuer_state(snapshot, binding["account"], PlanError)
         if isinstance(identity, dict):
             identity = identity | {"sha256": hashlib.sha256(raw).hexdigest()}
-        result = {"version": identity, "lineage": snapshot["lineage"], "serial": snapshot["serial"]}
+        result = {"version": identity, "lineage": snapshot["lineage"], "serial": snapshot["serial"]} | storage
+        if only:
+            if binding.get("release_outputs"):
+                raise PlanError("storage alone cannot authorize release")
+            return result
         if binding.get("release_outputs"):
             resources = release_outputs(snapshot, binding, writer_base=env.get("BASE_DOMAIN"))
             from installation import verify_issuer_key
@@ -632,7 +600,7 @@ def read_state(env, binding, work):
             arn = issuer["instances"][0]["attributes"]["arn"]
             public = verify_issuer_key(lambda *args: aws_json(env, "TEST issuer readback", *args),
                                        binding["account"], arn)
-            return result | {"resources": resources, "issuer_public_sha256": public}
+            return result | {"resources": resources, "issuer_public_sha256": public, "issuer_key_arn": arn}
         if binding.get("discover_network"):
             from test_preview import existing
             return result | existing(snapshot, binding)

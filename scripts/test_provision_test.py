@@ -35,6 +35,19 @@ def change(address, after, kind="aws_s3_bucket"):
             "change": {"before": None, "actions": ["create"], "after": after}}
 
 
+def storage_fixture():
+    encryption = [{"apply_server_side_encryption_by_default": [{"sse_algorithm": "AES256"}]}]
+    values = {
+        "aws_s3_bucket": dict(force_destroy=False),
+        "aws_s3_bucket_policy": dict(policy=json.dumps(provision.release_storage.policy(BACKEND))),
+        "aws_s3_bucket_versioning": dict(versioning_configuration=[dict(status="Enabled")]),
+        "aws_s3_bucket_public_access_block": dict.fromkeys(provision.release_storage.BLOCKS, True),
+        "aws_s3_bucket_ownership_controls": dict(rule=[dict(object_ownership="BucketOwnerEnforced")]),
+        "aws_s3_bucket_server_side_encryption_configuration": dict(rule=encryption),
+    }
+    return {kind: attrs | dict(bucket=provision.release_bucket(BACKEND)) for kind, attrs in values.items()}
+
+
 def saved_plan(changes):
     return {"format_version": "1.2", "terraform_version": "1.17.2",
             "applyable": True, "complete": True, "errored": False, "resource_changes": changes}
@@ -94,7 +107,10 @@ def full_render(changes, existing):
         if base.startswith("module."):
             parent = item["module_address"] = base.rsplit(".", 2)[0]
             module = children.setdefault(parent, dict(address=parent, resources=[]))
-        module["resources"].append({k: v for k, v in item.items() if k not in ("change", "module_address")})
+        view = {k: v for k, v in item.items() if k not in ("change", "module_address")}
+        if base.startswith(("module.network.", "module.keycloak.")):
+            view["values"] = item["change"]["after"]
+        module["resources"].append(view)
     root["child_modules"] = list(children.values())
     variables = {
         "": "api_fqdn auth_fqdn aws_account_id aws_region console_api_artifact console_fqdn dns_zone_id "
@@ -118,7 +134,68 @@ def full_render(changes, existing):
              "acl_api_id acl_api_url alarm_names console_api_endpoint_disabled console_api_origin console_bucket_name "
              "console_distribution_id console_url deploy_role_arn issuer_url keycloak_alb_dns_name keycloak_service_name "
              "processor_api_id processor_api_url table_names test_certificate_arn viewer_certificate_arn ws_url").split()
-    return dict(checks=checks, planned_values=dict(root_module=root, outputs={key: {} for key in names}),
+    image = workload_fixture()["keycloak_image_digest"]
+    for row in changes:
+        kind, name = row["type"], row["name"]
+        value = row["change"]["after"]
+        if kind == "aws_subnet":
+            value.update(id=name+str(row["index"]), map_public_ip_on_launch=False)
+        if kind == "aws_security_group":
+            value.update(id=name)
+            if name == "app":
+                value.update(ingress=[dict(protocol="tcp", from_port=8080, to_port=8080, self=False,
+                                           security_groups=["alb"], cidr_blocks=[], ipv6_cidr_blocks=[],
+                                           prefix_list_ids=[])])
+        if kind == "aws_internet_gateway":
+            value.update(id="igw-test")
+        if kind == "aws_route_table":
+            value.update(id="route-"+name)
+            if name == "public":
+                value.update(route=[dict(cidr_block="0.0.0.0/0", gateway_id="igw-test", nat_gateway_id="")])
+        if kind == "aws_route_table_association":
+            value.update(subnet_id=name+str(row["index"]), route_table_id="route-"+name)
+        if kind == "aws_lb":
+            value.update(security_groups=["alb"], arn="lb")
+        if kind == "aws_lb_target_group":
+            value.update(arn="target")
+        if kind == "aws_wafv2_web_acl":
+            value.update(arn="acl")
+        if kind == "aws_wafv2_web_acl_association":
+            value.update(resource_arn="lb", web_acl_arn="acl")
+        if kind == "aws_lb_listener":
+            value.update(arn="https", load_balancer_arn="lb", protocol="HTTPS", port=443,
+                         default_action=[dict(type="fixed-response", fixed_response=[dict(status_code="403")],
+                                              forward=[], target_group_arn=None)])
+        if kind == "aws_lb_listener_rule":
+            paths = ("/realms/acq-test/protocol/openid-connect/*", "/realms/acq-test/login-actions/*",
+                     "/realms/acq-test/.well-known/*", "/resources/*", "/.well-known/*")
+            value.update(listener_arn="https", priority=10+row["index"],
+                         action=[dict(type="forward", target_group_arn="target", forward=[])],
+                         condition=[dict(path_pattern=[dict(values=[paths[row["index"]]])], host_header=[]),
+                                    dict(host_header=[dict(values=["auth.test.example"])], path_pattern=[])])
+            if existing and row["index"] == 4:
+                value["action"] = [dict(type="forward", forward=[dict(target_group=[dict(arn="target", weight=1)])])]
+        if name in ("alb_https", "endpoints_from_vpc"):
+            value.update(security_group_id=name.split("_")[0])
+        if kind == "aws_ecs_service":
+            value.update(launch_type="FARGATE", network_configuration=[
+                dict(assign_public_ip=True, security_groups=["app"], subnets=["public0","public1"])])
+        if kind == "aws_ecs_task_definition":
+            value.update(runtime_platform=[dict(cpu_architecture="X86_64", operating_system_family="LINUX")],
+                         container_definitions=json.dumps([dict(name="keycloak", image=image)]))
+        if kind == "aws_db_subnet_group":
+            value.update(subnet_ids=["private0","private1"])
+        if kind == "aws_rds_cluster_instance":
+            value.update(publicly_accessible=False)
+        if name in ("app_from_alb", "db_from_app", "app_to_https", "alb_to_tasks"):
+            port, group, peer = {"app_from_alb": (8080,"app","alb"), "db_from_app": (5432,"db","app"),
+                                 "alb_to_tasks": (8080,"alb","app"),
+                                 "app_to_https": (443,"app",None)}[name]
+            value.update(ip_protocol="tcp", from_port=port, to_port=port, security_group_id=group,
+                         referenced_security_group_id=peer, cidr_ipv4=None if peer else "0.0.0.0/0")
+    return dict(checks=checks, variables=dict(keycloak_image_digest=dict(value=image),
+                                              keycloak_task_cpu_architecture=dict(value="X86_64")),
+                planned_values=dict(root_module=root, outputs={key: {} for key in names}),
                 output_changes={key: {"actions": ["no-op" if existing or key == "deploy_role_arn" else "create"]}
                                 for key in names})
 
@@ -128,7 +205,7 @@ def pending_render(plan, inputs):
     external = inputs["external_validation"]
     keys = ("aws_account_id", "aws_region", "dns_zone_id", "base_domain",
             "existing_certificate", "viewer_certificate", "external_validation", "reused_challenge")
-    plan["variables"] = {k: {"value": inputs[k]} for k in keys}
+    plan["variables"].update({k: {"value": inputs[k]} for k in keys})
     config = []
     plan["configuration"] = {"root_module": {"resources": config}}
     resources = plan["planned_values"]["root_module"]["resources"]
@@ -752,22 +829,17 @@ class StackDispatch(unittest.TestCase):
                                           for z in workload_fixture()["availability_zones"]]}
         if action == "list-certificates":
             return {"CertificateSummaryList": []}
-        if service == "ssm":
-            if action == "describe-parameters":
-                return {"Parameters": []}
-            self.assertIn("--no-with-decryption", args)
-            name = args[1].split(":")[0]
-            return dict(ARN=f"arn:aws:ssm:us-east-2:{BACKEND['account']}:parameter{name}",
-                        Version=3, Type="SecureString")
+        self.assertNotEqual(service, "ssm")
         if action == "get-layer-version-by-arn":
             return dict(arn=args[1], arch=["arm64"], digest="A"*43 + "=")
-        if service == "ecr":
-            return {"imageDetails": [{"imageDigest": "sha256:" + "b"*64}]}
+        self.assertNotEqual(service, "ecr")
         if service == "lambda":
             return {"FunctionArn": args[-1], "State": "Active", "CodeSha256": "A"*43 + "="}
         bucket = args[args.index("--bucket")+1]
         if action == "get-bucket-location":
             self.assertEqual(args[args.index("--expected-bucket-owner")+1], BACKEND["account"])
+            if bucket == provision.release_bucket(BACKEND) and getattr(self, "missing_storage", False):
+                raise provision.MissingBucket("absent")
             return {"LocationConstraint": None if bucket == BACKEND["state_bucket"] else "us-east-2"}
         if action == "get-bucket-versioning":
             if bucket == BACKEND["state_bucket"]:
@@ -783,6 +855,12 @@ class StackDispatch(unittest.TestCase):
                 ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"), True)}
         if action == "get-bucket-policy-status":
             return {"PolicyStatus": {"IsPublic": False}}
+        if action == "get-bucket-ownership-controls":
+            return {"OwnershipControls": {"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]}}
+        if action == "get-bucket-policy":
+            return {"Policy": json.dumps(provision.release_storage.policy(BACKEND))}
+        if action == "get-bucket-lifecycle-configuration" and bucket == provision.release_bucket(BACKEND):
+            return provision.release_storage.NO_LIFECYCLE
         if bucket == BACKEND["state_bucket"]:
             self.assertEqual(args[args.index("--region")+1], "us-east-1")
         if action == "get-bucket-lifecycle-configuration":
@@ -809,6 +887,8 @@ class StackDispatch(unittest.TestCase):
             if key in self.objects:
                 receipt.update(ContentLength=len(self.objects[key]), LastModified=modified)
         if action == "head-object":
+            if "/attempts/" in key[1]:
+                return receipt | dict(ChecksumSHA256=base64.b64encode(hashlib.sha256(self.objects[key]).digest()).decode())
             if hasattr(self, "artifact") and bucket == self.artifact["bucket"]:
                 data = self.objects[key]
                 return receipt | dict(ContentLength=len(data),
@@ -821,7 +901,8 @@ class StackDispatch(unittest.TestCase):
                     raise provision.PlanError("conditional request failed")
             else:
                 self.assertEqual(args[args.index("--version-id")+1], self.version)
-            self.assertEqual(key, ("fixture-test-state", "plans/test/202.tfplan"))
+            suffix = ".storage" if os.environ["GITHUB_JOB"] == "storage_apply" else ""
+            self.assertEqual(key, ("fixture-test-state", f"plans/test/202{suffix}.tfplan"))
         if action == "delete-object":
             del self.objects[key]
             return {} if unversioned else {"VersionId": self.version}
@@ -881,6 +962,11 @@ class StackDispatch(unittest.TestCase):
             return result({k: dict(type="string", sensitive=False, value=v)
                            for k, v in self.deployed_outputs.items()})
         if args[2] == "show":
+            if getattr(self, "missing_storage", False):
+                changes = [change(kind+".release", values, kind) | {"name": "release"}
+                           for kind, values in storage_fixture().items()]
+                resources = [dict(address=row["address"], values=row["change"]["after"]) for row in changes]
+                return result(saved_plan(changes) | dict(planned_values=dict(root_module=dict(resources=resources))))
             artifact = getattr(self, "artifact", ARTIFACT)
             code = dict(s3_bucket=artifact["bucket"], s3_key=artifact["key"],
                         s3_object_version=artifact["version"], source_code_hash=artifact["sha256_b64"])
@@ -939,7 +1025,7 @@ class StackDispatch(unittest.TestCase):
                                 suffixes = ["[0]"]
                             elif re.search(r"^  for_each\s*=", body, re.M):
                                 keys = {
-                                    "interface": "ecr.api ecr.dkr logs secretsmanager ssm ssmmessages kms",
+                                    "interface": "logs secretsmanager ssm ssmmessages kms",
                                     "api_5xx": "console ws", "api_429": "console ws",
                                     "lambda_errors": "console-api ws-notifier ws-authorizer",
                                     "dynamodb_throttles": "journal events issuer-truth registry connections assertion-replay",
@@ -954,19 +1040,25 @@ class StackDispatch(unittest.TestCase):
                                 attrs.update(authorization="AWS_IAM", http_method="GET" if name == "version" else "POST")
                             if kind.startswith("aws_s3"):
                                 attrs["bucket"] = workload_fixture()["console_bucket_name"]
+                                if name == "release":
+                                    attrs = storage_fixture()[kind]
                             if kind == "aws_route53_record":
                                 attrs.update(name=name.split("_")[0]+".test.example", zone_id="ZFIXTURE",
                                              type=name.split("_")[1].upper(), allow_overwrite=False)
                             changes.extend(change(address + suffix, attrs.copy(), kind) for suffix in suffixes)
                 challenge = change("aws_route53_record.validation[0]",
                                    dict(type="CNAME", zone_id="ZFIXTURE", allow_overwrite=False), "aws_route53_record")
-                if self.state:
+                if self.state and self.state != "storage":
                     challenge["change"]["after"]["name"] = "_challenge.test.example"
                 else:
                     challenge["change"]["after_unknown"] = {"name": True}
                 changes.append(challenge)
-                extra = full_render(changes, self.state)
-            if self.state:
+                extra = full_render(changes, self.state if self.state != "storage" else None)
+            if self.state == "storage":
+                for item in changes:
+                    if item["address"].endswith(".release"):
+                        item["change"].update(before=item["change"]["after"].copy(), actions=["no-op"])
+            elif self.state:
                 for item in changes:
                     item["change"].update(before=item["change"]["after"].copy(), actions=["no-op"])
                 if not self.noop:
@@ -979,7 +1071,11 @@ class StackDispatch(unittest.TestCase):
                 "values": {"root_module": {"resources": [{"mode": "managed", "type": "random_password",
                                                            "address": "random_password.origin_verify",
                                                            "values": {"result": "private diagnostic"}}]}}}}
-            signing_fixture(plan, bool(self.state))
+            signing_fixture(plan, bool(self.state and self.state != "storage"))
+            if self.state == "storage":
+                plan["prior_state"]["values"]["root_module"]["resources"] = [
+                    dict(mode="managed", type=r["type"], address=r["address"], values=r["change"]["before"])
+                    for r in changes if r["address"].endswith(".release")]
             if getattr(self, "pending", False):
                 pending_render(plan, self.planning_inputs)
                 self.damage(plan, root)
@@ -998,7 +1094,10 @@ class StackDispatch(unittest.TestCase):
             self.assertEqual(kwargs["cwd"].relative_to(kwargs["env"]["HOME"]), Path("envs/stack"))
             self.assertIn("-detailed-exitcode", args)
             self.assertNotIn("-json", args)
-            if hasattr(self, "artifact"):
+            if getattr(self, "missing_storage", False):
+                self.assertEqual({f.name for f in kwargs["cwd"].glob("*.tf")},
+                                 {"main.tf", "release.tf", "versions.tf", "backend.tf"})
+            elif hasattr(self, "artifact"):
                 root = kwargs["cwd"]
                 path = next(Path(a.split("=", 1)[1]) for a in args if a.startswith("-var-file="))
                 values = json.loads(path.read_text())
@@ -1021,6 +1120,14 @@ class StackDispatch(unittest.TestCase):
             process.wait.return_value = 0 if self.noop else 2
             return manager
         self.assertEqual(args[1], "apply")
+        if getattr(self, "missing_storage", False):
+            self.assertNotIn(("fixture-test-state", "plans/test/202.storage.tfplan"), self.objects)
+            self.assertIn(("fixture-test-state", self.audit_prefix+"storage/attempts/202/start"), self.objects)
+            self.assertEqual(Path(args[-1]).read_bytes(), self.plan_bytes)
+            self.state = "storage"
+            self.missing_storage = False
+            process.wait.return_value = 0
+            return manager
         self.assertNotIn(("fixture-test-state", "plans/test/202.tfplan"), self.objects)
         self.assertEqual(Path(args[-1]).read_bytes(), self.plan_bytes)
         self.assertTrue(self.objects["fixture-test-state", self.prefix+"attempts/202/start"].startswith(b"202:"))
@@ -1113,9 +1220,7 @@ class StackDispatch(unittest.TestCase):
         def lookup(env, stage, service, action, *args, **kwargs):
             self.assertNotIn(service, ("ssm", "kms"))
             self.assertNotEqual(action, "get-layer-version-by-arn")
-            if action == "describe-images":
-                return dict(imageDetails=[dict(imageDigest="other" if self.failure == "mirror"
-                                              else supply()["keycloak"]["linux_amd64"])])
+            self.assertNotEqual(service, "ecr")
             return self.aws(env, stage, service, action, *args, **kwargs)
 
         return lookup
@@ -1124,7 +1229,7 @@ class StackDispatch(unittest.TestCase):
         from test_terraform_root import supply
         with patch.object(provision, "aws_json", self.federated_fixture()):
             self.dispatch("bind")
-            for self.failure in ("mirror",):
+            with patch.object(provision.installation, "keycloak_image", return_value="quay.io/keycloak/keycloak:26.8.3"):
                 self.dispatch("execute", 1)
                 self.assertFalse(self.objects or self.verbs)
             self.failure = None
@@ -1168,7 +1273,7 @@ class StackDispatch(unittest.TestCase):
                 with self.subTest(phase=phase, case=i), patch.object(subprocess, "run", conflict):
                     snapshots = []
                     self.assertEqual(self.dispatch("execute", 1),
-                                     "::error::console bucket exists or its absence could not be established\n")
+                                     "::error::bucket exists or its absence could not be established\n")
                     self.assertEqual(snapshots, [(self.objects, self.verbs, output.read_bytes())])
                     self.assertNotRegex(output.read_text(), "outcome=|apply_ready=|review_digest=|release=")
                     self.assertNotIn("apply", self.verbs)
@@ -1187,7 +1292,6 @@ class StackDispatch(unittest.TestCase):
         lookup = self.federated_fixture()
         self.dispatch("bind")
         for operation, hint in (("get-bucket-location", "external state bucket"),
-                                ("describe-images", "Ohio Keycloak mirror"),
                                 ("get-bucket-versioning", "Ohio release storage")):
             def fault(env, stage, service, action, *args, **kwargs):
                 if action == operation and not (action == "get-bucket-versioning" and BACKEND["state_bucket"] in args):
@@ -1201,88 +1305,6 @@ class StackDispatch(unittest.TestCase):
                 self.assertNotIn("CANARY", text)
                 self.assertFalse(self.objects or self.verbs)
 
-    def test_parameter_boundary(self):
-        import terraform_test_plan as config
-        lookup = self.federated_fixture()
-        secret = b"CANARY-DO-NOT-PRINT"
-        empty = b"An error occurred (ParameterNotFound) when calling the GetParameter operation: "
-        missing = empty + b"Parameter not found"
-        cases = [
-            (254, b"", empty[:-1], "not found"),
-            (254, b"", empty + b"\n\n", "not found"),
-            (254, b"", b"\r\naws: [ERROR]: " + empty + b"\r\n\r\n", "not found"),
-            (254, b"", empty + b" ", "unknown"),
-            (254, b"", empty + b"\n\n\n", "unknown"),
-            (254, b"", empty + b"request timed out", "unknown"),
-            (254, b"", empty + b"Unknown error", "unknown"),
-            (254, b"", empty + b"AccessDenied", "unknown"),
-            (254, b"", empty + b"\n" + missing, "unknown"),
-            (254, b"", empty + b"conflicting result", "unknown"),
-            (254, b"", empty + b"timeout", "unknown"),
-            (254, b"", empty.replace(b"ParameterNotFound", b"AccessDenied"), "unknown"),
-            (254, b" ", empty, "unknown"),
-            (255, b"", empty, "unknown"),
-            (254, b"", missing, "not found"),
-            (254, b"", empty + secret, "unknown"),
-            (254, b"", empty.replace(b"ParameterNotFound", b"ParameterVersionNotFound")
-             + b"Parameter version not found", "version absent"),
-            (254, b"", empty.replace(b"ParameterNotFound", b"AccessDeniedException")
-             + b"User: arn:fixture:" + secret + b" is not authorized to perform: ssm:GetParameter"
-             + b" on resource: arn:fixture:parameter/test", "access denied"),
-            (254, b"", missing.replace(b"GetParameter ", b"GetParameters "), "unknown"),
-            (254, b"", missing + b"\n" + secret, "unknown"),
-            (254, b"", missing + missing, "unknown"),
-            (254, b"", missing.replace(b"ParameterNotFound", b"Unrecognized"), "unknown"),
-            (254, b"", missing + b"x"*1025, "unknown"),
-            (254, b"{}", missing, "unknown"),
-            (255, b"", missing, "unknown"),
-            (0, b'{"a":1,"a":2}', b"", "malformed response"),
-            (0, b'{"a":NaN}', b"", "malformed response"),
-            (0, b"{"+secret, b"", "malformed response"),
-            (0, b"", b"", "malformed response"),
-            (0, b"[]", b"", "malformed response"),
-            (0, b"["*2000+b"]"*2000, b"", "malformed response"),
-            (0, b"\xff", b"", "malformed response"),
-            (0, b"timeout", b"", "unknown"),
-            (0, b"drift", b"", "malformed response"),
-            (0, None, missing, "unknown"),
-            (0, None, b"", "malformed response"),
-        ]
-
-        for status, out, err, reason in cases:
-            if out == b"timeout":
-                error = subprocess.TimeoutExpired("aws", 30, output=secret, stderr=secret)
-            else:
-                error = None
-            with self.subTest(reason=reason), self.assertRaises(config.PlanError) as stop:
-                with config.parameter_check("enrollment"):
-                    if error:
-                        raise error
-                    config.check_parameter_result(subprocess.CompletedProcess([],status,out,err))
-                    config.strict_json(out)
-                    raise ValueError("malformed enrollment")
-            self.assertIn("enrollment: " + reason, str(stop.exception))
-            self.assertNotIn("CANARY",str(stop.exception))
-
-    def test_legacy_registration_is_not_a_release_record(self):
-        for label in ("registration", "svc-console", "svc-acl", "evidence-issuer", "evidence-network"):
-            with self.assertRaises(ReleaseRefused):
-                provision.installation.parameter(lambda *_: self.fail(), BACKEND, label)
-
-    def test_release_parameter_boundary(self):
-        error = b"An error occurred (AccessDenied) when calling the GetParameter operation: Access denied"
-        empty = error.replace(b"AccessDenied", b"ParameterNotFound").removesuffix(b"Access denied")
-        for status, out, err, reason in [(254, b"", error, "access denied"), (0, b"{}", error, "unknown"),
-                                         (254, b"CANARY", error, "unknown"), (0, b"{", b"", "malformed response"),
-                                         (254, b"", empty, "not found"), (254, b"", empty + error, "unknown")]:
-            def read(*args):
-                return provision.strict_json(deploy_product.aws(*args))
-            result = subprocess.CompletedProcess([], status, out, err)
-            with patch.object(subprocess, "run", return_value=result), self.assertRaises(provision.PlanError) as stop:
-                provision.installation.parameter(read, BACKEND, "enrollment")
-            self.assertIn("enrollment: " + reason, str(stop.exception))
-            self.assertNotRegex(str(stop.exception), "CANARY|14567|/test/")
-
     def test_seven_input_full_plan_and_update(self):
         import terraform_test_plan as config
         from test_deploy_product import IDS, environment, profile_fixture
@@ -1293,8 +1315,8 @@ class StackDispatch(unittest.TestCase):
         self.plan_workflow(config)
         self.assertEqual(self.env["OPERATION"], "PLAN")
         self.dispatch("bind")
-        message = self.dispatch("execute", 1)
-        self.assertIn("mirror", message)
+        with patch.object(provision.installation, "keycloak_image", return_value="foreign.invalid/keycloak:latest"):
+            self.assertIn("Keycloak", self.dispatch("execute", 1))
         profile_fixture(self)
         self.dispatch("bind")
         self.assertIn("dispatch manifest", self.dispatch("execute", 1, CANDIDATE="101:105:" + "f"*64))
@@ -1307,7 +1329,9 @@ class StackDispatch(unittest.TestCase):
         self.verbs.clear()
         before = self.objects.copy()
         def lookup(env, stage, service, action, *args, **kwargs):
-            self.assertNotIn(action, ("put-object", "delete-object", "get-bucket-lifecycle-configuration"))
+            self.assertNotIn(action, ("put-object", "delete-object"))
+            if action == "get-bucket-lifecycle-configuration":
+                self.assertIn(provision.release_bucket(BACKEND), args)
             self.assertNotIn(provision.PLAN_PREFIX, args)
             if action == "describe-availability-zones":
                 return {"AvailabilityZones": [
@@ -1502,7 +1526,7 @@ class StackDispatch(unittest.TestCase):
         self.assertIn("previous apply", self.dispatch("execute", 1))
         self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply"])
         self.assertEqual(len(self.objects), 2)
-        self.assertIn("missing state", self.dispatch("execute", 1, OPERATION="PLAN", GITHUB_JOB="plan", GITHUB_RUN_ID="404"))
+        self.assertIn("missing state", self.dispatch("execute", 1, OPERATION="PLAN", GITHUB_JOB="plan", GITHUB_RUN_ID="404", REVIEW_DIGEST=""))
 
     def product_route(self, *, full=False):
         from test_deploy_product import IDS, environment, profile_fixture
@@ -1515,11 +1539,14 @@ class StackDispatch(unittest.TestCase):
         self.deployed_outputs = IDS | {"console_bucket_name": workload_fixture()["console_bucket_name"]}
 
         def state(env, binding, work):
+            if self.state == "storage":
+                return dict(version=self.state, lineage="fixture", serial=1, storage_only=True, managed_storage=True)
             serial = 3 if self.unversioned and "apply" in self.verbs else 2
             version = {"sha256": str(serial)*64} if self.unversioned else self.state
             return dict(version=version, lineage="fixture", serial=serial,
                         zones=workload_fixture()["availability_zones"], certs=[]) | (
-                {"resources": IDS} if binding.get("release_outputs") else {})
+                {"resources": IDS} if binding.get("release_outputs") else {}) | (
+                dict(managed_storage=True, storage_only=False) if hasattr(self, "missing_storage") else {})
 
         self.enterContext(patch.object(provision, "read_state", state))
         if full:
@@ -1744,7 +1771,12 @@ class StackDispatch(unittest.TestCase):
                   'module.network.aws_vpc_endpoint.interface["kms"]',
                   "module.keycloak.aws_wafv2_web_acl_association.keycloak[0]",
                   "module.keycloak.aws_lb_listener_rule.allowlisted_paths[4]",
-                  "module.network.aws_route_table_association.private[1]",
+                  "module.network.aws_route_table_association.private[1]", "public-db", "direct", "wrong-image",
+                  "private-task", "shared-egress", "subnet-ip", "wrong-arch", "wrong-subnets",
+                  "public4", "public6", "extra-group", "shared-id", "missing-ingress", "self", "prefix",
+                  "default-forward", "admin", "wildcard", "host", "listener", "target", "extra-forward",
+                  "missing-route", "foreign-igw", "waf", "planned-only", "masked-ingress", "regex",
+                  "extra-route", "default-200", "http", "extra-action",
                   'module.observability.aws_cloudwatch_metric_alarm.lambda_errors["acq-sim-test-ws-authorizer"]',
                   'module.observability.aws_cloudwatch_metric_alarm.dynamodb_throttles["acq-sim-test-events"]')
 
@@ -1756,7 +1788,82 @@ class StackDispatch(unittest.TestCase):
             checks = plan["checks"]
             by_address = {row["address"]["to_display"]: row for row in checks}
             check = by_address[console]
-            if fault == "legacy-delete":
+            after = {r["address"]: r["change"]["after"] for r in plan["resource_changes"]}
+            app = after["module.network.aws_security_group.app"]
+            rule = after["module.keycloak.aws_lb_listener_rule.allowlisted_paths[0]"]
+            table = after["module.network.aws_route_table.public"]
+            if fault in ("public4", "public6"):
+                extra = dict(cidr_blocks=["0.0.0.0/0"]) if fault == "public4" else dict(ipv6_cidr_blocks=["::/0"])
+                app["ingress"].append(app["ingress"][0] | dict(security_groups=[]) | extra)
+            elif fault == "planned-only":
+                module = next(m for m in plan["planned_values"]["root_module"]["child_modules"]
+                              if m["address"] == "module.network")
+                next(r for r in module["resources"] if r["address"] == "module.network.aws_security_group.app")[
+                    "values"] = app | dict(ingress=[])
+            elif fault == "missing-ingress":
+                del app["ingress"]
+            elif fault == "masked-ingress":
+                row = next(r for r in plan["resource_changes"] if r["address"] == "module.network.aws_security_group.app")
+                row["change"]["after_unknown"] = {"ingress": [{"security_groups": True}]}
+            elif fault == "extra-group":
+                app["ingress"][0]["security_groups"].append("other")
+            elif fault == "self":
+                app["ingress"][0]["self"] = True
+            elif fault == "prefix":
+                app["ingress"][0]["prefix_list_ids"] = ["pl-test"]
+            elif fault == "shared-id":
+                app["id"] = "alb"
+                after["module.keycloak.aws_ecs_service.keycloak"]["network_configuration"][0]["security_groups"] = ["alb"]
+                for address, record in after.items():
+                    if address.startswith("module.network.aws_vpc_security_group_"):
+                        for key in ("security_group_id", "referenced_security_group_id"):
+                            if record.get(key) == "app":
+                                record[key] = "alb"
+            elif fault == "default-forward":
+                after["module.keycloak.aws_lb_listener.https"]["default_action"] = rule["action"]
+            elif fault == "default-200":
+                default, = after["module.keycloak.aws_lb_listener.https"]["default_action"]
+                default["fixed_response"][0]["status_code"] = "200"
+            elif fault == "http":
+                after["module.keycloak.aws_lb_listener.https"]["protocol"] = "HTTP"
+            elif fault == "extra-action":
+                rule["action"].append(dict(type="forward", target_group_arn="other"))
+            elif fault == "regex":
+                rule["condition"][0]["path_pattern"][0]["regex_values"] = [".*"]
+            elif fault in ("admin", "wildcard"):
+                rule["condition"][0]["path_pattern"][0]["values"] = ["/admin/*" if fault == "admin" else "/*"]
+            elif fault == "host":
+                rule["condition"][1]["host_header"][0]["values"] = ["*.test.example"]
+            elif fault == "listener":
+                rule["listener_arn"] = "other"
+            elif fault == "target":
+                rule["action"][0]["target_group_arn"] = "other"
+            elif fault == "extra-forward":
+                rule["action"][0]["forward"] = [dict(target_group=[dict(arn="other")])]
+            elif fault == "waf":
+                after["module.keycloak.aws_wafv2_web_acl_association.keycloak[0]"]["resource_arn"] = "other"
+            elif fault == "missing-route":
+                table["route"] = []
+            elif fault == "extra-route":
+                table["route"].append(dict(cidr_block="0.0.0.0/1", nat_gateway_id="other"))
+            elif fault == "foreign-igw":
+                table["route"][0]["gateway_id"] = "other"
+            elif fault == "direct":
+                after["module.network.aws_vpc_security_group_ingress_rule.app_from_alb"]["cidr_ipv4"] = "0.0.0.0/0"
+            elif fault == "shared-egress":
+                after["module.network.aws_vpc_security_group_egress_rule.app_to_https"]["security_group_id"] = "db"
+            elif fault == "public-db":
+                after["module.keycloak.aws_rds_cluster_instance.keycloak"]["publicly_accessible"] = True
+            elif fault == "subnet-ip":
+                after["module.network.aws_subnet.public[1]"]["map_public_ip_on_launch"] = True
+            elif fault in ("private-task", "wrong-subnets"):
+                config = after["module.keycloak.aws_ecs_service.keycloak"]["network_configuration"][0]
+                config.update({"assign_public_ip":False} if fault == "private-task" else {"subnets":["private0","private1"]})
+            elif fault == "wrong-image":
+                plan["variables"]["keycloak_image_digest"]["value"] = "quay.io/keycloak/keycloak:latest"
+            elif fault == "wrong-arch":
+                plan["variables"]["keycloak_task_cpu_architecture"]["value"] = "ARM64"
+            elif fault == "legacy-delete":
                 legacy = change("aws_secretsmanager_secret.history_cursor[0]", None, "aws_secretsmanager_secret")
                 legacy["change"].update(before={"name": "private diagnostic"}, actions=["delete"])
                 plan["resource_changes"].append(legacy)
@@ -1816,6 +1923,43 @@ class StackDispatch(unittest.TestCase):
                     if phase != "saved":
                         self.assertNotIn(("fixture-test-state", "plans/test/202.tfplan"), self.objects)
 
+    def test_unversioned_existing_task_ingress_on_all_plan_routes(self):
+        self.product_route(full=True)
+        self.objects[self.artifact["bucket"], self.artifact["key"]] = (self.bundle / "lambda/lambda.zip").read_bytes()
+        self.state, self.unversioned = "null", True
+        del self.rule["NoncurrentVersionExpiration"]
+
+        def extra_grant(args, **kwargs):
+            response = self.tool(args, **kwargs)
+            if args[0] == "terraform" and args[2] == "show":
+                plan = json.loads(response.stdout)
+                address = "module.network.aws_security_group.app"
+                change = next(r["change"] for r in plan["resource_changes"] if r["address"] == address)
+                self.assertEqual(change["actions"], ["no-op"])
+                for side in ("before", "after"):
+                    ingress = change[side]["ingress"]
+                    ingress.append(ingress[0] | dict(security_groups=[], cidr_blocks=["0.0.0.0/0"]))
+                modules = plan["planned_values"]["root_module"]["child_modules"]
+                group = next(r for m in modules for r in m["resources"] if r["address"] == address)
+                group["values"] = change["after"]
+                plan["prior_state"]["values"]["root_module"]["child_modules"] = [
+                    dict(address="module.network", resources=[group])]
+                response.stdout = json.dumps(plan).encode()
+            return response
+
+        for phase in ("PLAN", "APPLY", "unchanged", "saved"):
+            self.noop = phase == "unchanged"
+            if phase == "saved":
+                self.plan()
+                (self.work / "output").unlink()
+                (self.work / "summary").unlink()
+            with self.subTest(phase=phase), patch.object(provision.subprocess, "run", extra_grant):
+                logs = self.dispatch("execute", 1, OPERATION="PLAN" if phase == "PLAN" else "APPLY")
+                self.assertIn("unsafe TEST Keycloak public boundary", logs)
+                self.assertEqual(self.verbs[-1], "show")
+                self.assertFalse({"apply", "output"} & set(self.verbs))
+                self.assertFalse((self.work / "output").exists())
+
     def test_conditional_inventory_uses_resolved_inputs(self):
         with TemporaryDirectory() as directory:
             root = provision.materialize(Path(directory))
@@ -1857,7 +2001,7 @@ class StackDispatch(unittest.TestCase):
         with patch.object(provision.test_preview, "discover", external), patch.object(provision.subprocess, "run", rendered):
             logs = self.dispatch("execute", OPERATION="PLAN")
         self.assertIn("| stack | output | no-op | 22 |", logs)
-        self.assertIn("| network | aws_vpc_endpoint | no-op | 8 |", logs)
+        self.assertIn("| network | aws_vpc_endpoint | no-op | 6 |", logs)
         self.assertNotIn("aws_acm_", logs)
 
     def test_owner_full_route_rejects_wrong_effective_region_before_identity(self):
@@ -2015,11 +2159,78 @@ class StackDispatch(unittest.TestCase):
 
     def test_pending_both_regions_approval_readback_and_issuance(self):
         self.pending_route()
+        def first_create(plan, root):
+            rows = {item["address"]:item["change"] for item in plan["resource_changes"]}
+            task = rows["module.keycloak.aws_ecs_task_definition.keycloak"]
+            del task["after"]["container_definitions"]
+            task["after_unknown"] = {"container_definitions":True}
+            service = rows["module.keycloak.aws_ecs_service.keycloak"]
+            del service["after"]["network_configuration"][0]["subnets"]
+            service["after_unknown"] = {"network_configuration":[{"subnets":[True, True]}]}
+            for index in range(2):
+                subnet = rows[f"module.network.aws_subnet.public[{index}]"]
+                del subnet["after"]["id"]
+                subnet["after_unknown"] = {"id":True}
+                association = rows[f"module.network.aws_route_table_association.public[{index}]"]
+                del association["after"]["subnet_id"]
+                association["after_unknown"] = {"subnet_id":True}
+        self.damage = first_create
         self.plan()
         text = (self.work / "summary").read_text()
         self.assertIn("PENDING ACM — checked during APPLY", text)
         self.assertIn("aws_route53_record.validation[0]", text)
         self.assertNotIn("release=", (self.work / "output").read_text())
+        self.dispatch("execute")
+        self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply", "output"])
+
+    def test_public_boundary_computed_create_ids_on_both_reads(self):
+        self.pending_route()
+
+        def first_create(plan, root):
+            rows = {item["address"]: item["change"] for item in plan["resource_changes"]}
+
+            def defer(address, key):
+                change = rows[address]
+                del change["after"][key]
+                change.setdefault("after_unknown", {})[key] = True
+
+            network, issuer = "module.network.", "module.keycloak."
+            for group in ("app", "alb"):
+                defer(network + "aws_security_group." + group, "id")
+            defer(network + "aws_security_group.app", "ingress")
+            defer(network + "aws_internet_gateway.this", "id")
+            table = network + "aws_route_table.public"
+            if "apply" in self.verbs or self.verbs.count("show") > 1:
+                defer(table, "route")
+            else:
+                del rows[table]["after"]["route"][0]["gateway_id"]
+                rows[table]["after_unknown"] = {"route": [{"gateway_id": True}]}
+            for name, keys in (("ingress_rule.alb_https", ["security_group_id"]),
+                               ("ingress_rule.app_from_alb", ["security_group_id", "referenced_security_group_id"]),
+                               ("ingress_rule.db_from_app", ["referenced_security_group_id"]),
+                               ("egress_rule.alb_to_tasks", ["security_group_id", "referenced_security_group_id"]),
+                               ("egress_rule.app_to_https", ["security_group_id"])):
+                for key in keys:
+                    defer(network + "aws_vpc_security_group_" + name, key)
+            service = rows[issuer + "aws_ecs_service.keycloak"]
+            del service["after"]["network_configuration"][0]["security_groups"]
+            service["after_unknown"] = {"network_configuration": [{"security_groups": [True]}]}
+            defer(issuer + "aws_lb.keycloak", "security_groups")
+            for resource in ("aws_lb.keycloak", "aws_lb_listener.https", "aws_lb_target_group.keycloak",
+                             "aws_wafv2_web_acl.keycloak[0]"):
+                defer(issuer + resource, "arn")
+            defer(issuer + "aws_lb_listener.https", "load_balancer_arn")
+            rows[issuer + "aws_lb_listener.https"]["after_unknown"]["default_action"] = [{"order": True}]
+            for key in ("resource_arn", "web_acl_arn"):
+                defer(issuer + "aws_wafv2_web_acl_association.keycloak[0]", key)
+            for i in range(5):
+                address = issuer + f"aws_lb_listener_rule.allowlisted_paths[{i}]"
+                defer(address, "listener_arn")
+                del rows[address]["after"]["action"][0]["target_group_arn"]
+                rows[address]["after_unknown"]["action"] = [{"target_group_arn": True}]
+
+        self.damage = first_create
+        self.plan()
         self.dispatch("execute")
         self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply", "output"])
 
@@ -2103,6 +2314,9 @@ class StackDispatch(unittest.TestCase):
             if fault in checks:
                 row = checks[fault]
                 row["status"] = row["instances"][0]["status"] = "unknown"
+            elif fault == "network-source":
+                source = root.parents[1] / "modules/network/main.tf"
+                source.write_text(source.read_text().replace("aws_internet_gateway.this.id", "aws_nat_gateway.this.id"))
             elif fault == "extra":
                 source = root / "certificate.tf"
                 source.write_text(source.read_text().replace("    precondition {",
@@ -2133,13 +2347,90 @@ class StackDispatch(unittest.TestCase):
                 dns["after"][fault] = {"zone_id": "ZOTHER", "type": "TXT", "allow_overwrite": True}[fault]
 
         self.damage = damage
-        for fault in ("extra", "reference", "prior", "provider", "duplicate", "missing", "computed", "known", "update",
+        for fault in ("network-source", "extra", "reference", "prior", "provider", "duplicate", "missing", "computed", "known", "update",
                       "account", "zone_id", "type", "allow_overwrite", "module.api.var.edge_origin_verify",
                       "module.console.var.origin_verify_secret", "module.api.aws_lambda_function.console"):
             with self.subTest(fault=fault):
                 self.dispatch("execute", 1)
                 self.assertNotIn("apply", self.verbs)
                 self.assertNotIn("release=", (self.work / "output").read_text())
+
+    def test_storage_state_requires_all_six_owned_resources(self):
+        storage = provision.release_storage
+        bucket = provision.release_bucket(BACKEND)
+        resources = [dict(type=kind, name="release", mode="managed",
+                          provider='provider["registry.terraform.io/hashicorp/aws"]',
+                          instances=[dict(attributes=attrs | dict(id=bucket, arn="arn:aws:s3:::" + bucket))])
+                     for kind, attrs in storage_fixture().items()]
+        self.assertEqual(storage.state(dict(resources=resources), BACKEND),
+                         dict(storage_only=True, managed_storage=True))
+        for kind, field, value in (("aws_s3_bucket", "force_destroy", True),
+                                   ("aws_s3_bucket", "region", "us-east-1"),
+                                   ("aws_s3_bucket_policy", "policy", '{"Statement":[]}'),
+                                   ("aws_s3_bucket_versioning", "versioning_configuration", [{"status":"Suspended"}]),
+                                   ("aws_s3_bucket_ownership_controls", "bucket", BACKEND["state_bucket"])):
+            row = next(r for r in resources if r["type"] == kind)
+            with patch.dict(row["instances"][0]["attributes"], {field:value}), self.assertRaises(provision.PlanError):
+                storage.state(dict(resources=resources), BACKEND)
+        for changes in (resources[:-1], resources + resources[:1], [resources[0] | {"name":"other"}, *resources[1:]]):
+            with self.assertRaises(provision.PlanError):
+                storage.state(dict(resources=changes), BACKEND)
+
+    def test_first_storage_then_separate_stack_review(self):
+        self.product_route(full=True)
+        self.missing_storage = True
+        output = self.work / "output"
+
+        def run(job, review=""):
+            output.unlink(missing_ok=True)
+            self.env.update(GITHUB_JOB=job, REVIEW_DIGEST=review)
+            self.dispatch("bind")
+            self.dispatch("execute")
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+        self.env["OPERATION"] = "PLAN"
+        self.assertEqual(run("plan")["outcome"], "storage_inspected")
+        self.assertIn("full stack not inspected", (self.work / "summary").read_text())
+        self.assertFalse(self.objects)
+        self.env["OPERATION"] = "APPLY"
+        first = run("plan")
+        self.assertEqual(first["outcome"], "storage_changed")
+        self.assertNotIn("release", first)
+        self.assertEqual(list(self.objects), [(BACKEND["state_bucket"], "plans/test/202.storage.tfplan")])
+        self.dispatch("execute", 1, GITHUB_JOB="apply", REVIEW_DIGEST=first["review_digest"])
+        self.dispatch("execute", 1, GITHUB_JOB="storage_apply", REVIEW_DIGEST="0"*64)
+        self.assertNotIn("apply", self.verbs)
+        self.assertEqual(run("storage_apply", first["review_digest"])["outcome"], "storage_applied")
+        self.assertFalse(any(bucket == self.artifact["bucket"] for bucket, _ in self.objects))
+        self.dispatch("execute", 1)
+        self.assertEqual(self.verbs.count("apply"), 1)
+        resume = dict(GITHUB_JOB="plan", GITHUB_RUN_ID="404", OPERATION="PLAN", REVIEW_DIGEST="")
+        success = (BACKEND["state_bucket"], self.audit_prefix + "storage/attempts/202/success")
+        with patch.dict(self.objects, {success: b"wrong state"}):
+            self.assertIn("storage state changed", self.dispatch("execute", 1, **resume))
+        with patch.dict(self.objects):
+            del self.objects[success]
+            self.assertIn("previous apply incident", self.dispatch("execute", 1, **resume))
+        with patch.object(self, "missing_storage", True):
+            self.assertIn("missing existing release storage", self.dispatch("execute", 1, **resume))
+        with patch.object(self, "state", None):
+            self.assertIn("missing state", self.dispatch("execute", 1, **resume))
+        with patch.object(provision.time, "time", return_value=provision.datetime.fromisoformat(
+                "2026-12-16T10:14:59+00:00").timestamp()):
+            self.assertIn("15 minutes", self.dispatch("execute", 1, **resume))
+        self.assertFalse(any(bucket == self.artifact["bucket"] for bucket, _ in self.objects))
+        self.dispatch("execute", **resume)
+        self.assertIn("outcome=inspected", output.read_text())
+        self.assertEqual(self.verbs.count("apply"), 1)
+        second = run("continued_plan")
+        self.assertEqual(second["outcome"], "changed")
+        self.assertNotEqual(first["review_digest"], second["review_digest"])
+        self.dispatch("execute", 1, GITHUB_JOB="apply", REVIEW_DIGEST=first["review_digest"])
+        self.assertEqual(self.verbs.count("apply"), 1)
+        fields = run("apply", second["review_digest"])
+        self.check_terminal(fields)
+        self.assertEqual(self.verbs.count("apply"), 2)
+        self.assertEqual(sum(b == self.artifact["bucket"] for b, _ in self.objects), 1)
 
     def test_product_changed_requires_apply_then_post_state(self):
         import verify_test_release as verify
@@ -2731,7 +3022,7 @@ class StackDispatch(unittest.TestCase):
         self.failure = provision.ReleaseRefused("private diagnostic")
         self.assertIn("incident 202", self.dispatch("execute", 1))
         self.assertIn("previous apply incident", self.dispatch(
-            "execute", 1, GITHUB_RUN_ID="404", OPERATION="PLAN", GITHUB_JOB="plan"))
+            "execute", 1, GITHUB_RUN_ID="404", OPERATION="PLAN", GITHUB_JOB="plan", REVIEW_DIGEST=""))
         self.assertEqual(self.objects["fixture-test-state", self.prefix+"incidents/202/errored.tfstate"],
                          b"private emergency state")
         self.assertIn("previous apply", self.dispatch("execute", 1))

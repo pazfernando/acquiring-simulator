@@ -1,5 +1,7 @@
 # TEST Operation A access and delivery — 2026-12-17
 
+> **Historical TEST setup clauses superseded, 18 December 2026.** For hosted Operation A use the [first-install decision](../WI-ACQ-DELIVERY/adr-test-first-install-20261218.md) for access, storage and approval sequencing. Earlier conflicting prerequisites are not installation steps.
+
 Fernando Paz selected this direction in WI-ACQ-DELIVERY. This succeeds [access and environment §1](adr-operation-a-access-and-environment.md) **only for TEST**. Preserve other environments, historical reviews and [rev4](design/access-realization/design-rev4.md) scenarios except for certificate-based client identity and its prerequisites. Not a release, risk acceptance or migration approval.
 
 ## Identity at each boundary

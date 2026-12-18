@@ -1,0 +1,45 @@
+variable "release_policy" { type = string }
+
+resource "aws_s3_bucket" "release" {
+  bucket        = var.release_artifact_bucket_name
+  force_destroy = false
+  lifecycle { prevent_destroy = true }
+}
+
+resource "aws_s3_bucket_ownership_controls" "release" {
+  bucket = aws_s3_bucket.release.bucket
+  rule { object_ownership = "BucketOwnerEnforced" }
+  lifecycle { prevent_destroy = true }
+}
+
+resource "aws_s3_bucket_public_access_block" "release" {
+  bucket                  = aws_s3_bucket.release.bucket
+  block_public_acls       = true
+  ignore_public_acls      = true
+  block_public_policy     = true
+  restrict_public_buckets = true
+  lifecycle { prevent_destroy = true }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "release" {
+  bucket = aws_s3_bucket.release.bucket
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+  lifecycle { prevent_destroy = true }
+}
+
+resource "aws_s3_bucket_versioning" "release" {
+  bucket = aws_s3_bucket.release.bucket
+  versioning_configuration { status = "Enabled" }
+  lifecycle { prevent_destroy = true }
+}
+
+resource "aws_s3_bucket_policy" "release" {
+  bucket     = aws_s3_bucket.release.bucket
+  policy     = var.release_policy
+  depends_on = [aws_s3_bucket_public_access_block.release]
+  lifecycle { prevent_destroy = true }
+}

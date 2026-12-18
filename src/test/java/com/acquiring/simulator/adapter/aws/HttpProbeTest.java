@@ -37,6 +37,7 @@ class HttpProbeTest {
  void checkCase(String mode,String tag,String amount,String expected) throws Exception {
   var now=Instant.now();
   var sent=now.minusSeconds(mode.startsWith("old")?8*86400:mode.equals("rollover")?86400:mode.equals("active")?2:60);
+  boolean retired=Set.of("retired","oldRetired","new","rollover").contains(mode);
   String fixture="SIM-"+tag+"-001";
   var dec=switch(tag){case "APP"->CredentialDecision.APPROVE;case "DEC"->CredentialDecision.DECLINE;default->CredentialDecision.TIMEOUT;};
   String text="""
@@ -45,12 +46,9 @@ class HttpProbeTest {
        mode.startsWith("old")?",\"priorAuthorizationId\":\""+R+"\"":mode.equals("risk")?",\"risk\":\"reject\"":
        mode.equals("badLink")?",\"priorAuthorizationId\":\"AUTH-ABSENT\"":"");
   byte[] data=text.getBytes(); var ref=ChannelRequestValidator.validate(data);
-  var b=TestMandates.issue(new ConsolePrincipal("https://test.invalid","demo","console-demo","acq-test-console",Set.of("console.demo"),now.plusSeconds(240)),new ConsoleHistoryMandateRegistry.Mandate("demo",1,A,M,T),ref,data,now);
+  var b=TestMandates.issue(new ConsolePrincipal("https://test.invalid",HostedDemoMandates.PRESENTER,"console-demo","acq-test-console",Set.of("console.demo"),now.plusSeconds(240)),HostedDemoMandates.OWNER,ref,data,now);
   var req=new TestRest.Request(b,data,()->{});
   var db=mock(DynamoDbClient.class);
-  var retired=Set.of("retired","oldRetired","new","rollover").contains(mode);
-  var profile=new Profile(List.of(new AcquirerFixture(A,List.of(Route.DOMESTIC))),List.of(new MerchantFixture(M,A)),List.of(new TerminalFixture(T,M)),List.of(new CredentialRange(retired?"SIM-DEC-":"SIM-"+tag+"-",retired?CredentialDecision.DECLINE:dec,Route.DOMESTIC)));
-  var ctx=new AuthorizedContext(A,M,"console",T,Set.of(Route.DOMESTIC));
   String key=A+"|"+M+"|"+P;
   var fp=TestMandates.hash(("1000|USD|"+fixture+"|"+T+"|"+ref.entryMode().name()+"|"+ref.cvm().name()+"|true|PASS").getBytes());
   var claim=new AuthorizationRecord(R,key,A,M,P,1000,"USD",fixture,T,ref.entryMode(),ref.cvm(),true,RiskIndicator.PASS,Route.DOMESTIC,fp,1,AuthorizationState.AWAITING,DecisionSource.NONE,null,null,sent,null,null,sent.plusSeconds(86400));
@@ -77,7 +75,9 @@ class HttpProbeTest {
   var proof=receipt;
   var row=mode.equals("unsent")?claim:proof==null?intent:intent.withOutcome(AuthorizationState.valueOf(proof.stateAfter()),DecisionSource.ISSUER,null,slot);
   long ver=mode.equals("unsent")?1L:proof==null?2L:proof.journalVersion();
-  try(var config=mockStatic(AwsRuntime.AtomicConfig.class);
+  var active=HostedDemoMandates.profile();
+  try(var profiles=mockStatic(HostedDemoMandates.class);
+      var config=mockStatic(AwsRuntime.AtomicConfig.class);
       var rt=mockStatic(AwsRuntime.class);
       var repos=mockConstruction(DynamoAuthorizationRepository.class,(repo,unused)->{
         if(mode.equals("restart"))when(repo.findLatestByBusinessKey(key)).thenThrow(new IllegalStateException("unreadable"));
@@ -99,10 +99,12 @@ class HttpProbeTest {
     config.when(AwsRuntime.AtomicConfig::fromEnvironment).thenReturn(
             new AwsRuntime.AtomicConfig("events","test","QA-TEST-1"));
     rt.when(()->AwsRuntime.env("JOURNAL_TABLE")).thenReturn("journal");
+    profiles.when(HostedDemoMandates::profile).thenReturn(retired
+        ? new Profile(active.acquirers(),active.merchants(),active.terminals(),
+            List.of(new CredentialRange("SIM-DEC-",CredentialDecision.DECLINE,Route.DOMESTIC)))
+        : active);
     rt.when(()->AwsRuntime.env("REGISTRY_TABLE")).thenReturn("registry");
     rt.when(()->AwsRuntime.env("CONSOLE_SUBJECT")).thenReturn("console");
-    rt.when(()->AwsRuntime.registry(db,"CONFIG#ACTIVE",Profile.class)).thenReturn(profile);
-    rt.when(()->AwsRuntime.caller("svc-console")).thenReturn(ctx);
     var grants=mock(TestMandates.class);
     var role="arn:aws:iam::123456789012:role/acq-sim-test-console-api";
     when(grants.current(eq(b.mandateRef()),any())).thenReturn(b);
