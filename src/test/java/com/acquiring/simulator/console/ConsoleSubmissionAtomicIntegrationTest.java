@@ -13,7 +13,6 @@ import com.acquiring.simulator.channel.SyntheticInstructionMaterializer;
 import com.acquiring.simulator.config.SimulatorProperties;
 import com.acquiring.simulator.domain.AuthorizationService;
 import com.acquiring.simulator.domain.IdentifierSource;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventManifest;
 import com.acquiring.simulator.domain.event.EventTableKeys;
@@ -146,7 +145,7 @@ class ConsoleSubmissionAtomicIntegrationTest {
         createTable(journalTable);
         createTable(eventTable);
         delegate = new DynamoAuthorizationRepository(db, journalTable);
-        store = new DynamoEventStore(db, eventTable, manifest(CAPACITY),
+        store = new DynamoEventStore(db, eventTable, manifest(),
                 new EventValidator(), CLOCK, CriticalWriteComposer.NONE);
         issuer = new StubIssuerSimulator();
         guarded = new GuardedRepository(delegate);
@@ -241,19 +240,16 @@ class ConsoleSubmissionAtomicIntegrationTest {
      */
     private AuthorizationService atomicService() {
         return new AuthorizationService(guarded, issuer, PROPERTIES, CLOCK,
-                new DynamoClaimGateway(store, delegate, journalTable, eventTable, CAPACITY,
+                new DynamoClaimGateway(store, delegate, journalTable,
                         ENVIRONMENT, INSTANCE),
-                new DynamoDispatchIntentGateway(store, delegate, journalTable, eventTable,
-                        CAPACITY, ENVIRONMENT, INSTANCE, new SyntheticInstructionMaterializer()),
-                new DynamoResultGateway(store, delegate, journalTable, eventTable, CAPACITY,
+                new DynamoDispatchIntentGateway(store, delegate, journalTable, ENVIRONMENT, INSTANCE, new SyntheticInstructionMaterializer()),
+                new DynamoResultGateway(store, delegate, journalTable,
                         ENVIRONMENT, INSTANCE),
                 IdentifierSource.randomHex());
     }
 
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-
-    private static EventManifest manifest(CriticalCapacity capacity) {
-        return OperationAManifest.manifest(capacity);
+    private static EventManifest manifest() {
+        return OperationAManifest.manifest();
     }
 
     private static DemoConsoleAuthorizer authorizer(ConsoleTokenClaims claims) {

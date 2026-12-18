@@ -48,7 +48,7 @@ import java.util.Objects;
  * <p><strong>Not production-wired.</strong> This class is not referenced by
  * {@code AuthorizationService} or {@code AwsRuntime}. It has no HTTP route, no endpoint, no
  * runtime activation, no key custody and no downstream call. It does not authenticate a sender,
- * approve keys, approve capacity or invent a deadline; those inputs must come from the transport
+ * approve keys or invent a deadline; those inputs must come from the transport
  * and composition boundaries. The runtime stays inactive and P1 G6 Security remains open.</p>
  */
 public final class SignedEvidenceAdmissionService {

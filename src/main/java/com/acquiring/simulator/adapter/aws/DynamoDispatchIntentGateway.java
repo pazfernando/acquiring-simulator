@@ -2,7 +2,6 @@ package com.acquiring.simulator.adapter.aws;
 
 import com.acquiring.simulator.domain.event.CanonicalEventCodec;
 import com.acquiring.simulator.domain.event.CommittedVersionEvidence;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventAppendResult;
 import com.acquiring.simulator.domain.event.EventDeduplication;
 import com.acquiring.simulator.domain.event.EventSubmission;
@@ -27,27 +26,20 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  * consistent lookup; it is never converted to "not sent".
  *
  * <p>The adapter never calls {@link DynamoAuthorizationRepository#markDispatched} and never appends
- * a legacy event, so a failed intent cannot fall back to the old dispatch path. Capacity is
- * mandatory and explicit: the O8 numbers remain PROPOSED, so no budget is defaulted here.
- *
- * <p><strong>Not activated in {@code AwsRuntime}.</strong> Result coupling (confirmed outcome and
- * terminal-event atomicity) is a later slice, so the runtime stays on the legacy dispatch path.
+ * a legacy event, so a failed intent cannot fall back to the old dispatch path.
  */
 public final class DynamoDispatchIntentGateway implements DispatchIntentGateway {
 
     private final DynamoEventStore store;
     private final DynamoAuthorizationRepository repository;
     private final String journalTable;
-    private final String eventTable;
-    private final CriticalCapacity capacity;
     private final String environment;
     private final String instanceId;
     private final OutboundInstructionMaterializer materializer;
 
     public DynamoDispatchIntentGateway(DynamoEventStore store,
-            DynamoAuthorizationRepository repository, String journalTable, String eventTable,
-            CriticalCapacity capacity, String environment, String instanceId) {
-        this(store, repository, journalTable, eventTable, capacity, environment, instanceId, null);
+            DynamoAuthorizationRepository repository, String journalTable, String environment, String instanceId) {
+        this(store, repository, journalTable, environment, instanceId, null);
     }
 
     /**
@@ -55,14 +47,11 @@ public final class DynamoDispatchIntentGateway implements DispatchIntentGateway 
      * with the dispatch intent. A materialization failure commits nothing and permits no send.
      */
     public DynamoDispatchIntentGateway(DynamoEventStore store,
-            DynamoAuthorizationRepository repository, String journalTable, String eventTable,
-            CriticalCapacity capacity, String environment, String instanceId,
+            DynamoAuthorizationRepository repository, String journalTable, String environment, String instanceId,
             OutboundInstructionMaterializer materializer) {
         this.store = Objects.requireNonNull(store, "store");
         this.repository = Objects.requireNonNull(repository, "repository");
         this.journalTable = requireText(journalTable, "journalTable");
-        this.eventTable = requireText(eventTable, "eventTable");
-        this.capacity = Objects.requireNonNull(capacity, "capacity");
         this.environment = requireText(environment, "environment");
         this.instanceId = requireText(instanceId, "instanceId");
         this.materializer = materializer;
@@ -92,8 +81,8 @@ public final class DynamoDispatchIntentGateway implements DispatchIntentGateway 
 
         EventSubmission submission = PossibleSendCriticalComposer.submission(claim, correlation,
                 environment, instanceId, now);
-        PossibleSendCriticalComposer composer = PossibleSendCriticalComposer.withSlotAccounting(
-                journalTable, eventTable, claim, correlation, now, capacity, originalInstruction);
+        PossibleSendCriticalComposer composer = PossibleSendCriticalComposer.create(
+                journalTable, claim, correlation, now, originalInstruction);
 
         try {
             EventAppendResult result = store.append(submission, composer);
@@ -104,7 +93,7 @@ public final class DynamoDispatchIntentGateway implements DispatchIntentGateway 
                         "dispatch-intent identity exists with different content");
             };
         } catch (TransactionCanceledException aborted) {
-            // The conditioned business transition failed: no intent, no event, no slot. This is a
+            // The conditioned business transition failed: no intent, no event. This is a
             // definite rejection of this attempt, not an ambiguous send.
             return new Decision(Status.NOT_COMMITTED, null, "transaction cancelled");
         } catch (SdkException ambiguous) {

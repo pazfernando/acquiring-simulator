@@ -12,7 +12,6 @@ import com.acquiring.simulator.adapter.aws.LateEvidenceAdmissionGateway;
 import com.acquiring.simulator.config.SimulatorProperties;
 import com.acquiring.simulator.domain.AuthorizationService;
 import com.acquiring.simulator.domain.IdentifierSource;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventManifest;
 import com.acquiring.simulator.domain.event.EventTableKeys;
@@ -61,7 +60,6 @@ import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.BillingMode;
 import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
-import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
 import software.amazon.awssdk.services.dynamodb.model.KeyType;
 import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
@@ -71,12 +69,12 @@ import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
 /**
  * P1b6d service-level late-admission branch against DynamoDB Local. One service call makes exactly
  * one admission attempt; a recorded result is read back with its committed version; repeated calls
- * add no second event, HEAD advance or slot; on-time (delivery-delayed) evidence is routed once to
+ * add no second event, HEAD advance; on-time (delivery-delayed) evidence is routed once to
  * the normal verified-result port; refusal and unknown add nothing.
  *
  * <p>The {@link DownstreamReply} is the explicit internal non-cryptographic seam. No C4/P6
  * verification, no public endpoint, no automatic financial recovery and no runtime wiring are
- * exercised. Capacity is an explicit test example; the O8 numbers remain PROPOSED.
+ * exercised.
  */
 @Testcontainers
 class DynamoLateEvidenceServiceIntegrationTest {
@@ -84,8 +82,7 @@ class DynamoLateEvidenceServiceIntegrationTest {
     @Container static final GenericContainer<?> DYNAMO = new GenericContainer<>(
             DockerImageName.parse("amazon/dynamodb-local:2.6.1")).withExposedPorts(8000);
 
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext("SIM", "ACQ-A", "MERCHANT-A", "TX-001");
     private static final String AUTHORIZATION_ID = "AUTH-001";
@@ -144,7 +141,7 @@ class DynamoLateEvidenceServiceIntegrationTest {
         db.deleteTable(b -> b.tableName(journalTable));
     }
 
-    @Test void serviceLateAdmissionCommitsOnceThenReplaysWithoutASecondEventOrSlot() {
+    @Test void serviceLateAdmissionCommitsOnceThenReplaysWithoutASecondEvent() {
         dispatchedIntent();
 
         LateEvidenceOutcome first = service()
@@ -156,7 +153,6 @@ class DynamoLateEvidenceServiceIntegrationTest {
         assertThat(first.evidence().agreesWith(2L, 3L)).isTrue();
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(repository.readLateEvidenceReceipt(AUTHORIZATION_ID).orElseThrow()
                 .deliveryReceiptId()).isEqualTo("SVC-" + AUTHORIZATION_ID);
 
@@ -167,10 +163,9 @@ class DynamoLateEvidenceServiceIntegrationTest {
                 .isEqualTo(LateEvidenceAdmission.Status.REPLAY);
         assertThat(replay.recorded()).isTrue();
         assertThat(replay.evidence().agreesWith(2L, 3L)).isTrue();
-        // No second event, HEAD advance, receipt replacement or slot reservation.
+        // No second event, HEAD advance, receipt replacement.
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(repository.readLateEvidenceReceipt(AUTHORIZATION_ID).orElseThrow()
                 .deliveryReceiptId()).isEqualTo("SVC-" + AUTHORIZATION_ID);
     }
@@ -194,7 +189,6 @@ class DynamoLateEvidenceServiceIntegrationTest {
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(2L, 3L)).isTrue();
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
     }
 
     @Test void serviceRoutesOnTimeEvidenceThroughTheNormalResultPortOnce() {
@@ -209,7 +203,6 @@ class DynamoLateEvidenceServiceIntegrationTest {
         assertThat(first.evidence().agreesWith(2L, 3L)).isTrue();
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         // The normal verified-result path, not the late composer, wrote the result.
         assertThat(repository.readLateEvidenceReceipt(AUTHORIZATION_ID)).isEmpty();
 
@@ -220,7 +213,6 @@ class DynamoLateEvidenceServiceIntegrationTest {
                 LateEvidenceAdmission.Status
                         .NORMAL_RESULT_ADMISSION);
         assertThat(eventRows()).hasSize(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
     }
 
     @Test void serviceRefusalWritesNothing() {
@@ -235,7 +227,6 @@ class DynamoLateEvidenceServiceIntegrationTest {
         assertThat(refused.recorded()).isFalse();
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().state())
                 .isEqualTo(AuthorizationState.AWAITING);
         assertThat(repository.readLateEvidenceReceipt(AUTHORIZATION_ID)).isEmpty();
@@ -250,17 +241,15 @@ class DynamoLateEvidenceServiceIntegrationTest {
                 LateEvidenceAdmission.Status.UNKNOWN);
         assertThat(unknown.recorded()).isFalse();
         assertThat(eventRows()).isEmpty();
-        assertThat(slotRow()).isEmpty();
     }
 
     private AuthorizationService service() {
         return new AuthorizationService(repository, new NoDownstream(), PROPERTIES,
                 Clock.fixed(DELIVERED_AT, ZoneOffset.UTC), unusedClaim(), unusedIntent(),
-                new DynamoResultGateway(store, repository, journalTable, eventTable, CAPACITY,
+                new DynamoResultGateway(store, repository, journalTable,
                         "SIM", "BOOT-P1B6D"),
                 null,
-                LateEvidenceAdmissionGateway.over(store, repository, journalTable, eventTable,
-                        CAPACITY, "SIM", "BOOT-P1B6D"),
+                LateEvidenceAdmissionGateway.over(store, repository, journalTable, "SIM", "BOOT-P1B6D"),
                 IdentifierSource.randomHex());
     }
 
@@ -278,13 +267,12 @@ class DynamoLateEvidenceServiceIntegrationTest {
 
     private AuthorizationRecord dispatchedIntent() {
         AuthorizationRecord claim = claim();
-        ClaimGateway.Decision claimed = new DynamoClaimGateway(store, repository, journalTable,
-                eventTable, CAPACITY, "SIM", "BOOT-P1B6D")
+        ClaimGateway.Decision claimed = new DynamoClaimGateway(store, repository, journalTable, "SIM", "BOOT-P1B6D")
                 .claim(claim, "CORR-CLAIM-001", CLAIMED_AT);
         assertThat(claimed.status()).isEqualTo(ClaimGateway.Status.CLAIMED);
 
         DispatchIntentGateway.Decision intent = new DynamoDispatchIntentGateway(store, repository,
-                journalTable, eventTable, CAPACITY, "SIM", "BOOT-P1B6D")
+                journalTable, "SIM", "BOOT-P1B6D")
                 .dispatchIntent(claim, DISPATCH_CORRELATION, DISPATCHED_AT);
         assertThat(intent.status()).isEqualTo(DispatchIntentGateway.Status.COMMITTED);
         assertThat(intent.evidence().agreesWith(1L, 2L)).isTrue();
@@ -322,15 +310,6 @@ class DynamoLateEvidenceServiceIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private AuthorizationRecord claim() {

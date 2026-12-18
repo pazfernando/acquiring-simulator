@@ -12,7 +12,6 @@ import com.acquiring.simulator.channel.C4VerificationException;
 import com.acquiring.simulator.channel.C4VerifiedAttestation;
 import com.acquiring.simulator.domain.event.CanonicalEventCodec;
 import com.acquiring.simulator.domain.event.CommittedVersionEvidence;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventAppendResult;
 import com.acquiring.simulator.domain.event.EventDeduplication;
 import com.acquiring.simulator.domain.event.EventSubmission;
@@ -63,13 +62,12 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  * reference, never the proof, signature or a second payload. It is written only after trusted
  * context authorization, real C4 verification and real signed-P5/P6 binding, so unauthorized
  * material cannot poison it. A repeated conflict keeps the first witness and advances no business
- * version, source sequence, critical slot or receipt; a persistence failure can neither delete nor
+ * version, source sequence or receipt; a persistence failure can neither delete nor
  * change the established outcome.</p>
  *
  * <p>The first admission uses the existing {@link EvidenceReceiptCriticalComposer} and therefore the
  * same one {@code TransactWriteItems}: business record, explicitly advanced committed version,
- * critical result event, EVENT HEAD, dedupe metadata, optional critical slot and normalized receipt.
- * Capacity is mandatory and explicit; the O8 numbers remain PROPOSED, so no budget is defaulted.
+ * critical result event, EVENT HEAD, dedupe metadata and normalized receipt.
  * The original-wire hash is computed by the binder from the persisted bytes, never from a caller
  * argument.</p>
  *
@@ -176,16 +174,13 @@ public final class SignedEvidenceReceiptGateway {
     private final TrustedContextAuthorizer contextAuthorizer;
     private final ConflictRecorder conflictRecorder;
     private final String journalTable;
-    private final String eventTable;
-    private final CriticalCapacity capacity;
     private final String environment;
     private final String instanceId;
 
     public SignedEvidenceReceiptGateway(DynamoEventStore store,
             DynamoAuthorizationRepository repository, OriginalInstructionReader originals,
-            TrustedContextAuthorizer contextAuthorizer, String journalTable, String eventTable,
-            CriticalCapacity capacity, String environment, String instanceId) {
-        this(store, repository, originals, contextAuthorizer, journalTable, eventTable, capacity,
+            TrustedContextAuthorizer contextAuthorizer, String journalTable, String environment, String instanceId) {
+        this(store, repository, originals, contextAuthorizer, journalTable,
                 environment, instanceId,
                 repository == null ? null : repository::recordEvidenceConflict);
     }
@@ -196,8 +191,7 @@ public final class SignedEvidenceReceiptGateway {
      */
     public SignedEvidenceReceiptGateway(DynamoEventStore store,
             DynamoAuthorizationRepository repository, OriginalInstructionReader originals,
-            TrustedContextAuthorizer contextAuthorizer, String journalTable, String eventTable,
-            CriticalCapacity capacity, String environment, String instanceId,
+            TrustedContextAuthorizer contextAuthorizer, String journalTable, String environment, String instanceId,
             ConflictRecorder conflictRecorder) {
         this.store = Objects.requireNonNull(store, "store");
         this.repository = Objects.requireNonNull(repository, "repository");
@@ -205,8 +199,6 @@ public final class SignedEvidenceReceiptGateway {
         this.contextAuthorizer = Objects.requireNonNull(contextAuthorizer, "contextAuthorizer");
         this.conflictRecorder = Objects.requireNonNull(conflictRecorder, "conflictRecorder");
         this.journalTable = requireText(journalTable, "journalTable");
-        this.eventTable = requireText(eventTable, "eventTable");
-        this.capacity = Objects.requireNonNull(capacity, "capacity");
         this.environment = requireText(environment, "environment");
         this.instanceId = requireText(instanceId, "instanceId");
     }
@@ -223,6 +215,18 @@ public final class SignedEvidenceReceiptGateway {
     public Decision admit(C4CarrierCandidate candidate, C4EvidenceAttestation signed,
             C4AuthenticatedTransportContext context, C4KeyRegistry registry,
             byte[] receivedResponse0110) {
+        return admit(candidate, signed, context, registry, receivedResponse0110, false);
+    }
+
+    Decision admitTestNetwork(C4CarrierCandidate candidate, C4EvidenceAttestation signed,
+            C4AuthenticatedTransportContext context, C4KeyRegistry registry,
+            byte[] receivedResponse0110) {
+        return admit(candidate, signed, context, registry, receivedResponse0110, true);
+    }
+
+    private Decision admit(C4CarrierCandidate candidate, C4EvidenceAttestation signed,
+            C4AuthenticatedTransportContext context, C4KeyRegistry registry,
+            byte[] receivedResponse0110, boolean testNetwork) {
         Objects.requireNonNull(candidate, "candidate");
         Objects.requireNonNull(signed, "signed");
         Objects.requireNonNull(context, "context");
@@ -238,7 +242,8 @@ public final class SignedEvidenceReceiptGateway {
         // 2. Real C4 verification: signature, key, principal, role, mandate, hashes.
         C4VerifiedAttestation verified;
         try {
-            verified = C4EvidenceVerifier.verify(candidate, context, registry);
+            verified = testNetwork ? C4EvidenceVerifier.verifyTestNetwork(candidate, context, registry)
+                    : C4EvidenceVerifier.verify(candidate, context, registry);
         } catch (C4VerificationException rejected) {
             return refused("C4 evidence verification was refused");
         }
@@ -338,8 +343,8 @@ public final class SignedEvidenceReceiptGateway {
             DownstreamReply reply = new DownstreamReply(
                     signed.correlationId(), IssuerDecision.valueOf(decision.result()), availableAt);
             submission = ResultCriticalComposer.submission(record, reply, environment, instanceId);
-            composer = EvidenceReceiptCriticalComposer.withSlotAccounting(
-                    journalTable, eventTable, record, verified, signed, decision, capacity);
+            composer = EvidenceReceiptCriticalComposer.create(
+                    journalTable, record, verified, signed, decision);
         } catch (IllegalArgumentException inconsistent) {
             // The record was read strongly but the authenticated evidence does not describe it.
             return refused("signed evidence does not describe the persisted original");

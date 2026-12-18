@@ -194,6 +194,8 @@ public final class C4P6SignedFieldBinder {
                     C4P6BindingViolation.ENVIRONMENT_BINDING, "environmentId", null);
         }
         switch (verified.verificationScope()) {
+            case TEST_NETWORK_ISSUER_ED25519 ->
+                    requireSender(currentContext.authenticatedSender(), C4RelayAttestation.PRINCIPAL, "testNetwork");
             case DIRECT_ED25519_AND_TRUST_BINDINGS_VERIFIED ->
                     requireSender(
                             currentContext.authenticatedSender(),

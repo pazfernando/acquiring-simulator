@@ -4,24 +4,117 @@ import re
 import shutil
 import sys
 import json
+import hashlib
 
 SOURCE = Path(__file__).resolve().parents[1] / "infra/terraform"
 DEPLOY_TYPES = {"aws_iam_role", "aws_iam_policy", "aws_iam_role_policy_attachment"}
 OIDC_TYPE = "aws_iam_openid_connect_provider"
 
 
+def verify_iam_template(path):
+    # The first source Deny refers to the not-yet-created key ARN. Bind that
+    # expression (and the two role dependencies) to reviewed source bytes.
+    if hashlib.sha256(path.read_bytes()).hexdigest() != "29b4738c719cfd63d400f2aa57ba0c1c7e0b5579c6e2ad6429411f454a3b3035":
+        raise ValueError("unreviewed TEST issuer policy source")
+
+
+def issuer_policies(account, arn):
+    role = f"arn:aws:iam::{account}:role/acq-sim-test-"
+    def allow(sid, principal, action, **extra):
+        return dict(Sid=sid, Effect="Allow", Principal={"AWS": principal}, Action=action, Resource="*", **extra)
+    key = dict(Version="2012-10-17", Statement=[
+        allow("ManageWithoutSigning", f"arn:aws:iam::{account}:root",
+              ["kms:DescribeKey", "kms:GetKeyPolicy", "kms:PutKeyPolicy", "kms:ListResourceTags",
+               "kms:TagResource", "kms:UntagResource", "kms:GetPublicKey", "kms:ListGrants"]),
+        allow("IssuerOnly", role+"issuer", "kms:Sign",
+              Condition={"StringEquals": {"kms:SigningAlgorithm": "ED25519_SHA_512"}}),
+        allow("VerifyLocally", role+"processor", "kms:GetPublicKey")])
+    source = dict(Version="2012-10-17", Statement=[dict(Effect="Deny", Action="kms:Sign", Resource=arn,
+        Condition={"ArnNotEquals": {"lambda:SourceFunctionArn":
+                   f"arn:aws:lambda:us-east-2:{account}:function:acq-sim-test-issuer"}})])
+    return key, source
+
+
+def policy_matches(raw, expected):
+    from terraform_test_plan import strict_json
+    try:
+        actual = strict_json(raw)
+        # Policy services may reorder statements and multi-action lists.
+        def normalized(policy):
+            for row in policy["Statement"]:
+                if isinstance(row["Action"], list):
+                    row["Action"] = sorted(row["Action"])
+            policy["Statement"].sort(key=lambda row: row.get("Sid", ""))
+            return policy
+        return normalized(actual) == normalized(expected)
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return False
+
+
+ISSUER = "aws_kms_key.issuer"
+SOURCE_DENY = "aws_iam_role_policy.issuer_source"
+
+
+def check_issuer_plan(plan, account, fresh, error):
+    rows = {r["address"]: r for r in plan["resource_changes"] if r["mode"] == "managed"}
+    prior = (plan.get("prior_state") or {}).get("values", {}).get("root_module", {}).get("resources", [])
+    for address, kind in ((ISSUER, "aws_kms_key"), (SOURCE_DENY, "aws_iam_role_policy")):
+        row = rows.get(address)
+        if not row or row["type"] != kind or row["change"]["actions"] != (["create"] if fresh else ["no-op"]):
+            raise error("missing or changed TEST issuer identity")
+        old = [r for r in prior if r.get("address") == address]
+        if fresh and old or not fresh and (len(old) != 1 or old[0].get("mode") != "managed"
+                or old[0]["type"] != kind or old[0]["values"] != row["change"]["before"]
+                or row["change"]["before"] != row["change"]["after"]):
+            raise error("unverified prior TEST issuer identity")
+    key = rows[ISSUER]["change"]["after"]
+    arn = key.get("arn")
+    if not fresh and (not re.fullmatch(rf"arn:aws:kms:us-east-2:{account}:key/[0-9a-f]{{8}}-(?:[0-9a-f]{{4}}-){{3}}[0-9a-f]{{12}}", arn or "")
+                      or key.get("key_id") != arn.split("/")[-1]):
+        raise error("missing prior TEST issuer ARN")
+    key_policy, source_policy = issuer_policies(account, arn)
+    source = rows[SOURCE_DENY]["change"]
+    after = source["after"]
+    unknown = source.get("after_unknown", {})
+    if (not policy_matches(key.get("policy"), key_policy)
+            or rows[ISSUER]["change"].get("after_unknown", {}).get("policy")
+            or after.get("name") != "test-issuer-source"
+            or not (after.get("role") == "acq-sim-test-issuer"
+                    or fresh and after.get("role") is None and unknown.get("role") is True)
+            or not (fresh and not arn and after.get("policy") is None and unknown.get("policy") is True
+                    or arn and not unknown.get("policy") and policy_matches(after.get("policy"), source_policy))):
+        raise error("unverified TEST signing or source restriction")
+    verify_iam_template(SOURCE / "test-diagnostic/iam.tftpl")
+
+
+def check_issuer_state(snapshot, account, error):
+    prior, rows = [], []
+    for resource in snapshot["resources"]:
+        if resource["mode"] != "managed":
+            continue
+        address = resource["type"] + "." + resource["name"]
+        if address not in (ISSUER, SOURCE_DENY):
+            continue
+        if resource.get("module") or len(resource["instances"]) != 1 or any(r["address"] == address for r in rows):
+            raise error("ambiguous TEST signing state")
+        instance = resource["instances"][0]
+        if {"status", "index_key", "deposed"} & instance.keys():
+            raise error("unusable TEST signing state")
+        values = instance["attributes"]
+        row = dict(address=address, mode="managed", type=resource["type"])
+        prior.append(row | dict(values=values))
+        rows.append(row | dict(change=dict(before=values, after=values, actions=["no-op"])))
+    check_issuer_plan(dict(resource_changes=rows, prior_state={"values":{"root_module":{"resources":prior}}}),
+                      account, False, error)
+
+
 def supply():
     from verify_test_release import parse, require
     pins = parse((SOURCE / "test-diagnostic/supply.json").read_bytes())
-    require(re.fullmatch(r"arn:aws:lambda:us-east-2:590474943231:layer:AWS-Parameters-and-Secrets-Lambda-Extension-Arm64:[1-9][0-9]*",
-                         pins["extension"]) and type(pins["live"]) is bool
+    require(pins.keys() == {"live", "keycloak"} and type(pins["live"]) is bool
             and all(re.fullmatch("sha256:[a-f0-9]{64}", pins["keycloak"][k])
                     for k in ("index", "linux_amd64")), "invalid TEST supply pins")
     return pins
-
-
-def extension_pin():
-    return supply()["extension"]
 
 
 def specialize_services(root, modules):
@@ -36,31 +129,49 @@ def specialize_services(root, modules):
     replace(root / "variables_inputs.tf", r'^variable "\w+_truststore_\w+" \{.*?^\}\n', "", 4)
     replace(modules / "identity/variables.tf", r'^variable "truststore_uris" \{.*?^\}\n', "", 1)
     service = modules / "mtls"
-    # IAM registry keys use logical client IDs, not the imported user subjects.
-    replace(root / "main.tf", r' && var.test_service_subjects != null', '', 2)
-    replace(root / "main.tf", r'subject        = var.test_service_subjects.(console|acl)$',
-            r'subject        = "svc-\1"', 2)
-    replace(root / "variables_inputs.tf", r'^variable "test_service_subjects" \{.*?^\}\n', '', 1)
+    shutil.copyfile(SOURCE / "test-diagnostic/iam.tftpl", root / "iam.tf")
+    verify_iam_template(root / "iam.tf")
+    replace(root / "main.tf", r'^  test_acl_identity = .*?^  \}\) : null$', '  test_acl_fqdn       = var.acl_fqdn\n', 1)
+    replace(root / "main.tf", r'^  authorizer_artifact = var.mtls_authorizer_artifact.*?^  \} : null$',
+            '  test_authority       = { registry_arn = module.data.table_arns["registry"] }', 2)
+    replace(root / "main.tf", r'^    module.mtls_\w+.authorizer_function_name,\n', '', 2)
+    replace(root / "variables_inputs.tf", r'^variable "(test_service_subjects|test_acl_identity|mtls_authorizer_artifact|acl_audience|simulator_audience)" \{.*?^\}\n', '', 5)
+    replace(service / "variables.tf", r'^variable "(authorizer_artifact|authorizer_handler|expected_audience|required_scope)" \{.*?^\}\n', '', 4)
+    replace(service / "variables.tf", r'^variable "test_authority" \{.*?^\}',
+            'variable "test_authority" { type = object({ registry_arn = string }) }', 1)
+    replace(service / "outputs.tf", r'^output "authorizer_function_name" \{.*?^\}', '', 1)
+    main = service / "main.tf"
+    replace(main, r'^resource "aws_iam_role" "authorizer" .*?(?=^resource "aws_api_gateway_rest_api")', '', 1)
+    replace(main, r'^resource "aws_lambda_permission" "authorizer" .*?^\}', '', 1)
+    replace(main, r'^resource "aws_api_gateway_authorizer" "mtls" .*?^\}', '', 1)
+    replace(main, r'^  (rest_api_id|resource_id)        =', r'  \1   =', 2)
+    replace(main, r'^  http_method + = "ANY".*?^  request_parameters = [^\n]+',
+            '  http_method   = "POST"\n  authorization = "AWS_IAM"', 1)
+    replace(main, r'aws_api_gateway_authorizer.mtls.id,',
+            'aws_api_gateway_method.proxy_any.authorization,\n      aws_api_gateway_integration.proxy.uri,', 1)
+    replace(main, r'mTLS \+ OAuth boundary', 'IAM boundary', 1)
+    api = modules / "api/main.tf"
+    replace(api, r'^resource "aws_iam_policy" "test_acl_identity" .*?(?=^resource "aws_lambda_function")',
+            'output "console_role_name" { value = aws_iam_role.console.name }\n\n', 1)
+    replace(api, r'^  layers + = var.environment[^\n]+\n', '', 1)
+    replace(api, r'^      TEST_ACL_ENABLED .*?^      PARAMETERS_SECRETS_EXTENSION_LOG_LEVEL = "ERROR"',
+            '      TEST_ACL_ENABLED = "true"\n      TEST_ACL_FQDN    = var.test_acl_fqdn', 1)
+    replace(api, r'var.test_acl_identity != null', 'length(var.test_acl_fqdn) > 0', 2)
+    replace(api, r', aws_iam_role_policy_attachment.test_acl_identity', '', 1)
+    replace(modules / "api/variables.tf", r'^variable "test_acl_identity" \{.*?^\}',
+            'variable "test_acl_fqdn" { type = string }', 1)
     replace(service / "main.tf", r'^  disable_execute_api_endpoint = true$',
-            '  binary_media_types          = local.test_processor ? ["application/octet-stream"] : []\n'
+            '  binary_media_types           = local.test_processor ? ["application/octet-stream"] : []\n'
             '  disable_execute_api_endpoint = true', 1)
     replace(service / "main.tf", r'^      aws_api_gateway_integration.proxy.id,$',
             '      aws_api_gateway_integration.proxy.id,\n      aws_api_gateway_integration.version[*].id,\n'
             '      aws_api_gateway_rest_api.this.binary_media_types,', 1)
     shutil.copyfile(SOURCE / "test-diagnostic/services.tftpl", service / "services.tf")
-    grants = {"network_grants": [], "signing_grants": [], "issuer_policy": [], "network_policy": []}
+    grants = {"network_grants": [], "issuer_policy": [], "network_policy": []}
     from verify_test_release import bootstrap_evidence, bootstrap_scope
     if bootstrap_scope.get() is not None:
-        profile, services = bootstrap_evidence("identity"), bootstrap_evidence("services")
+        profile = bootstrap_evidence("identity")
         account = profile["account"]
-        def signing(identity):
-            parameter = f"arn:aws:ssm:us-east-2:{account}:parameter{identity['parameter_name']}"
-            return [
-                dict(Effect="Allow", Action="ssm:GetParameter", Resource=parameter),
-                dict(Effect="Allow", Action="kms:Decrypt", Resource=identity["kms_key_arn"],
-                     Condition={"StringEquals": {"kms:ViaService": "ssm.us-east-2.amazonaws.com",
-                                                 "kms:EncryptionContext:PARAMETER_ARN": parameter}})]
-
         def invoke(source, target):
             prefix = f"arn:aws:lambda:us-east-2:{account}:function:acq-sim-test-"
             return dict(Effect="Allow", Action="lambda:InvokeFunction", Resource=prefix+target+":test",
@@ -73,13 +184,11 @@ def specialize_services(root, modules):
                                    "Null": {"dynamodb:LeadingKeys": "false"}})
 
         grants["network_grants"] = [invoke("processor", "network")]
-        grants["signing_grants"] = signing(services["processor_identity"])
-        grants["network_policy"] = signing(services["evidence"]["network"]) + [
-            invoke("network", "issuer"), rows("registry", ["dynamodb:GetItem"], "ENV#test#EVIDENCE#ISSUER-SIM")]
-        grants["issuer_policy"] = signing(services["evidence"]["issuer"]) + [
+        grants["network_policy"] = [invoke("network", "issuer")]
+        grants["issuer_policy"] = [
             rows("issuer-truth", ["dynamodb:GetItem", "dynamodb:PutItem"], "ISSUER#*")]
     (service / "grants.tf").write_text("locals {\n" + "".join(
-        f"  {key} = {json.dumps(value, sort_keys=True)}\n" for key, value in grants.items()) + "}\n")
+        f"  {key:14} = {json.dumps(value, sort_keys=True)}\n" for key, value in grants.items()) + "}\n")
     api = modules / "api/main.tf"
     replace(api, r'^  statement \{\n    sid    = "JournalReadWrite".*?^  \}\n\n  # N-06.*?^  \}\n',
             '''  statement {
@@ -116,18 +225,9 @@ def specialize_services(root, modules):
     }''', 1)
     replace(service / "variables.tf", r'^variable "truststore_\w+" \{.*?^\}\n', "", 2)
     replace(service / "main.tf", r"^  mutual_tls_authentication \{.*?^  \}\n", "", 1)
-    for old, new in (("ReadTestCertificateBinding", "ReadTestServiceGrant"),
-                     ("ForAllValues:StringLike", "ForAllValues:StringEquals"),
-                     ("ENV#test#TLS#*", "ENV#test#SERVICE#${var.test_authority.subject}"),
-                     ("MTLS_DOMAIN", "SERVICE_DOMAIN"),
-                     ("SERVICE_SUBJECT", "SERVICE_CLIENT"),
-                     ("mTLS leaf + OAuth", "OAuth"), ("mTLS + OAuth", "OAuth"),
-                     ("mTLS boundary", "HTTPS boundary")):
-        replace(service / "main.tf", re.escape(old), new, 1)
-    body = (service / "main.tf").read_text()
-    for control in ('authorization      = "CUSTOM"', 'authorizer_result_ttl_in_seconds = 0',
-                    'security_policy          = "TLS_1_2"', 'disable_execute_api_endpoint = true',
-                    'identity_source                  = "method.request.header.Authorization"'):
+    body = main.read_text()
+    for control in ('authorization = "AWS_IAM"', 'http_method   = "POST"',
+                    'security_policy          = "TLS_1_2"', 'disable_execute_api_endpoint = true'):
         if control not in body:
             raise ValueError("missing TEST REST protection")
     for path in (root / "main.tf", root / "variables_inputs.tf", *service.glob("*.tf")):
@@ -138,7 +238,7 @@ def specialize_services(root, modules):
     if bootstrap_scope.get() is not None:
         # Only a locally constructed public realm reaches the task definition.
         # Pass as data, never interpolate the document in shell source.
-        realm = json.dumps(bootstrap_evidence("registration"), separators=(",", ":"), sort_keys=True)
+        realm = json.dumps(bootstrap_evidence("realm"), separators=(",", ":"), sort_keys=True)
         if any(value in realm for value in ("${", "%{", "credentials", "privateKey", "password")):
             raise ValueError("unsafe TEST realm")
         command = """umask 077; mkdir -p /opt/keycloak/data/import; printf '%s' "$1" > /opt/keycloak/data/import/acq-test-realm.json; exec /opt/keycloak/bin/kc.sh start --import-realm"""
@@ -191,14 +291,6 @@ def materialize(destination):
     alarms.write_text(alarms.read_text().replace(condition, "count = 1"))
     shutil.copyfile(SOURCE / "modules/identity/test/outputs.tftpl",
                     modules / "identity/outputs.tf")
-    # The isolated root accepts only the reviewed publisher and version.
-    api = modules / "api/variables.tf"
-    text, count = re.subn(r'^      can\(regex\("\^arn:aws:lambda:us-east-2:.*extension_arn\)\) &&$',
-                          f'      var.test_acl_identity.extension_arn == "{extension_pin()}" &&\n'
-                          '      length(var.test_acl_identity.extension_arn) > 0 &&', api.read_text(), flags=re.M)
-    if count != 1:
-        raise ValueError("unexpected extension validation")
-    api.write_text(text)
     records = re.findall(r'^resource "aws_route53_record" "(\w+)" \{$', (root / "dns.tf").read_text(), re.M)
     if len(set(records)) != 7:
         raise ValueError("unexpected test DNS records")
@@ -283,6 +375,26 @@ def guard_legacy_history(resource, values, error):
 
 
 def guard_resource(resource, values, role, bucket, error):
+    if resource["type"] == "aws_kms_key" and values:
+        if (resource.get("module") or resource.get("module_address")
+                or resource.get("address", "aws_kms_key.issuer") != "aws_kms_key.issuer"
+                or resource.get("name", "issuer") != "issuer"
+                or values.get("key_usage") != "SIGN_VERIFY"
+                or values.get("customer_master_key_spec") != "ECC_NIST_EDWARDS25519"
+                or values.get("multi_region") is not False or values.get("is_enabled") is not True
+                or values.get("enable_key_rotation") or values.get("bypass_policy_lockout_safety_check")
+                or values.get("custom_key_store_id")):
+            raise error("unexpected TEST issuer key; reconcile privately")
+    if resource["type"] in ("aws_kms_grant", "aws_kms_key_policy", "aws_kms_alias"):
+        raise error("unexpected TEST key delegation")
+    if (resource["type"] == "aws_api_gateway_authorizer" or
+            resource["type"] == "aws_api_gateway_method" and values and (
+                values.get("authorization") != "AWS_IAM" or values.get("http_method") not in ("GET", "POST")) or
+            resource["type"] == "aws_lambda_function" and values.get("layers") or
+            resource["type"] == "aws_lambda_function" and any(
+                "TEST_ACL_IDENTITY_PARAMETER" in (item.get("variables") or {}) or
+                "SERVICE_CLIENT" in (item.get("variables") or {}) for item in values.get("environment") or [])):
+        raise error("legacy TEST service identity requires reconciliation")
     if values.get("mutual_tls_authentication") or "ENV#test#TLS#" in (values.get("policy") or ""):
         raise error("legacy TEST certificate state requires private reconciliation")
     if resource["type"] == "aws_lambda_function" and any(

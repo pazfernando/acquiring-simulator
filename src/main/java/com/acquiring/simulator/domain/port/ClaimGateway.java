@@ -10,7 +10,7 @@ import java.util.Objects;
  *
  * <p>A caller invokes {@link #claim} <em>instead of</em> {@link AuthorizationRepository#claim}
  * followed by a separate event append. Implementations must commit the business record, business
- * head, critical claim event, EVENT head, dedupe metadata and any slot reservation in ONE atomic
+ * head, critical claim event, EVENT head, dedupe metadata in ONE atomic
  * transaction, and must never dispatch payment, resend a request or retry the write.
  *
  * <p>The returned {@link Decision} is the claim response the service acts on. {@code evidence} is

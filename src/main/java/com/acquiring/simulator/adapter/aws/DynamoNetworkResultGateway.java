@@ -2,7 +2,6 @@ package com.acquiring.simulator.adapter.aws;
 
 import com.acquiring.simulator.domain.event.CanonicalEventCodec;
 import com.acquiring.simulator.domain.event.CommittedVersionEvidence;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventAppendResult;
 import com.acquiring.simulator.domain.event.EventDeduplication;
 import com.acquiring.simulator.domain.event.EventSubmission;
@@ -35,8 +34,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  * issuer-confirmed outcome has already advanced the conditioned pair and is retained untouched.
  *
  * <p>This adapter never resends, never reverses, never calls {@code updateOutcome},
- * {@code markDispatched}, a legacy event append or a legacy rejection append. Capacity is mandatory
- * and explicit: the O8 numbers remain PROPOSED, so no budget is defaulted here.
+ * {@code markDispatched}, a legacy event append or a legacy rejection append.
  * <strong>Not activated in {@code AwsRuntime}</strong>; {@code AuthorizationService} now consumes the
  * port, while runtime activation remains a later slice.
  */
@@ -48,19 +46,14 @@ public final class DynamoNetworkResultGateway implements NetworkResultGateway {
     private final DynamoEventStore store;
     private final DynamoAuthorizationRepository repository;
     private final String journalTable;
-    private final String eventTable;
-    private final CriticalCapacity capacity;
     private final String environment;
     private final String instanceId;
 
     public DynamoNetworkResultGateway(DynamoEventStore store,
-            DynamoAuthorizationRepository repository, String journalTable, String eventTable,
-            CriticalCapacity capacity, String environment, String instanceId) {
+            DynamoAuthorizationRepository repository, String journalTable, String environment, String instanceId) {
         this.store = Objects.requireNonNull(store, "store");
         this.repository = Objects.requireNonNull(repository, "repository");
         this.journalTable = requireText(journalTable, "journalTable");
-        this.eventTable = requireText(eventTable, "eventTable");
-        this.capacity = Objects.requireNonNull(capacity, "capacity");
         this.environment = requireText(environment, "environment");
         this.instanceId = requireText(instanceId, "instanceId");
     }
@@ -75,7 +68,7 @@ public final class DynamoNetworkResultGateway implements NetworkResultGateway {
         EventSubmission submission = NetworkRejectedCriticalComposer.submission(intent, evidence,
                 environment, instanceId);
         NetworkRejectedCriticalComposer composer = NetworkRejectedCriticalComposer
-                .withSlotAccounting(journalTable, eventTable, intent, evidence, capacity);
+                .create(journalTable, intent, evidence);
 
         try {
             EventAppendResult result = store.append(submission, composer);
@@ -86,7 +79,7 @@ public final class DynamoNetworkResultGateway implements NetworkResultGateway {
                         "network rejection identity exists with different content");
             };
         } catch (TransactionCanceledException aborted) {
-            // Conditioned transition failed: no rejection, no event, no HEAD advance, no slot.
+            // Conditioned transition failed: no rejection, no event, no HEAD advance.
             // A competing issuer-confirmed outcome is left exactly as stored.
             return new Decision(Status.NOT_COMMITTED, null, null, "transaction cancelled");
         } catch (SdkException ambiguous) {

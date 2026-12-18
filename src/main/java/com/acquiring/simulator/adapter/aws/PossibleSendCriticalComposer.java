@@ -1,7 +1,6 @@
 package com.acquiring.simulator.adapter.aws;
 
 import com.acquiring.simulator.domain.event.CanonicalEvent;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventActor;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDurability;
@@ -10,7 +9,6 @@ import com.acquiring.simulator.domain.event.EventReason;
 import com.acquiring.simulator.domain.event.EventSourceWrapper;
 import com.acquiring.simulator.domain.event.EventStatus;
 import com.acquiring.simulator.domain.event.EventSubmission;
-import com.acquiring.simulator.domain.event.EventTableKeys;
 import com.acquiring.simulator.domain.event.EventTask;
 import com.acquiring.simulator.domain.event.OperationAManifest;
 import com.acquiring.simulator.domain.model.AuthorizationRecord;
@@ -28,15 +26,14 @@ import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.Put;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
-import software.amazon.awssdk.services.dynamodb.model.Update;
 
 /**
  * Atomic dispatch-intent composition (observation contract O3, transition POSSIBLE_SEND).
  *
  * <p>The conditioned business transition, its explicitly advanced committed journal version, the
- * immutable critical event, the EVENT head and dedupe metadata, and the optional critical slot
- * reservation all travel in ONE {@code TransactWriteItems} call. A failed condition commits nothing:
- * no partial dispatch intent, no event, no sequence advance and no slot.
+ * immutable critical event, the EVENT head and dedupe metadata
+ * all travel in ONE {@code TransactWriteItems} call. A failed condition commits nothing:
+ * no partial dispatch intent, no event, no sequence advance.
  *
  * <p>This is the smallest send-boundary composer. It records that a send is now <em>possible</em>;
  * it does not invoke the downstream, return a payment result or recover an ambiguous send. An
@@ -50,10 +47,6 @@ import software.amazon.awssdk.services.dynamodb.model.Update;
  * version, so a missing, legacy or concurrently changed claim fails closed. The internal CAS counter
  * advances to 1 as the lost-update guard; the public committed version advances to 2 explicitly and
  * is never derived from the CAS counter.
- *
- * <p>Slot accounting is opt-in via {@link #withSlotAccounting}. There is no implicit capacity: the
- * O8 numbers remain PROPOSED, so a caller without an explicit {@link CriticalCapacity} gets no slot
- * write rather than a silently active budget.
  *
  * <p><strong>Not production-wired.</strong> This class is not referenced by
  * {@code AuthorizationService} or {@code AwsRuntime}; result coupling and service activation are a
@@ -82,20 +75,16 @@ public final class PossibleSendCriticalComposer implements CriticalWriteComposer
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'").withZone(ZoneOffset.UTC);
 
     private final String journalTable;
-    private final String eventTable;
     private final AuthorizationRecord claim;
     private final AuthorizationRecord intent;
-    private final CriticalCapacity capacity;
     private final byte[] originalInstruction0100;
 
-    private PossibleSendCriticalComposer(String journalTable, String eventTable,
-            AuthorizationRecord claim, AuthorizationRecord intent, CriticalCapacity capacity,
+    private PossibleSendCriticalComposer(String journalTable,
+            AuthorizationRecord claim, AuthorizationRecord intent,
             byte[] originalInstruction0100) {
         this.journalTable = Objects.requireNonNull(journalTable, "journalTable");
-        this.eventTable = Objects.requireNonNull(eventTable, "eventTable");
         this.claim = Objects.requireNonNull(claim, "claim");
         this.intent = Objects.requireNonNull(intent, "intent");
-        this.capacity = capacity;
         if (originalInstruction0100 != null) {
             if (originalInstruction0100.length == 0) {
                 throw new IllegalArgumentException(
@@ -107,43 +96,20 @@ public final class PossibleSendCriticalComposer implements CriticalWriteComposer
         }
     }
 
-    /** Dispatch-intent composition without slot accounting; no capacity value is implied. */
-    public static PossibleSendCriticalComposer withoutSlotAccounting(String journalTable,
-            String eventTable, AuthorizationRecord claim, String dispatchCorrelationId,
+    public static PossibleSendCriticalComposer create(String journalTable, AuthorizationRecord claim, String dispatchCorrelationId,
             Instant dispatchedAt) {
-        return withoutSlotAccounting(journalTable, eventTable, claim, dispatchCorrelationId,
+        return create(journalTable, claim, dispatchCorrelationId,
                 dispatchedAt, null);
     }
 
     /**
      * Dispatch-intent composition that also persists the exact outbound {@code 0100} octets in the
-     * same transaction; no capacity value is implied.
+     * same transaction.
      */
-    public static PossibleSendCriticalComposer withoutSlotAccounting(String journalTable,
-            String eventTable, AuthorizationRecord claim, String dispatchCorrelationId,
+    public static PossibleSendCriticalComposer create(String journalTable, AuthorizationRecord claim, String dispatchCorrelationId,
             Instant dispatchedAt, byte[] originalInstruction0100) {
-        return new PossibleSendCriticalComposer(journalTable, eventTable, claim,
-                intent(claim, dispatchCorrelationId, dispatchedAt), null, originalInstruction0100);
-    }
-
-    /** Dispatch-intent composition that reserves one critical slot against the explicit budget. */
-    public static PossibleSendCriticalComposer withSlotAccounting(String journalTable,
-            String eventTable, AuthorizationRecord claim, String dispatchCorrelationId,
-            Instant dispatchedAt, CriticalCapacity capacity) {
-        return withSlotAccounting(journalTable, eventTable, claim, dispatchCorrelationId,
-                dispatchedAt, capacity, null);
-    }
-
-    /**
-     * Dispatch-intent composition that reserves one critical slot and persists the exact outbound
-     * {@code 0100} octets in the same transaction.
-     */
-    public static PossibleSendCriticalComposer withSlotAccounting(String journalTable,
-            String eventTable, AuthorizationRecord claim, String dispatchCorrelationId,
-            Instant dispatchedAt, CriticalCapacity capacity, byte[] originalInstruction0100) {
-        return new PossibleSendCriticalComposer(journalTable, eventTable, claim,
-                intent(claim, dispatchCorrelationId, dispatchedAt),
-                Objects.requireNonNull(capacity, "capacity"), originalInstruction0100);
+        return new PossibleSendCriticalComposer(journalTable, claim,
+                intent(claim, dispatchCorrelationId, dispatchedAt), originalInstruction0100);
     }
 
     /**
@@ -195,14 +161,10 @@ public final class PossibleSendCriticalComposer implements CriticalWriteComposer
             EventSourceWrapper wrapper) {
         requireSendIntentSubmission(submission, wrapper);
 
-        List<TransactWriteItem> items = new ArrayList<>(3);
+        List<TransactWriteItem> items = new ArrayList<>();
         items.add(TransactWriteItem.builder().put(recordPut()).build());
         if (originalInstruction0100 != null) {
             items.add(TransactWriteItem.builder().put(originalInstructionPut()).build());
-        }
-        if (capacity != null) {
-            items.add(TransactWriteItem.builder()
-                    .update(slotUpdate(submission.context(), submission.storedAt())).build());
         }
         return List.copyOf(items);
     }
@@ -310,36 +272,6 @@ public final class PossibleSendCriticalComposer implements CriticalWriteComposer
                         .build());
         return Put.builder().tableName(journalTable).item(item)
                 .conditionExpression("attribute_not_exists(pk)")
-                .build();
-    }
-
-    /**
-     * Reserve one critical slot in the same transaction. Mirrors the claim reservation: the first
-     * write is admitted only when the explicit budget is positive, so a zero budget cannot be
-     * overrun by creating the counter.
-     */
-    private Update slotUpdate(EventContext context, String storedAt) {
-        return Update.builder()
-                .tableName(eventTable)
-                .key(Map.of(
-                        "pk", DynamoAuthorizationRepository.text(
-                                EventTableKeys.capacityPartition(context)),
-                        "sk", DynamoAuthorizationRepository.text(
-                                EventTableKeys.capacitySortKey())))
-                .conditionExpression("(attribute_not_exists(#used) AND :budget > :zero)"
-                        + " OR #used < :budget")
-                .updateExpression("SET #budget = :budget, #updatedAt = :updated"
-                        + " ADD #used :one")
-                .expressionAttributeNames(Map.of(
-                        "#used", "usedSlots",
-                        "#budget", "slotBudget",
-                        "#updatedAt", "updatedAt"))
-                .expressionAttributeValues(Map.of(
-                        ":one", AttributeValue.builder().n("1").build(),
-                        ":zero", AttributeValue.builder().n("0").build(),
-                        ":budget", AttributeValue.builder()
-                                .n(Integer.toString(capacity.criticalSlotBudget())).build(),
-                        ":updated", DynamoAuthorizationRepository.text(storedAt)))
                 .build();
     }
 

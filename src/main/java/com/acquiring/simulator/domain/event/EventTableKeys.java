@@ -50,18 +50,4 @@ public final class EventTableKeys {
     public static String dedupeSortKey(EventDedupeKey key) {
         return "P#" + key.producerId() + "#E#" + key.eventId();
     }
-
-    /**
-     * Technical slot-accounting partition for one operation context. This is collector-owned
-     * accounting metadata, NOT an event partition: range reads over {@link #eventPartition} never
-     * see it. The exact layout is reviewable; it encodes no business rule.
-     */
-    public static String capacityPartition(EventContext context) {
-        return eventPartition(context) + "#CAPACITY";
-    }
-
-    /** Single counter row inside the capacity partition. */
-    public static String capacitySortKey() {
-        return "SLOTS";
-    }
 }

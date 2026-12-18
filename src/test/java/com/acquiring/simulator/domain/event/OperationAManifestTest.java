@@ -7,13 +7,7 @@ import org.junit.jupiter.api.Test;
 
 class OperationAManifestTest {
 
-    /**
-     * Test-only example capacity. The owner has not approved O8 numbers; production wiring must
-     * inject approved values, which is why the manifest factory has no implicit default.
-     */
-    private static final CriticalCapacity EXAMPLE_CAPACITY = new CriticalCapacity(5, 8);
-
-    private final EventManifest manifest = OperationAManifest.manifest(EXAMPLE_CAPACITY);
+    private final EventManifest manifest = OperationAManifest.manifest();
 
     @Test void declaresEveryOperationATaskFromTheObservationContract() {
         assertThat(manifest.tasks()).extracting(EventManifest.TaskDeclaration::task)
@@ -45,23 +39,6 @@ class OperationAManifestTest {
                 .filteredOn(EventManifest.ProducerDeclaration::criticalAuthority)
                 .extracting(EventManifest.ProducerDeclaration::producerId)
                 .containsExactly(OperationAManifest.PRODUCER_PROCESSOR);
-    }
-
-    @Test void criticalBudgetIsInjectedNotEmbeddedInTheManifest() {
-        assertThat(manifest.maxCriticalEventsPerOperation()).isEqualTo(5);
-        assertThat(manifest.criticalSlotBudget()).isEqualTo(8);
-
-        EventManifest other = OperationAManifest.manifest(new CriticalCapacity(2, 12));
-        assertThat(other.maxCriticalEventsPerOperation()).isEqualTo(2);
-        assertThat(other.criticalSlotBudget()).isEqualTo(12);
-    }
-
-    @Test void capacityPolicyRejectsAnInconsistentBudget() {
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new CriticalCapacity(5, 4))
-                .isInstanceOf(IllegalArgumentException.class);
-        org.assertj.core.api.Assertions.assertThatThrownBy(
-                        () -> OperationAManifest.manifest(null))
-                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test void boundedReasonVocabularyIsDeclared() {

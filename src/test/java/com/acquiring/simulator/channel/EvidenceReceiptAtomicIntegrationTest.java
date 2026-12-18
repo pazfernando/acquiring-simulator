@@ -16,7 +16,6 @@ import com.acquiring.simulator.adapter.aws.PossibleSendCriticalComposer;
 import com.acquiring.simulator.adapter.aws.ResultCriticalComposer;
 import com.acquiring.simulator.domain.event.CanonicalEvent;
 import com.acquiring.simulator.domain.event.CanonicalEventJson;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventAppendResult;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDeduplication;
@@ -82,7 +81,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  * <p>Each positive case builds the real persisted {@code 0100} and received {@code 0110} octets,
  * signs the fixture's exact attestation with an ephemeral in-memory Ed25519 key, runs the real
  * DIRECT verifier and the real P6 binder, then composes the confirmed record, committed version,
- * critical event, HEAD, dedupe, slot and normalized evidence receipt in one transaction.</p>
+ * critical event, HEAD, dedupe and normalized evidence receipt in one transaction.</p>
  *
  * <p>This proves local transaction mechanics only. No service/HTTP caller, late envelope,
  * key custody, runtime wiring or AWS effect is exercised. Ephemeral test keys are never written
@@ -112,9 +111,7 @@ class EvidenceReceiptAtomicIntegrationTest {
     private static final Instant DISPATCHED_AT = Instant.parse("2026-11-18T12:00:01Z");
     private static final Instant EVIDENCE_AT = Instant.parse("2026-11-18T12:00:01Z");
 
-    /** Test-only example capacity; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext(ENV, "ACQ-A", "MERCHANT-A", TRANSACTION_ID);
 
@@ -155,7 +152,7 @@ class EvidenceReceiptAtomicIntegrationTest {
         db.deleteTable(b -> b.tableName(journalTable));
     }
 
-    @Test void verifiedApprovedResultCommitsReceiptRecordEventHeadDedupeAndSlotInOneTransaction()
+    @Test void verifiedApprovedResultCommitsReceiptRecordEventHeadDedupeInOneTransaction()
             throws Exception {
         Dispatched dispatched = awaitDispatchedIntent();
         Chain chain = approvedChain(dispatched.intent());
@@ -177,7 +174,6 @@ class EvidenceReceiptAtomicIntegrationTest {
 
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
 
         ProcessorEvidenceReceipt receipt = repository
                 .readEvidenceReceipt(ENV, ISSUER, "EVID-001").orElseThrow();
@@ -216,18 +212,18 @@ class EvidenceReceiptAtomicIntegrationTest {
                 chain.decision().reason(),
                 chain.decision().authorizationReference(),
                 chain.decision().scope());
-        assertThatThrownBy(() -> EvidenceReceiptCriticalComposer.withSlotAccounting(
-                journalTable, eventTable, dispatched.intent(), chain.verified(),
-                chain.signed(), otherAmount, CAPACITY))
+        assertThatThrownBy(() -> EvidenceReceiptCriticalComposer.create(
+                journalTable, dispatched.intent(), chain.verified(),
+                chain.signed(), otherAmount))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("amountMinor");
 
         // The verified result cannot be paired with different signed content.
         C4EvidenceAttestation differentContent = copy(
                 chain.signed(), chain.signed().amountMinor() + 1);
-        assertThatThrownBy(() -> EvidenceReceiptCriticalComposer.withSlotAccounting(
-                journalTable, eventTable, dispatched.intent(), chain.verified(),
-                differentContent, chain.decision(), CAPACITY))
+        assertThatThrownBy(() -> EvidenceReceiptCriticalComposer.create(
+                journalTable, dispatched.intent(), chain.verified(),
+                differentContent, chain.decision()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("canonicalAttestationSha256");
 
@@ -235,7 +231,6 @@ class EvidenceReceiptAtomicIntegrationTest {
         assertThat(repository.readEvidenceReceipt(ENV, ISSUER, "EVID-001")).isEmpty();
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.AWAITING);
         assertThat(persisted.outcomeDeterminedAt()).isNull();
@@ -244,7 +239,7 @@ class EvidenceReceiptAtomicIntegrationTest {
         assertThat(record.get("committedJournalVersion").n()).isEqualTo("2");
     }
 
-    @Test void exactReceiptReplayPreservesReceiptVersionEventHeadAndSlot() throws Exception {
+    @Test void exactReceiptReplayPreservesReceiptVersionEventHead() throws Exception {
         Dispatched dispatched = awaitDispatchedIntent();
         Chain chain = approvedChain(dispatched.intent());
 
@@ -258,7 +253,6 @@ class EvidenceReceiptAtomicIntegrationTest {
         assertThat(replay.sourceSequence()).isEqualTo(3);
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(rawJournalItem("AUTH#" + AUTHORIZATION_ID, "META").get("version").n())
                 .isEqualTo("2");
         ProcessorEvidenceReceipt second =
@@ -267,7 +261,7 @@ class EvidenceReceiptAtomicIntegrationTest {
         assertThat(receiptRows()).hasSize(1);
     }
 
-    @Test void failingBusinessConditionCommitsNoReceiptRecordEventHeadOrSlot() throws Exception {
+    @Test void failingBusinessConditionCommitsNoReceiptRecordEventHead() throws Exception {
         Dispatched dispatched = awaitDispatchedIntent();
         Chain chain = approvedChain(dispatched.intent());
 
@@ -281,7 +275,6 @@ class EvidenceReceiptAtomicIntegrationTest {
         assertThat(repository.readEvidenceReceipt(ENV, ISSUER, "EVID-001")).isEmpty();
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.DECLINED);
         assertThat(persisted.decisionSource()).isEqualTo(DecisionSource.ISSUER);
@@ -305,11 +298,11 @@ class EvidenceReceiptAtomicIntegrationTest {
     private Dispatched awaitDispatchedIntent() {
         AuthorizationRecord claim = claim();
         store.append(claimSubmission(claim),
-                ClaimCriticalComposer.withSlotAccounting(journalTable, eventTable, claim, CAPACITY));
+                ClaimCriticalComposer.create(journalTable, claim));
         store.append(PossibleSendCriticalComposer.submission(claim, DISPATCH_CORRELATION, ENV,
                         INSTANCE, DISPATCHED_AT),
-                PossibleSendCriticalComposer.withSlotAccounting(journalTable, eventTable, claim,
-                        DISPATCH_CORRELATION, DISPATCHED_AT, CAPACITY));
+                PossibleSendCriticalComposer.create(journalTable, claim,
+                        DISPATCH_CORRELATION, DISPATCHED_AT));
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(1L, 2L)).isTrue();
         return new Dispatched(claim.withDispatch(DISPATCH_CORRELATION, DISPATCHED_AT));
     }
@@ -338,8 +331,8 @@ class EvidenceReceiptAtomicIntegrationTest {
         EventSubmission submission =
                 ResultCriticalComposer.submission(intent, reply, ENV, INSTANCE);
         EvidenceReceiptCriticalComposer composer =
-                EvidenceReceiptCriticalComposer.withSlotAccounting(journalTable, eventTable,
-                        intent, verified, signed, decision, CAPACITY);
+                EvidenceReceiptCriticalComposer.create(journalTable,
+                        intent, verified, signed, decision);
         return new Chain(intent, signed, evidence.get("attestedContentSha256").asText(), verified,
                 decision, submission, composer);
     }
@@ -502,15 +495,6 @@ class EvidenceReceiptAtomicIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private Map<String, AttributeValue> rawJournalItem(String pk, String sk) {

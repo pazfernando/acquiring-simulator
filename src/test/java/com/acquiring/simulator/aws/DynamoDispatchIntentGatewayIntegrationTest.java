@@ -8,7 +8,6 @@ import com.acquiring.simulator.adapter.aws.DynamoClaimGateway;
 import com.acquiring.simulator.adapter.aws.DynamoDispatchIntentGateway;
 import com.acquiring.simulator.adapter.aws.DynamoEventStore;
 import com.acquiring.simulator.adapter.aws.PossibleSendCriticalComposer;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventManifest;
 import com.acquiring.simulator.domain.event.EventSubmission;
@@ -53,7 +52,6 @@ import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.BillingMode;
 import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
-import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
 import software.amazon.awssdk.services.dynamodb.model.KeyType;
 import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
@@ -75,9 +73,7 @@ class DynamoDispatchIntentGatewayIntegrationTest {
     @Container static final GenericContainer<?> DYNAMO = new GenericContainer<>(
             DockerImageName.parse("amazon/dynamodb-local:2.6.1")).withExposedPorts(8000);
 
-    /** Test-only example capacity; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final String ENVIRONMENT = "SIM";
     private static final String INSTANCE = "BOOT-P1B3C";
     private static final String AUTHORIZATION_ID = "AUTH-001";
@@ -144,7 +140,6 @@ class DynamoDispatchIntentGatewayIntegrationTest {
 
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
 
         StoredEvent stored = store.find(submission(claim).dedupeKey()).orElseThrow();
         assertThat(stored.sourceSequence()).isEqualTo(2);
@@ -167,7 +162,6 @@ class DynamoDispatchIntentGatewayIntegrationTest {
         assertThat(second.permitsSend()).isFalse();
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
     }
 
     @Test void cancelledIntentIsNotCommittedAndLeavesTheClaimUntouched() {
@@ -181,7 +175,6 @@ class DynamoDispatchIntentGatewayIntegrationTest {
         assertThat(decision.status()).isEqualTo(DispatchIntentGateway.Status.NOT_COMMITTED);
         assertThat(decision.permitsSend()).isFalse();
         assertThat(eventRows()).hasSize(1);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("1");
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.DECLINED);
         assertThat(persisted.dispatchedAt()).isNull();
@@ -201,19 +194,16 @@ class DynamoDispatchIntentGatewayIntegrationTest {
         assertThat(decision.evidence()).isNull();
         // The claim remains undispatched and no intent row was written; uncertainty is preserved.
         assertThat(eventRows()).hasSize(1);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("1");
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().dispatchedAt()).isNull();
     }
 
     private DynamoDispatchIntentGateway gateway(DynamoEventStore eventStore) {
-        return new DynamoDispatchIntentGateway(eventStore, repository, journalTable, eventTable,
-                CAPACITY, ENVIRONMENT, INSTANCE);
+        return new DynamoDispatchIntentGateway(eventStore, repository, journalTable, ENVIRONMENT, INSTANCE);
     }
 
     private AuthorizationRecord committedClaim() {
         AuthorizationRecord claim = claim();
-        ClaimGateway.Decision decision = new DynamoClaimGateway(store, repository, journalTable,
-                eventTable, CAPACITY, ENVIRONMENT, INSTANCE)
+        ClaimGateway.Decision decision = new DynamoClaimGateway(store, repository, journalTable, ENVIRONMENT, INSTANCE)
                 .claim(claim, "CORR-CLAIM-001", NOW);
         assertThat(decision.status()).isEqualTo(ClaimGateway.Status.CLAIMED);
         assertThat(decision.evidence().agreesWith(0L, 1L)).isTrue();
@@ -243,15 +233,6 @@ class DynamoDispatchIntentGatewayIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private AuthorizationRecord claim() {

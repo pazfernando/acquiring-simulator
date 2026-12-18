@@ -1,14 +1,12 @@
 package com.acquiring.simulator.adapter.aws;
 
 import com.acquiring.simulator.domain.event.CanonicalEvent;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDurability;
 import com.acquiring.simulator.domain.event.EventReason;
 import com.acquiring.simulator.domain.event.EventSourceWrapper;
 import com.acquiring.simulator.domain.event.EventStatus;
 import com.acquiring.simulator.domain.event.EventSubmission;
-import com.acquiring.simulator.domain.event.EventTableKeys;
 import com.acquiring.simulator.domain.event.EventTask;
 import com.acquiring.simulator.domain.event.OperationAManifest;
 import com.acquiring.simulator.domain.model.AuthorizationRecord;
@@ -19,7 +17,6 @@ import com.acquiring.simulator.domain.model.IssuerDecision;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,7 +24,6 @@ import java.util.Objects;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.Put;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
-import software.amazon.awssdk.services.dynamodb.model.Update;
 
 /**
  * Atomic late verified-evidence composition (observation contract O3/P5, R07/R20, OBS-08).
@@ -41,7 +37,7 @@ import software.amazon.awssdk.services.dynamodb.model.Update;
  * <p>One {@code TransactWriteItems} call carries: the reconciled business record (still
  * {@code AWAITING} with no determined outcome), its explicitly advanced committed journal version
  * 3, the issuer evidence receipt, the immutable critical consultable event, the EVENT HEAD and
- * dedupe metadata, and the optional critical slot reservation. A failed condition commits nothing.
+ * dedupe metadata. A failed condition commits nothing.
  *
  * <p>No new event task, reason, status, provenance or state is introduced to mark evidence as
  * late. The approved vocabulary is reused exactly as the normal result uses it
@@ -99,7 +95,6 @@ public final class LateEvidenceCriticalComposer implements CriticalWriteComposer
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'").withZone(ZoneOffset.UTC);
 
     private final String journalTable;
-    private final String eventTable;
     private final AuthorizationRecord intent;
     private final AuthorizationRecord result;
     private final DownstreamReply evidence;
@@ -108,13 +103,11 @@ public final class LateEvidenceCriticalComposer implements CriticalWriteComposer
     private final String deliveryReceiptId;
     private final String resultStateAfter;
     private final String resultEventId;
-    private final CriticalCapacity capacity;
 
-    private LateEvidenceCriticalComposer(String journalTable, String eventTable,
+    private LateEvidenceCriticalComposer(String journalTable,
             AuthorizationRecord intent, DownstreamReply evidence, Instant deadline,
-            Instant deliveredAt, String deliveryReceiptId, CriticalCapacity capacity) {
+            Instant deliveredAt, String deliveryReceiptId) {
         this.journalTable = requireText(journalTable, "journalTable");
-        this.eventTable = requireText(eventTable, "eventTable");
         this.intent = Objects.requireNonNull(intent, "intent");
         this.evidence = Objects.requireNonNull(evidence, "evidence");
         this.deadline = Objects.requireNonNull(deadline, "deadline");
@@ -152,25 +145,12 @@ public final class LateEvidenceCriticalComposer implements CriticalWriteComposer
             throw new IllegalArgumentException(
                     "late confirmation must preserve the durable dispatch and issuer provenance");
         }
-        this.capacity = capacity;
     }
 
-    /** Late confirmation without slot accounting; no capacity value is implied. */
-    public static LateEvidenceCriticalComposer withoutSlotAccounting(String journalTable,
-            String eventTable, AuthorizationRecord intent, DownstreamReply evidence,
+    public static LateEvidenceCriticalComposer create(String journalTable, AuthorizationRecord intent, DownstreamReply evidence,
             Instant deadline, Instant deliveredAt, String deliveryReceiptId) {
-        return new LateEvidenceCriticalComposer(journalTable, eventTable, intent, evidence,
-                deadline, deliveredAt, deliveryReceiptId, null);
-    }
-
-    /** Late confirmation that reserves one critical slot against the explicit budget. */
-    public static LateEvidenceCriticalComposer withSlotAccounting(String journalTable,
-            String eventTable, AuthorizationRecord intent, DownstreamReply evidence,
-            Instant deadline, Instant deliveredAt, String deliveryReceiptId,
-            CriticalCapacity capacity) {
-        return new LateEvidenceCriticalComposer(journalTable, eventTable, intent, evidence,
-                deadline, deliveredAt, deliveryReceiptId,
-                Objects.requireNonNull(capacity, "capacity"));
+        return new LateEvidenceCriticalComposer(journalTable, intent, evidence,
+                deadline, deliveredAt, deliveryReceiptId);
     }
 
     /**
@@ -208,13 +188,7 @@ public final class LateEvidenceCriticalComposer implements CriticalWriteComposer
             EventSourceWrapper wrapper) {
         requireLateSubmission(submission, wrapper);
 
-        List<TransactWriteItem> items = new ArrayList<>(2);
-        items.add(TransactWriteItem.builder().put(recordPut()).build());
-        if (capacity != null) {
-            items.add(TransactWriteItem.builder()
-                    .update(slotUpdate(submission.context(), submission.storedAt())).build());
-        }
-        return List.copyOf(items);
+        return List.of(TransactWriteItem.builder().put(recordPut()).build());
     }
 
     /** Reject a submission that does not describe exactly this fixed late confirmation. */
@@ -305,35 +279,6 @@ public final class LateEvidenceCriticalComposer implements CriticalWriteComposer
                                 .n(Long.toString(PRIOR_CAS_VERSION)).build(),
                         ":expectedCommitted", AttributeValue.builder()
                                 .n(Long.toString(PRIOR_INTENT_JOURNAL_VERSION)).build()))
-                .build();
-    }
-
-    /**
-     * Reserve one critical slot in the same transaction. The first write is admitted only when the
-     * explicit budget is positive, so a zero budget cannot be overrun by creating the counter.
-     */
-    private Update slotUpdate(EventContext context, String storedAt) {
-        return Update.builder()
-                .tableName(eventTable)
-                .key(Map.of(
-                        "pk", DynamoAuthorizationRepository.text(
-                                EventTableKeys.capacityPartition(context)),
-                        "sk", DynamoAuthorizationRepository.text(
-                                EventTableKeys.capacitySortKey())))
-                .conditionExpression("(attribute_not_exists(#used) AND :budget > :zero)"
-                        + " OR #used < :budget")
-                .updateExpression("SET #budget = :budget, #updatedAt = :updated"
-                        + " ADD #used :one")
-                .expressionAttributeNames(Map.of(
-                        "#used", "usedSlots",
-                        "#budget", "slotBudget",
-                        "#updatedAt", "updatedAt"))
-                .expressionAttributeValues(Map.of(
-                        ":one", AttributeValue.builder().n("1").build(),
-                        ":zero", AttributeValue.builder().n("0").build(),
-                        ":budget", AttributeValue.builder()
-                                .n(Integer.toString(capacity.criticalSlotBudget())).build(),
-                        ":updated", DynamoAuthorizationRepository.text(storedAt)))
                 .build();
     }
 

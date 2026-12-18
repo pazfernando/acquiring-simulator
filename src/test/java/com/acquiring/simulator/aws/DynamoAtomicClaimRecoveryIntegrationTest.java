@@ -44,9 +44,9 @@ import software.amazon.awssdk.services.dynamodb.model.*;
 
 /**
  * P1b2b safe adapter coverage against DynamoDB Local: exactly one composed claim transaction,
- * strongly consistent ambiguous-commit recovery, and no duplicate reservation on retry/replay.
+ * strongly consistent ambiguous-commit recovery, and no duplicate claim on retry/replay.
  *
- * <p>The gateway is not production-wired. Production defaulting, slot-budget approval and the
+ * <p>The gateway is not production-wired. The
  * public journalVersion/internal version relation remain open (see version-conflict.md).
  */
 @Testcontainers
@@ -58,9 +58,7 @@ class DynamoAtomicClaimRecoveryIntegrationTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Path VECTORS =
             Path.of("docs/ai-sdlc/work-items/WI-ACQ-OBS-001/vectors/event-vectors.json");
-    /** Test-only example capacity; owner approval of O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext("SIM", "ACQ-A", "MERCHANT-A", "TX-001");
     private static final String BUSINESS_KEY = "ACQ-A|MERCHANT-A|TX-001";
@@ -122,10 +120,9 @@ class DynamoAtomicClaimRecoveryIntegrationTest {
                 .isEqualTo(ClaimCriticalComposer.CLAIM_STATE_AFTER);
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(0L, 1L)).isTrue();
 
-        // Exactly one claim exists, with one slot reservation and no dispatch side effect.
+        // Exactly one claim exists and no dispatch side effect.
         assertThat(eventRows()).hasSize(1);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(1);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("1");
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.AWAITING);
         assertThat(persisted.dispatchedAt()).isNull();
@@ -148,12 +145,11 @@ class DynamoAtomicClaimRecoveryIntegrationTest {
         assertThat(eventRows()).isEmpty();
         assertThat(store.head(CONTEXT)).isEmpty();
         assertThat(store.find(submission.dedupeKey())).isEmpty();
-        assertThat(slotRow()).isEmpty();
         assertThat(repository.findById(AUTHORIZATION_ID)).isEmpty();
         assertThat(repository.findLatestByBusinessKey(BUSINESS_KEY)).isEmpty();
     }
 
-    @Test void retryAfterRecoveryDoesNotReserveASecondSlotOrDuplicateTheClaim() {
+    @Test void retryAfterRecoveryDoesNotDuplicateTheClaim() {
         AuthorizationRecord claim = claim();
         EventSubmission submission = claimSubmission();
         AtomicClaimGateway gateway = gateway(ambiguousClient(true), claim);
@@ -165,12 +161,11 @@ class DynamoAtomicClaimRecoveryIntegrationTest {
         assertThat(retry.appendResult().sourceSequence()).isEqualTo(1);
         assertThat(eventRows()).hasSize(1);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(1);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("1");
         assertThat(repository.findById(AUTHORIZATION_ID)).isPresent();
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().dispatchedAt()).isNull();
     }
 
-    @Test void abortedBusinessPreconditionIsNotAmbiguousAndLeavesNoReservation() {
+    @Test void abortedBusinessPreconditionIsNotAmbiguousAndLeavesNoEvent() {
         db.putItem(PutItemRequest.builder().tableName(journalTable)
                 .item(Map.of(
                         "pk", text("AUTH#" + AUTHORIZATION_ID),
@@ -189,14 +184,13 @@ class DynamoAtomicClaimRecoveryIntegrationTest {
         assertThat(eventRows()).isEmpty();
         assertThat(store.head(CONTEXT)).isEmpty();
         assertThat(store.find(submission.dedupeKey())).isEmpty();
-        assertThat(slotRow()).isEmpty();
         assertThat(repository.findLatestByBusinessKey(BUSINESS_KEY)).isEmpty();
     }
 
     private AtomicClaimGateway gateway(DynamoDbClient client, AuthorizationRecord claim) {
         DynamoEventStore eventStore = new DynamoEventStore(client, eventTable, MANIFEST,
                 new EventValidator(), Clock.fixed(NOW, ZoneOffset.UTC), CriticalWriteComposer.NONE);
-        return AtomicClaimGateway.forClaim(eventStore, journalTable, eventTable, claim, CAPACITY);
+        return AtomicClaimGateway.forClaim(eventStore, journalTable, claim);
     }
 
     /**
@@ -296,15 +290,6 @@ class DynamoAtomicClaimRecoveryIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private Map<String, AttributeValue> rawJournalItem(String pk, String sk) {

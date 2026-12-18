@@ -22,7 +22,7 @@ For the Operation A AWS path, read `work-items/WI-ACQ-AUTH-001/aws-architecture-
 
 # Product specification and decision record
 
-This repository is the source of truth for the acquiring simulator's product specifications, reviews, owner decisions and architecture decisions. Start implementation from the checked-out revision of `work-items/WI-ACQ-AUTH-001/WORK_ITEM.md`, its linked requirements, approved `architecture-decision.md` and `PROJECT.md`. The shared AI-SDLC workspace contains reusable team procedure, not a second copy of these product decisions.
+Linear P-FER-1 is the official requirements and specification source as described in [PRODUCT_CONTEXT.md](PRODUCT_CONTEXT.md). Start with [PROJECT.md](PROJECT.md) and the selected work item. Use its pinned specification snapshots, owner decisions and approved architecture, including superseding TEST decisions. The shared AI-SDLC workspace contains reusable team procedure.
 
 `sources/acquiring_simulator_functional_guide.md` is the product-local copy of the supplied functional guide. Preserve the approval scope and exact content identities recorded in the work item; moving a file does not constitute a new approval. Confirm unresolved QA/Security/acceptance gates independently.
 

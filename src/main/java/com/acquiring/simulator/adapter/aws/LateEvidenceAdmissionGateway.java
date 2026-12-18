@@ -2,7 +2,6 @@ package com.acquiring.simulator.adapter.aws;
 
 import com.acquiring.simulator.domain.event.CanonicalEventCodec;
 import com.acquiring.simulator.domain.event.CommittedVersionEvidence;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventAppendResult;
 import com.acquiring.simulator.domain.event.EventDeduplication;
 import com.acquiring.simulator.domain.event.EventDedupeKey;
@@ -63,7 +62,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  * <p><strong>Fresh-read replay.</strong> A known outcome is recognized from a freshly read terminal
  * record plus a strongly consistent lookup of the stable result identity, never from a caller-held
  * snapshot. An identical redelivery returns the persisted state and committed version without a
- * second event, HEAD advance, slot or receipt. Evidence whose stable identity already exists with
+ * second event, HEAD advance or receipt. Evidence whose stable identity already exists with
  * different content is a conflict: the retained confirmation is preserved, never overwritten
  * ({@code iso8583-profile.md:81}; {@code acceptance-scenarios.md:21,23}).
  *
@@ -81,7 +80,6 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  * <p>Deliberately out of scope: durable quarantine/flagging of contradictory evidence, the legacy
  * {@code NOT_CONFIRMED} disposition, timeout event vocabulary, the {@code AuthorizationService}
  * branch, C4 cryptographic verification, HTTP transport and {@code AwsRuntime} activation.
- * Capacity is mandatory and explicit; the O8 numbers remain PROPOSED, so no budget is defaulted.
  */
 public final class LateEvidenceAdmissionGateway implements LateEvidenceGateway {
 
@@ -155,8 +153,6 @@ public final class LateEvidenceAdmissionGateway implements LateEvidenceGateway {
     private final Committer committer;
     private final DynamoAuthorizationRepository repository;
     private final String journalTable;
-    private final String eventTable;
-    private final CriticalCapacity capacity;
     private final String environment;
     private final String instanceId;
 
@@ -165,25 +161,20 @@ public final class LateEvidenceAdmissionGateway implements LateEvidenceGateway {
      * ambiguous commit outcome without a second write; production should use {@link #over}.
      */
     public LateEvidenceAdmissionGateway(EventStore store, Committer committer,
-            DynamoAuthorizationRepository repository, String journalTable, String eventTable,
-            CriticalCapacity capacity, String environment, String instanceId) {
+            DynamoAuthorizationRepository repository, String journalTable, String environment, String instanceId) {
         this.store = Objects.requireNonNull(store, "store");
         this.committer = Objects.requireNonNull(committer, "committer");
         this.repository = Objects.requireNonNull(repository, "repository");
         this.journalTable = requireText(journalTable, "journalTable");
-        this.eventTable = requireText(eventTable, "eventTable");
-        this.capacity = Objects.requireNonNull(capacity, "capacity");
         this.environment = requireText(environment, "environment");
         this.instanceId = requireText(instanceId, "instanceId");
     }
 
     /** Production binding: lookups and atomic appends both go through the same event store. */
     public static LateEvidenceAdmissionGateway over(DynamoEventStore store,
-            DynamoAuthorizationRepository repository, String journalTable, String eventTable,
-            CriticalCapacity capacity, String environment, String instanceId) {
+            DynamoAuthorizationRepository repository, String journalTable, String environment, String instanceId) {
         Objects.requireNonNull(store, "store");
-        return new LateEvidenceAdmissionGateway(store, store::append, repository, journalTable,
-                eventTable, capacity, environment, instanceId);
+        return new LateEvidenceAdmissionGateway(store, store::append, repository, journalTable, environment, instanceId);
     }
 
     /**
@@ -399,8 +390,8 @@ public final class LateEvidenceAdmissionGateway implements LateEvidenceGateway {
         EventSubmission submission = LateEvidenceCriticalComposer.submission(
                 intent, evidence, environment, instanceId);
         LateEvidenceCriticalComposer composer =
-                LateEvidenceCriticalComposer.withSlotAccounting(journalTable, eventTable, intent,
-                        evidence, deadline, deliveredAt, deliveryReceiptId, capacity);
+                LateEvidenceCriticalComposer.create(journalTable, intent,
+                        evidence, deadline, deliveredAt, deliveryReceiptId);
         try {
             EventAppendResult result = committer.append(submission, composer);
             return switch (result.decision()) {

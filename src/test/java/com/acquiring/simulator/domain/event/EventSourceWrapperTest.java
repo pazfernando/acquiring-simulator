@@ -107,7 +107,7 @@ class EventSourceWrapperTest {
         try {
             return CanonicalEventJson.parse(MAPPER.readTree(OBS_VECTORS.toFile())
                     .path("events").get(0).path("producerPayload").toString(),
-                    OperationAManifest.manifest(new CriticalCapacity(5, 8)));
+                    OperationAManifest.manifest());
         } catch (Exception e) {
             throw new IllegalStateException("cannot read event fixture", e);
         }

@@ -16,7 +16,6 @@ import com.acquiring.simulator.adapter.aws.LateSignedEvidenceReceiptComposer;
 import com.acquiring.simulator.adapter.aws.PossibleSendCriticalComposer;
 import com.acquiring.simulator.domain.event.CanonicalEvent;
 import com.acquiring.simulator.domain.event.CanonicalEventJson;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventAppendResult;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDeduplication;
@@ -84,7 +83,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  * <p>Each case builds the real fixture {@code 0100}, signs the exact late {@code 0110} attestation
  * with an ephemeral in-memory Ed25519 key, runs the real DIRECT verifier and the real P6 binder,
  * then composes the confirmed record, late receipt metadata, committed version, critical event,
- * HEAD, dedupe, slot and normalized processor receipt in one transaction through the wrapper.</p>
+ * HEAD, dedupe and normalized processor receipt in one transaction through the wrapper.</p>
  *
  * <p>This proves local atomic composition only. No HTTP/service caller, conflict/replay policy,
  * key custody, runtime wiring or AWS effect is exercised here. Ephemeral keys are never written or
@@ -117,9 +116,7 @@ class LateSignedEvidenceReceiptAtomicIntegrationTest {
     private static final Instant LATE_EVIDENCE_AT = Instant.parse("2026-11-18T12:00:05Z");
     private static final Instant LATE_DELIVERED_AT = Instant.parse("2026-11-18T12:00:20Z");
 
-    /** Test-only example capacity; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext(ENV, "ACQ-A", "MERCHANT-A", TRANSACTION_ID);
 
@@ -160,7 +157,7 @@ class LateSignedEvidenceReceiptAtomicIntegrationTest {
         db.deleteTable(b -> b.tableName(journalTable));
     }
 
-    @Test void lateSignedEvidenceCommitsReceiptLateMetadataRecordEventHeadDedupeAndSlotAtOnce()
+    @Test void lateSignedEvidenceCommitsReceiptLateMetadataRecordEventHeadDedupeAtOnce()
             throws Exception {
         AuthorizationRecord intent = awaitDispatchedIntent();
         Chain chain = lateChain(intent);
@@ -186,7 +183,6 @@ class LateSignedEvidenceReceiptAtomicIntegrationTest {
 
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(eventRows()).filteredOn(row -> "APPROVED-AUTH-001"
                 .equals(row.get("eventId").s())).hasSize(1);
 
@@ -204,7 +200,7 @@ class LateSignedEvidenceReceiptAtomicIntegrationTest {
         assertThat(receiptRows()).hasSize(1);
     }
 
-    @Test void failingBusinessConditionCommitsNoLateReceiptRecordEventHeadOrSlot() throws Exception {
+    @Test void failingBusinessConditionCommitsNoLateReceiptRecordEventHead() throws Exception {
         AuthorizationRecord intent = awaitDispatchedIntent();
         Chain chain = lateChain(intent);
 
@@ -216,7 +212,7 @@ class LateSignedEvidenceReceiptAtomicIntegrationTest {
                 .isInstanceOf(TransactionCanceledException.class);
 
         // Nothing from the late transaction survives: no receipt row, no late metadata, no event,
-        // no HEAD advance and no slot. The competing outcome is unchanged.
+        // no HEAD advance. The competing outcome is unchanged.
         assertThat(repository.readEvidenceReceipt(ENV, ISSUER, "EVID-001")).isEmpty();
         assertThat(receiptRows()).isEmpty();
         Map<String, AttributeValue> record = rawJournalItem("AUTH#" + AUTHORIZATION_ID, "META");
@@ -227,7 +223,6 @@ class LateSignedEvidenceReceiptAtomicIntegrationTest {
         assertThat(repository.readLateEvidenceReceipt(AUTHORIZATION_ID)).isEmpty();
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.DECLINED);
         assertThat(persisted.decisionSource()).isEqualTo(DecisionSource.ISSUER);
@@ -267,9 +262,9 @@ class LateSignedEvidenceReceiptAtomicIntegrationTest {
         EventSubmission submission =
                 LateSignedEvidenceReceiptComposer.submission(intent, reply, ENV, INSTANCE);
         LateSignedEvidenceReceiptComposer composer =
-                LateSignedEvidenceReceiptComposer.withSlotAccounting(journalTable, eventTable,
+                LateSignedEvidenceReceiptComposer.create(journalTable,
                         intent, verified, signed, decision, DEADLINE, LATE_DELIVERED_AT,
-                        RECEIPT_ID, CAPACITY);
+                        RECEIPT_ID);
         assertThat(composer.timing())
                 .isEqualTo(LateEvidenceCriticalComposer.Timing.LATE);
         return new Chain(signed, evidence.get("attestedContentSha256").asText(), submission,
@@ -279,11 +274,11 @@ class LateSignedEvidenceReceiptAtomicIntegrationTest {
     private AuthorizationRecord awaitDispatchedIntent() {
         AuthorizationRecord claim = claim();
         store.append(claimSubmission(claim),
-                ClaimCriticalComposer.withSlotAccounting(journalTable, eventTable, claim, CAPACITY));
+                ClaimCriticalComposer.create(journalTable, claim));
         store.append(PossibleSendCriticalComposer.submission(claim, DISPATCH_CORRELATION, ENV,
                         INSTANCE, DISPATCHED_AT),
-                PossibleSendCriticalComposer.withSlotAccounting(journalTable, eventTable, claim,
-                        DISPATCH_CORRELATION, DISPATCHED_AT, CAPACITY));
+                PossibleSendCriticalComposer.create(journalTable, claim,
+                        DISPATCH_CORRELATION, DISPATCHED_AT));
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(1L, 2L)).isTrue();
         return claim.withDispatch(DISPATCH_CORRELATION, DISPATCHED_AT);
     }
@@ -431,15 +426,6 @@ class LateSignedEvidenceReceiptAtomicIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private Map<String, AttributeValue> rawJournalItem(String pk, String sk) {

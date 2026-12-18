@@ -15,7 +15,7 @@ class EventValidatorTest {
     private static final Path VECTORS =
             Path.of("docs/ai-sdlc/work-items/WI-ACQ-OBS-001/vectors/event-vectors.json");
     private static final EventManifest MANIFEST =
-            OperationAManifest.manifest(new CriticalCapacity(5, 8)); // test-only example capacity
+            OperationAManifest.manifest();
 
     @Test void approvedFixtureIsAdmittedByTheOperationAManifest() throws Exception {
         assertThatCode(() -> admit(fixture())).doesNotThrowAnyException();

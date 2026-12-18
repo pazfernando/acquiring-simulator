@@ -38,9 +38,8 @@ class DynamoEventStoreIntegrationTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Path VECTORS =
             Path.of("docs/ai-sdlc/work-items/WI-ACQ-OBS-001/vectors/event-vectors.json");
-    /** Test-only example capacity; owner approval of O8 numbers is still pending. */
     private static final EventManifest MANIFEST =
-            OperationAManifest.manifest(new CriticalCapacity(5, 8));
+            OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext("SIM", "ACQ-A", "MERCHANT-A", "TX-001");
     private static final Instant NOW = Instant.parse("2026-11-18T12:00:05Z");
@@ -260,20 +259,16 @@ class DynamoEventStoreIntegrationTest {
                 .isEqualTo(EventIntegrityConflict.INTEGRITY_CONFLICT);
     }
 
-    @Test void duplicateConflictRepeatsTheSameMarkerAndConsumesNoSequenceOrSlot() {
+    @Test void duplicateConflictRepeatsTheSameMarkerAndConsumesNoSequence() {
         EventSubmission accepted = critical("EVENT-001", "BOOT-001", "SUCCEEDED");
         store.append(accepted);
         String storedPayload = eventRows().getFirst().get("payload").s();
 
-        // Pre-existing business and capacity rows stand in for a committed claim: the conflict path
+        // Pre-existing business rows stand in for a committed claim: the conflict path
         // must not compose any of them.
         db.putItem(PutItemRequest.builder().tableName(table)
                 .item(Map.of("pk", text("BIZ#SIM#TX-001"), "sk", text("META"),
                         "state", text("AWAITING"))).build());
-        db.putItem(PutItemRequest.builder().tableName(table)
-                .item(Map.of("pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey()),
-                        "used", number(1), "slotBudget", number(8))).build());
 
         EventSubmission conflicting = critical("EVENT-001", "BOOT-001", "FAILED");
         EventAppendResult first = store.append(conflicting);
@@ -296,11 +291,6 @@ class DynamoEventStoreIntegrationTest {
                 .consistentRead(true).build()).item();
         assertThat(business.get("state").s()).isEqualTo("AWAITING");
 
-        var capacity = db.getItem(GetItemRequest.builder().tableName(table)
-                .key(Map.of("pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        assertThat(capacity.get("used").n()).isEqualTo("1");
     }
 
     @Test void unauthorizedContextCannotPoisonTheConflictMarker() {

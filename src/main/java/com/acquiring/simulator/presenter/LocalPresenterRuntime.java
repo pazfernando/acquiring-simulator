@@ -13,7 +13,6 @@ import com.acquiring.simulator.channel.SyntheticInstructionMaterializer;
 import com.acquiring.simulator.config.SimulatorProperties;
 import com.acquiring.simulator.domain.AuthorizationService;
 import com.acquiring.simulator.domain.IdentifierSource;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventManifest;
 import com.acquiring.simulator.domain.event.EventValidator;
 import com.acquiring.simulator.domain.event.OperationAManifest;
@@ -60,7 +59,6 @@ public final class LocalPresenterRuntime {
     private static final String ISSUER_PRINCIPAL = "ISSUER-SIM-LOCAL";
     private static final String ISSUER_KEY_ID = "LOCAL-DEMO-KEY-1";
     private static final String EVIDENCE_PREFIX = "EVID-LOCAL";
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
 
     private LocalPresenterRuntime() {
     }
@@ -82,7 +80,7 @@ public final class LocalPresenterRuntime {
             ensureTable(db, config.journalTable());
             ensureTable(db, config.eventTable());
 
-            EventManifest manifest = OperationAManifest.manifest(CAPACITY);
+            EventManifest manifest = OperationAManifest.manifest();
             DynamoAuthorizationRepository repository =
                     new DynamoAuthorizationRepository(db, config.journalTable());
             DynamoEventStore store = new DynamoEventStore(db, config.eventTable(), manifest,
@@ -104,7 +102,7 @@ public final class LocalPresenterRuntime {
                             throw new IllegalArgumentException(
                                     "unexpected local transport context");
                         }
-                    }, config.journalTable(), config.eventTable(), CAPACITY,
+                    }, config.journalTable(),
                     config.environmentId(), INSTANCE);
             LocalSignedResultGateway resultGateway =
                     new LocalSignedResultGateway(issuer, evidenceGateway);
@@ -126,10 +124,8 @@ public final class LocalPresenterRuntime {
 
             AuthorizationService service = new AuthorizationService(repository, issuer,
                     properties, clock,
-                    new DynamoClaimGateway(store, repository, config.journalTable(),
-                            config.eventTable(), CAPACITY, config.environmentId(), INSTANCE),
-                    new DynamoDispatchIntentGateway(store, repository, config.journalTable(),
-                            config.eventTable(), CAPACITY, config.environmentId(), INSTANCE,
+                    new DynamoClaimGateway(store, repository, config.journalTable(), config.environmentId(), INSTANCE),
+                    new DynamoDispatchIntentGateway(store, repository, config.journalTable(), config.environmentId(), INSTANCE,
                             new SyntheticInstructionMaterializer()),
                     resultGateway, IdentifierSource.randomHex());
 

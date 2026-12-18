@@ -10,9 +10,7 @@ import com.acquiring.simulator.adapter.aws.DynamoEventStore;
 import com.acquiring.simulator.config.SimulatorProperties;
 import com.acquiring.simulator.domain.AuthorizationService;
 import com.acquiring.simulator.domain.event.CommittedVersionEvidence;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
-import com.acquiring.simulator.domain.event.EventDeduplication;
 import com.acquiring.simulator.domain.event.EventManifest;
 import com.acquiring.simulator.domain.event.EventTableKeys;
 import com.acquiring.simulator.domain.event.EventValidator;
@@ -84,9 +82,7 @@ class AtomicClaimServiceWiringIntegrationTest {
     @Container static final GenericContainer<?> DYNAMO = new GenericContainer<>(
             DockerImageName.parse("amazon/dynamodb-local:2.6.1")).withExposedPorts(8000);
 
-    /** Test-only example capacity; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final String ENVIRONMENT = "SIM";
     private static final String INSTANCE = "BOOT-P1B2D";
     private static final Instant NOW = Instant.parse("2026-11-18T12:00:01Z");
@@ -158,10 +154,9 @@ class AtomicClaimServiceWiringIntegrationTest {
         assertThat(guarded.claimCalls).isZero();
         assertThat(issuer.dispatchCount()).isEqualTo(1);
 
-        // One claim event, one HEAD advance and one slot reservation: no second business write.
+        // One claim event, one HEAD advance: no second business write.
         assertThat(eventRows()).hasSize(1);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(1);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("1");
 
         AuthorizationRecord persisted = repository.findById(result.reference()).orElseThrow();
         assertThat(persisted.state()).isEqualTo(com.acquiring.simulator.domain.model.AuthorizationState.APPROVED);
@@ -187,10 +182,9 @@ class AtomicClaimServiceWiringIntegrationTest {
         assertThat(result.outcome()).isEqualTo(Outcome.APPROVED);
         assertThat(guarded.claimCalls).isZero();
         assertThat(issuer.dispatchCount()).isEqualTo(1);
-        // Recovery must not duplicate the claim event, HEAD or slot.
+        // Recovery must not duplicate the claim event, HEAD.
         assertThat(eventRows()).hasSize(1);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(1);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("1");
         // The recovered record reports committed version 1 read from persistence.
         assertThat(repository.readVersionEvidence(result.reference()).committedJournalVersion())
                 .isEqualTo(1L);
@@ -211,7 +205,6 @@ class AtomicClaimServiceWiringIntegrationTest {
         assertThat(repository.findLatestByBusinessKey("ACQ-SIM-001|MERCH-SIM-001|" + TRANSACTION_ID))
                 .isEmpty();
         assertThat(eventRows()).isEmpty();
-        assertThat(slotRow()).isEmpty();
         assertThat(repository.eventsFor(result.reference())).isEmpty();
     }
 
@@ -247,7 +240,6 @@ class AtomicClaimServiceWiringIntegrationTest {
         assertThat(issuer.dispatchCount()).isZero();
         assertThat(repository.findById(result.reference())).isEmpty();
         assertThat(eventRows()).isEmpty();
-        assertThat(slotRow()).isEmpty();
     }
 
     @Test void claimedWithoutPersistedCommittedEvidenceDoesNotDispatch() {
@@ -269,7 +261,7 @@ class AtomicClaimServiceWiringIntegrationTest {
     }
 
     private DynamoClaimGateway gateway(DynamoEventStore eventStore) {
-        return new DynamoClaimGateway(eventStore, repository, journalTable, eventTable, CAPACITY,
+        return new DynamoClaimGateway(eventStore, repository, journalTable,
                 ENVIRONMENT, INSTANCE);
     }
 
@@ -354,15 +346,6 @@ class AtomicClaimServiceWiringIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     /** Delegating client whose first transactWriteItems reports an ambiguous transport outcome. */

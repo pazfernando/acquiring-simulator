@@ -10,7 +10,6 @@ import com.acquiring.simulator.adapter.aws.DynamoEventStore;
 import com.acquiring.simulator.adapter.aws.PossibleSendCriticalComposer;
 import com.acquiring.simulator.adapter.aws.ResultCriticalComposer;
 import com.acquiring.simulator.domain.event.CommittedVersionEvidence;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventAppendResult;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDeduplication;
@@ -69,7 +68,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
 /**
  * P1b4a verified-result (APPROVED/DECLINED) composer against DynamoDB Local: one conditioned
  * business transition, an explicitly advanced committed journal version, the immutable critical
- * result event and EVENT head/dedupe metadata, and the explicit slot reservation commit or abort
+ * result event and EVENT head/dedupe metadata commit or abort
  * together.
  *
  * <p>This proves local transaction mechanics only. No downstream call, no result gateway, no
@@ -85,9 +84,7 @@ class DynamoResultTransitionIntegrationTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Path VECTORS =
             Path.of("docs/ai-sdlc/work-items/WI-ACQ-OBS-001/vectors/event-vectors.json");
-    /** Test-only example capacity; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext("SIM", "ACQ-A", "MERCHANT-A", "TX-001");
     private static final String BUSINESS_KEY = "ACQ-A|MERCHANT-A|TX-001";
@@ -134,11 +131,11 @@ class DynamoResultTransitionIntegrationTest {
         db.deleteTable(b -> b.tableName(journalTable));
     }
 
-    @Test void approvedResultCommitsConfirmedOutcomeEventHeadDedupeAndSlotInOneTransaction() {
+    @Test void approvedResultCommitsConfirmedOutcomeEventHeadDedupeInOneTransaction() {
         AuthorizationRecord intent = dispatchedIntent();
 
         EventAppendResult result = store.append(resultSubmission(intent, approved()),
-                resultComposer(intent, approved(), CAPACITY));
+                resultComposer(intent, approved()));
 
         assertThat(result.decision()).isEqualTo(EventDeduplication.Decision.NEW);
         assertThat(result.sourceSequence()).isEqualTo(3);
@@ -156,8 +153,6 @@ class DynamoResultTransitionIntegrationTest {
         // One claim, one dispatch intent and one result event; HEAD advanced exactly once.
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
-        assertThat(slotRow().get("slotBudget").n()).isEqualTo("8");
 
         StoredEvent stored = store.find(resultSubmission(intent, approved()).dedupeKey())
                 .orElseThrow();
@@ -180,7 +175,7 @@ class DynamoResultTransitionIntegrationTest {
         AuthorizationRecord intent = dispatchedIntent();
 
         store.append(resultSubmission(intent, declined()),
-                resultComposer(intent, declined(), CAPACITY));
+                resultComposer(intent, declined()));
 
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.DECLINED);
@@ -188,17 +183,16 @@ class DynamoResultTransitionIntegrationTest {
         assertThat(persisted.outcomeDeterminedAt()).isEqualTo(EVIDENCE_AT);
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         StoredEvent stored = store.find(resultSubmission(intent, declined()).dedupeKey())
                 .orElseThrow();
         assertThat(stored.stateAfter()).isEqualTo(ResultCriticalComposer.DECLINED_STATE_AFTER);
         assertThat(eventRows().get(2).get("eventId").s()).isEqualTo("DECLINED-AUTH-001");
     }
 
-    @Test void exactReplayOfTheResultDoesNotDuplicateEventSequenceOrSlot() {
+    @Test void exactReplayOfTheResultDoesNotDuplicateEventSequence() {
         AuthorizationRecord intent = dispatchedIntent();
         EventSubmission submission = resultSubmission(intent, approved());
-        ResultCriticalComposer composer = resultComposer(intent, approved(), CAPACITY);
+        ResultCriticalComposer composer = resultComposer(intent, approved());
 
         store.append(submission, composer);
         EventAppendResult replay = store.append(submission, composer);
@@ -207,7 +201,6 @@ class DynamoResultTransitionIntegrationTest {
         assertThat(replay.sourceSequence()).isEqualTo(3);
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(rawJournalItem("AUTH#" + AUTHORIZATION_ID, "META").get("version").n())
                 .isEqualTo("2");
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().state())
@@ -221,39 +214,37 @@ class DynamoResultTransitionIntegrationTest {
                 DecisionSource.ISSUER.name(), null, EVIDENCE_AT);
 
         assertThatThrownBy(() -> store.append(resultSubmission(intent, approved()),
-                resultComposer(intent, approved(), CAPACITY)))
+                resultComposer(intent, approved())))
                 .isInstanceOf(TransactionCanceledException.class);
 
-        // The competing result is retained: no overwrite, no extra event and no extra slot.
+        // The competing result is retained: no overwrite, no extra event.
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.DECLINED);
         assertThat(persisted.outcomeDeterminedAt()).isEqualTo(EVIDENCE_AT);
         assertThat(persisted.decisionSource()).isEqualTo(DecisionSource.ISSUER);
 
         // A composer built from the already-determined record is refused before any write.
-        assertThatThrownBy(() -> resultComposer(persisted, approved(), CAPACITY))
+        assertThatThrownBy(() -> resultComposer(persisted, approved()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("undispatched-outcome");
     }
 
     @Test void resultWithoutADurableDispatchIntentLeavesNoPartialWrites() {
         AuthorizationRecord claim = claim();
-        store.append(claimSubmission(), ClaimCriticalComposer.withSlotAccounting(
-                journalTable, eventTable, claim, CAPACITY));
+        store.append(claimSubmission(), ClaimCriticalComposer.create(
+                journalTable, claim));
 
         // The claim is not dispatched and has no committed-version evidence for a result.
         AuthorizationRecord notDispatched = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThatThrownBy(() -> store.append(resultSubmission(notDispatched, approved()),
-                resultComposer(notDispatched, approved(), CAPACITY)))
+                resultComposer(notDispatched, approved())))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("undispatched-outcome");
 
         assertThat(eventRows()).hasSize(1);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(1);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("1");
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.AWAITING);
         assertThat(persisted.outcomeDeterminedAt()).isNull();
@@ -262,7 +253,7 @@ class DynamoResultTransitionIntegrationTest {
 
     @Test void submissionLabelledWithAnotherStateOrVersionIsRejectedBeforeAnyWrite() {
         AuthorizationRecord intent = dispatchedIntent();
-        ResultCriticalComposer composer = resultComposer(intent, approved(), CAPACITY);
+        ResultCriticalComposer composer = resultComposer(intent, approved());
         EventSubmission correct = resultSubmission(intent, approved());
 
         EventSubmission wrongVersion = new EventSubmission(CONTEXT, correct.event(),
@@ -283,7 +274,6 @@ class DynamoResultTransitionIntegrationTest {
 
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         AuthorizationRecord persisted = repository.findById(AUTHORIZATION_ID).orElseThrow();
         assertThat(persisted.state()).isEqualTo(AuthorizationState.AWAITING);
         assertThat(persisted.outcomeDeterminedAt()).isNull();
@@ -293,56 +283,50 @@ class DynamoResultTransitionIntegrationTest {
         AuthorizationRecord intent = dispatchedIntent();
 
         assertThatThrownBy(() -> resultComposer(intent,
-                new DownstreamReply("CORR-OTHER", IssuerDecision.APPROVED, EVIDENCE_AT), CAPACITY))
+                new DownstreamReply("CORR-OTHER", IssuerDecision.APPROVED, EVIDENCE_AT)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("correlation");
         assertThatThrownBy(() -> resultComposer(intent,
-                new DownstreamReply(DISPATCH_CORRELATION, IssuerDecision.NO_RESPONSE, EVIDENCE_AT),
-                CAPACITY))
+                new DownstreamReply(DISPATCH_CORRELATION, IssuerDecision.NO_RESPONSE, EVIDENCE_AT)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("APPROVED or DECLINED");
         assertThatThrownBy(() -> resultComposer(intent,
-                new DownstreamReply(DISPATCH_CORRELATION, IssuerDecision.MALFORMED, EVIDENCE_AT),
-                CAPACITY))
+                new DownstreamReply(DISPATCH_CORRELATION, IssuerDecision.MALFORMED, EVIDENCE_AT)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("APPROVED or DECLINED");
         assertThatThrownBy(() -> resultComposer(intent,
                 new DownstreamReply(DISPATCH_CORRELATION, IssuerDecision.NETWORK_REJECTED,
-                        EVIDENCE_AT),
-                CAPACITY))
+                        EVIDENCE_AT)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("APPROVED or DECLINED");
         assertThatThrownBy(() -> resultComposer(intent,
                 new DownstreamReply(DISPATCH_CORRELATION, IssuerDecision.APPROVED,
-                        DISPATCHED_AT.minusSeconds(1)),
-                CAPACITY))
+                        DISPATCHED_AT.minusSeconds(1))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("predate");
 
         assertThat(eventRows()).hasSize(2);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(2);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("2");
         assertThat(repository.findById(AUTHORIZATION_ID).orElseThrow().outcomeDeterminedAt())
                 .isNull();
     }
 
     private AuthorizationRecord dispatchedIntent() {
         AuthorizationRecord claim = claim();
-        store.append(claimSubmission(), ClaimCriticalComposer.withSlotAccounting(
-                journalTable, eventTable, claim, CAPACITY));
+        store.append(claimSubmission(), ClaimCriticalComposer.create(
+                journalTable, claim));
         AuthorizationRecord intent = claim.withDispatch(DISPATCH_CORRELATION, DISPATCHED_AT);
         store.append(PossibleSendCriticalComposer.submission(claim, DISPATCH_CORRELATION, "SIM",
                         "BOOT-P1B4A", DISPATCHED_AT),
-                PossibleSendCriticalComposer.withSlotAccounting(journalTable, eventTable, claim,
-                        DISPATCH_CORRELATION, DISPATCHED_AT, CAPACITY));
+                PossibleSendCriticalComposer.create(journalTable, claim,
+                        DISPATCH_CORRELATION, DISPATCHED_AT));
         assertThat(repository.readVersionEvidence(AUTHORIZATION_ID).agreesWith(1L, 2L)).isTrue();
         return intent;
     }
 
     private ResultCriticalComposer resultComposer(AuthorizationRecord intent,
-            DownstreamReply evidence, CriticalCapacity capacity) {
-        return ResultCriticalComposer.withSlotAccounting(journalTable, eventTable, intent, evidence,
-                capacity);
+            DownstreamReply evidence) {
+        return ResultCriticalComposer.create(journalTable, intent, evidence);
     }
 
     private EventSubmission resultSubmission(AuthorizationRecord intent, DownstreamReply evidence) {
@@ -400,15 +384,6 @@ class DynamoResultTransitionIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private Map<String, AttributeValue> rawJournalItem(String pk, String sk) {

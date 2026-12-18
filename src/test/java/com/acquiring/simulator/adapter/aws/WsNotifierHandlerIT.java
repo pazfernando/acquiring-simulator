@@ -6,7 +6,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.acquiring.simulator.console.ConsoleHistoryMandateRegistry.Mandate;
 import com.acquiring.simulator.console.ConsolePrincipal;
 import com.acquiring.simulator.domain.event.CanonicalEventJson;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDurability;
 import com.acquiring.simulator.domain.event.EventManifest;
@@ -171,6 +170,7 @@ class WsNotifierHandlerIT {
         try (var db = connect(); var tasks = Executors.newVirtualThreadPerTaskExecutor()) {
             var fixture = new Fixture(db);
             fixture.open();
+            fixture.append(TARGET, 1);
             var start = new CountDownLatch(1);
             var left = tasks.submit(() -> {
                 start.await();
@@ -230,7 +230,8 @@ class WsNotifierHandlerIT {
     private static final class Fixture {
         final DynamoDbClient db;
         final String registry;
-        final Mandate mandate = new Mandate("M-1", 1, "ACQ-A", "MERCHANT-A", null);
+        final String events;
+        final Mandate mandate = new Mandate("M-1", 1, "ACQ-A", "MERCHANT-A", "TERMINAL-A");
         final List<JsonNode> frames = Collections.synchronizedList(new ArrayList<>());
         final List<String> closed = new ArrayList<>();
         final AtomicReference<String> failClose = new AtomicReference<>();
@@ -238,14 +239,15 @@ class WsNotifierHandlerIT {
         final WsNotifierHandler handler;
         final DynamoEventStore store;
         final EventManifest manifest =
-                OperationAManifest.manifest(new CriticalCapacity(5, 8));
+                OperationAManifest.manifest();
 
         Fixture(DynamoDbClient db) {
             this.db = db;
             registry = table(db);
-            String events = table(db);
+            events = table(db);
             var validator = new EventValidator();
-            store = new DynamoEventStore(db, events, manifest, validator, CLOCK, CriticalWriteComposer.NONE);
+            store = new DynamoEventStore(db, events, manifest, validator, CLOCK, CriticalWriteComposer.NONE,
+                    mandate, List::of);
             handler = new WsNotifierHandler(clock(ZoneOffset.UTC), db, new HostedDemoMandates(db, registry, ISSUER, "synthetic"),
                     (connection, bytes) -> {
                         assertThat(connection).isIn(CONNECTION, OTHER_CONNECTION);
@@ -272,6 +274,7 @@ class WsNotifierHandlerIT {
                     "status", AttributeValue.fromS(status),
                     "mandateId", AttributeValue.fromS(mandate.registryMandateId()),
                     "registryVersion", AttributeValue.fromN("1"),
+                    "terminalRef", AttributeValue.fromS(mandate.terminalRef()),
                     "acquirerRef", AttributeValue.fromS(mandate.acquirerRef()),
                     "merchantRef", AttributeValue.fromS(mandate.merchantRef()))));
         }
@@ -311,7 +314,10 @@ class WsNotifierHandlerIT {
             payload.put("producerSequence", number);
             payload.put("transactionId", target.transactionId());
             payload.put("acquirerRef", target.acquirerRef());
-            store.append(new EventSubmission(target, CanonicalEventJson.parse(payload.toString(), manifest),
+            var writer = target.acquirerRef().equals(mandate.acquirerRef()) ? store :
+                    new DynamoEventStore(db, events, manifest, new EventValidator(), CLOCK, CriticalWriteComposer.NONE,
+                            new Mandate("M-2", 1, target.acquirerRef(), target.merchantRef(), mandate.terminalRef()), List::of);
+            writer.append(new EventSubmission(target, CanonicalEventJson.parse(payload.toString(), manifest),
                     EventDurability.TASK_BEST_EFFORT, null, null, "2026-11-18T12:00:00Z",
                     "2026-11-18T12:00:01Z", null));
         }

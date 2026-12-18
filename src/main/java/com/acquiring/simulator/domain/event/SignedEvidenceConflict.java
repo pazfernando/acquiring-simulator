@@ -18,7 +18,7 @@ import java.util.Objects;
  * resend, a reversal or a resolution.
  *
  * <p>The row is written at most once per candidate identity. A repeated conflict keeps the first
- * conflicting witness and never advances the business version, source sequence, critical slot or
+ * conflicting witness and never advances the business version, source sequence or
  * the original receipt. Deleting the marker or failing to persist it cannot delete or change the
  * established outcome ({@code observation-contract.md:70}).
  *

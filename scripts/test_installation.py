@@ -4,6 +4,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from hashlib import sha256
 from io import StringIO
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -24,9 +25,7 @@ from test_terraform_test_plan import ACCOUNT, BACKEND, KEY_ID
 from test_terraform_root import supply
 from verify_test_release import ReleaseRefused, backend_settings, bootstrap_scope, parse
 
-IMPORTED = {"console": "e8b294a4-10e7-4f01-a181-e9dba58fdc13",
-            "acl": "f0f28991-039f-411d-8764-ce016c97a3bb"}
-
+ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
 
 def invocation_fixture(target):
     prefix = f"arn:aws:lambda:us-east-2:{target['account']}:function:acq-sim-test-"
@@ -37,19 +36,39 @@ def invocation_fixture(target):
                 denied=["other_principals", "missing_or_wrong_source", "other_aliases", "versions", "unqualified"])
 
 
-def registration_fixture(refs):
-    prefix = bytes.fromhex("308201a2300d06092a864886f70d01010105000382018f003082018a0282018100")
-    public = {name: b64encode(prefix + bytes([v])*384 + bytes.fromhex("0203010001")).decode()
-              for name, v in (("acl", 193), ("console", 195))}
-    evidence = {name: [refs[name]["assertion_key_id"],
-                       b64encode(bytes.fromhex("302a300506032b6570032100")+bytes([v])*32).decode()]
-                for name, v in (("issuer", 1), ("network", 2))}
-    return dict(public=public, references=refs, evidence=evidence)
-
-
 class Installation(unittest.TestCase):
+    def test_release_discovery_requires_exact_current_enrollment(self):
+        from test_realm import realm_document, subjects
+        target = installation.scope(BACKEND, "test.example", "ZFIXTURE")
+        key = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}"
+        record = dict(target=target, subjects=subjects(ACCOUNT), issuer_key_arn=key,
+                      task="task-a", realm_sha256=installation.digest(realm_document(target["domain"])),
+                      expires=int(time())+2400, invocation_review=invocation_fixture(target),
+                      access_review={"evidence_sha256":"b"*64}, public_sha256="c"*64)
+        def read(service, action, *args):
+            if (service, action) == ("sts", "get-caller-identity"):
+                return dict(Account=ACCOUNT, Arn=f"arn:aws:sts::{ACCOUNT}:assumed-role/{target['role'].split('/')[-1]}/test-release")
+            self.assertEqual((service, action), ("ssm", "get-parameter"))
+            name = "/test/acq/" + installation.digest(target) + "/enrollment"
+            self.assertEqual(args, ("--name", name, "--no-with-decryption"))
+            return dict(Parameter=dict(Name=name, Type="String", Version=7, Value=json.dumps(candidate),
+                        ARN=f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{name}"))
+        with (patch.object(installation, "backend_args", lambda _, b: b.update(backend_region="us-east-2")),
+              patch.object(installation, "verify_task", return_value="task-a"),
+              patch.object(installation, "verify_issuer_key", return_value="c"*64)):
+            candidate = record
+            loaded = installation.discovery(read, target, release=True)()
+            self.assertEqual(loaded["services"], dict(release_role=target["role"], issuer_key_arn=key))
+            self.assertEqual(loaded["enrollment"], (record, 7))
+            for candidate in (record | {"critical_slots":8, "critical_max":5}, record | {"extra":1},
+                              record | {"task":"old"}, record | {"expires":0}, record | {"subjects":{}},
+                              record | {"public_sha256":"f"*64}, record | {"invocation_review":{}},
+                              *({k:v for k,v in record.items() if k != missing} for missing in record)):
+                with self.assertRaises(ReleaseRefused):
+                    installation.discovery(read, target, release=True)()
+
     def test_retired_foundation_has_no_provider_transport(self):
-        with patch.object(private.subprocess, "run") as process:
+        with patch("subprocess.run") as process:
             for provider in (private.aws, operator.aws):
                 with self.assertRaises(RuntimeError):
                     provider("sts", "get-caller-identity")
@@ -59,6 +78,7 @@ class Installation(unittest.TestCase):
         from test_terraform_root import materialize
         with TemporaryDirectory() as tmp:
             materialize(Path(tmp))
+            self.check_event_writes(Path(tmp))
             module = (Path(tmp)/"modules/keycloak/main.tf").read_text()
         service = module.split('resource "aws_ecs_service" "keycloak" {')[1].split("\n}")[0]
         dependencies = service.split("depends_on = [")[1].split("]")[0]
@@ -67,112 +87,79 @@ class Installation(unittest.TestCase):
             "aws_iam_role_policy_attachment.execution_managed", "aws_iam_role_policy.execution_secrets",
         })
 
-    def test_generated_keys_drive_public_only_materialized_test_root(self):
+    def check_event_writes(self, root):
+        services = (root/"modules/mtls/services.tf").read_text()
+        self.assertNotIn("dynamodb:UpdateItem", services)
+        writes = services.split('Action   = ["dynamodb:PutItem", "dynamodb:ConditionCheckItem"]',1)[1].split(
+            'Effect   = "Allow"',1)[0]
+        self.assertIn('local.test_processor ? "EVID#test#*" : "BIZ#*"', writes)
+        self.assertEqual(writes.count("EVID#"), 1)
+        self.assertIn('"dynamodb:EnclosingOperation" = "TransactWriteItems"', writes)
+        for path in root.rglob("*.tf"):
+            self.assertNotRegex(path.read_text().lower(), "critical_(max|slot)")
+
+    def test_federated_root_and_first_plan_do_not_use_registration(self):
         from test_terraform_root import materialize
-        import json
-        kms = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}"
-        saved = {}
+        from test_realm import realm_document
+        from terraform_test_plan import SESSION
+        target = installation.scope(BACKEND, "test.example", "ZFIXTURE")
+        def read(service, action, *args):
+            self.assertEqual((service,action), ("sts","get-caller-identity"))
+            return dict(Account=ACCOUNT,Arn=f"arn:aws:sts::{ACCOUNT}:assumed-role/{BACKEND['role'].split('/')[-1]}/{SESSION}")
+        def location(read, binding):
+            binding["backend_region"] = "us-east-2"
+        with patch.object(installation,"backend_args",location), TemporaryDirectory() as tmp:
+            load = installation.discovery(read,target)
+            token = bootstrap_scope.set(load)
+            try:
+                root = materialize(Path(tmp))
+                self.assertEqual(load()["realm"],realm_document(target["domain"]))
+                text = "".join(path.read_text() for path in Path(tmp).rglob("*.tf"))
+                self.assertEqual(load()["services"], {"release_role":target["role"]})
+                self.check_event_writes(Path(tmp))
+                grants = (Path(tmp)/"modules/mtls/grants.tf").read_text()
+                relay = next(line for line in grants.splitlines() if "network_policy" in line)
+                self.assertIn("lambda:InvokeFunction", relay)
+                self.assertNotIn("dynamodb:", relay)
+                self.assertEqual(text.count('resource "aws_kms_key"'),1)
+                for value in ("ED25519_SHA_512", "kms:Sign", "kms:GetPublicKey", "--import-realm",
+                              "v1/POST/console/v1/authorizations", "v1/POST/internal/sim-iso87a/v1/authorizations",
+                              "acq-sim-test-network:test", "acq-sim-test-issuer:test", "lambda:SourceFunctionArn"):
+                    self.assertIn(value,text)
+                for value in ("TEST_ACL_IDENTITY_PARAMETER", "private_key_jwt", "client-jwt", "evidence-network",
+                              "AWS-Parameters-and-Secrets", "aws_api_gateway_authorizer", "serviceAccountClientId"):
+                    self.assertNotIn(value,text)
+            finally:
+                bootstrap_scope.reset(token)
 
-        def external(service, action, **body):
-            if action == "describe-key":
-                return dict(KeyMetadata=dict(Arn=kms, KeyState="Enabled", KeyUsage="ENCRYPT_DECRYPT",
-                                             KeyManager="CUSTOMER"))
-            if action == "put-parameter":
-                self.assertFalse(body["Overwrite"])
-                self.assertNotIn(body["Name"], saved)
-                saved[body["Name"]] = dict(Name=body["Name"], KeyId=kms, Type="SecureString",
-                                          Version=1, Value=body["Value"])
-                return
-            if action == "describe-parameters":
-                return dict(Parameters=[saved[body["ParameterFilters"][0]["Values"][0]]])
-            self.assertEqual(action, "get-parameter")
-            return dict(Parameter=saved[body["Name"].split(":")[0]])
-
-        with patch.object(private, "aws", external):
-            refs, _, public, evidence = private.generate(ACCOUNT, kms)
-        self.assertEqual(len(saved), 4)
-        self.assertNotEqual(evidence["issuer"][1], evidence["network"][1])
-        document = private.public_registration("test.invalid", refs, public)
-        services = dict(processor_identity=refs["acl"], evidence={k: refs[k] for k in evidence})
-        token = bootstrap_scope.set(lambda: dict(identity=dict(account=ACCOUNT), services=services,
-                                                 registration=document))
-        self.addCleanup(bootstrap_scope.reset, token)
-        with TemporaryDirectory() as tmp:
-            modules = Path(tmp)/"modules"
-            materialize(Path(tmp))
-            startup = (modules/"keycloak/main.tf").read_text()
-            command, = [json.loads(line.split("=",1)[1]) for line in startup.splitlines()
-                        if line.strip().startswith("command ") and "--import-realm" in line]
-            self.assertEqual(json.loads(command[2]), document)
-            self.assertNotIn("assertionPkcs8B64", startup)
-            self.assertFalse(document["registrationAllowed"])
-            self.assertEqual(document["accessTokenLifespan"], 300)
-            self.assertEqual(document["users"], [
-                dict(id="acq-test-console-demo", username="acq-test-console-demo", enabled=True),
-                *[dict(id=subject, username="service-account-svc-"+name, enabled=True,
-                       serviceAccountClientId="svc-"+name) for name, subject in IMPORTED.items()]])
-            browser, console, acl = document["clients"]
-            self.assertTrue(browser["publicClient"] and browser["standardFlowEnabled"])
-            self.assertFalse(browser["serviceAccountsEnabled"])
-            self.assertEqual(browser["attributes"]["pkce.code.challenge.method"], "S256")
-            self.assertEqual(browser["redirectUris"], ["https://console.test.invalid/auth/callback"])
-            for client in document["clients"]:
-                for flag in ("directAccessGrantsEnabled", "implicitFlowEnabled", "fullScopeAllowed"):
-                    self.assertIs(client[flag], False)
-                self.assertEqual(client["defaultClientScopes"], [])
-                self.assertNotIn("secret", client)
-            for client, name, scope in ((console, "console", "console.dispatch"),
-                                        (acl, "acl", "sim.iso87a.authorize")):
-                self.assertEqual(client["clientId"], "svc-"+name)
-                self.assertTrue(client["serviceAccountsEnabled"])
-                self.assertFalse(client["standardFlowEnabled"] or client["publicClient"])
-                self.assertEqual(client["clientAuthenticatorType"], "client-jwt")
-                self.assertEqual(client["optionalClientScopes"], [scope])
-                self.assertEqual(client["attributes"], {"use.jwks.url": "false",
-                    "jwt.credential.public.key": public[name], "jwt.credential.kid": refs[name]["assertion_key_id"],
-                    "token.endpoint.auth.signing.alg": "RS256"})
-            for scope in document["clientScopes"]:
-                sub, audience = scope["protocolMappers"]
-                self.assertEqual(sub["protocolMapper"], "oidc-sub-mapper")
-                self.assertEqual(sub["config"], {"access.token.claim": "true"})
-                self.assertEqual(audience["protocolMapper"], "oidc-audience-mapper")
-            policies = {k.strip():json.loads(v) for k,v in (line.split(" = ",1) for line in
-                        (modules/"mtls/grants.tf").read_text().splitlines() if " = " in line)}
-            for name in evidence:
-                grants = policies[name+"_policy"]
-                self.assertTrue(grants[0]["Resource"].endswith("/evidence-"+name))
-                self.assertEqual(grants[0]["Resource"],
-                                 grants[1]["Condition"]["StringEquals"]["kms:EncryptionContext:PARAMETER_ARN"])
-                self.assertEqual("issuer-truth" in json.dumps(grants), name == "issuer")
-            self.assertTrue(policies["network_policy"][2]["Resource"].endswith("issuer:test"))
-            self.assertTrue(policies["network_grants"][0]["Resource"].endswith("network:test"))
-
-    def test_material_round_trip_requires_same_encrypted_version(self):
-        kms = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}"
-        saved = {}
-
-        def external(service, action, **body):
-            if action == "describe-key":
-                return dict(KeyMetadata=dict(Arn=kms, KeyState="Enabled", KeyUsage="ENCRYPT_DECRYPT",
-                                             KeyManager="CUSTOMER"))
-            if action == "put-parameter":
-                self.assertFalse(body["Overwrite"])
-                saved.update(Name=body["Name"], KeyId=body["KeyId"], Type=body["Type"], Version=1,
-                             Value=body["Value"])
-                return
-            if action == "describe-parameters":
-                return dict(Parameters=[saved])
-            self.assertEqual(body, dict(Name="/test/acq/svc-console:1", WithDecryption=True))
-            return dict(Parameter=saved | {"Version": version})
-
-        with patch.object(private, "aws", external):
-            version = 1
-            result = private.material(ACCOUNT, "console", kms)
-            self.assertEqual(result, private.material(ACCOUNT, "console"))
-            self.assertEqual(len(result[1]["n"]), 512)
-            version = 2
-            with self.assertRaises(ReleaseRefused):
-                private.material(ACCOUNT, "console")
+    def test_key_readback_rejects_disabled_foreign_and_wrong_algorithm(self):
+        arn = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}"
+        der = bytes.fromhex("302a300506032b6570032100") + bytes(range(32))
+        common = dict(KeyUsage="SIGN_VERIFY", KeySpec=ISSUER_CURVE, SigningAlgorithms=["ED25519_SHA_512"])
+        meta = dict(**common,Arn=arn,KeyState="Enabled",KeyManager="CUSTOMER",Origin="AWS_KMS",MultiRegion=False)
+        public = dict(**common,KeyId=arn,PublicKey=b64encode(der).decode())
+        key, deny = installation.issuer_policies(ACCOUNT,arn)
+        grants = {"Grants":[]}
+        def read(service, action, *args):
+            if action == "get-key-policy":
+                return {"Policy":json.dumps(key)}
+            if action == "list-grants":
+                return grants
+            if action == "get-role-policy":
+                return dict(RoleName="acq-sim-test-issuer",PolicyName="test-issuer-source",PolicyDocument=deny)
+            self.assertEqual(args,("--key-id",arn))
+            return {"KeyMetadata":meta} if action == "describe-key" else public
+        self.assertEqual(installation.verify_issuer_key(read,ACCOUNT,arn),sha256(der).hexdigest())
+        for row, delta in [(key["Statement"][1],dict(Principal={"AWS":"*"})),
+                           (deny["Statement"][0],dict(Condition={})), (grants,dict(Grants=[{}])),
+                           (grants,dict(NextToken="unknown"))]:
+            with patch.dict(row,delta), self.assertRaises(ReleaseRefused):
+                installation.verify_issuer_key(read,ACCOUNT,arn)
+        for row, delta in [(meta,dict(KeyState="Disabled")),(meta,dict(KeyUsage="ENCRYPT_DECRYPT")),
+                           (public,dict(KeyId="foreign")),(public,dict(SigningAlgorithms=["ED25519_PH_SHA_512"])),
+                           (public,dict(PublicKey="AAAA"))]:
+            with patch.dict(row,delta), self.assertRaises(ReleaseRefused):
+                installation.verify_issuer_key(read,ACCOUNT,arn)
 
     def test_explicit_launcher_binds_same_install_and_requires_final_coverage(self):
         for complete, duplicate, verdict in [(True, False, "PASSED"), (False, False, "BLOCKED"),
@@ -279,143 +266,6 @@ class Installation(unittest.TestCase):
             if not case or verdict == "PASSED":
                 self.assertEqual(steps, ["login", "purchase", "trace", "block", "recover"])
 
-    def test_release_resolves_subjects_only_against_current_versions_and_running_image(self):
-        target = installation.scope(BACKEND, "test.invalid", "ZTEST")
-        prefix = "/test/acq/" + installation.digest(target)
-        kms = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}"
-        task = f"arn:aws:ecs:us-east-2:{ACCOUNT}:task/acq-sim-test-keycloak/one"
-        current = supply()["keycloak"]["linux_amd64"]
-        image = f"{ACCOUNT}.dkr.ecr.us-east-2.amazonaws.com/keycloak@{current}"
-        container = dict(name="keycloak", image=image, imageDigest=current, lastStatus="RUNNING")
-        layer = supply()["extension"]
-        refs = {key: dict(parameter_name="/test/acq/"+prefix+key, parameter_version=3, kms_key_arn=kms,
-                          assertion_key_id=prefix+key+"-v3", extension_arn=layer)
-                for prefix, names in [("svc-", ("acl", "console")), ("evidence-", ("network", "issuer"))]
-                for key in names}
-        registration = registration_fixture(refs)
-        document = private.public_registration(target["domain"], refs, registration["public"])
-        options = dict(critical_max=5, critical_slots=8, invocation_review=invocation_fixture(target))
-        records = {prefix+"/registration": registration}
-        def read(service, action, *args):
-            if service == "sts":
-                return dict(Account=ACCOUNT, Arn=f"arn:aws:sts::{ACCOUNT}:assumed-role/FixtureWriter/test-release")
-            if action == "get-parameter":
-                return dict(Parameter=dict(Name=args[1], ARN=f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{args[1]}",
-                                           Type="String", Version=2, Value=accept_test.encoded(records[args[1]]).decode()))
-            if action == "get-bucket-location":
-                return {"LocationConstraint": None}
-            if action == "get-layer-version-by-arn":
-                return dict(arn=layer, arch=["arm64"], digest="A"*43+"=")
-            if action == "describe-parameters":
-                return dict(Parameters=[dict(Name=args[-1].split("=")[-1], Type="SecureString", Version=3, KeyId=kms)])
-            if action == "describe-key":
-                return dict(KeyMetadata=dict(Arn=kms, KeyState="Enabled", KeyUsage="ENCRYPT_DECRYPT", KeyManager="CUSTOMER"))
-            if action == "list-tasks":
-                return dict(taskArns=[task])
-            self.assertEqual(action, "describe-tasks")
-            return dict(tasks=[dict(taskArn=task, clusterArn=args[1], group="service:acq-sim-test-keycloak",
-                                    lastStatus="RUNNING", desiredStatus="RUNNING", containers=[container])])
-        rows, writes = {}, []
-        def operator_call(service, action, **body):
-            if action == "get-caller-identity":
-                return dict(Account=ACCOUNT, Arn=f"arn:aws:sts::{ACCOUNT}:assumed-role/Foundation/operator")
-            if action == "describe-parameters":
-                return read(service, action, "Values="+body["ParameterFilters"][0]["Values"][0])
-            if action == "get-parameter":
-                self.assertFalse(body["WithDecryption"])
-                return read(service, action, "--name", body["Name"])
-            if action == "describe-tasks":
-                return read(service, action, "--cluster", body["cluster"])
-            if action in ("describe-key", "list-tasks"):
-                return read(service, action)
-            if action == "transact-write-items":
-                self.assertFalse(rows)
-                for item in body["TransactItems"]:
-                    row = item["Put"]["Item"]
-                    rows[row["pk"]["S"]] = row
-                return
-            if action == "get-item":
-                self.assertIs(body["ConsistentRead"], True)
-                return dict(Item=rows.get(body["Key"]["pk"]["S"]))
-            self.assertEqual(action, "put-parameter")
-            self.assertEqual(body["Name"], prefix+"/enrollment")
-            self.assertEqual(body["Overwrite"], bool(writes))
-            writes.append(parse(body["Value"]))
-            records[body["Name"]] = writes[-1]
-
-        env_vars = {k: BACKEND[v] for k, v in BACKEND_VARIABLES.items()}
-        env_vars.update(BASE_DOMAIN="test.invalid", DNS_ZONE_ID="ZTEST")
-        with patch.dict(private.os.environ, env_vars, clear=True), patch.object(private, "aws", operator_call), \
-                patch.object(private.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
-            private.main("initialize", options)
-            self.assertEqual(writes[0]["subjects"], IMPORTED)
-            self.assertEqual(writes[0]["registration_sha256"],
-                             installation.registration_digest(document, registration["evidence"]))
-            for name, subject in IMPORTED.items():
-                row = rows["ENV#test#SERVICE#svc-"+name]
-                self.assertEqual(row["subject"]["S"], subject)
-                self.assertEqual(row["clientId"]["S"], "svc-"+name)
-            for bad in (dict(status={"S": "REVOKED"}), dict(subject={"S": IMPORTED["console"]}),
-                        dict(clientId={"S": "svc-console"})):
-                with patch.dict(rows["ENV#test#SERVICE#svc-acl"], bad), self.assertRaises(ReleaseRefused):
-                    private.main("readback", options)
-            with patch.dict(rows, {}, clear=True), self.assertRaises(ReleaseRefused):
-                private.main("readback", options)
-            with self.assertRaises(ReleaseRefused):
-                private.main("readback", options | {"invocation_review": None})
-            with self.assertRaises(ReleaseRefused):
-                private.main("readback", options | {"admin_token": "forbidden"})
-            self.assertEqual(len(writes), 1)
-            private.main("readback", options)
-        self.assertEqual(len(writes), 2)
-        installed = writes[-1]
-        subjects = installed["subjects"]
-        self.assertEqual(subjects, IMPORTED)
-        token = bootstrap_scope.set(installation.discovery(read, target, True))
-        try:
-            arn = f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:acq-sim-test-network"
-            deploy_product.private_authority(read, arn)
-            def newer(service, action, *args):
-                result = read(service, action, *args)
-                result["Parameter"]["Version"] += 1
-                return result
-            with self.assertRaises(ReleaseRefused):
-                deploy_product.private_authority(newer, arn)
-        finally:
-            bootstrap_scope.reset(token)
-
-        def runtime():
-            token = bootstrap_scope.set(installation.discovery(read, target, True))
-            try:
-                return backend_settings(dict(aws_account_id=ACCOUNT, release_role=BACKEND["role"], base_domain="test.invalid"))
-            finally:
-                bootstrap_scope.reset(token)
-        settings = runtime()
-        env = settings["acl"]["Environment"]["Variables"]
-        self.assertNotIn("ISSUER_TRUTH_TABLE", settings["network"]["Environment"]["Variables"])
-        self.assertNotIn("REGISTRY_TABLE", settings["issuer"]["Environment"]["Variables"])
-        for name in ("issuer", "network"):
-            self.assertEqual(settings[name]["Environment"]["Variables"]["TEST_ACL_IDENTITY_PARAMETER"],
-                             "/test/acq/evidence-"+name)
-        self.assertEqual(env["ACL_SUBJECT"], subjects["acl"])
-        self.assertEqual(env["CONSOLE_SUBJECT"], subjects["console"])
-        self.assertEqual(settings["processor"]["Environment"]["Variables"]["ACL_SUBJECT"], IMPORTED["acl"])
-        self.assertEqual(env["TEST_ACL_IDENTITY_VERSION"], "3")
-        for obj, change in [(container, dict(imageDigest="other")), (installed, dict(expires=0)),
-                            (installed, dict(invocation_review=None)),
-                            (installed["invocation_review"], dict(denied=[])),
-                            (installed["invocation_review"], dict(valid_until=0)),
-                            (installed["invocation_review"], dict(only_allowed={})),
-                            (installed["invocation_review"], dict(target_sha256="a"*64)),
-                            (installed, dict(registration_sha256="a"*64)),
-                            (installed, dict(task=task+"-other")),
-                            (refs["acl"], dict(parameter_version=2)), (subjects, dict(console=KEY_ID)),
-                            (subjects, dict(console=IMPORTED["acl"])),
-                            (installed, dict(subjects={"acl": IMPORTED["acl"]})),
-                            (subjects, dict(console=IMPORTED["acl"], acl=IMPORTED["console"]))]:
-            with patch.dict(obj, change), self.assertRaises(PlanError if obj is refs["acl"] else ReleaseRefused):
-                runtime()
-
     def test_grants_and_profiles_are_create_only_and_correlated(self):
         rows = {}
         def call(service, action, **args):
@@ -429,18 +279,18 @@ class Installation(unittest.TestCase):
             self.assertTrue(args["ConsistentRead"])
             return {"Item": rows[args["Key"]["pk"]["S"]]}
         with patch.object(private, "aws", call):
-            evidence = {"issuer": ("issuer-v1", "a"), "network": ("network-v1", "b")}
-            private.bind_rows("demo", True, evidence)
-            self.assertEqual(len(rows), 7)
+            from test_realm import subjects
+            private.bind_rows("demo", True, ACCOUNT)
+            self.assertEqual(len(rows), 5)
             caller = parse(rows["CALLER#svc-console"]["payload"]["S"])
             self.assertEqual(caller["terminalRef"], CONTEXT["terminalRef"])
-            self.assertEqual(caller["callerId"], IMPORTED["console"])
-            private.bind_rows("demo", False, evidence)
+            self.assertEqual(caller["callerId"], subjects(ACCOUNT)["console"])
+            private.bind_rows("demo", False, ACCOUNT)
             with self.assertRaises(ReleaseRefused):
-                private.bind_rows("demo", False, evidence | {"network": ("network-v1","a")})
+                private.bind_rows("demo", False, "000000000000")
             rows["ENV#test#SERVICE#svc-acl"]["status"]["S"] = "REVOKED"
             with self.assertRaises(ReleaseRefused):
-                private.bind_rows("demo", False, evidence)
+                private.bind_rows("demo", False, ACCOUNT)
 
     def test_release_storage_requires_distinct_operator_and_versioning(self):
         target = installation.scope(BACKEND, "test.invalid", "ZTEST")

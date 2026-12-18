@@ -39,7 +39,7 @@ final class TestRest {
 
     private final boolean processor;
     private final TestMandates mandates;
-    private final Function<JsonNode,String> verify;
+    private final String apiId;
     private final Function<Request,Reply> application;
     private final Clock clock;
     private final String domain;
@@ -47,16 +47,16 @@ final class TestRest {
 
     static TestRest hosted(boolean processor, Function<Request,Reply> application) {
         check("test".equals(AwsRuntime.env("ENVIRONMENT")));
-        return new TestRest(processor, TestMandates.hosted(), new MtlsAuthorizerHandler()::verify,
+        return new TestRest(processor, TestMandates.hosted(), AwsRuntime.env("SERVICE_API_ID"),
                 application, Clock.systemUTC(), AwsRuntime.env("SERVICE_DOMAIN"),
                 processor ? "" : AwsRuntime.env("VERSION_READER"));
     }
 
-    TestRest(boolean processor, TestMandates mandates, Function<JsonNode,String> verify,
+    TestRest(boolean processor, TestMandates mandates, String apiId,
             Function<Request,Reply> application, Clock clock, String domain, String reader) {
         this.processor = processor;
         this.mandates = mandates;
-        this.verify = verify;
+        this.apiId = apiId;
         this.application = application;
         this.clock = clock;
         this.domain = domain;
@@ -80,26 +80,33 @@ final class TestRest {
     private Reply route(JsonNode event, Context context) {
         var rc = event.path("requestContext");
         String path = event.path("path").asText();
-        check(!event.has("version") && domain.equals(rc.path("domainName").asText())
+        check(apiId.matches("[a-z0-9]{10}") && apiId.equals(rc.path("apiId").asText())
+                && event.path("httpMethod").asText().equals(rc.path("httpMethod").asText())
+                && event.path("resource").asText().equals(rc.path("resourcePath").asText())
+                && !rc.hasNonNull("authorizer") && !event.has("version") && domain.equals(rc.path("domainName").asText())
                 && "v1".equals(rc.path("stage").asText()) && !event.hasNonNull("queryStringParameters")
                 && !event.hasNonNull("multiValueQueryStringParameters"));
+        String account = rc.path("accountId").asText();
+        check(account.matches("[0-9]{12}") && account.equals(rc.at("/identity/accountId").asText()));
         if (!processor && "/version".equals(path)) {
             check("GET".equals(event.path("httpMethod").asText()) && "/version".equals(event.path("resource").asText())
-                    && !reader.isBlank() && reader.equals(rc.at("/identity/userArn").asText())
+                    && reader.startsWith("arn:aws:sts::" + account + ":assumed-role/")
+                    && reader.equals(rc.at("/identity/userArn").asText())
                     && context.getFunctionVersion().matches("[1-9][0-9]*"));
             return Reply.json(200, WireJson.write(Map.of("version", context.getFunctionVersion())));
         }
-        String client = processor ? "svc-acl" : "svc-console";
+        String role = processor ? mandates.acl() : mandates.console();
+        String expected = "acq-sim-test-" + (processor ? "acl" : "console-api");
+        check(role.equals("arn:aws:iam::" + account + ":role/" + expected)
+                && rc.at("/identity/userArn").asText().matches("arn:aws:sts::" + account
+                        + ":assumed-role/" + expected + "/[A-Za-z0-9_+=,.@-]{2,64}"));
         check("POST".equals(event.path("httpMethod").asText())
                 && path.equals(processor ? HttpApiV2RequestDecoder.INTERNAL_PATH : ConsoleAuthorizationRoute.PATH)
-                && client.equals(rc.at("/authorizer/principalId").asText())
+                && "/{proxy+}".equals(event.path("resource").asText())
+                && path.equals("/" + event.at("/pathParameters/proxy").asText())
                 && !event.has("type") && event.path("body").isTextual()
                 && event.path("isBase64Encoded").isBoolean() && event.path("isBase64Encoded").asBoolean() == processor);
-        var auth = WireJson.tree(WireJson.write(Map.of("type","REQUEST","path",path,"httpMethod","POST",
-                "requestContext",rc,"headers",event.path("headers"),"multiValueHeaders",event.path("multiValueHeaders"))));
-        check(client.equals(verify.apply(auth)));
         String reference = GatewayRequestAuthorizer.header(event, TestMandates.HEADER);
-        var binding = mandates.current(reference, clock.instant());
         var headers = event.path("headers").fieldNames();
         while (headers.hasNext()) GatewayRequestAuthorizer.header(event, headers.next());
         var multi = event.path("multiValueHeaders").fieldNames();
@@ -110,6 +117,9 @@ final class TestRest {
             check(GatewayRequestAuthorizer.header(event, name) == null);
         }
         check(GatewayRequestAuthorizer.header(event, "Content-Encoding") == null);
+        String authorization = GatewayRequestAuthorizer.header(event, "Authorization");
+        check(authorization == null || authorization.startsWith("AWS4-HMAC-SHA256 "));
+        var binding = mandates.current(reference, clock.instant());
         byte[] body;
         if (processor) {
             check(HttpApiV2RequestDecoder.MEDIA_TYPE.equals(type)
@@ -122,8 +132,10 @@ final class TestRest {
             body = event.path("body").asText().getBytes(StandardCharsets.UTF_8);
             TestMandates.match(binding, ChannelRequestValidator.validate(body), body);
         }
-        Runnable recheck = () -> check(client.equals(verify.apply(auth))
-                && binding.equals(mandates.current(reference, clock.instant())));
+        Runnable recheck = () -> {
+            check(binding.equals(mandates.current(reference, clock.instant())));
+            check(clock.instant().isBefore(binding.validUntil()));
+        };
         Reply reply = application.apply(new Request(binding, body, recheck));
         recheck.run();
         return reply;

@@ -8,7 +8,6 @@ import com.acquiring.simulator.MutableClock;
 import com.acquiring.simulator.channel.SyntheticInstructionMaterializer;
 import com.acquiring.simulator.config.SimulatorProperties;
 import com.acquiring.simulator.domain.AuthorizationService;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventTableKeys;
 import com.acquiring.simulator.domain.model.AuthorizationRecord;
@@ -33,7 +32,6 @@ import java.math.BigDecimal;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -73,10 +71,9 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  *
  * <p>These tests assert the wired graph, not only a unit seam: the service holds every atomic
  * gateway (so the legacy branch cannot be selected), one claim event is composed with its business
- * row/HEAD/dedupe/slot, only a freshly committed intent sends, a recovered intent never resends, a
+ * row/HEAD/dedupe, only a freshly committed intent sends, a recovered intent never resends, a
  * failed intent writes no event, and late evidence admits through the wired late gateway without a
- * second send. Capacity {@code (5,8)} and {@code (1,1)} are explicit test examples; the O8 numbers
- * remain unapproved and are never defaults. No AWS call, deployment or credential is involved.</p>
+ * second send.
  */
 @Testcontainers
 class AwsRuntimeAtomicWiringIntegrationTest {
@@ -84,9 +81,6 @@ class AwsRuntimeAtomicWiringIntegrationTest {
     @Container static final GenericContainer<?> DYNAMO = new GenericContainer<>(
             DockerImageName.parse("amazon/dynamodb-local:2.6.1")).withExposedPorts(8000);
 
-    /** Explicit test-only capacities; owner approval of the O8 numbers is still pending. */
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final CriticalCapacity SINGLE_SLOT = new CriticalCapacity(1, 1);
 
     private static final String ENVIRONMENT = "SIM";
     private static final String INSTANCE = "BOOT-T3-ATOMIC";
@@ -146,7 +140,7 @@ class AwsRuntimeAtomicWiringIntegrationTest {
 
     @Test
     void wiredRuntimeInstallsEveryAtomicGatewayAndServesApprovedThroughIt() {
-        AuthorizationService service = service(CAPACITY, db);
+        AuthorizationService service = service(db);
 
         assertAtomicGraph(service);
 
@@ -161,7 +155,6 @@ class AwsRuntimeAtomicWiringIntegrationTest {
         assertThat(eventIds()).containsExactly("CLAIM-" + id, "POSSIBLE_SEND-" + id,
                 "APPROVED-" + id);
         assertThat(storeHead()).isEqualTo(3L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
         assertThat(repository.eventsFor(id)).isEmpty();
 
         AuthorizationRecord persisted = repository.findById(id).orElseThrow();
@@ -177,7 +170,7 @@ class AwsRuntimeAtomicWiringIntegrationTest {
 
     @Test
     void identicalUnlinkedRetryReplaysWithoutASecondClaimOrSend() {
-        AuthorizationService service = service(CAPACITY, db);
+        AuthorizationService service = service(db);
         AuthorizationResult first = service.authorize(CALLER, request("PURCHASE-T3-RETRY"));
         assertThat(first.outcome()).isEqualTo(Outcome.APPROVED);
         assertThat(issuer.dispatchCount()).isEqualTo(1);
@@ -196,7 +189,7 @@ class AwsRuntimeAtomicWiringIntegrationTest {
     void recoveredDispatchIntentIsKnowledgeOnlyAndNeverResends() {
         // The second transactWriteItems is the dispatch intent: commit it, then report the
         // transport as ambiguous. The wired gateway must recover the intent, not send again.
-        AuthorizationService service = service(CAPACITY, failingOnTransaction(2));
+        AuthorizationService service = service(failingOnTransaction(2));
 
         AuthorizationResult result = service.authorize(CALLER, request("PURCHASE-T3-RECOVERED"));
 
@@ -214,9 +207,8 @@ class AwsRuntimeAtomicWiringIntegrationTest {
 
     @Test
     void failedDispatchIntentWritesNoEventAndSendsNothing() {
-        // The explicit single-slot budget is consumed by the claim, so the intent transaction is
-        // rejected by the real composed write before any downstream call.
-        AuthorizationService service = service(SINGLE_SLOT, db);
+        var transactions = new AtomicInteger();
+        AuthorizationService service = service(rejectingTransaction(transactions, 2));
 
         AuthorizationResult result = service.authorize(CALLER, request("PURCHASE-T3-NOINTENT"));
 
@@ -227,10 +219,9 @@ class AwsRuntimeAtomicWiringIntegrationTest {
         assertThat(persisted.state()).isEqualTo(AuthorizationState.AWAITING);
         assertThat(persisted.dispatchedAt()).isNull();
         assertThat(persisted.dispatchCorrelationId()).isNull();
-        // Only the atomic claim remains; no orphan event, HEAD or slot exists.
+        // Only the atomic claim remains; no orphan event, HEAD exists.
         assertThat(eventIds()).containsExactly("CLAIM-" + result.reference());
         assertThat(storeHead()).isEqualTo(1L);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("1");
     }
 
     @Test
@@ -239,7 +230,7 @@ class AwsRuntimeAtomicWiringIntegrationTest {
         // repository.claim(), which would write a legacy journal row and dispatch. Exactly one
         // transactWriteItems attempt is allowed; nothing else may be written or sent.
         AtomicInteger transactions = new AtomicInteger();
-        AuthorizationService service = service(CAPACITY, rejectingFirstTransaction(transactions));
+        AuthorizationService service = service(rejectingTransaction(transactions, 1));
 
         AuthorizationResult result = service.authorize(CALLER, request("PURCHASE-T3-NOCLAIM"));
 
@@ -249,7 +240,6 @@ class AwsRuntimeAtomicWiringIntegrationTest {
         assertThat(issuer.dispatchCount()).isZero();
         assertThat(eventIds()).isEmpty();
         assertThat(storeHead()).isZero();
-        assertThat(slotRow()).isEmpty();
         assertThat(repository.findLatestByBusinessKey(
                 "ACQ-A|MERCH-A|PURCHASE-T3-NOCLAIM")).isEmpty();
     }
@@ -258,7 +248,7 @@ class AwsRuntimeAtomicWiringIntegrationTest {
     void wiredRuntimeRecordsIssuerDeclineFromPersistedState() {
         issuer.behaveAs(request -> new DownstreamReply(request.correlationId(),
                 IssuerDecision.DECLINED, request.dispatchedAt().plusMillis(100)));
-        AuthorizationService service = service(CAPACITY, db);
+        AuthorizationService service = service(db);
 
         AuthorizationResult result = service.authorize(CALLER, request("PURCHASE-T3-DECLINE"));
 
@@ -275,7 +265,7 @@ class AwsRuntimeAtomicWiringIntegrationTest {
     void wiredRuntimeRecordsExplicitNetworkRejectionWithoutIssuerResult() {
         issuer.behaveAs(request -> new DownstreamReply(request.correlationId(),
                 IssuerDecision.NETWORK_REJECTED, request.dispatchedAt().plusMillis(100)));
-        AuthorizationService service = service(CAPACITY, db);
+        AuthorizationService service = service(db);
 
         AuthorizationResult result = service.authorize(CALLER, request("PURCHASE-T3-NETWORK"));
 
@@ -294,7 +284,7 @@ class AwsRuntimeAtomicWiringIntegrationTest {
         Instant lateAt = NOW.plusSeconds(5);
         issuer.behaveAs(request -> new DownstreamReply(request.correlationId(),
                 IssuerDecision.APPROVED, lateAt));
-        AuthorizationService service = service(CAPACITY, db);
+        AuthorizationService service = service(db);
 
         AuthorizationResult first = service.authorize(CALLER, request("PURCHASE-T3-LATE"));
 
@@ -335,7 +325,7 @@ class AwsRuntimeAtomicWiringIntegrationTest {
         // attempt is made ambiguous before commit, so the durable claim row stays exactly in that
         // state; the two direct attempts below then exercise the wired gateway's real replay path
         // instead of handing it a finalized record (which the composer correctly rejects).
-        AuthorizationService service = service(CAPACITY, ambiguousBeforeCommit(2));
+        AuthorizationService service = service(ambiguousBeforeCommit(2));
 
         AuthorizationResult result = service.authorize(CALLER, request("PURCHASE-T3-REPLAY"));
 
@@ -347,7 +337,7 @@ class AwsRuntimeAtomicWiringIntegrationTest {
         assertThat(eventIds()).containsExactly("CLAIM-" + claim.id());
 
         String correlation = "CORR-T3-REPLAY";
-        DispatchIntentGateway gateway = gateway(CAPACITY, db);
+        DispatchIntentGateway gateway = gateway(db);
         DispatchIntentGateway.Decision committed = gateway.dispatchIntent(claim, correlation, NOW);
 
         assertThat(committed.status()).isEqualTo(DispatchIntentGateway.Status.COMMITTED);
@@ -357,7 +347,7 @@ class AwsRuntimeAtomicWiringIntegrationTest {
 
         assertThat(replay.status()).isEqualTo(DispatchIntentGateway.Status.REPLAY);
         assertThat(replay.permitsSend()).isFalse();
-        // One claim and one intent; the replay wrote no event, HEAD or slot.
+        // One claim and one intent; the replay wrote no event, HEAD.
         assertThat(eventIds()).containsExactly("CLAIM-" + claim.id(),
                 "POSSIBLE_SEND-" + claim.id());
         assertThat(storeHead()).isEqualTo(2L);
@@ -369,9 +359,7 @@ class AwsRuntimeAtomicWiringIntegrationTest {
         Map<String, String> complete = new HashMap<>(Map.of(
                 "EVENT_TABLE", "events",
                 "ENVIRONMENT", ENVIRONMENT,
-                "BOOT_INSTANCE_ID", INSTANCE,
-                "CRITICAL_MAX_EVENTS_PER_OPERATION", "5",
-                "CRITICAL_SLOT_BUDGET", "8"));
+                "BOOT_INSTANCE_ID", INSTANCE));
 
         for (String name : complete.keySet()) {
             Map<String, String> missing = new HashMap<>(complete);
@@ -382,34 +370,26 @@ class AwsRuntimeAtomicWiringIntegrationTest {
                     .hasMessageContaining(name);
         }
 
-        Map<String, String> invalid = new HashMap<>(complete);
-        invalid.put("CRITICAL_MAX_EVENTS_PER_OPERATION", "five");
-        assertThatThrownBy(() -> AwsRuntime.AtomicConfig.from(invalid::get))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("CRITICAL_MAX_EVENTS_PER_OPERATION");
-
-        Map<String, String> insufficientBudget = new HashMap<>(complete);
-        insufficientBudget.put("CRITICAL_SLOT_BUDGET", "4");
-        assertThatThrownBy(() -> AwsRuntime.AtomicConfig.from(insufficientBudget::get))
-                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(AwsRuntime.AtomicConfig.from(complete::get)).isEqualTo(
+                new AwsRuntime.AtomicConfig("events", ENVIRONMENT, INSTANCE));
     }
 
-    private AuthorizationService service(CriticalCapacity capacity, DynamoDbClient client) {
+    private AuthorizationService service(DynamoDbClient client) {
         return AwsRuntime.atomicService(client, repository, issuer, journalTable, PROPERTIES,
-                clock, config(capacity));
+                clock, config());
     }
 
-    private DynamoDispatchIntentGateway gateway(CriticalCapacity capacity, DynamoDbClient client) {
+    private DynamoDispatchIntentGateway gateway(DynamoDbClient client) {
         DynamoEventStore store = new DynamoEventStore(client, eventTable,
-                com.acquiring.simulator.domain.event.OperationAManifest.manifest(capacity),
+                com.acquiring.simulator.domain.event.OperationAManifest.manifest(),
                 new com.acquiring.simulator.domain.event.EventValidator(), clock,
                 CriticalWriteComposer.NONE);
-        return new DynamoDispatchIntentGateway(store, repository, journalTable, eventTable, capacity,
+        return new DynamoDispatchIntentGateway(store, repository, journalTable,
                 ENVIRONMENT, INSTANCE, new SyntheticInstructionMaterializer());
     }
 
-    private AwsRuntime.AtomicConfig config(CriticalCapacity capacity) {
-        return new AwsRuntime.AtomicConfig(eventTable, ENVIRONMENT, INSTANCE, capacity);
+    private AwsRuntime.AtomicConfig config() {
+        return new AwsRuntime.AtomicConfig(eventTable, ENVIRONMENT, INSTANCE);
     }
 
     private void assertAtomicGraph(AuthorizationService service) {
@@ -430,7 +410,7 @@ class AwsRuntimeAtomicWiringIntegrationTest {
     }
 
     private PurchaseRequest request(String transactionId) {
-        // The functional EVENT partition and the capacity counter are keyed by environment +
+        // The functional EVENT partition is keyed by environment +
         // acquirer + merchant + channel payment reference. Bind the partition to the transaction
         // this request actually carries, so the assertion helpers cannot read a stale partition.
         context = new EventContext(ENVIRONMENT, "ACQ-A", "MERCH-A", transactionId);
@@ -456,15 +436,6 @@ class AwsRuntimeAtomicWiringIntegrationTest {
             ids.add(row.get("eventId").s());
         }
         return ids;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(context)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private List<Map<String, AttributeValue>> rows(String partition, String sortPrefix) {
@@ -525,16 +496,16 @@ class AwsRuntimeAtomicWiringIntegrationTest {
     }
 
     /**
-     * Delegating client that definitively rejects the first {@code transactWriteItems} call without
+     * Delegating client that definitively rejects the selected {@code transactWriteItems} call without
      * touching DynamoDB, and counts every such attempt.
      */
-    private static DynamoDbClient rejectingFirstTransaction(AtomicInteger transactions) {
+    private static DynamoDbClient rejectingTransaction(AtomicInteger transactions, int failAt) {
         return (DynamoDbClient) java.lang.reflect.Proxy.newProxyInstance(
                 DynamoDbClient.class.getClassLoader(),
                 new Class<?>[] {DynamoDbClient.class},
                 (proxy, method, args) -> {
-                    if ("transactWriteItems".equals(method.getName())) {
-                        transactions.incrementAndGet();
+                    if ("transactWriteItems".equals(method.getName())
+                            && transactions.incrementAndGet() == failAt) {
                         throw TransactionCanceledException.builder()
                                 .message("simulated conditional rejection").build();
                     }

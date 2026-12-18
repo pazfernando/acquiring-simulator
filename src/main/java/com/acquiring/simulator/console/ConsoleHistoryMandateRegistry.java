@@ -11,9 +11,18 @@ public interface ConsoleHistoryMandateRegistry {
      */
     Mandate currentMandate(ConsolePrincipal principal, String environment);
 
+    default boolean supportsTerminalOwnership() { return false; }
+
     /** A null terminalRef explicitly grants merchant scope; it never means unknown scope. */
     record Mandate(String registryMandateId, long registryVersion, String acquirerRef,
             String merchantRef, String terminalRef) {
+
+        public boolean owns(com.acquiring.simulator.domain.event.EventHead head) {
+            if (terminalRef == null) return head == null || head.ownerTerminal() == null;
+            return head != null && terminalRef.equals(head.ownerTerminal())
+                    && registryMandateId.equals(head.ownerMandate()) && registryVersion == head.ownerGeneration()
+                    && acquirerRef.equals(head.context().acquirerRef()) && merchantRef.equals(head.context().merchantRef());
+        }
 
         public Mandate {
             requireText(registryMandateId);

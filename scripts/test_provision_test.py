@@ -22,9 +22,10 @@ import provision_test as provision
 import stage_initial_zip
 from test_lifecycle import PENDING, READY, read_mode
 from test_terraform_test_plan import BACKEND, enrolled, workload_fixture
-from test_terraform_root import guard_state, guard_plan
+from test_terraform_root import guard_state, guard_plan, issuer_policies, ISSUER, SOURCE_DENY, check_issuer_state
 from verify_test_release import DEPENDENCIES, ReleaseRefused
 
+ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
 ARTIFACT = {"bucket": "fixture-artifacts", "key": "releases/test/" + "b"*64 + "/lambda.zip",
             "version": "fixture-version", "sha256_b64": "A"*43 + "="}
 
@@ -37,6 +38,34 @@ def change(address, after, kind="aws_s3_bucket"):
 def saved_plan(changes):
     return {"format_version": "1.2", "terraform_version": "1.17.2",
             "applyable": True, "complete": True, "errored": False, "resource_changes": changes}
+
+
+def signing_fixture(plan, existing):
+    account = BACKEND["account"]
+    key_id = "12345678-0000-0000-0000-000000000001"
+    arn = f"arn:aws:kms:us-east-2:{account}:key/{key_id}"
+    policy, deny = issuer_policies(account, arn)
+    key = dict(customer_master_key_spec=ISSUER_CURVE, key_usage="SIGN_VERIFY",
+               multi_region=False, enable_key_rotation=False, is_enabled=True, policy=json.dumps(policy))
+    source = dict(name="test-issuer-source", role="acq-sim-test-issuer")
+    if existing:
+        key.update(arn=arn, key_id=key_id)
+        source.update(policy=json.dumps(deny))
+    changes = plan["resource_changes"]
+    for address, values in ((ISSUER,key), (SOURCE_DENY,source)):
+        kind = address.split(".")[0]
+        row = next((r for r in changes if r["address"] == address), None)
+        if not row:
+            row = change(address, values, kind)
+            changes.append(row)
+        row["change"]["after"] = values
+        if existing:
+            row["change"].update(actions=["no-op"],before=deepcopy(values))
+            prior = plan.setdefault("prior_state", {"values":{"root_module":{"resources":[]}}})
+            prior["values"]["root_module"]["resources"].append(
+                dict(mode="managed",address=address,type=kind,values=deepcopy(values)))
+        elif address == SOURCE_DENY:
+            row["change"]["after_unknown"] = {"policy":True}
 
 
 def passing_check(address, keys=(None,)):
@@ -69,9 +98,9 @@ def full_render(changes, existing):
     root["child_modules"] = list(children.values())
     variables = {
         "": "api_fqdn auth_fqdn aws_account_id aws_region console_api_artifact console_fqdn dns_zone_id "
-            "environment github_oidc_subject log_retention_days mtls_authorizer_artifact test_console_release_sha256 "
+            "environment github_oidc_subject log_retention_days test_console_release_sha256 "
             "ws_authorizer_artifact ws_notifier_artifact",
-        "api": "api_fqdn edge_origin_verify test_acl_identity",
+        "api": "api_fqdn edge_origin_verify",
         "console": "console_fqdn http_api_domain_name origin_verify_secret price_class",
         "identity": "console_bucket_name environment github_oidc_subject legacy_state_bucket_names "
                     "release_artifact_bucket_name state_bucket_arn state_key",
@@ -85,7 +114,7 @@ def full_render(changes, existing):
     checks.append(passing_check("module.api.aws_lambda_function.console"))
     checks.extend(passing_check(name, [0]) for name in (
         "aws_acm_certificate_validation.test", "aws_acm_certificate_validation.viewer", "aws_route53_record.validation"))
-    names = ("acl_role_arn processor_role_arn version_read_arn "
+    names = ("issuer_key_sha256 acl_role_arn processor_role_arn version_read_arn "
              "acl_api_id acl_api_url alarm_names console_api_endpoint_disabled console_api_origin console_bucket_name "
              "console_distribution_id console_url deploy_role_arn issuer_url keycloak_alb_dns_name keycloak_service_name "
              "processor_api_id processor_api_url table_names test_certificate_arn viewer_certificate_arn ws_url").split()
@@ -362,7 +391,7 @@ class ProvisioningChecks(unittest.TestCase):
 
     def test_legacy_enrollment_cannot_replace_product_pins(self):
         from test_terraform_test_plan import OPTIONAL_FIXTURE
-        with self.assertRaisesRegex(ReleaseRefused, "Ohio Arm64 extension"):
+        with self.assertRaisesRegex(ReleaseRefused, "Keycloak"):
             provision.product_release(workload_fixture() | OPTIONAL_FIXTURE)
 
     def test_resolve_single_publication_without_package_receipt(self):
@@ -412,7 +441,8 @@ class ProvisioningChecks(unittest.TestCase):
         plan["prior_state"] = {"values": {"root_module": {"resources": [
             {"mode": "data", "type": "aws_region", "name": "current", "values": {"name": "us-east-2"}}
         ]}}}
-        self.assertEqual(len(provision.check_plan(plan, BACKEND, inputs, True, None, {})), 5)
+        signing_fixture(plan, False)
+        self.assertEqual(len(provision.check_plan(plan, BACKEND, inputs, True, None, {})), 3)
         with self.assertRaisesRegex(ReleaseRefused, "inconsistent"):
             provision.check_plan(plan, BACKEND, inputs, False, None, {})
         provider = change("module.identity.aws_iam_openid_connect_provider.github[0]", {},
@@ -423,7 +453,7 @@ class ProvisioningChecks(unittest.TestCase):
             (0, {"actions": ["update"]}), (0, {"actions": ["delete", "create"]}),
             (0, {"importing": {"id": "existing"}}),
             (1, {"after": code | {"s3_object_version": "wrong"}}),
-            (-1, {"after": {"code": "/releases/test/digest"}}),
+            (3, {"after": {"code": "/releases/test/digest"}}),
         ):
             unsafe = deepcopy(plan)
             unsafe["resource_changes"][index]["change"].update(update)
@@ -443,7 +473,28 @@ class ProvisioningChecks(unittest.TestCase):
         def check(candidate):
             return provision.check_plan(candidate, BACKEND | {"state": {"serial": 2}}, inputs, False, None, {})
 
+        signing_fixture(plan, True)
         self.assertEqual(check(plan), [ARTIFACT])
+        resources = [dict(mode="managed", type=row["type"], name=row["address"].split(".")[1],
+                          instances=[dict(attributes=row["change"]["after"])]) for row in changes[-2:]]
+        check_issuer_state(dict(resources=resources), BACKEND["account"], provision.PlanError)
+        for subset in ([],resources[:1],resources[1:],resources*2):
+            with self.assertRaises(provision.PlanError):
+                check_issuer_state(dict(resources=subset), BACKEND["account"], provision.PlanError)
+        for index, delta in [(-2,dict(actions=["create"],before=None)),(-1,dict(actions=["update"])),
+                             (-2,dict(after_unknown={"policy":True}))]:
+            unsafe = deepcopy(plan)
+            unsafe["resource_changes"][index]["change"].update(delta)
+            with self.assertRaises(provision.PlanError):
+                check(unsafe)
+        for index, old, new in [(-2,"ED25519_SHA_512","other"),(-2,"test-issuer","test-processor"),
+                                (-1,"ArnNotEquals","ArnEquals"),(-1,"test-issuer","test-network")]:
+            unsafe = deepcopy(plan)
+            row = unsafe["resource_changes"][index]["change"]
+            for values in (row["before"],row["after"],unsafe["prior_state"]["values"]["root_module"]["resources"][index]["values"]):
+                values["policy"] = values["policy"].replace(old,new)
+            with self.assertRaises(provision.PlanError):
+                check(unsafe)
         changes[0]["change"]["before"] = code | {"timeout": 1}
         self.assertEqual(check(plan), [])
         for actions in (["delete"], ["delete", "create"], ["forget"]):
@@ -458,7 +509,7 @@ class ProvisioningChecks(unittest.TestCase):
                 check(unsafe)
         with self.assertRaises(ReleaseRefused):
             check(plan | {"resource_drift": [{}]})
-        changes[-1]["change"].update(actions=["update"], after={"code": "/releases/test/new"})
+        changes[3]["change"].update(actions=["update"], after={"code": "/releases/test/new"})
         with self.assertRaises(ReleaseRefused):
             check(plan)
 
@@ -890,12 +941,17 @@ class StackDispatch(unittest.TestCase):
                                 keys = {
                                     "interface": "ecr.api ecr.dkr logs secretsmanager ssm ssmmessages kms",
                                     "api_5xx": "console ws", "api_429": "console ws",
-                                    "lambda_errors": "console-api ws-notifier ws-authorizer acl-mtls-authorizer processor-mtls-authorizer",
+                                    "lambda_errors": "console-api ws-notifier ws-authorizer",
                                     "dynamodb_throttles": "journal events issuer-truth registry connections assertion-replay",
                                 }[name].split()
                                 stem = "acq-sim-test-" if name in ("lambda_errors", "dynamodb_throttles") else ""
                                 suffixes = [f'["{stem}{key}"]' for key in keys]
                             attrs = {"name": name}
+                            if kind == "aws_kms_key":
+                                attrs.update(customer_master_key_spec=ISSUER_CURVE, key_usage="SIGN_VERIFY",
+                                             multi_region=False, enable_key_rotation=False, is_enabled=True)
+                            if kind == "aws_api_gateway_method":
+                                attrs.update(authorization="AWS_IAM", http_method="GET" if name == "version" else "POST")
                             if kind.startswith("aws_s3"):
                                 attrs["bucket"] = workload_fixture()["console_bucket_name"]
                             if kind == "aws_route53_record":
@@ -914,8 +970,8 @@ class StackDispatch(unittest.TestCase):
                 for item in changes:
                     item["change"].update(before=item["change"]["after"].copy(), actions=["no-op"])
                 if not self.noop:
-                    changes[6]["change"].update(actions=["update"])
-                    changes[6]["change"]["after"]["tags"] = {"test": "updated"}
+                    changes[4]["change"].update(actions=["update"])
+                    changes[4]["change"]["after"]["tags"] = {"test": "updated"}
                 if self.code_update:
                     changes[0]["change"]["before"]["s3_object_version"] = "old"
                     changes[0]["change"]["actions"] = ["update"]
@@ -923,6 +979,7 @@ class StackDispatch(unittest.TestCase):
                 "values": {"root_module": {"resources": [{"mode": "managed", "type": "random_password",
                                                            "address": "random_password.origin_verify",
                                                            "values": {"result": "private diagnostic"}}]}}}}
+            signing_fixture(plan, bool(self.state))
             if getattr(self, "pending", False):
                 pending_render(plan, self.planning_inputs)
                 self.damage(plan, root)
@@ -1052,29 +1109,13 @@ class StackDispatch(unittest.TestCase):
         target = provision.installation.scope(BACKEND, "test.example", "ZFIXTURE")
         prefix = "/test/acq/" + provision.installation.digest(target)
         kms = f"arn:aws:kms:us-east-2:{account}:key/{KEY_ID}"
-        from test_installation import registration_fixture
-        refs = {name: dict(parameter_name="/test/acq/"+group+name, parameter_version=3, kms_key_arn=kms,
-                           assertion_key_id=group+name+"-v3", extension_arn=supply()["extension"])
-                for group, names in [("svc-", ("console","acl")), ("evidence-", ("issuer","network"))]
-                for name in names}
-        records = {prefix+"/registration": registration_fixture(refs)}
 
         def lookup(env, stage, service, action, *args, **kwargs):
-            if action == "get-parameter" and args[1].startswith(prefix):
-                name = args[1]
-                self.assertIn(name, records)
-                return dict(Parameter=dict(Name=name, ARN=f"arn:aws:ssm:us-east-2:{account}:parameter{name}",
-                                           Type="String", Version=1, Value=json.dumps(records[name])))
-            if action == "describe-parameters":
-                return dict(Parameters=[dict(Name=args[-1].split("=")[-1], Version=3, KeyId=kms, Type="SecureString")])
-            if action == "describe-key":
-                return dict(KeyMetadata=dict(Arn=kms, KeyManager="CUSTOMER", KeyUsage="ENCRYPT_DECRYPT",
-                                             KeyState="Disabled" if self.failure == "key" else "Enabled"))
+            self.assertNotIn(service, ("ssm", "kms"))
+            self.assertNotEqual(action, "get-layer-version-by-arn")
             if action == "describe-images":
                 return dict(imageDetails=[dict(imageDigest="other" if self.failure == "mirror"
                                               else supply()["keycloak"]["linux_amd64"])])
-            if action == "get-layer-version-by-arn" and self.failure == "publisher":
-                return dict(arn="foreign", arch=["arm64"], digest="A"*43+"=")
             return self.aws(env, stage, service, action, *args, **kwargs)
 
         return lookup
@@ -1083,7 +1124,7 @@ class StackDispatch(unittest.TestCase):
         from test_terraform_root import supply
         with patch.object(provision, "aws_json", self.federated_fixture()):
             self.dispatch("bind")
-            for self.failure in ("key", "mirror", "publisher"):
+            for self.failure in ("mirror",):
                 self.dispatch("execute", 1)
                 self.assertFalse(self.objects or self.verbs)
             self.failure = None
@@ -1091,7 +1132,7 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(self.verbs, ["init", "plan", "show"])
         self.assertTrue(self.planning_inputs["enable_test_live_trace"])
         self.assertNotIn("test_service_subjects", self.planning_inputs)
-        self.assertEqual(self.planning_inputs["test_acl_identity"]["extension_arn"], supply()["extension"])
+        self.assertNotIn("test_acl_identity", self.planning_inputs)
 
     def test_console_absence_at_inspection_save_and_consumption(self):
         lookup = self.federated_fixture()
@@ -1146,9 +1187,6 @@ class StackDispatch(unittest.TestCase):
         lookup = self.federated_fixture()
         self.dispatch("bind")
         for operation, hint in (("get-bucket-location", "external state bucket"),
-                                ("get-layer-version-by-arn", "Ohio extension"),
-                                ("describe-parameters", "svc-console: no matching SecureString metadata"),
-                                ("describe-key", "svc-console: check the registered customer key"),
                                 ("describe-images", "Ohio Keycloak mirror"),
                                 ("get-bucket-versioning", "Ohio release storage")):
             def fault(env, stage, service, action, *args, **kwargs):
@@ -1166,7 +1204,6 @@ class StackDispatch(unittest.TestCase):
     def test_parameter_boundary(self):
         import terraform_test_plan as config
         lookup = self.federated_fixture()
-        labels = ["registration", "svc-console", "svc-acl", "evidence-issuer", "evidence-network"]
         secret = b"CANARY-DO-NOT-PRINT"
         empty = b"An error occurred (ParameterNotFound) when calling the GetParameter operation: "
         missing = empty + b"Parameter not found"
@@ -1212,131 +1249,25 @@ class StackDispatch(unittest.TestCase):
             (0, None, b"", "malformed response"),
         ]
 
-        def provider(cmd, **options):
-            if cmd[0] != "aws" or "get-parameter" not in cmd:
-                return self.tool(cmd, **options)
-            args = cmd[cmd.index("ssm"):]
-            self.assertIn("--no-with-decryption", args)
-            name = args[3]
-            reads.append(name.split("/")[-1].split(":")[0])
-            result = lookup(options["env"], "", *args)
-            status, out, err = 0, None, b""
-            if len(reads) == position:
-                status, out, err, _ = case
-                if out == b"timeout":
-                    raise subprocess.TimeoutExpired(cmd, 30, output=secret, stderr=secret)
-                if out == b"drift":
-                    result.get("Parameter", result)["ARN"] = secret.decode()
-                    out = None
-                elif out is None and not err:
-                    result.get("Parameter", result)["Version"] = True
-            return subprocess.CompletedProcess(cmd, status, json.dumps(result).encode() if out is None else out, err)
+        for status, out, err, reason in cases:
+            if out == b"timeout":
+                error = subprocess.TimeoutExpired("aws", 30, output=secret, stderr=secret)
+            else:
+                error = None
+            with self.subTest(reason=reason), self.assertRaises(config.PlanError) as stop:
+                with config.parameter_check("enrollment"):
+                    if error:
+                        raise error
+                    config.check_parameter_result(subprocess.CompletedProcess([],status,out,err))
+                    config.strict_json(out)
+                    raise ValueError("malformed enrollment")
+            self.assertIn("enrollment: " + reason, str(stop.exception))
+            self.assertNotIn("CANARY",str(stop.exception))
 
-        def boundary(env, stage, service, action, *args, **kwargs):
-            reader = config.aws_json if action == "get-parameter" else lookup
-            return reader(env, stage, service, action, *args, **kwargs)
-
-        with patch.object(provision, "aws_json", boundary), patch.object(subprocess, "run", provider):
-            reads = []
-            for mode in ("bind", "execute"):
-                for delta in (dict(OUTSIDE_SCOPE=""), dict(OUTSIDE_AWS_ROLE_ARN=""),
-                              dict(OUTSIDE_AWS_ROLE_ARN="f"*64),
-                              dict(OUTSIDE_AWS_ACCOUNT_ID=config.scope_digest(self.env["AWS_ACCOUNT_ID"]))):
-                    self.dispatch(mode, 1, **delta)
-            self.assertFalse(reads or self.objects or self.verbs)
-            self.dispatch("bind")
-            for position, label in enumerate(labels, 1):
-                for i, case in enumerate(cases):
-                    with self.subTest(position=position, case=i):
-                        reads.clear()
-                        text = self.dispatch("execute", 1)
-                        self.assertEqual(reads, labels[:position])
-                        self.assertFalse(self.objects or self.verbs)
-                        hint = "Check TEST scope, approved record/version and read access; stop on drift."
-                        if case[3] == "access denied":
-                            hint = "Verify protected TEST read scope; do not expand permissions."
-                        elif case[3] in ("not found", "version absent"):
-                            hint = {"registration": "Verify the independent public registration for the current key versions."
-                                    }.get(label, "Verify the registered SecureString version with the key custodian; do not rotate.")
-                        phase = " Initial discovery." if position == 1 else ""
-                        self.assertEqual(text, f"::error::Test provisioning readback (ssm get-parameter): "
-                                         f"{label}: {case[3]}. {hint}{phase}\n")
-            position = 0
-            reads.clear()
-            self.dispatch("execute")
-            self.assertEqual(reads, labels + labels[:1])
-            self.assertEqual(self.verbs, ["init", "plan", "show"])
-
-    def test_registration_and_revalidation_boundary(self):
-        import terraform_test_plan as config
-        lookup = self.federated_fixture()
-        missing = b"aws: [ERROR]: An error occurred (ParameterNotFound) when calling the GetParameter operation:\n\n"
-
-        def boundary(env, stage, service, action, *args, **kwargs):
-            data = lookup(env, stage, service, action, *args, **kwargs)
-            if action == "get-parameter" and args[1].endswith("/registration"):
-                reads.append(action)
-                if len(reads) == position:
-                    if isinstance(value, bytes):
-                        result = subprocess.CompletedProcess([], 254, b"", value)
-                        with patch.object(subprocess, "run", return_value=result):
-                            return config.aws_json(env, stage, service, action, *args)
-                    item = data["Parameter"]
-                    item["Value"] = value if isinstance(value, str) else json.dumps(json.loads(item["Value"]) | value)
-            return data
-
-        with patch.object(provision, "aws_json", boundary):
-            self.dispatch("bind")
-            cases = [
-                    (1, "CANARY", "malformed response"),
-                    (1, "["*2000 + "]"*2000, "malformed response"),
-                    (2, "CANARY", "malformed response"),
-                    (2, missing, "not found")]
-            envelope = missing.rstrip(b"\n") + b" "
-            for phase in (1, 2):
-                for detail in (b"Access denied", b"is not authorized", b"ThrottlingException",
-                               b"Access   Denied", b"Throttling Exception", b"request timed out",
-                               b"Time Out", b"UnauthorizedOperation", b"InternalServerError",
-                               b"Parameter not found. Access denied", b"Parameter not found: CANARY"):
-                    cases.append((phase, envelope + detail, "unknown"))
-                cases.append((phase, envelope.replace(b"ParameterNotFound", b"AccessDenied")
-                              + b"Access denied", "access denied"))
-            for i, (position, value, reason) in enumerate(cases):
-                reads = []
-                self.verbs.clear()
-                self.objects.clear()
-                with self.subTest(case=i, reason=reason):
-                    text = self.dispatch("execute", 1)
-                    if reason == "unknown":
-                        phase = "Initial discovery" if position == 1 else "Revalidation"
-                        self.assertEqual(text, "::error::Test provisioning readback (ssm get-parameter): "
-                                         "registration: unknown. Check TEST scope, approved record/version and "
-                                         f"read access; stop on drift. {phase}.\n")
-                    self.assertIn("registration: " + reason + ".", text)
-                    self.assertIn("Initial discovery." if position == 1 else "Revalidation.", text)
-                    self.assertNotRegex(text, "CANARY|/test/|ParameterNotFound")
-                    self.assertEqual(len(reads), position)
-                    self.assertEqual(self.verbs, [] if position == 1 else ["init", "plan", "show"])
-                    self.assertEqual(bool(self.objects), position == 2)
-                    self.assertNotIn("outcome=", (self.work / "output").read_text())
-
-    def test_federated_recheck_refuses_record_drift(self):
-        lookup = self.federated_fixture()
-        seen = []
-
-        def changed(env, stage, service, action, *args, **kwargs):
-            data = lookup(env, stage, service, action, *args, **kwargs)
-            if action == "get-parameter" and args[1].endswith("/registration"):
-                seen.append(action)
-                data["Parameter"]["Version"] = len(seen)
-            return data
-
-        with patch.object(provision, "aws_json", changed):
-            self.dispatch("bind")
-            self.assertIn("backend protections changed", self.dispatch("execute", 1))
-        self.assertEqual(len(seen), 2)
-        self.assertEqual(self.verbs, ["init", "plan", "show"])
-        self.assertNotIn("outcome=", (self.work / "output").read_text())
+    def test_legacy_registration_is_not_a_release_record(self):
+        for label in ("registration", "svc-console", "svc-acl", "evidence-issuer", "evidence-network"):
+            with self.assertRaises(ReleaseRefused):
+                provision.installation.parameter(lambda *_: self.fail(), BACKEND, label)
 
     def test_release_parameter_boundary(self):
         error = b"An error occurred (AccessDenied) when calling the GetParameter operation: Access denied"
@@ -1348,10 +1279,8 @@ class StackDispatch(unittest.TestCase):
                 return provision.strict_json(deploy_product.aws(*args))
             result = subprocess.CompletedProcess([], status, out, err)
             with patch.object(subprocess, "run", return_value=result), self.assertRaises(provision.PlanError) as stop:
-                provision.verify_acl_identity({"test_acl_identity": dict(parameter_name="/test/CANARY",
-                                                                         parameter_version=14567)},
-                                              BACKEND["account"], read, "svc-console")
-            self.assertIn("svc-console: " + reason, str(stop.exception))
+                provision.installation.parameter(read, BACKEND, "enrollment")
+            self.assertIn("enrollment: " + reason, str(stop.exception))
             self.assertNotRegex(str(stop.exception), "CANARY|14567|/test/")
 
     def test_seven_input_full_plan_and_update(self):
@@ -1365,7 +1294,7 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(self.env["OPERATION"], "PLAN")
         self.dispatch("bind")
         message = self.dispatch("execute", 1)
-        self.assertIn("svc-console: no matching SecureString metadata", message)
+        self.assertIn("mirror", message)
         profile_fixture(self)
         self.dispatch("bind")
         self.assertIn("dispatch manifest", self.dispatch("execute", 1, CANDIDATE="101:105:" + "f"*64))
@@ -1474,10 +1403,15 @@ class StackDispatch(unittest.TestCase):
                             module="module.network", name="public") for i, suffix in enumerate("ca")]
         meta = resource("aws_secretsmanager_secret", secret)
         current = resource("aws_secretsmanager_secret_version", version)
+        signing = saved_plan([])
+        signing_fixture(signing, True)
+        signing_state = [dict(mode="managed", type=row["type"], name=row["address"].split(".")[1],
+                              instances=[dict(attributes=row["change"]["after"])])
+                         for row in signing["resource_changes"]]
 
         def attempt(pair, valid=False, *, drift=False):
             body = json.dumps(dict(version=4, serial=7, lineage="12345678-1234-1234-1234-123456789012",
-                                   resources=[journal, *subnets, *pair])).encode()
+                                   resources=[journal, *subnets, *signing_state, *pair])).encode()
             head = dict(ContentLength=len(body), VersionId=self.state, ServerSideEncryption="AES256")
 
             self.state_size = len(body)
@@ -1811,7 +1745,7 @@ class StackDispatch(unittest.TestCase):
                   "module.keycloak.aws_wafv2_web_acl_association.keycloak[0]",
                   "module.keycloak.aws_lb_listener_rule.allowlisted_paths[4]",
                   "module.network.aws_route_table_association.private[1]",
-                  'module.observability.aws_cloudwatch_metric_alarm.lambda_errors["acq-sim-test-acl-mtls-authorizer"]',
+                  'module.observability.aws_cloudwatch_metric_alarm.lambda_errors["acq-sim-test-ws-authorizer"]',
                   'module.observability.aws_cloudwatch_metric_alarm.dynamodb_throttles["acq-sim-test-events"]')
 
         def damaged(args, **kwargs):
@@ -1875,7 +1809,7 @@ class StackDispatch(unittest.TestCase):
                         self.assertIn("INCOMPLETE", text)
                         self.assertIn("ACL and audience", text)
                         self.assertNotIn("No changes.", text)
-                        self.assertNotIn("kms", text + logs)
+                        self.assertNotIn("kms", (text + logs).replace("aws_kms_key", ""))
                         summary.unlink()
                     else:
                         self.assertFalse(summary.exists())
@@ -1922,7 +1856,7 @@ class StackDispatch(unittest.TestCase):
 
         with patch.object(provision.test_preview, "discover", external), patch.object(provision.subprocess, "run", rendered):
             logs = self.dispatch("execute", OPERATION="PLAN")
-        self.assertIn("| stack | output | no-op | 21 |", logs)
+        self.assertIn("| stack | output | no-op | 22 |", logs)
         self.assertIn("| network | aws_vpc_endpoint | no-op | 8 |", logs)
         self.assertNotIn("aws_acm_", logs)
 

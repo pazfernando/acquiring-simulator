@@ -78,7 +78,7 @@ public final class WsConnectAuthorizerHandler implements RequestStreamHandler {
         var principal = new ConsolePrincipal(claims.issuer(), claims.subject(),
                 claims.authorizedParty(), claims.audience().getFirst(), Set.copyOf(claims.scopes()));
         var mandate = mandates.currentMandate(principal, "test");
-        if (mandate == null || mandate.terminalRef() != null) {
+        if (mandate == null || (mandate.terminalRef() != null && !mandates.supportsTerminalOwnership())) {
             return null;
         }
         var expires = claims.expiresAt();

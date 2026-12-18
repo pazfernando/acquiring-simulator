@@ -16,8 +16,7 @@ import java.util.Objects;
  * dispatch intent. Issuer {@code APPROVED}/{@code DECLINED} decisions stay with
  * {@link ResultGateway}; {@code NO_RESPONSE}/{@code MALFORMED} stay uncertainty. The implementation
  * must commit the conditioned business transition, the explicitly advanced committed journal
- * version, the immutable critical business-persist event, the EVENT head, dedupe metadata and any
- * slot reservation in ONE atomic transaction, then read the stored record back before reporting
+ * version, the immutable critical business-persist event, the EVENT head, dedupe metadata in ONE atomic transaction, then read the stored record back before reporting
  * success.
  *
  * <p><strong>Network provenance is not an issuer decision.</strong> A recorded rejection keeps

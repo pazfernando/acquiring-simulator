@@ -78,6 +78,14 @@ public final class C4CarrierParser {
      *     sanitized rejection, not a channel response
      */
     public static C4CarrierCandidate parse(C4TransportResponse transport) {
+        return parse(transport, false);
+    }
+
+    public static C4CarrierCandidate parseTestNetwork(C4TransportResponse transport) {
+        return parse(transport, true);
+    }
+
+    private static C4CarrierCandidate parse(C4TransportResponse transport, boolean network) {
         Objects.requireNonNull(transport, "transport");
         if (transport.statusCode() != 200) {
             throw C4CarrierException.of(C4CarrierViolation.TRANSPORT_FAILURE, "statusCode");
@@ -113,7 +121,14 @@ public final class C4CarrierParser {
             throw C4CarrierException.of(C4CarrierViolation.HASH_BINDING, "responseSha256");
         }
 
-        C4CarrierCandidate.SenderBinding senderBinding = bindSender(transport, envelope);
+        if (network && (!C4RelayAttestation.PRINCIPAL.equals(transport.authenticatedSender())
+                || envelope.mode() != C4CarrierEnvelope.Mode.DIRECT
+                || !"test".equals(envelope.attestation().environmentId())
+                || !"ISSUER-SIM".equals(envelope.attestation().signingPrincipal()))) {
+            throw C4CarrierException.of(C4CarrierViolation.AUTHENTICATED_SENDER);
+        }
+        var senderBinding = network ? C4CarrierCandidate.SenderBinding.TEST_NETWORK_RETURN
+                : bindSender(transport, envelope);
         bindRelay(envelope, bodySha256);
 
         return new C4CarrierCandidate(

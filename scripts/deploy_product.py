@@ -46,7 +46,7 @@ def validate(env, raw):
     data = strict_json(raw)
     patterns = {"acl_api_id": "[a-z0-9]{10}", "processor_api_id": "[a-z0-9]{10}",
                 "console_distribution_id": "E[A-Z0-9]{8,19}", "target": stack.HASH,
-                "state_digest": stack.HASH, "package": stack.HASH}
+                "issuer_key_sha256": stack.HASH, "state_digest": stack.HASH, "package": stack.HASH}
     require(isinstance(data, dict) and data.keys() == patterns.keys() | {"context", "outcome", "review", "issued"}
             and all(matches(pattern, data[key]) for key, pattern in patterns.items())
             and data["acl_api_id"] != data["processor_api_id"] and data["context"] == context(env)
@@ -260,8 +260,24 @@ def deploy(env, binding, data, runtime, smoke, work):
         # Last boundary before every CLI invocation, including conditional
         # markers, each Lambda write and permissions after alias creation.
         fresh()
+        if args[1] in {"put-object", "create-function", "update-function-code", "create-alias",
+                       "update-alias", "add-permission", "update-function", "publish-function"}:
+            authority()
         raw = aws(*args)
         return strict_json(raw) if raw.strip() else {}
+
+    def authority():
+        enrolled, revision = stack.bootstrap_evidence("enrollment")
+        target = enrolled["target"]
+        image = f"{account}.dkr.ecr.{REGION}.amazonaws.com/keycloak@" + stack.installation.supply()["keycloak"]["linux_amd64"]
+        task = stack.installation.verify_task(call, account, image)
+        current, generation = parameter(call, target, "enrollment")
+        require(task == enrolled["task"] and revision == generation
+                and binding_digest(current) == binding_digest(enrolled)
+                and time() < current["expires"], "TEST task or enrollment changed")
+        check_invocation_review(current["invocation_review"], target)
+        stack.installation.check_access_review(current, data)
+        fresh()
 
     def refresh():
         stack.require_current_main()
@@ -269,7 +285,18 @@ def deploy(env, binding, data, runtime, smoke, work):
         current = stack.observe_backend(call, env, work, binding | {"release_outputs": True}, bucket)
         require(current and stack.fingerprint(current) == data["state_digest"]
                 and all(data[k] == v for k, v in current["resources"].items()), "deployed outputs changed")
-        fresh()
+        installed, revision = stack.bootstrap_evidence("enrollment")
+        target_scope = installed["target"]
+        observed, generation = parameter(call, target_scope, "enrollment")
+        require(generation == revision and binding_digest(observed) == binding_digest(installed)
+                and time() < installed["expires"], "TEST enrollment changed")
+        check_invocation_review(installed["invocation_review"], target_scope)
+        stack.installation.check_access_review(installed, data)
+        key = installed["issuer_key_arn"]
+        require(stack.hashlib.sha256(key.encode()).hexdigest() == data["issuer_key_sha256"]
+                and stack.installation.verify_issuer_key(call, account, key) == installed["public_sha256"],
+                "TEST issuer key differs from managed state")
+        authority()
         return current
 
     caller = call("sts", "get-caller-identity")
@@ -312,7 +339,7 @@ def deploy(env, binding, data, runtime, smoke, work):
         api = data[backend + "_api_id"] if backend in BACKENDS else None
         installed[backend] = install(call, account, api, backend, specs[backend], package, refresh)
     refresh()
-    staged = stage_console(bundle, console, account, digest, package, expected=existing, guard=fresh)
+    staged = stage_console(bundle, console, account, digest, package, expected=existing, guard=authority)
     fresh()
     raw = json.dumps(staged, sort_keys=True).encode()
     request = RunnerSmokeRequest(stack.TEST_REPOSITORY, env["GITHUB_RUN_ID"], reservation_id,
@@ -321,7 +348,7 @@ def deploy(env, binding, data, runtime, smoke, work):
                                  hashlib.sha256(raw).hexdigest(), int(time()))
     check_staged_payloads(request, raw, check_payloads(staged, account))
     refresh()
-    serve_console(bundle, console, account, digest, staged, fresh, call)
+    serve_console(bundle, console, account, digest, staged, authority, call)
     evidence = smoke(request, raw)
     fresh()
     check_runner_cutover(request, stage_receipt=raw, observed_payloads=check_payloads(staged, account),
@@ -372,10 +399,9 @@ def run_phase(env, phase):
                     print(f"{name}={binding[name]}", file=out)
         else:
             basic = stack.test_preview.basic_inputs(env, binding)
-            runtime = stack.verified_runtime(env, basic)
+            runtime = stack.verified_runtime(env, basic | {name + "_api_id": data[name + "_api_id"] for name in BACKENDS})
             profile = stack.bootstrap_evidence("identity")
             read = lambda *args: strict_json(aws(*args))
-            stack.verify_acl_identity(profile, binding["account"], read, "svc-console")
             stack.verify_runtime_pins(read, basic | profile)
             deploy(env, binding, data, runtime, smoke, work)
             print("DEPLOYED; functional acceptance: NOT_RUN")

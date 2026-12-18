@@ -269,9 +269,15 @@ def check_test_certificates(parsed):
 def check_materialized_services():
     sys.path.insert(0, str(ROOT.parents[1] / "scripts"))
     try:
-        from test_terraform_root import materialize
+        from test_terraform_root import materialize, verify_iam_template
         with TemporaryDirectory() as work:
-            materialize(pathlib.Path(work))
+            root = materialize(pathlib.Path(work))
+            verify_iam_template(root / "iam.tf")
+            signing = [(kind, name) for path in pathlib.Path(work).rglob("*.tf")
+                       for kind, name, _ in resources(hcl2.loads(path.read_text()))
+                       if kind.startswith("aws_kms_") or (kind, name) == ("aws_iam_role_policy", "issuer_source")]
+            if sorted(signing) != [("aws_iam_role_policy", "issuer_source"), ("aws_kms_key", "issuer")]:
+                fail("test-service", "unverified TEST signing inventory")
             for path in pathlib.Path(work).rglob("*.tf"):
                 text = path.read_text()
                 parsed = hcl2.loads(text)
@@ -280,11 +286,12 @@ def check_materialized_services():
                 if path.parent.name != "mtls":
                     continue
                 for kind, name, body in resources(parsed):
-                    if (kind == "aws_api_gateway_authorizer" and body.get("authorizer_result_ttl_in_seconds") != 0
+                    if (kind == "aws_api_gateway_authorizer"
                             or kind == "aws_api_gateway_method" and (
                                 (name == "version" and (body.get("authorization") != "AWS_IAM"
                                                         or body.get("http_method") != "GET"))
-                                or (name != "version" and body.get("authorization") != "CUSTOM"))
+                                or (name != "version" and (body.get("authorization") != "AWS_IAM"
+                                                            or body.get("http_method") != "POST")))
                             or kind == "aws_api_gateway_rest_api" and body.get("disable_execute_api_endpoint") is not True):
                         fail("test-service", f"unsafe REST protection: {kind}.{name}")
     finally:

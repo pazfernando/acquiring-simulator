@@ -17,7 +17,17 @@ record TestMandates(String issuer, String demo, String console, String acl,
     static final String HEADER = "X-Mandate-Ref";
     record Binding(String mandateRef, String assertingClient, String issuer, String azp, String sub,
             String environment, Mandate context, String operation, String correlationId, String bodySha256,
-            Instant verifiedAt, Instant validUntil) {}
+            Instant verifiedAt, Instant validUntil, String purchaseSha256) {}
+
+    static String purchase(Object... fields) {
+        return hash(WireJson.write(fields).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private static String purchase(ChannelAuthorizationRequest c) {
+        return purchase(c.correlationId(), c.paymentRef(), c.amountMinor(), c.currency(),
+                c.credentialFixtureRef(), c.entryMode(), c.cvm(), c.cryptogramPresent(), c.risk(),
+                c.priorAuthorizationId());
+    }
 
     static TestMandates hosted() {
         String table = AwsRuntime.env("REGISTRY_TABLE");
@@ -47,7 +57,7 @@ record TestMandates(String issuer, String demo, String console, String acl,
                 && principal.scopes().contains("console.demo") && !principal.scopes().contains("ws.observe"));
         var binding = new Binding(UUID.randomUUID().toString(), "svc-console", principal.issuer(),
                 principal.authorizedParty(), principal.subject(), "test", context, "A",
-                request.correlationId(), hash(body), now, principal.expiresAt());
+                request.correlationId(), hash(body), now, principal.expiresAt(), purchase(request));
         match(binding, request, body);
         return binding;
     }
@@ -65,9 +75,43 @@ record TestMandates(String issuer, String demo, String console, String acl,
 
     static void match(Binding binding, ChannelAuthorizationRequest request, byte[] body) {
         Mandate m = binding.context();
-        check(binding.bodySha256().equals(hash(body)) && binding.correlationId().equals(request.correlationId())
+        check(purchase(request).equals(binding.purchaseSha256())
+                && binding.bodySha256().equals(hash(body)) && binding.correlationId().equals(request.correlationId())
                 && m.acquirerRef().equals(request.acquirerRef()) && m.merchantRef().equals(request.merchantRef())
                 && request.terminalRef().equals(m.terminalRef()));
+    }
+
+    // Join the same generation checks to each ACL financial write, including HEAD retries.
+    static List<TransactWriteItem> conditions(String table, Binding b, String console, String acl) {
+        var m = b.context();
+        var items = new ArrayList<TransactWriteItem>();
+        for (String client : List.of("DEMO", "svc-console", "svc-acl")) {
+            boolean demo = client.equals("DEMO");
+            boolean first = client.equals("svc-console");
+            var values = new HashMap<>(Map.of(":active", text("ACTIVE"), ":id", text(m.registryMandateId()),
+                    ":v", AttributeValue.fromN(Long.toString(m.registryVersion())), ":a", text(m.acquirerRef()),
+                    ":m", text(m.merchantRef()), ":t", text(m.terminalRef())));
+            String condition = "#s=:active AND mandateId=:id AND registryVersion=:v AND acquirerRef=:a"
+                    + " AND merchantRef=:m AND terminalRef=:t";
+            var names = new HashMap<>(Map.of("#s", "status"));
+            if (!demo) {
+                condition += " AND #subject=:subject AND clientId=:client AND #scope=:scope";
+                names.put("#subject", "subject");
+                names.put("#scope", "scope");
+                values.put(":subject", text(first ? console : acl));
+                values.put(":client", text(client));
+                values.put(":scope", text(first ? "console.dispatch" : "sim.iso87a.authorize"));
+            }
+            items.add(TransactWriteItem.builder().conditionCheck(ConditionCheck.builder().tableName(table)
+                    .key(key("ENV#test#" + (demo ? "DEMO" : "SERVICE#" + client), demo ? b.sub() : "CLIENT"))
+                    .conditionExpression(condition).expressionAttributeNames(names)
+                    .expressionAttributeValues(values).build()).build());
+        }
+        items.add(TransactWriteItem.builder().conditionCheck(ConditionCheck.builder().tableName(table)
+                .key(key("ENV#test#MANDATE#" + b.mandateRef(), "BINDING"))
+                .conditionExpression("#p=:p").expressionAttributeNames(Map.of("#p","payload"))
+                .expressionAttributeValues(Map.of(":p", text(WireJson.write(b)))).build()).build());
+        return items;
     }
 
     Binding current(String reference, Instant now) {

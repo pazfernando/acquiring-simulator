@@ -133,7 +133,6 @@ public record C3ResponseEnvelope(
         LIVE_DELIVERY_LAG,
         RESERVED_UNSENT,
         BUSINESS_ADMISSION_UNAVAILABLE,
-        EVENT_CAPACITY,
         BUSINESS_JOURNAL_UNAVAILABLE
     }
 

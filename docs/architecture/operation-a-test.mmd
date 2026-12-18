@@ -2,12 +2,14 @@ flowchart TB
   UI["Presenter · demo interface"] -->|"Code + PKCE"| ID["Keycloak · acq-test"]
   UI -->|"HTTPS · console JWT"| EDGE["CloudFront · protected API origin"]
   EDGE --> CON["Console · current mandate"]
-  CON -->|"private_key_jwt"| ID
-  ACL -->|"private_key_jwt"| ID
-  CON -->|"HTTPS · svc-console access token"| ACL["ACL REST · current mandate"]
-  ACL -->|"HTTPS · svc-acl access token · original 0100"| PROC["Processor REST · bound instruction"]
-  PROC -->|"Private invoke"| NET["network:test · signed relay"]
-  NET -->|"Private invoke"| ISS["issuer:test · signed decision"]
+  CON -->|"IAM SigV4 · JSON + mandate"| ACL["ACL REST · current mandate"]
+  ACL -->|"IAM SigV4 · original 0100 + mandate"| PROC["Processor REST · bound instruction"]
+  PROC -->|"IAM invoke"| NET["network:test · restricted relay"]
+  NET -->|"IAM invoke"| ISS["issuer:test · decision"]
+  ISS -->|"Sign canonical bytes"| KMS["TEST KMS · one Ed25519 key"]
+  PROC -->|"GetPublicKey · verify locally"| KMS
+  ISS -.->|"Signed decision + 0110"| NET
+  NET -.->|"Unchanged proof"| PROC
   ISS --> TRUTH[("Private issuer truth")]
   PROC -->|"Atomic admission"| STORE[("Journal · receipts · critical events")]
   ACL <-->|"Claim, dispatch intent, receipt lookup"| STORE

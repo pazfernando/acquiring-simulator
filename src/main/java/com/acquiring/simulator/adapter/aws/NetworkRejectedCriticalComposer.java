@@ -1,7 +1,6 @@
 package com.acquiring.simulator.adapter.aws;
 
 import com.acquiring.simulator.domain.event.CanonicalEvent;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventActor;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDurability;
@@ -10,7 +9,6 @@ import com.acquiring.simulator.domain.event.EventReason;
 import com.acquiring.simulator.domain.event.EventSourceWrapper;
 import com.acquiring.simulator.domain.event.EventStatus;
 import com.acquiring.simulator.domain.event.EventSubmission;
-import com.acquiring.simulator.domain.event.EventTableKeys;
 import com.acquiring.simulator.domain.event.EventTask;
 import com.acquiring.simulator.domain.event.OperationAManifest;
 import com.acquiring.simulator.domain.model.AuthorizationRecord;
@@ -21,7 +19,6 @@ import com.acquiring.simulator.domain.model.IssuerDecision;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,16 +26,14 @@ import java.util.Objects;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.Put;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
-import software.amazon.awssdk.services.dynamodb.model.Update;
 
 /**
  * Atomic explicit NETWORK_REJECTED composition (observation contract O3, guide NET-01).
  *
  * <p>The committed processor-visible rejection, its explicitly advanced committed journal version,
- * the immutable critical business-persist event, the EVENT head and dedupe metadata, and the
- * optional critical slot reservation all travel in ONE {@code TransactWriteItems} call after a
+ * the immutable critical business-persist event, the EVENT head and dedupe metadata all travel in ONE {@code TransactWriteItems} call after a
  * durable dispatch intent. A failed condition commits nothing: no partial outcome, no version
- * advance, no event and no slot.
+ * advance, no event.
  *
  * <p>Approved semantics this type preserves (sources in the slice manifest):
  * <ul>
@@ -64,7 +59,7 @@ import software.amazon.awssdk.services.dynamodb.model.Update;
  * {@code POSSIBLE_SEND} with the CAS base 1 and an undispatched-outcome record, and it commits
  * journal version 3 with {@code NETWORK_REJECTED}. A later write advances at least the CAS counter,
  * so a stale rejection can never overwrite an issuer-confirmed result; a rejection of a rejection
- * is an exact replay, never a second event or slot.
+ * is an exact replay, never a second event.
  *
  * <p>The critical event is the PROCESSOR business-persist transition, exactly as the claim,
  * possible-send and verified-result composers: the manifest declares {@code BUSINESS_PERSIST} as a
@@ -73,9 +68,7 @@ import software.amazon.awssdk.services.dynamodb.model.Update;
  * work therefore leaves no issuer event.
  *
  * <p>This class performs no downstream call, no resend, no reversal and no inquiry. It appends no
- * legacy event and never calls {@code updateOutcome}. Slot accounting is opt-in via
- * {@link #withSlotAccounting}; there is no implicit capacity default because the O8 numbers remain
- * PROPOSED. It is not referenced by {@code AwsRuntime}; {@code AuthorizationService} now consumes
+ * legacy event and never calls {@code updateOutcome}.
  * the port through {@link DynamoNetworkResultGateway}, so production wiring remains a later slice.
  */
 public final class NetworkRejectedCriticalComposer implements CriticalWriteComposer {
@@ -101,17 +94,14 @@ public final class NetworkRejectedCriticalComposer implements CriticalWriteCompo
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'").withZone(ZoneOffset.UTC);
 
     private final String journalTable;
-    private final String eventTable;
     private final AuthorizationRecord intent;
     private final AuthorizationRecord rejection;
     private final String rejectionEventId;
     private final Instant determinedAt;
-    private final CriticalCapacity capacity;
 
-    private NetworkRejectedCriticalComposer(String journalTable, String eventTable,
-            AuthorizationRecord intent, DownstreamReply evidence, CriticalCapacity capacity) {
+    private NetworkRejectedCriticalComposer(String journalTable,
+            AuthorizationRecord intent, DownstreamReply evidence) {
         this.journalTable = Objects.requireNonNull(journalTable, "journalTable");
-        this.eventTable = Objects.requireNonNull(eventTable, "eventTable");
         this.intent = Objects.requireNonNull(intent, "intent");
         Objects.requireNonNull(evidence, "evidence");
         requireDurableIntent(intent);
@@ -129,21 +119,10 @@ public final class NetworkRejectedCriticalComposer implements CriticalWriteCompo
             throw new IllegalArgumentException(
                     "network rejection must preserve the durable dispatch and record network provenance");
         }
-        this.capacity = capacity;
     }
 
-    /** Rejection composition without slot accounting; no capacity value is implied. */
-    public static NetworkRejectedCriticalComposer withoutSlotAccounting(String journalTable,
-            String eventTable, AuthorizationRecord intent, DownstreamReply evidence) {
-        return new NetworkRejectedCriticalComposer(journalTable, eventTable, intent, evidence, null);
-    }
-
-    /** Rejection composition that reserves one critical slot against the explicit budget. */
-    public static NetworkRejectedCriticalComposer withSlotAccounting(String journalTable,
-            String eventTable, AuthorizationRecord intent, DownstreamReply evidence,
-            CriticalCapacity capacity) {
-        return new NetworkRejectedCriticalComposer(journalTable, eventTable, intent, evidence,
-                Objects.requireNonNull(capacity, "capacity"));
+    public static NetworkRejectedCriticalComposer create(String journalTable, AuthorizationRecord intent, DownstreamReply evidence) {
+        return new NetworkRejectedCriticalComposer(journalTable, intent, evidence);
     }
 
     /**
@@ -196,13 +175,7 @@ public final class NetworkRejectedCriticalComposer implements CriticalWriteCompo
             EventSourceWrapper wrapper) {
         requireRejectionSubmission(submission, wrapper);
 
-        List<TransactWriteItem> items = new ArrayList<>(2);
-        items.add(TransactWriteItem.builder().put(recordPut()).build());
-        if (capacity != null) {
-            items.add(TransactWriteItem.builder()
-                    .update(slotUpdate(submission.context(), submission.storedAt())).build());
-        }
-        return List.copyOf(items);
+        return List.of(TransactWriteItem.builder().put(recordPut()).build());
     }
 
     /**
@@ -290,35 +263,6 @@ public final class NetworkRejectedCriticalComposer implements CriticalWriteCompo
                                 .n(Long.toString(PRIOR_CAS_VERSION)).build(),
                         ":expectedCommitted", AttributeValue.builder()
                                 .n(Long.toString(PRIOR_INTENT_JOURNAL_VERSION)).build()))
-                .build();
-    }
-
-    /**
-     * Reserve one critical slot in the same transaction. The first write is admitted only when the
-     * explicit budget is positive, so a zero budget cannot be overrun by creating the counter.
-     */
-    private Update slotUpdate(EventContext context, String storedAt) {
-        return Update.builder()
-                .tableName(eventTable)
-                .key(Map.of(
-                        "pk", DynamoAuthorizationRepository.text(
-                                EventTableKeys.capacityPartition(context)),
-                        "sk", DynamoAuthorizationRepository.text(
-                                EventTableKeys.capacitySortKey())))
-                .conditionExpression("(attribute_not_exists(#used) AND :budget > :zero)"
-                        + " OR #used < :budget")
-                .updateExpression("SET #budget = :budget, #updatedAt = :updated"
-                        + " ADD #used :one")
-                .expressionAttributeNames(Map.of(
-                        "#used", "usedSlots",
-                        "#budget", "slotBudget",
-                        "#updatedAt", "updatedAt"))
-                .expressionAttributeValues(Map.of(
-                        ":one", AttributeValue.builder().n("1").build(),
-                        ":zero", AttributeValue.builder().n("0").build(),
-                        ":budget", AttributeValue.builder()
-                                .n(Integer.toString(capacity.criticalSlotBudget())).build(),
-                        ":updated", DynamoAuthorizationRepository.text(storedAt)))
                 .build();
     }
 

@@ -16,7 +16,6 @@ import com.acquiring.simulator.adapter.aws.SignedEvidenceReceiptGateway;
 import com.acquiring.simulator.config.SimulatorProperties;
 import com.acquiring.simulator.domain.AuthorizationService;
 import com.acquiring.simulator.domain.IdentifierSource;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventManifest;
 import com.acquiring.simulator.domain.event.EventTableKeys;
@@ -78,7 +77,6 @@ import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.BillingMode;
 import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
-import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
 import software.amazon.awssdk.services.dynamodb.model.KeyType;
 import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
@@ -125,8 +123,7 @@ class T3LocalSignedReplayIntegrationTest {
     private static final Instant DISPATCHED_AT = Instant.parse("2026-11-18T12:00:01Z");
     private static final Clock CLOCK = Clock.fixed(DISPATCHED_AT, ZoneOffset.UTC);
 
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext CONTEXT =
             new EventContext(ENV, ACQUIRER, MERCHANT, PAYMENT);
 
@@ -184,7 +181,7 @@ class T3LocalSignedReplayIntegrationTest {
     @Test
     void serviceCreatedUsdRecordIsApprovedFromCorrelatedSigned840EvidenceAndReplaysWithoutResend()
             throws Exception {
-        SignedBank bank = new SignedBank(originals, repository, store, journalTable, eventTable);
+        SignedBank bank = new SignedBank(originals, repository, store, journalTable);
         RecordingResultGateway resultGateway = new RecordingResultGateway(bank);
         AuthorizationService service = service(bank, resultGateway);
 
@@ -235,7 +232,6 @@ class T3LocalSignedReplayIntegrationTest {
 
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
 
         // Identical request through the same service: same durable outcome, no second send and no
         // second receipt.
@@ -251,17 +247,15 @@ class T3LocalSignedReplayIntegrationTest {
                 .isEqualTo(AuthorizationState.APPROVED);
         assertThat(eventRows()).hasSize(3);
         assertThat(store.head(CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow().get("usedSlots").n()).isEqualTo("3");
     }
 
     // --- Service composition -------------------------------------------------
 
     private AuthorizationService service(SignedBank bank, ResultGateway resultGateway) {
         return new AuthorizationService(repository, bank, PROPERTIES, CLOCK,
-                new DynamoClaimGateway(store, repository, journalTable, eventTable, CAPACITY,
+                new DynamoClaimGateway(store, repository, journalTable,
                         ENV, INSTANCE),
-                new DynamoDispatchIntentGateway(store, repository, journalTable, eventTable,
-                        CAPACITY, ENV, INSTANCE, new SyntheticInstructionMaterializer()),
+                new DynamoDispatchIntentGateway(store, repository, journalTable, ENV, INSTANCE, new SyntheticInstructionMaterializer()),
                 resultGateway,
                 IdentifierSource.randomHex());
     }
@@ -295,7 +289,7 @@ class T3LocalSignedReplayIntegrationTest {
                                 || !ISSUER.equals(context.authenticatedSender())) {
                             throw new IllegalArgumentException("unexpected transport context");
                         }
-                    }, bank.journalTable(), bank.eventTable(), CAPACITY, ENV, INSTANCE);
+                    }, bank.journalTable(), ENV, INSTANCE);
         }
 
         int calls() {
@@ -353,7 +347,6 @@ class T3LocalSignedReplayIntegrationTest {
         private final DynamoAuthorizationRepository repository;
         private final DynamoEventStore store;
         private final String journalTable;
-        private final String eventTable;
         private final KeyPair key;
         private final AtomicInteger sends = new AtomicInteger();
 
@@ -369,12 +362,11 @@ class T3LocalSignedReplayIntegrationTest {
 
         SignedBank(DynamoOriginalInstructionReader originals,
                 DynamoAuthorizationRepository repository, DynamoEventStore store,
-                String journalTable, String eventTable) throws Exception {
+                String journalTable) throws Exception {
             this.originals = originals;
             this.repository = repository;
             this.store = store;
             this.journalTable = journalTable;
-            this.eventTable = eventTable;
             this.key = keyPair();
         }
 
@@ -432,10 +424,6 @@ class T3LocalSignedReplayIntegrationTest {
 
         String journalTable() {
             return journalTable;
-        }
-
-        String eventTable() {
-            return eventTable;
         }
 
         @Override
@@ -625,15 +613,6 @@ class T3LocalSignedReplayIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow() {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(CONTEXT)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private void createTable(String name) {

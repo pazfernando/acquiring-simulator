@@ -53,8 +53,7 @@ public final class SyntheticInstructionMaterializer implements OutboundInstructi
 
         String authorizationId = claim.id();
         String transactionId = claim.channelPaymentRef();
-        String attemptId = "ATT-" + digestHex("attempt|" + authorizationId + "|"
-                + dispatchCorrelationId).substring(0, 24);
+        String attemptId = attemptId(authorizationId, dispatchCorrelationId);
         String sent = SENT.format(dispatchedAt);
 
         AuthorizedContext context = new AuthorizedContext(
@@ -127,6 +126,10 @@ public final class SyntheticInstructionMaterializer implements OutboundInstructi
     }
 
     /** DE41 is exactly 8 uppercase letters/digits, unique within acquirer+merchant. */
+    public static String attemptId(String authorizationId, String correlation) {
+        return "ATT-" + digestHex("attempt|" + authorizationId + "|" + correlation).substring(0, 24);
+    }
+
     static String terminalAlias(String merchantRef, String terminalRef) {
         return "TERM" + pad(decimal("de41|" + merchantRef + "|" + terminalRef, 9_999L), 4);
     }

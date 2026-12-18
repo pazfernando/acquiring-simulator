@@ -5,7 +5,6 @@ import com.acquiring.simulator.config.ResponseTimeoutConfig;
 import com.acquiring.simulator.config.SimulatorProperties;
 import com.acquiring.simulator.domain.AuthorizationService;
 import com.acquiring.simulator.domain.IdentifierSource;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventValidator;
 import com.acquiring.simulator.domain.event.OperationAManifest;
 import com.acquiring.simulator.domain.model.AuthorizedContext;
@@ -25,17 +24,12 @@ import software.amazon.awssdk.services.lambda.LambdaClient;
  * {@code AuthorizationService} remains only for the Spring/JDBC local regression harness and for
  * explicit test construction; no atomic runtime invocation reaches it.</p>
  *
- * <p>Every input the atomic composition needs is explicit. {@code JOURNAL_TABLE},
- * {@code EVENT_TABLE}, {@code ENVIRONMENT}, {@code BOOT_INSTANCE_ID} and the two critical-capacity
- * values have no defaults: an absent or invalid value fails the cold start with a message naming the
- * exact variable, before any authorization is evaluated. The O8 capacity numbers are not approved,
- * so the runtime never chooses them.</p>
+ * <p>Missing table or environment identity fails cold start before authorization.</p>
  */
 final class AwsRuntime {
 
     /** Explicit atomic-composition configuration; nothing here is defaulted. */
-    record AtomicConfig(String eventTable, String environment, String instanceId,
-            CriticalCapacity capacity) {
+    record AtomicConfig(String eventTable, String environment, String instanceId) {
 
         AtomicConfig {
             if (eventTable == null || eventTable.isBlank()) {
@@ -47,12 +41,8 @@ final class AwsRuntime {
             if (instanceId == null || instanceId.isBlank()) {
                 throw new IllegalStateException("missing environment BOOT_INSTANCE_ID");
             }
-            if (capacity == null) {
-                throw new IllegalStateException("critical capacity is required");
-            }
         }
 
-        /** Resolve from the process environment; absent capacity values make cold start fail. */
         static AtomicConfig fromEnvironment() {
             return from(System::getenv);
         }
@@ -62,10 +52,7 @@ final class AwsRuntime {
             String eventTable = required(source, "EVENT_TABLE");
             String environment = required(source, "ENVIRONMENT");
             String instanceId = required(source, "BOOT_INSTANCE_ID");
-            int maxEvents = capacity(source, "CRITICAL_MAX_EVENTS_PER_OPERATION");
-            int slotBudget = capacity(source, "CRITICAL_SLOT_BUDGET");
-            return new AtomicConfig(eventTable, environment, instanceId,
-                    new CriticalCapacity(maxEvents, slotBudget));
+            return new AtomicConfig(eventTable, environment, instanceId);
         }
 
         private static String required(Function<String, String> source, String name) {
@@ -75,31 +62,19 @@ final class AwsRuntime {
             }
             return value.trim();
         }
-
-        private static int capacity(Function<String, String> source, String name) {
-            String raw = source.apply(name);
-            if (raw == null || raw.isBlank()) {
-                throw new IllegalStateException("missing environment " + name);
-            }
-            String trimmed = raw.trim();
-            int value;
-            try {
-                value = Integer.parseInt(trimmed);
-            } catch (NumberFormatException notANumber) {
-                throw new IllegalStateException(name
-                        + " must be a whole number but was '" + raw + "'", notANumber);
-            }
-            if (value < 0) {
-                throw new IllegalStateException(name
-                        + " must be non-negative but was '" + raw + "'");
-            }
-            return value;
-        }
     }
 
     private static class DynamoHolder { static final DynamoDbClient CLIENT = DynamoDbClient.create(); }
     private static class LambdaHolder { static final LambdaClient CLIENT = createLambda(); }
     static DynamoDbClient db() { return DynamoHolder.CLIENT; }
+
+    // Only hosted ACL claim/intent. A retry must return through the mandate checks.
+    private static class GuardedHolder {
+        static final DynamoDbClient CLIENT = DynamoDbClient.builder()
+                .overrideConfiguration(c -> c.retryPolicy(RetryPolicy.none())).build();
+    }
+
+    static DynamoDbClient guardedDb() { return GuardedHolder.CLIENT; }
     static LambdaClient lambda() { return LambdaHolder.CLIENT; }
     private static LambdaClient createLambda() {
         return LambdaClient.builder().overrideConfiguration(c -> c.retryPolicy(RetryPolicy.none())
@@ -136,26 +111,23 @@ final class AwsRuntime {
     static AuthorizationService atomicService(DynamoDbClient db,
             DynamoAuthorizationRepository repository, IssuerSimulator issuer, String journalTable,
             SimulatorProperties properties, Clock clock, AtomicConfig config) {
-        CriticalCapacity capacity = config.capacity();
         String eventTable = config.eventTable();
         String environment = config.environment();
         String instanceId = config.instanceId();
 
         DynamoEventStore store = new DynamoEventStore(db, eventTable,
-                OperationAManifest.manifest(capacity), new EventValidator(), clock,
+                OperationAManifest.manifest(), new EventValidator(), clock,
                 CriticalWriteComposer.NONE);
 
         return new AuthorizationService(repository, issuer, properties, clock,
-                new DynamoClaimGateway(store, repository, journalTable, eventTable, capacity,
+                new DynamoClaimGateway(store, repository, journalTable,
                         environment, instanceId),
-                new DynamoDispatchIntentGateway(store, repository, journalTable, eventTable,
-                        capacity, environment, instanceId, new SyntheticInstructionMaterializer()),
-                new DynamoResultGateway(store, repository, journalTable, eventTable, capacity,
+                new DynamoDispatchIntentGateway(store, repository, journalTable, environment, instanceId, new SyntheticInstructionMaterializer()),
+                new DynamoResultGateway(store, repository, journalTable,
                         environment, instanceId),
-                new DynamoNetworkResultGateway(store, repository, journalTable, eventTable, capacity,
+                new DynamoNetworkResultGateway(store, repository, journalTable,
                         environment, instanceId),
-                LateEvidenceAdmissionGateway.over(store, repository, journalTable, eventTable,
-                        capacity, environment, instanceId),
+                LateEvidenceAdmissionGateway.over(store, repository, journalTable, environment, instanceId),
                 IdentifierSource.randomHex());
     }
 

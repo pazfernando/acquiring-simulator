@@ -132,8 +132,7 @@ public final class ConsoleHistoryRoute {
         } catch (RegistryUnavailable unavailable) {
             return error(503, "AUTHORIZATION_UNAVAILABLE", null);
         }
-        if (mandate == null || mandate.terminalRef() != null) {
-            // The history HEAD and partition cannot establish a transaction's terminal.
+        if (mandate == null || (mandate.terminalRef() != null && !contexts.supportsTerminalOwnership())) {
             return error(403, "CONTEXT_DENIED", null);
         }
 
@@ -141,7 +140,7 @@ public final class ConsoleHistoryRoute {
             EventContext context = contextOf(mandate, transactionId);
             Page response;
             try {
-                response = page(context, query, now);
+                response = page(context, query, now, mandate);
             } finally {
                 reauthenticateAfterRead(request, principal, mandate);
             }
@@ -156,14 +155,16 @@ public final class ConsoleHistoryRoute {
 
     private record Page(String json, Instant expiresAt) { }
 
-    private Page page(EventContext context, ConsoleHistoryQuery query, Instant started) {
+    private Page page(EventContext context, ConsoleHistoryQuery query, Instant started, Mandate mandate) {
         EventHead head = requireHead(context);
+        if (!mandate.owns(head)) throw new HistoryRefusal(error(403, "CONTEXT_DENIED", null));
         if (head == null) throw new HistoryRefusal(error(404, "NOT_FOUND", null));
         if (query.afterSequence() > head.lastSequence()) throw new HistoryRefusal(error(400, "INVALID_CURSOR", null));
         long start = Math.max(query.afterSequence(), head.firstRetainedSequence() - 1);
         List<RecordedEvent> rows = start == head.lastSequence() ? List.of()
                 : readRange(context, start, head.lastSequence(), query.limit());
         EventHead current = requireHead(context);
+        if (!mandate.owns(current)) throw new HistoryRefusal(error(403, "CONTEXT_DENIED", null));
         if (current == null) throw new HistoryRefusal(error(404, "NOT_FOUND", null));
         if (current.expiryRevision() != head.expiryRevision()
                 || current.firstRetainedSequence() != head.firstRetainedSequence()
@@ -211,6 +212,9 @@ public final class ConsoleHistoryRoute {
                     continue;
                 }
                 var event = JSON.readTree(row.canonicalJson());
+                if (mandate.terminalRef() != null && !mandate.terminalRef().equals(event.path("terminalRef").textValue())) {
+                    throw new HistoryRefusal(error(403, "CONTEXT_DENIED", null));
+                }
                 if (!context.transactionId().equals(event.path("transactionId").textValue())
                         || !context.merchantRef().equals(event.path("merchantRef").textValue())
                         || !context.acquirerRef().equals(event.path("acquirerRef").textValue())

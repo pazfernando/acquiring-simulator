@@ -35,16 +35,16 @@ import software.amazon.awssdk.services.dynamodb.model.*;
  * <p>An integrity conflict is also marked durably on the existing dedupe row (observation contract
  * O1a/O2a: "changed immutable content quarantined as integrity conflict"; OBS-14; R16). The marker
  * is technical metadata: it stores the first conflicting content hash, never a second payload, and
- * never advances the source sequence, HEAD, critical slots or business outcome. A repeated conflict
- * therefore writes the same deterministic marker and consumes no sequence or slot.
+ * never advances the source sequence, HEAD or business outcome. A repeated conflict
+ * therefore writes the same deterministic marker and consumes no sequence.
  *
  * <p>The dedupe row also retains the first authorized {@code collectedAt} for the identity. A
  * strongly consistent replay therefore returns the original collection time, not the redelivery
  * time, and a restart or read cannot reset it (O1a/O2a/O8). That attribute is the only collection
  * metadata added here; the canonical payload is still stored once, on the event row.
  *
- * <p>Out of scope here: slot capacity enforcement, retention/expiry, Streams, query cursors and
- * notification. Capacity is injected only as manifest configuration, never invented as a default.
+ * <p>Out of scope here: retention/expiry, Streams, query cursors and
+ * notification.
  */
 public final class DynamoEventStore implements EventStore {
 
@@ -56,6 +56,9 @@ public final class DynamoEventStore implements EventStore {
     private final EventValidator validator;
     private final Clock clock;
     private final CriticalWriteComposer composer;
+    private final com.acquiring.simulator.console.ConsoleHistoryMandateRegistry.Mandate owner;
+    private final java.util.function.Function<EventSubmission,List<TransactWriteItem>> guards;
+    private final java.time.Instant validUntil;
     private final List<EventCommitObserver> commitObservers = new CopyOnWriteArrayList<>();
 
     public DynamoEventStore(DynamoDbClient db, String table, EventManifest manifest) {
@@ -64,6 +67,24 @@ public final class DynamoEventStore implements EventStore {
 
     public DynamoEventStore(DynamoDbClient db, String table, EventManifest manifest,
             EventValidator validator, Clock clock, CriticalWriteComposer composer) {
+        this(db, table, manifest, validator, clock, composer, null, List::of);
+    }
+
+    DynamoEventStore(DynamoDbClient db, String table, EventManifest manifest,
+            EventValidator validator, Clock clock, CriticalWriteComposer composer,
+            com.acquiring.simulator.console.ConsoleHistoryMandateRegistry.Mandate owner,
+            java.util.function.Supplier<List<TransactWriteItem>> guards) {
+        this(db, table, manifest, validator, clock, composer, owner, ignored -> guards.get(), null);
+    }
+
+    DynamoEventStore(DynamoDbClient db, String table, EventManifest manifest,
+            EventValidator validator, Clock clock, CriticalWriteComposer composer,
+            com.acquiring.simulator.console.ConsoleHistoryMandateRegistry.Mandate owner,
+            java.util.function.Function<EventSubmission,List<TransactWriteItem>> guards,
+            java.time.Instant validUntil) {
+        this.validUntil = validUntil;
+        this.owner = owner;
+        this.guards = guards;
         this.db = Objects.requireNonNull(db);
         this.table = Objects.requireNonNull(table);
         this.manifest = Objects.requireNonNull(manifest);
@@ -88,9 +109,8 @@ public final class DynamoEventStore implements EventStore {
 
     /**
      * Append with a one-shot composed-write contributor, used by the atomic claim path so the
-     * business record, business head and slot reservation join THIS transaction. A replay still
-     * returns before composition, so a redelivered claim cannot rewrite business rows or reserve a
-     * second slot.
+     * business record, business head join THIS transaction. A replay still
+     * returns before composition, so a redelivered claim cannot rewrite business rows.
      */
     public EventAppendResult append(EventSubmission submission, CriticalWriteComposer oneShot) {
         return appendInternal(submission, Objects.requireNonNull(oneShot, "oneShot"));
@@ -112,6 +132,13 @@ public final class DynamoEventStore implements EventStore {
             }
 
             Optional<EventHead> head = head(submission.context());
+            if (owner != null) {
+                TestMandates.check("test".equals(submission.context().environment())
+                        && owner.terminalRef().equals(submission.event().terminalRef())
+                        && owner.merchantRef().equals(submission.context().merchantRef())
+                        && owner.acquirerRef().equals(submission.context().acquirerRef())
+                        && (head.isEmpty() || owner.owns(head.get())));
+            }
             long sequence = head.map(h -> h.lastSequence() + 1).orElse(1L);
             EventSourceWrapper wrapper = submission.wrapper(sequence, incomingSha);
             validator.validateWrapper(wrapper, submission.event());
@@ -134,12 +161,18 @@ public final class DynamoEventStore implements EventStore {
                     .put(headPut(submission.context(), head, sequence, submission.collectedAt()))
                     .build());
             items.addAll(composed);
+            items.addAll(guards.apply(submission));
 
             try {
-                db.transactWriteItems(TransactWriteItemsRequest.builder()
+                var transaction = TransactWriteItemsRequest.builder()
                         .clientRequestToken(commitToken(dedupeKey, sequence))
-                        .transactItems(items)
-                        .build());
+                        .transactItems(items);
+                if (validUntil != null) {
+                    long millis = java.time.Duration.between(clock.instant(), validUntil).toMillis();
+                    TestMandates.check(millis > 0);
+                    transaction.overrideConfiguration(c -> c.apiCallTimeout(java.time.Duration.ofMillis(millis)));
+                }
+                db.transactWriteItems(transaction.build());
                 notifyCommitted(submission.context(), sequence);
                 return EventAppendResult.stored(sequence, incomingSha);
             } catch (TransactionCanceledException e) {
@@ -205,7 +238,8 @@ public final class DynamoEventStore implements EventStore {
                 number(item, "firstRetainedSequence"),
                 number(item, "expiryRevision"),
                 optionalString(item, "latestKnownBusinessVersion"),
-                optionalString(item, "lastCollectedAt")));
+                optionalString(item, "lastCollectedAt"), optionalString(item, "ownerTerminal"),
+                optionalString(item, "ownerMandate"), item.containsKey("ownerGeneration") ? number(item, "ownerGeneration") : 0));
     }
 
     /** Producer/context authorization happens BEFORE dedupe; the collector never reassigns context. */
@@ -237,7 +271,7 @@ public final class DynamoEventStore implements EventStore {
 
     /**
      * Durably flag the existing dedupe row as an integrity conflict without touching any event,
-     * HEAD, capacity or business row. {@code if_not_exists} makes the marker idempotent and keeps
+     * HEAD or business row. {@code if_not_exists} makes the marker idempotent and keeps
      * the first conflicting witness; the row condition pins the exact stored identity that was read.
      */
     private void recordIntegrityConflict(EventDedupeKey dedupeKey, StoredEvent stored,
@@ -352,12 +386,21 @@ public final class DynamoEventStore implements EventStore {
         item.put("expiryRevision", number(head.map(EventHead::expiryRevision).orElse(0L)));
         item.put("lastCollectedAt", text(collectedAt));
         item.put("updatedAt", text(clock.instant().toString()));
+        if (owner != null) {
+            item.put("ownerTerminal", text(owner.terminalRef()));
+            item.put("ownerMandate", text(owner.registryMandateId()));
+            item.put("ownerGeneration", number(owner.registryVersion()));
+        }
         head.flatMap(h -> Optional.ofNullable(h.latestKnownBusinessVersion()))
                 .ifPresent(v -> item.put("latestKnownBusinessVersion", text(v)));
 
         Put.Builder put = Put.builder().tableName(table).item(item);
         if (head.isEmpty()) {
             put.conditionExpression("attribute_not_exists(pk)");
+        } else if (owner != null) {
+            put.conditionExpression("lastSequence = :expected AND ownerTerminal=:t AND ownerMandate=:m AND ownerGeneration=:v")
+                    .expressionAttributeValues(Map.of(":expected", number(head.get().lastSequence()),
+                            ":t", item.get("ownerTerminal"), ":m", item.get("ownerMandate"), ":v", item.get("ownerGeneration")));
         } else {
             put.conditionExpression("lastSequence = :expected")
                     .expressionAttributeValues(Map.of(":expected",

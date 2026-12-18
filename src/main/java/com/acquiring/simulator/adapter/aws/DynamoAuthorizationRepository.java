@@ -139,8 +139,18 @@ public final class DynamoAuthorizationRepository implements AuthorizationReposit
                 ? null : Long.parseLong(committed.n());
         return new CommittedVersionEvidence(storageVersion, committedJournalVersion);
     }
+
+    String claimCorrelation(String id) {
+        return get("AUTH#" + id, "META").map(item -> item.get("claimCorrelation"))
+                .map(AttributeValue::s).orElse(null);
+    }
     @Override public Optional<AuthorizationRecord> findLatestByBusinessKey(String businessKey) {
         return get("BIZ#" + digest(businessKey), "HEAD").flatMap(i -> findById(i.get("id").s()));
+    }
+
+    // A dangling head is not proof of an unclaimed instruction.
+    boolean hasBusinessHead(String businessKey) {
+        return get("BIZ#" + digest(businessKey), "HEAD").isPresent();
     }
     /**
      * Read the additive late-evidence receipt of a journal row, if it was committed as late
@@ -203,7 +213,7 @@ public final class DynamoAuthorizationRepository implements AuthorizationReposit
     /**
      * Durably quarantine one signed-evidence conflict. The conditional put keeps the first
      * conflicting witness: a repeated conflict for the same identity is a silent no-op that never
-     * advances the business version, source sequence, critical slot or the original receipt.
+     * advances the business version, source sequence or the original receipt.
      * Metadata only — no raw proof, signature, second payload or secret is written.
      */
     public void recordEvidenceConflict(SignedEvidenceConflict conflict) {

@@ -34,7 +34,7 @@ import org.junit.jupiter.api.Test;
 /**
  * Oracles for the pure C3 response precedence builder.
  *
- * <p>The 26 approved {@code response-vectors.json} cases are the authority. Each case is
+ * <p>The 25 active {@code response-vectors.json} cases are the authority. Each case is
  * translated into trusted internal facts (durable state, restart knowledge, this-exchange
  * observation and the authentication decision); the expected JSON/status is never passed
  * into the builder. The asserted canonical body must match the fixture's {@code bodyUtf8}
@@ -70,6 +70,7 @@ class C3ResponseBuilderTest {
         int checked = 0;
         for (JsonNode testCase : cases) {
             String id = testCase.get("id").asText();
+            if (id.equals("H22")) continue; // Retired by TEST Operation A, 2026-12-18.
             C3Response actual = C3ResponseBuilder.build(factsFor(id));
 
             assertThat(actual.httpStatus().code())
@@ -80,7 +81,7 @@ class C3ResponseBuilderTest {
                     .isEqualTo(testCase.get("bodyUtf8").asText());
             checked++;
         }
-        assertThat(checked).as("oracle cases executed").isEqualTo(26);
+        assertThat(checked).as("active oracle cases executed").isEqualTo(25);
     }
 
     @Test
@@ -244,7 +245,6 @@ class C3ResponseBuilderTest {
             case "H20" -> confirmed(DUPLICATE, AuthorizationState.APPROVED, Origin.SUBMISSION,
                     AsyncHealth.healthy().withLiveDeliveryGap());
             case "H21" -> noClaimUnsent(UnsentCause.ADMISSION_UNAVAILABLE);
-            case "H22" -> noClaimUnsent(UnsentCause.CAPACITY);
             case "H23" -> readablePossibleSend(INITIAL, Origin.SUBMISSION,
                     Evidence.Progress.DEADLINE,
                     AsyncHealth.healthy().withoutLiveNotifications());

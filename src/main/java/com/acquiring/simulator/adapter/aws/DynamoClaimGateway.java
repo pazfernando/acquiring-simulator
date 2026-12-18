@@ -2,7 +2,6 @@ package com.acquiring.simulator.adapter.aws;
 
 import com.acquiring.simulator.domain.event.CanonicalEvent;
 import com.acquiring.simulator.domain.event.CommittedVersionEvidence;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventActor;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDurability;
@@ -33,7 +32,7 @@ import java.util.Objects;
  * {@link Status#UNKNOWN} rather than an assumed commit.
  *
  * <p><strong>Not activated in {@code AwsRuntime}.</strong> Construction requires an explicit event
- * environment, boot instance identity and critical capacity policy; none of those values is
+ * environment, boot instance identity; none of those values is
  * invented here, so the production runtime stays on the legacy claim path until they are supplied.
  */
 public final class DynamoClaimGateway implements ClaimGateway {
@@ -51,19 +50,15 @@ public final class DynamoClaimGateway implements ClaimGateway {
     private final DynamoEventStore store;
     private final DynamoAuthorizationRepository repository;
     private final String journalTable;
-    private final String eventTable;
-    private final CriticalCapacity capacity;
     private final String environment;
     private final String instanceId;
 
     public DynamoClaimGateway(DynamoEventStore store, DynamoAuthorizationRepository repository,
-            String journalTable, String eventTable, CriticalCapacity capacity, String environment,
+            String journalTable, String environment,
             String instanceId) {
         this.store = Objects.requireNonNull(store, "store");
         this.repository = Objects.requireNonNull(repository, "repository");
         this.journalTable = Objects.requireNonNull(journalTable, "journalTable");
-        this.eventTable = Objects.requireNonNull(eventTable, "eventTable");
-        this.capacity = Objects.requireNonNull(capacity, "capacity");
         this.environment = requireText(environment, "environment");
         this.instanceId = requireText(instanceId, "instanceId");
     }
@@ -75,7 +70,7 @@ public final class DynamoClaimGateway implements ClaimGateway {
         Objects.requireNonNull(now, "now");
 
         AtomicClaimGateway.ClaimCommit commit = AtomicClaimGateway
-                .forClaim(store, journalTable, eventTable, record, capacity)
+                .forClaim(store, journalTable, record)
                 .commit(submission(record, correlation, now));
 
         return switch (commit.outcome()) {

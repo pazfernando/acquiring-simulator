@@ -1,7 +1,6 @@
 package com.acquiring.simulator.adapter.aws;
 
 import com.acquiring.simulator.domain.event.CanonicalEvent;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventActor;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventDurability;
@@ -10,7 +9,6 @@ import com.acquiring.simulator.domain.event.EventReason;
 import com.acquiring.simulator.domain.event.EventSourceWrapper;
 import com.acquiring.simulator.domain.event.EventStatus;
 import com.acquiring.simulator.domain.event.EventSubmission;
-import com.acquiring.simulator.domain.event.EventTableKeys;
 import com.acquiring.simulator.domain.event.EventTask;
 import com.acquiring.simulator.domain.event.OperationAManifest;
 import com.acquiring.simulator.domain.model.AuthorizationRecord;
@@ -21,7 +19,6 @@ import com.acquiring.simulator.domain.model.IssuerDecision;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,16 +26,13 @@ import java.util.Objects;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.Put;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
-import software.amazon.awssdk.services.dynamodb.model.Update;
 
 /**
  * Atomic VERIFIED RESULT composition (observation contract O3/P5, transitions APPROVED/DECLINED).
  *
  * <p>The committed business result, its explicitly advanced committed journal version, the
- * immutable critical result event, the EVENT head and dedupe metadata, and the optional critical
- * slot reservation all travel in ONE {@code TransactWriteItems} call after a durable dispatch
- * intent. A failed condition commits nothing: no partial result, no state override, no event and no
- * slot.
+ * immutable critical result event, the EVENT head and dedupe metadata all travel in ONE {@code TransactWriteItems} call after a durable dispatch
+ * intent. A failed condition commits nothing: no partial result, no state override, no event.
  *
  * <p>Only authenticated, correlated issuer evidence is admitted. The evidence decision must be
  * {@link IssuerDecision#APPROVED} or {@link IssuerDecision#DECLINED}, its correlation must equal the
@@ -54,9 +48,7 @@ import software.amazon.awssdk.services.dynamodb.model.Update;
  * {@code outcomeDeterminedAt} equal to the evidence time; the caller's boundary outcome remains
  * conservative. Evidence/conflict event variants and ambiguous-result resolution are later slices.
  *
- * <p>This class performs no downstream call, no resend, no reversal and no inquiry. Slot accounting
- * is opt-in via {@link #withSlotAccounting}; there is no implicit capacity default because the O8
- * numbers remain PROPOSED. It is not referenced by {@code AuthorizationService} or
+ * <p>This class performs no downstream call, no resend, no reversal and no inquiry.
  * {@code AwsRuntime}, so it is not production-wired.
  */
 public final class ResultCriticalComposer implements CriticalWriteComposer {
@@ -82,18 +74,15 @@ public final class ResultCriticalComposer implements CriticalWriteComposer {
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'").withZone(ZoneOffset.UTC);
 
     private final String journalTable;
-    private final String eventTable;
     private final AuthorizationRecord intent;
     private final AuthorizationRecord result;
     private final String resultEventId;
     private final String resultStateAfter;
     private final Instant determinedAt;
-    private final CriticalCapacity capacity;
 
-    private ResultCriticalComposer(String journalTable, String eventTable, AuthorizationRecord intent,
-            DownstreamReply evidence, CriticalCapacity capacity) {
+    private ResultCriticalComposer(String journalTable, AuthorizationRecord intent,
+            DownstreamReply evidence) {
         this.journalTable = Objects.requireNonNull(journalTable, "journalTable");
-        this.eventTable = Objects.requireNonNull(eventTable, "eventTable");
         this.intent = Objects.requireNonNull(intent, "intent");
         Objects.requireNonNull(evidence, "evidence");
         requireDurableIntent(intent);
@@ -113,20 +102,10 @@ public final class ResultCriticalComposer implements CriticalWriteComposer {
             throw new IllegalArgumentException(
                     "result must preserve the durable dispatch and record issuer provenance");
         }
-        this.capacity = capacity;
     }
 
-    /** Result composition without slot accounting; no capacity value is implied. */
-    public static ResultCriticalComposer withoutSlotAccounting(String journalTable,
-            String eventTable, AuthorizationRecord intent, DownstreamReply evidence) {
-        return new ResultCriticalComposer(journalTable, eventTable, intent, evidence, null);
-    }
-
-    /** Result composition that reserves one critical slot against the explicit budget. */
-    public static ResultCriticalComposer withSlotAccounting(String journalTable, String eventTable,
-            AuthorizationRecord intent, DownstreamReply evidence, CriticalCapacity capacity) {
-        return new ResultCriticalComposer(journalTable, eventTable, intent, evidence,
-                Objects.requireNonNull(capacity, "capacity"));
+    public static ResultCriticalComposer create(String journalTable, AuthorizationRecord intent, DownstreamReply evidence) {
+        return new ResultCriticalComposer(journalTable, intent, evidence);
     }
 
     /**
@@ -181,13 +160,7 @@ public final class ResultCriticalComposer implements CriticalWriteComposer {
             EventSourceWrapper wrapper) {
         requireResultSubmission(submission, wrapper);
 
-        List<TransactWriteItem> items = new ArrayList<>(2);
-        items.add(TransactWriteItem.builder().put(recordPut()).build());
-        if (capacity != null) {
-            items.add(TransactWriteItem.builder()
-                    .update(slotUpdate(submission.context(), submission.storedAt())).build());
-        }
-        return List.copyOf(items);
+        return List.of(TransactWriteItem.builder().put(recordPut()).build());
     }
 
     /**
@@ -278,35 +251,6 @@ public final class ResultCriticalComposer implements CriticalWriteComposer {
                                 .n(Long.toString(PRIOR_CAS_VERSION)).build(),
                         ":expectedCommitted", AttributeValue.builder()
                                 .n(Long.toString(PRIOR_INTENT_JOURNAL_VERSION)).build()))
-                .build();
-    }
-
-    /**
-     * Reserve one critical slot in the same transaction. The first write is admitted only when the
-     * explicit budget is positive, so a zero budget cannot be overrun by creating the counter.
-     */
-    private Update slotUpdate(EventContext context, String storedAt) {
-        return Update.builder()
-                .tableName(eventTable)
-                .key(Map.of(
-                        "pk", DynamoAuthorizationRepository.text(
-                                EventTableKeys.capacityPartition(context)),
-                        "sk", DynamoAuthorizationRepository.text(
-                                EventTableKeys.capacitySortKey())))
-                .conditionExpression("(attribute_not_exists(#used) AND :budget > :zero)"
-                        + " OR #used < :budget")
-                .updateExpression("SET #budget = :budget, #updatedAt = :updated"
-                        + " ADD #used :one")
-                .expressionAttributeNames(Map.of(
-                        "#used", "usedSlots",
-                        "#budget", "slotBudget",
-                        "#updatedAt", "updatedAt"))
-                .expressionAttributeValues(Map.of(
-                        ":one", AttributeValue.builder().n("1").build(),
-                        ":zero", AttributeValue.builder().n("0").build(),
-                        ":budget", AttributeValue.builder()
-                                .n(Integer.toString(capacity.criticalSlotBudget())).build(),
-                        ":updated", DynamoAuthorizationRepository.text(storedAt)))
                 .build();
     }
 

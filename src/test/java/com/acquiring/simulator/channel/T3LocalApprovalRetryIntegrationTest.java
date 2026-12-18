@@ -18,7 +18,6 @@ import com.acquiring.simulator.adapter.downstream.DeterministicIssuerSimulator;
 import com.acquiring.simulator.config.SimulatorProperties;
 import com.acquiring.simulator.domain.AuthorizationService;
 import com.acquiring.simulator.domain.IdentifierSource;
-import com.acquiring.simulator.domain.event.CriticalCapacity;
 import com.acquiring.simulator.domain.event.EventContext;
 import com.acquiring.simulator.domain.event.EventManifest;
 import com.acquiring.simulator.domain.event.EventTableKeys;
@@ -82,7 +81,6 @@ import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.BillingMode;
 import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
-import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
 import software.amazon.awssdk.services.dynamodb.model.KeyType;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
@@ -134,8 +132,7 @@ class T3LocalApprovalRetryIntegrationTest {
     private static final Instant CLAIMED_AT = Instant.parse("2026-11-18T12:00:00Z");
     private static final Instant DISPATCHED_AT = Instant.parse("2026-11-18T12:00:01Z");
 
-    private static final CriticalCapacity CAPACITY = new CriticalCapacity(5, 8);
-    private static final EventManifest MANIFEST = OperationAManifest.manifest(CAPACITY);
+    private static final EventManifest MANIFEST = OperationAManifest.manifest();
     private static final EventContext SIGNED_CONTEXT =
             new EventContext(ENV, "ACQ-A", "MERCHANT-A", TX_ID);
 
@@ -218,7 +215,6 @@ class T3LocalApprovalRetryIntegrationTest {
 
         assertThat(eventRows(SERVICE_CONTEXT)).hasSize(3);
         assertThat(store.head(SERVICE_CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow(SERVICE_CONTEXT).get("usedSlots").n()).isEqualTo("3");
 
         AuthorizationResult retry = service.authorize(CALLER, request());
 
@@ -229,16 +225,14 @@ class T3LocalApprovalRetryIntegrationTest {
         assertThat(guarded.dispatches).isZero();
         assertThat(eventRows(SERVICE_CONTEXT)).hasSize(3);
         assertThat(store.head(SERVICE_CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow(SERVICE_CONTEXT).get("usedSlots").n()).isEqualTo("3");
         assertThat(repository.readVersionEvidence(first.reference()).agreesWith(2L, 3L)).isTrue();
     }
 
     @Test
     void signedReceiptApprovalAndIdenticalRetryCommitOnceAndSendOnce() throws Exception {
-        DynamoClaimGateway claimGateway = new DynamoClaimGateway(store, repository, journalTable,
-                eventTable, CAPACITY, ENV, INSTANCE);
+        DynamoClaimGateway claimGateway = new DynamoClaimGateway(store, repository, journalTable, ENV, INSTANCE);
         DynamoDispatchIntentGateway intentGateway = new DynamoDispatchIntentGateway(store,
-                repository, journalTable, eventTable, CAPACITY, ENV, INSTANCE);
+                repository, journalTable, ENV, INSTANCE);
         SignedEvidenceReceiptGateway signedGateway = signedGateway();
 
         AuthorizationRecord claim = claim();
@@ -278,7 +272,6 @@ class T3LocalApprovalRetryIntegrationTest {
         assertThat(persisted.dispatchCorrelationId()).isEqualTo(CORR);
         assertThat(eventRows(SIGNED_CONTEXT)).hasSize(3);
         assertThat(store.head(SIGNED_CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow(SIGNED_CONTEXT).get("usedSlots").n()).isEqualTo("3");
 
         Optional<ProcessorEvidenceReceipt> receipt =
                 repository.readEvidenceReceipt(ENV, ISSUER, "EVID-001");
@@ -305,7 +298,6 @@ class T3LocalApprovalRetryIntegrationTest {
         assertThat(issuer.decisions()).isEqualTo(1);
         assertThat(eventRows(SIGNED_CONTEXT)).hasSize(3);
         assertThat(store.head(SIGNED_CONTEXT).orElseThrow().lastSequence()).isEqualTo(3);
-        assertThat(slotRow(SIGNED_CONTEXT).get("usedSlots").n()).isEqualTo("3");
         assertThat(receiptRows()).hasSize(1);
         assertThat(repository.readEvidenceReceipt(ENV, ISSUER, "EVID-001"))
                 .contains(receipt.orElseThrow());
@@ -317,11 +309,10 @@ class T3LocalApprovalRetryIntegrationTest {
     private AuthorizationService service() {
         return new AuthorizationService(guarded, issuer, PROPERTIES,
                 Clock.fixed(DISPATCHED_AT, ZoneOffset.UTC),
-                new DynamoClaimGateway(store, repository, journalTable, eventTable, CAPACITY,
+                new DynamoClaimGateway(store, repository, journalTable,
                         SERVICE_ENV, INSTANCE),
-                new DynamoDispatchIntentGateway(store, repository, journalTable, eventTable,
-                        CAPACITY, SERVICE_ENV, INSTANCE),
-                new DynamoResultGateway(store, repository, journalTable, eventTable, CAPACITY,
+                new DynamoDispatchIntentGateway(store, repository, journalTable, SERVICE_ENV, INSTANCE),
+                new DynamoResultGateway(store, repository, journalTable,
                         SERVICE_ENV, INSTANCE),
                 IdentifierSource.randomHex());
     }
@@ -335,7 +326,7 @@ class T3LocalApprovalRetryIntegrationTest {
                         throw new IllegalArgumentException("unexpected transport context");
                     }
                 },
-                journalTable, eventTable, CAPACITY, ENV, INSTANCE);
+                journalTable, ENV, INSTANCE);
     }
 
     private PurchaseRequest request() {
@@ -503,15 +494,6 @@ class T3LocalApprovalRetryIntegrationTest {
             cursor = page.lastEvaluatedKey();
         } while (cursor != null && !cursor.isEmpty());
         return rows;
-    }
-
-    private Map<String, AttributeValue> slotRow(EventContext context) {
-        var item = db.getItem(GetItemRequest.builder().tableName(eventTable)
-                .key(Map.of(
-                        "pk", text(EventTableKeys.capacityPartition(context)),
-                        "sk", text(EventTableKeys.capacitySortKey())))
-                .consistentRead(true).build()).item();
-        return item == null ? Map.of() : item;
     }
 
     private void createTable(String name) {

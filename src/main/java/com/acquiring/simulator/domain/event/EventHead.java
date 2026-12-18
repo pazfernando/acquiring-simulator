@@ -10,5 +10,9 @@ public record EventHead(
         long firstRetainedSequence,
         long expiryRevision,
         String latestKnownBusinessVersion,
-        String lastCollectedAt) {
+        String lastCollectedAt,
+        String ownerTerminal, String ownerMandate, long ownerGeneration) {
+    public EventHead(EventContext context, long last, long first, long revision, String version, String at) {
+        this(context, last, first, revision, version, at, null, null, 0);
+    }
 }
