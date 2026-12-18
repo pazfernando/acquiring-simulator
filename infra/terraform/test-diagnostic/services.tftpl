@@ -12,8 +12,7 @@ locals {
         Resource = local.registry
         Condition = {
           "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = concat([
-            "ENV#test#DEMO", "ENV#test#SERVICE#svc-console",
-            "ENV#test#SERVICE#svc-acl", "ENV#test#MANDATE#*"
+            "ENV#test#MANDATE#*"
           ], local.test_processor ? ["ENV#test#C2#*"] : ["ENV#test#PROOF#*"]) }
           Null = { "dynamodb:LeadingKeys" = "false" }
         }
@@ -33,7 +32,7 @@ locals {
         Resource = ["${local.journal}journal", "${local.journal}events"]
         Condition = {
           "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = concat(["AUTH#*", "ENV#test#*", "EVID#test#*"],
-          local.test_processor ? [] : ["BIZ#*", "CONFIG#ACTIVE", "CALLER#svc-console"]) }
+          local.test_processor ? [] : ["BIZ#*"]) }
           Null = { "dynamodb:LeadingKeys" = "false" }
         }
       },
@@ -65,7 +64,7 @@ locals {
       Condition = {
         StringEquals = { "dynamodb:EnclosingOperation" = "TransactWriteItems" }
         "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = [
-          "ENV#test#DEMO", "ENV#test#SERVICE#svc-console", "ENV#test#SERVICE#svc-acl", "ENV#test#MANDATE#*"
+          "ENV#test#MANDATE#*"
         ] }
         Null = { "dynamodb:LeadingKeys" = "false" }
       }

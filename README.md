@@ -1,6 +1,6 @@
 # AWS Operation A update
 
-[TEST event recording](docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-event-recording-20261218.md) needs no allocation input at plan, enrollment, release or startup.
+[TEST event recording](docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-event-recording-20261218.md) needs no allocation input at plan, release or startup.
 
 For [hosted synthetic TEST](docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-iam-issuer-20261218.md), one presenter signs in with Keycloak and submits one POS purchase. IAM authenticates the service calls. Only the issuer signs the decision; the processor verifies and records it atomically. [Installation and independent browser acceptance](docs/test-installation.md) remain blocked.
 
@@ -59,8 +59,10 @@ is the single TEST operator workflow. Its full Terraform PLAN approval covers
 product execution only on verified no-change. Changes require independent
 APPLY approval and successful application of the exact reviewed plan. The
 terminal job verifies deployed outputs, installs product Lambdas, stages the
-console and runs smoke without a third review. Standalone **PLAN** inspects the
-same full stack and may conditionally stage the missing verified CI ZIP in
+console and runs technical smoke. On confirmed first-use storage absence,
+standalone **PLAN** previews storage only. **APPLY** uses separate exact
+storage and stack reviews in one dispatch. Otherwise **PLAN** inspects the
+full stack and may conditionally stage the missing verified CI ZIP in
 existing release storage. It cannot pass a plan to APPLY or release. Both
 use the existing `test` Environment and its OIDC role. No local AWS setup.
 

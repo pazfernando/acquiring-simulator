@@ -55,8 +55,10 @@ class PreviewChecks(unittest.TestCase):
             effective = graph + "".join(p.read_text() for p in service.glob("*.tf"))
             for marker in ("mutual_tls_authentication", "truststore_", "ENV#test#TLS#", "MTLS_DOMAIN", "TEST_ACL_IDENTITY_PARAMETER", "AWS-Parameters-and-Secrets", "CUSTOM"):
                 self.assertNotIn(marker, effective)
+            for obsolete in ("ENV#test#SERVICE#", "ENV#test#DEMO", "CONFIG#ACTIVE", "CALLER#svc-console"):
+                self.assertNotIn(obsolete, effective + (root.parents[1] / "modules/ws/main.tf").read_text())
             for marker in ('authorization = "AWS_IAM"', 'security_policy          = "TLS_1_2"',
-                           "disable_execute_api_endpoint = true", "ENV#test#SERVICE#",
+                           "disable_execute_api_endpoint = true", "ENV#test#MANDATE#*",
                            "kms:Sign", "ECC_NIST_EDWARDS25519", "execute-api:Invoke"):
                 self.assertIn(marker, effective)
         with self.assertRaisesRegex(preview.PlanError, "legacy cursor"):

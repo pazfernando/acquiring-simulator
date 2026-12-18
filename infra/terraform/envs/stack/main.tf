@@ -161,8 +161,6 @@ module "ws" {
   test_authority = var.environment == "test" ? {
     issuer_url       = local.issuer_url
     console_audience = var.console_audience
-    registry_name    = module.data.registry_table
-    registry_arn     = module.data.table_arns["registry"]
   } : null
   authorizer_artifact = var.ws_authorizer_artifact
   notifier_artifact   = var.ws_notifier_artifact

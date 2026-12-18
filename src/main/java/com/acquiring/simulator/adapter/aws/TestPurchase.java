@@ -69,16 +69,15 @@ final class TestPurchase {
 
     private TestRest.Reply evaluate(ChannelAuthorizationRequest c) {
         TestMandates.match(request.binding(), c, request.body());
-        var profile = registry(db(), "CONFIG#ACTIVE", SimulatorProperties.Profile.class);
+        var profile = HostedDemoMandates.profile();
         var props = new SimulatorProperties(new SimulatorProperties.Authorization(Duration.ofHours(24),
                 ResponseTimeoutConfig.APPROVED_DEFAULT_RESPONSE_TIMEOUT), profile);
         var m = request.binding().context();
-        var caller = caller("svc-console");
-        check(m.acquirerRef().equals(caller.acquirerRef()) && m.merchantRef().equals(caller.merchantRef())
-                && m.terminalRef().equals(caller.terminalRef()) && env("CONSOLE_SUBJECT").equals(caller.callerId()));
+        var caller = new AuthorizedContext(m.acquirerRef(), m.merchantRef(), env("CONSOLE_SUBJECT"),
+                m.terminalRef(), Set.of(Route.DOMESTIC));
         var store = new DynamoEventStore(guardedDb(), config.eventTable(), OperationAManifest.manifest(),
                 new EventValidator(), clock, CriticalWriteComposer.NONE, m, submission -> {
-            var checks = TestMandates.conditions(registry, request.binding(), env("CONSOLE_SUBJECT"), env("ACL_SUBJECT"));
+            var checks = TestMandates.conditions(registry, request.binding());
             if (submission.journalVersion() == ClaimCriticalComposer.CLAIM_JOURNAL_VERSION) {
                 var item = new HashMap<>(DynamoAuthorizationRepository.key(
                         "AUTH#" + submission.event().operationId(), "C1"));

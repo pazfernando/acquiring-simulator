@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -10,7 +11,6 @@ from time import time
 from zipfile import BadZipFile
 
 import provision_test as stack
-from installation import check_invocation_review, digest as binding_digest, parameter
 from cutover_test_release import RunnerSmokeRequest, check_runner_cutover, check_staged_payloads
 from deploy_test_release import check_payloads, resolve_smoke_runner
 from stage_initial_zip import stage
@@ -35,9 +35,9 @@ def target(env):
                               stack.backend_snapshot(backend_binding(env)), env["OUTSIDE_SCOPE"]])
 
 
-def receipt(env, current, outcome, review, package):
+def receipt(env, current, outcome, review, package, attempts):
     data = dict(context=context(env), target=target(env), state_digest=stack.fingerprint(current),
-                package=stack.fingerprint(package), outcome=outcome, review=review,
+                package=stack.fingerprint(package), outcome=outcome, review=review, attempts=attempts,
                 issued=int(time()), **current["resources"])
     return json.dumps(data, separators=(",", ":"))
 
@@ -46,7 +46,8 @@ def validate(env, raw):
     data = strict_json(raw)
     patterns = {"acl_api_id": "[a-z0-9]{10}", "processor_api_id": "[a-z0-9]{10}",
                 "console_distribution_id": "E[A-Z0-9]{8,19}", "target": stack.HASH,
-                "issuer_key_sha256": stack.HASH, "state_digest": stack.HASH, "package": stack.HASH}
+                "issuer_key_sha256": stack.HASH, "state_digest": stack.HASH, "package": stack.HASH,
+                "attempts": stack.HASH}
     require(isinstance(data, dict) and data.keys() == patterns.keys() | {"context", "outcome", "review", "issued"}
             and all(matches(pattern, data[key]) for key, pattern in patterns.items())
             and data["acl_api_id"] != data["processor_api_id"] and data["context"] == context(env)
@@ -62,13 +63,13 @@ def terminal(env, *, preflight=False):
     require(env["OPERATION"] == "APPLY" and env["STACK"] == "success", "incomplete stack")
     job = env["GITHUB_JOB"]
     review = env.get("REVIEW_DIGEST", "")
-    if job == "plan":
+    if job in ("plan", "continued_plan"):
         require(not review, "unexpected APPLY inputs")
         if env["OUTCOME"] == "changed":
             require(not env["RELEASE"] and env["READY"] == "true" and matches(stack.HASH, env["REVIEW"]),
                     "invalid saved PLAN")
             return None
-        require(env["OUTCOME"] == "unchanged", "invalid PLAN outcome")
+        require(job == "plan" and env["OUTCOME"] == "unchanged", "invalid PLAN outcome")
     else:
         require(job == "apply" and env["OUTCOME"] == "applied" and matches(stack.HASH, review),
                 "missing reviewed APPLY")
@@ -86,18 +87,7 @@ def matches_configuration(live, config):
             and [layer["Arn"] for layer in live.get("Layers", [])] == config.get("Layers", []))
 
 
-def private_authority(call, arn):
-    installed, revision = stack.bootstrap_evidence("enrollment")
-    target = installed["target"]
-    current, generation = parameter(call, target, "enrollment")
-    require(revision == generation and binding_digest(current) == binding_digest(installed)
-            and time() < current["expires"], "private enrollment changed")
-    check_invocation_review(current["invocation_review"], target)
-    require(arn + ":test" in current["invocation_review"]["only_allowed"], "unreviewed private invocation target")
-
-
 def private_grants(call, arn, version):
-    private_authority(call, arn)
     require(matches("[1-9][0-9]*", version), "invalid private invocation version")
     fn = ("--function-name", arn)
     for qualifier in ((), ("--qualifier", "test"), ("--qualifier", version)):
@@ -106,9 +96,10 @@ def private_grants(call, arn, version):
         except subprocess.CalledProcessError as error:
             # AWS CLI service error only. Denials, malformed results and transport
             # failures are not absence. Confirm the queried resources still exist below.
-            if (error.returncode == 254 and not error.stdout and isinstance(error.stderr, bytes)
-                    and error.stderr.strip() == b"An error occurred (ResourceNotFoundException) when calling "
-                    b"the GetPolicy operation: The resource you requested does not exist."):
+            if (error.returncode == 254 and error.stdout == b"" and isinstance(error.stderr, bytes)
+                    and re.fullmatch(rb"(?:\r?\n)?(?:aws: \[ERROR\]: )?An error occurred "
+                                     rb"\(ResourceNotFoundException\) when calling the GetPolicy operation: "
+                                     rb"The resource you requested does not exist\.(?:\r?\n)?", error.stderr)):
                 continue
             raise ReleaseRefused("private invocation policy unreadable") from None
         raise ReleaseRefused("unexpected private invocation policy")
@@ -198,8 +189,6 @@ def install(call, account, api, backend, spec, package, refresh):
             "unverified backend configuration or build")
     if spec["new"] is True:
         # Create fails on collision. Never interpret a denied lookup as absence.
-        if not routes:
-            private_authority(call, arn)
         created = call("lambda", "create-function", *fn, "--cli-input-json", json.dumps(config),
                        "--code", json.dumps(dict(S3Bucket=code[1], S3Key=code[3], S3ObjectVersion=code[5])),
                        "--publish")
@@ -217,8 +206,6 @@ def install(call, account, api, backend, spec, package, refresh):
                 and matches_configuration(before, config), "unexpected existing backend")
         version = old["FunctionVersion"]
         if before["CodeSha256"] != checksum:
-            if not routes:
-                private_authority(call, arn)
             version = call("lambda", "update-function-code", *fn, *code, "--revision-id",
                            before["RevisionId"], "--publish")["Version"]
     require(matches("[1-9][0-9]*", version), "missing immutable version")
@@ -228,9 +215,6 @@ def install(call, account, api, backend, spec, package, refresh):
             and actual["CodeSha256"] == checksum and matches_configuration(actual, config),
             "published backend mismatch")
     refresh()
-    # Neither the waiter nor receipt refresh authenticates current enrollment.
-    if not routes and (spec["new"] or version != old["FunctionVersion"]):
-        private_authority(call, arn)
     if spec["new"]:
         call("lambda", "create-alias", *alias, "--function-version", version)
         for sid, route in routes.items():
@@ -263,20 +247,19 @@ def deploy(env, binding, data, runtime, smoke, work):
         if args[1] in {"put-object", "create-function", "update-function-code", "create-alias",
                        "update-alias", "add-permission", "update-function", "publish-function"}:
             authority()
+        from release_storage import NO_LIFECYCLE
         raw = aws(*args)
+        if raw is NO_LIFECYCLE:
+            return raw
         return strict_json(raw) if raw.strip() else {}
 
     def authority():
-        enrolled, revision = stack.bootstrap_evidence("enrollment")
-        target = enrolled["target"]
-        image = f"{account}.dkr.ecr.{REGION}.amazonaws.com/keycloak@" + stack.installation.supply()["keycloak"]["linux_amd64"]
-        task = stack.installation.verify_task(call, account, image)
-        current, generation = parameter(call, target, "enrollment")
-        require(task == enrolled["task"] and revision == generation
-                and binding_digest(current) == binding_digest(enrolled)
-                and time() < current["expires"], "TEST task or enrollment changed")
-        check_invocation_review(current["invocation_review"], target)
-        stack.installation.check_access_review(current, data)
+        task = stack.installation.verify_task(call, account, stack.installation.keycloak_image())
+        require(task == stack.bootstrap_evidence("task"), "TEST task changed")
+        key = stack.bootstrap_evidence("services")["issuer_key_arn"]
+        require(stack.hashlib.sha256(key.encode()).hexdigest() == data["issuer_key_sha256"]
+                and stack.installation.verify_issuer_key(call, account, key) == stack.bootstrap_evidence("issuer_public_sha256"),
+                "TEST issuer key changed")
         fresh()
 
     def refresh():
@@ -285,17 +268,6 @@ def deploy(env, binding, data, runtime, smoke, work):
         current = stack.observe_backend(call, env, work, binding | {"release_outputs": True}, bucket)
         require(current and stack.fingerprint(current) == data["state_digest"]
                 and all(data[k] == v for k, v in current["resources"].items()), "deployed outputs changed")
-        installed, revision = stack.bootstrap_evidence("enrollment")
-        target_scope = installed["target"]
-        observed, generation = parameter(call, target_scope, "enrollment")
-        require(generation == revision and binding_digest(observed) == binding_digest(installed)
-                and time() < installed["expires"], "TEST enrollment changed")
-        check_invocation_review(installed["invocation_review"], target_scope)
-        stack.installation.check_access_review(installed, data)
-        key = installed["issuer_key_arn"]
-        require(stack.hashlib.sha256(key.encode()).hexdigest() == data["issuer_key_sha256"]
-                and stack.installation.verify_issuer_key(call, account, key) == installed["public_sha256"],
-                "TEST issuer key differs from managed state")
         authority()
         return current
 
@@ -310,7 +282,7 @@ def deploy(env, binding, data, runtime, smoke, work):
     call = stack.custody_reader(call, binding["state_bucket"], retention)
     require(stack.candidate_run(env["GITHUB_SHA"]) == run, "CI candidate changed")
     package = stage(call, work, account, env["GITHUB_SHA"], (release_bucket(binding), run, artifact, digest),
-                    publish=False)
+                    role=binding["role"], publish=False)
     package.pop("run")
     package.pop("artifact_id")
     require(stack.fingerprint(package) == data["package"], "reviewed publication changed")
@@ -323,9 +295,9 @@ def deploy(env, binding, data, runtime, smoke, work):
     bundle = work / "bundle"
     existing = inspect_console(bundle, console, account, digest)
     state = refresh()
-    stack.check_attempts(call, private, binding["state_bucket"], state["version"], env["GITHUB_RUN_ID"],
-                         product_writer=True)
     specs = ownership(call, private, prefix, account, data, runtime["backends"])
+    require(stack.product_history(call, private, binding["state_bucket"], state, env["GITHUB_RUN_ID"],
+                                  data["review"]) == data["attempts"], "attempt history changed")
     marker = work / "product"
     marker.write_text(stack.fingerprint(data))
     fresh()
@@ -399,9 +371,17 @@ def run_phase(env, phase):
                     print(f"{name}={binding[name]}", file=out)
         else:
             basic = stack.test_preview.basic_inputs(env, binding)
+            read = lambda *args: strict_json(aws(*args))
+            bucket = stack.backend_args(read, binding)
+            current = stack.observe_backend(read, env, work, binding | {"release_outputs": True}, bucket)
+            require(current and stack.fingerprint(current) == data["state_digest"]
+                    and all(data[k] == v for k, v in current["resources"].items()),
+                    "deployed outputs changed before runtime construction")
+            scope = stack.bootstrap_scope.get()()
+            scope["services"]["issuer_key_arn"] = current["issuer_key_arn"]
+            scope["issuer_public_sha256"] = current["issuer_public_sha256"]
             runtime = stack.verified_runtime(env, basic | {name + "_api_id": data[name + "_api_id"] for name in BACKENDS})
             profile = stack.bootstrap_evidence("identity")
-            read = lambda *args: strict_json(aws(*args))
             stack.verify_runtime_pins(read, basic | profile)
             deploy(env, binding, data, runtime, smoke, work)
             print("DEPLOYED; functional acceptance: NOT_RUN")

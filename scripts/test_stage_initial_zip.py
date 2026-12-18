@@ -9,7 +9,10 @@ from unittest.mock import patch
 import stage_initial_zip as staging
 from verify_test_release import ReleaseRefused
 import terraform_test_plan as plan
-from test_terraform_test_plan import ACCOUNT
+from test_terraform_test_plan import ACCOUNT, BACKEND
+import release_storage
+import json
+from functools import partial
 
 
 class InitialZip(unittest.TestCase):
@@ -22,6 +25,7 @@ class InitialZip(unittest.TestCase):
         self.path.write_bytes(b"synthetic verified CI bytes")
         self.digest = base64.b64encode(hashlib.sha256(self.path.read_bytes()).digest()).decode()
         self.calls = []
+        self.stage = partial(staging.stage, role=BACKEND["role"])
         self.enterContext(patch.object(staging, "require_current_main"))
         self.enterContext(patch.object(staging, "candidate_zip", return_value=(self.path, "105", "b"*64)))
 
@@ -36,6 +40,9 @@ class InitialZip(unittest.TestCase):
             self.assertEqual(args[args.index("--version-id")+1], "fixture-v1")
         key = "releases/test/" + "b"*64 + "/lambda.zip"
         return {
+            "get-bucket-ownership-controls": {"OwnershipControls": {"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]}},
+            "get-bucket-policy": {"Policy": json.dumps(release_storage.policy(BACKEND))},
+            "get-bucket-lifecycle-configuration": release_storage.NO_LIFECYCLE,
             "get-bucket-location": {"LocationConstraint": plan.REGION},
             "get-bucket-versioning": {"Status": "Enabled"},
             "get-bucket-encryption": {"ServerSideEncryptionConfiguration": {"Rules": [
@@ -52,30 +59,56 @@ class InitialZip(unittest.TestCase):
         }[action]
 
     def test_single_verified_write_produces_consumable_receipt(self):
-        receipt = staging.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
+        receipt = self.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
         self.assertTrue(plan.package_valid(receipt))
-        self.assertEqual(receipt, staging.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords))
+        self.assertEqual(receipt, self.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords))
         self.assertEqual(self.calls.count("put-object"), 1)
         self.assertEqual(self.calls[-1], "head-object")
 
     def test_fail_closed_on_history_privacy_and_readback(self):
         for verb, change in (("get-bucket-versioning", {"Status": "Suspended"}),
+                             ("get-bucket-policy", {"Policy": '{"Statement":[]}'}),
+                             ("get-bucket-ownership-controls", {"OwnershipControls": {"Rules": []}}),
+                             ("get-bucket-lifecycle-configuration", {"Rules": [{"Expiration": {"Days": 1}}]}),
                              ("get-bucket-policy-status", {"PolicyStatus": {"IsPublic": True}}),
                              ("list-object-versions", {"IsTruncated": True}),
                              ("put-object", {"VersionId": "null"}), ("head-object", {"ChecksumSHA256": "wrong"})):
             self.calls.clear()
 
             def store(service, action, *args):
-                return self.store(service, action, *args) | (change if action == verb else {})
+                actual = self.store(service, action, *args)
+                if action != verb:
+                    return actual
+                return change if actual is release_storage.NO_LIFECYCLE else actual | change
 
             with self.subTest(verb=verb), self.assertRaises((ReleaseRefused, plan.PlanError)):
-                staging.stage(store, self.work, ACCOUNT, "a"*40, self.coords)
+                self.stage(store, self.work, ACCOUNT, "a"*40, self.coords)
             self.assertEqual(self.calls.count("put-object"), int(verb in {"put-object", "head-object"}))
+
+    def test_no_lifecycle_requires_exact_owner_bound_service_error(self):
+        import subprocess
+        from unittest.mock import patch
+        import stage_test_release
+        args = ("s3api", "get-bucket-lifecycle-configuration", "--bucket", self.coords[0],
+                "--expected-bucket-owner", ACCOUNT)
+        error = (b"An error occurred (NoSuchLifecycleConfiguration) when calling the "
+                 b"GetBucketLifecycleConfiguration operation: The lifecycle configuration does not exist")
+        with patch.object(subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 254, b"", error)
+            for read in (partial(plan.aws_json, {}, "Test provisioning readback"), stage_test_release.aws):
+                self.assertIs(read(*args), release_storage.NO_LIFECYCLE)
+                with self.assertRaises((plan.PlanError, ReleaseRefused)):
+                    read(*args[:-1], "999999999999")
+                for message in (error + b"\nwarning", b"AccessDenied", b"404"):
+                    run.return_value.stderr = message
+                    with self.assertRaises((plan.PlanError, ReleaseRefused)):
+                        read(*args)
+                run.return_value.stderr = error
 
     def test_rejected_ci_never_reaches_storage(self):
         staging.candidate_zip.side_effect = ReleaseRefused("unverified")
         with self.assertRaises(ReleaseRefused):
-            staging.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
+            self.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
         self.assertFalse(self.calls)
 
     def test_conditional_conflict_or_changed_history_never_retries(self):
@@ -91,20 +124,20 @@ class InitialZip(unittest.TestCase):
                 return response
 
             with self.subTest(conflict=conflict), self.assertRaises((ReleaseRefused, plan.PlanError)):
-                staging.stage(race, self.work, ACCOUNT, "a"*40, self.coords)
+                self.stage(race, self.work, ACCOUNT, "a"*40, self.coords)
             self.assertEqual(self.calls.count("put-object"), 1)
             self.assertNotIn("head-object", self.calls)
 
     def test_existing_different_bytes_are_not_replaced(self):
-        staging.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
+        self.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
         self.path.write_bytes(b"changed candidate")
         with self.assertRaisesRegex(ReleaseRefused, "differs"):
-            staging.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
+            self.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
         self.assertEqual(self.calls.count("put-object"), 1)
 
     def test_apply_never_republishes(self):
         with self.assertRaises(ReleaseRefused):
-            staging.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords, publish=False)
+            self.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords, publish=False)
         self.assertNotIn("put-object", self.calls)
 
     def test_uncertain_completion_requires_readback_and_never_rewrites(self):
@@ -114,7 +147,7 @@ class InitialZip(unittest.TestCase):
                 raise TimeoutError
             return result
         with self.assertRaises(TimeoutError):
-            staging.stage(interrupted, self.work, ACCOUNT, "a"*40, self.coords)
-        staging.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
+            self.stage(interrupted, self.work, ACCOUNT, "a"*40, self.coords)
+        self.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
         self.assertEqual(self.calls.count("put-object"), 1)
         self.assertEqual(self.calls[-1], "head-object")

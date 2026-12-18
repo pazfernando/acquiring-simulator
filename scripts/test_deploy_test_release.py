@@ -267,6 +267,7 @@ class TestReleaseInputs(unittest.TestCase):
         self.policy = work / "test-stage-policy.json"
         self.policy.write_text(json.dumps(POLICY))
         inputs = {
+            "keycloak_image_digest": "quay.io/keycloak/keycloak@sha256:95de2c5998d1992acdaea863aa4c71054cce7ee2e07db80936c8785564308c4e",
             "environment": "test", "aws_account_id": ACCOUNT, "aws_region": "us-east-2",
             "console_bucket_name": POLICY["console_bucket"], "state_bucket_arn": "arn:aws:s3:::fixture-state",
             "state_key": BACKEND["key"], "release_artifact_bucket_name": POLICY["artifact_bucket"],

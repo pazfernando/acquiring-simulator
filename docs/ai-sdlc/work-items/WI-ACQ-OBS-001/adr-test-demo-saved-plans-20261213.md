@@ -1,5 +1,7 @@
 # ADR — Temporary saved Terraform plans for the test demo
 
+> **Historical TEST setup clauses superseded, 18 December 2026.** For hosted Operation A use the [first-install decision](../WI-ACQ-DELIVERY/adr-test-first-install-20261218.md) for access, storage and approval sequencing. Earlier conflicting prerequisites are not installation steps.
+
 **Accepted by Fernando Paz, 2026-12-13.** WI-ACQ-OBS-001 / WI-ACQ-DELIVERY,
 Linear P-FER-1, FER-3 [specification](https://linear.app/pazfernando/document/wi-acq-obs-001-requirements-specification-565b3849d73a)
 and [architecture decision](https://linear.app/pazfernando/document/wi-acq-obs-001-adr-operation-a-access-and-environment-319bdb81f571).

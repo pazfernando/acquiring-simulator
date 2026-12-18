@@ -66,8 +66,8 @@ public final class WsNotifierHandler implements RequestStreamHandler {
         stream = AwsRuntime.env("EVENT_STREAM_ARN");
         db = AwsRuntime.db();
         history = new DynamoEventHistoryReader(db, eventTable);
-        mandates = new HostedDemoMandates(db, AwsRuntime.env("REGISTRY_TABLE"),
-                AwsRuntime.env("OIDC_ISSUER_URL"), AwsRuntime.env("DEMO_SUBJECT"));
+        mandates = new HostedDemoMandates(AwsRuntime.env("OIDC_ISSUER_URL"), AwsRuntime.env("DEMO_SUBJECT"),
+                HostedDemoMandates.Purpose.OBSERVATION);
         var management = ApiGatewayManagementApiClient.builder().endpointOverride(endpoint).build();
         clock = Clock.systemUTC();
         post = (connection, bytes) -> management.postToConnection(
@@ -256,20 +256,24 @@ public final class WsNotifierHandler implements RequestStreamHandler {
                     .anyMatch(control -> control.tuple().subscriptionId().equals(requested.subscriptionId()))) {
                 return reject(connection, old, requested, "SUBSCRIPTION_CONFLICT");
             }
-            if (lease.mandate().terminalRef() != null && !owns(lease, requested)) return Map.of("statusCode", 403);
+            if (lease.mandate().terminalRef() != null && !watchable(lease, requested, true)) return Map.of("statusCode", 403);
             existing = new Control(action, requested, state.controls().size() + 1L, null);
             old = save(connection, old, state.change(requested.requestId(), existing));
         }
         if (existing.ack() == null) {
             var head = DynamoEventStore.readHead(db, eventTable, target(lease, requested));
-            if (!lease.mandate().owns(head.orElse(null))) return Map.of("statusCode", 403);
+            if (!lease.mandate().owns(head.orElse(null)) && !(head.isEmpty() && pending(lease, requested))) {
+                return Map.of("statusCode", 403);
+            }
             var ack = new Ack(head.map(value -> value.lastSequence()).orElse(0L),
                     head.map(value -> value.firstRetainedSequence()).orElse(1L),
                     head.map(value -> value.expiryRevision()).orElse(0L));
             existing = new Control(action, requested, existing.generation(), ack);
             old = save(connection, old, old.state().change(requested.requestId(), existing));
         }
-        if (lease.mandate().terminalRef() != null && !owns(lease, requested)) return Map.of("statusCode", 403);
+        if (lease.mandate().terminalRef() != null && !watchable(lease, requested, existing.ack().headSequence() == 0)) {
+            return Map.of("statusCode", 403);
+        }
         var response = frame("subscribed", lease, requested);
         response.put("generation", existing.generation());
         response.put("headSequence", existing.ack().headSequence());
@@ -377,6 +381,19 @@ public final class WsNotifierHandler implements RequestStreamHandler {
 
     private boolean owns(Lease lease, Subscription subscription) {
         return lease.mandate().owns(DynamoEventStore.readHead(db, eventTable, target(lease, subscription)).orElse(null));
+    }
+
+    // Only a zero-head watch may precede the purchase. Never use this for event delivery.
+    private boolean pending(Lease lease, Subscription subscription) {
+        return mandates instanceof HostedDemoMandates hosted
+                && hosted.purpose() == HostedDemoMandates.Purpose.OBSERVATION
+                && HostedDemoMandates.OWNER.equals(lease.mandate())
+                && subscription.transactionId().matches("PAY-(?:[0-9a-f]{24}|[0-9A-HJKMNP-TV-Z]{10})");
+    }
+
+    private boolean watchable(Lease lease, Subscription subscription, boolean allowPending) {
+        var head = DynamoEventStore.readHead(db, eventTable, target(lease, subscription));
+        return head.isEmpty() ? allowPending && pending(lease, subscription) : lease.mandate().owns(head.get());
     }
 
     private boolean live(Lease lease) {

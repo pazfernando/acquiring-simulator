@@ -30,8 +30,7 @@ public final class WsConnectAuthorizerHandler implements RequestStreamHandler {
         clock = Clock.systemUTC();
         var keys = HttpJwksSource.forConfiguration(token);
         decoder = ConsoleTokenComposition.bearerAccessTokenDecoder(token, keys, clock);
-        mandates = new HostedDemoMandates(AwsRuntime.db(), AwsRuntime.env("REGISTRY_TABLE"),
-                token.issuer(), token.demoSubject());
+        mandates = new HostedDemoMandates(token.issuer(), token.demoSubject(), HostedDemoMandates.Purpose.OBSERVATION);
         origin = AwsRuntime.env("ALLOWED_ORIGIN");
         protocol = AwsRuntime.env("SUBPROTOCOL_NAME");
         if (!"test".equals(AwsRuntime.env("ENVIRONMENT"))

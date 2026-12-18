@@ -97,6 +97,10 @@ def state_version(read, bucket, key):
 
 
 def require_live_trace_inputs(inputs, account):
+    require(inputs.get("keycloak_image_digest") == test_terraform_root.keycloak_image()
+            and inputs.get("keycloak_task_cpu_architecture", "X86_64") == "X86_64"
+            and inputs.get("create_nat_gateways", False) is False
+            and inputs.get("create_keycloak_waf", True) is True, "unapproved TEST Keycloak settings")
     require("bootstrap_admin_secret_arn" not in inputs, "omit bootstrap_admin_secret_arn")
     require(not inputs.keys() & {"test_service_subjects", "test_acl_identity", "mtls_authorizer_artifact",
                                  "acl_audience", "simulator_audience"},
@@ -134,7 +138,9 @@ def plan_configuration(inputs):
             and profile["region"] == inputs["aws_region"] == REGION, "verify TEST profile schema, account and region")
     issuer = f"https://{derived_hosts(inputs['base_domain'])['auth_fqdn']}/realms/acq-test"
     require(profile["issuer"] == issuer and profile["claims"] == IDENTITY,
-            "verify TEST issuer enrollment and registered claims against derived hosts and identities")
+            "verify TEST issuer identity and registered claims against derived hosts and identities")
+    require(profile["keycloak_image_digest"] == test_terraform_root.keycloak_image(),
+            "unapproved TEST Keycloak image")
     settings = {"KEYCLOAK_IMAGE_DIGEST": profile["keycloak_image_digest"]}
     if test_terraform_root.supply()["live"]:
         from test_realm import CONTEXT
@@ -185,8 +191,7 @@ def backend_settings(inputs):
             and re.fullmatch(f"arn:aws:kms:{REGION}:{account}:key/" + UUID, settings["issuer_key_arn"]),
             "invalid TEST service runtime binding")
     from test_realm import subjects as service_roles
-    subjects = bootstrap_evidence("subjects")
-    require(subjects == service_roles(account), "invalid service subject")
+    subjects = service_roles(account)
     common = dict(ENVIRONMENT="test", TEST_ACCOUNT=account, REGISTRY_TABLE="acq-sim-test-registry", JOURNAL_TABLE="acq-sim-test-journal",
                   EVENT_TABLE="acq-sim-test-events", DEMO_SUBJECT=IDENTITY["demo_subject"],
                   CONSOLE_SUBJECT=subjects["console"], ACL_SUBJECT=subjects["acl"], OIDC_ISSUER_URL=profile["issuer"])

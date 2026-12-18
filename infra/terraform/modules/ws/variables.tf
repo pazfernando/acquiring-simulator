@@ -112,12 +112,10 @@ variable "tags" {
   default = {}
 }
 variable "test_authority" {
-  description = "Test-only issuer and registry configuration for the notification handshake."
+  description = "Test-only issuer and separate console audience for the notification handshake."
   type = object({
     issuer_url       = string
     console_audience = string
-    registry_name    = string
-    registry_arn     = string
   })
   default = null
 }

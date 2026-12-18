@@ -1,4 +1,4 @@
-"""Public TEST enrollment projection. No admin credentials or private key material."""
+"""Public TEST identity projection. No admin credentials or private key material."""
 from terraform_test_plan import FQDN, IDENTITY, matches
 from verify_test_release import require
 

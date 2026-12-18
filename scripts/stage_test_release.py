@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS
-from terraform_test_plan import (GET_PARAMETER, POLICY_STATUS, check_parameter_result, check_policy_result,
+from terraform_test_plan import (POLICY_STATUS, check_policy_result, absent_lifecycle,
                                  is_sse_s3, object_version)
 from verify_test_release import history, parse, require, sha256
 
@@ -20,15 +20,19 @@ MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
 
 def aws(*args):
     policy = args[:2] == POLICY_STATUS
+    lifecycle = args[:2] == ("s3api", "get-bucket-lifecycle-configuration")
     result = subprocess.run(
         ["aws", *([] if "--region" in args else ["--region", "us-east-2"]), "--no-cli-pager", "--output", "json", *args],
-        check=not policy and args[:2] != GET_PARAMETER, capture_output=True, timeout=90,
+        check=not policy and not lifecycle, capture_output=True, timeout=90,
         env={**os.environ, "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true", "AWS_MAX_ATTEMPTS": "1"},
     )
     if policy:
         check_policy_result(result, "Test release (s3api get-bucket-policy-status)")
-    if args[:2] == GET_PARAMETER:
-        check_parameter_result(result)
+    if lifecycle:
+        if absent_lifecycle(result, args):
+            from release_storage import NO_LIFECYCLE
+            return NO_LIFECYCLE
+        require(not result.returncode and not result.stderr, "unverified lifecycle")
     if args[:2] == ("s3api", "get-bucket-versioning"):
         require(not result.stderr, "ambiguous versioning response")
     return result.stdout

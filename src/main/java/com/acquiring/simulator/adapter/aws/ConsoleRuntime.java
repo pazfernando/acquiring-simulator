@@ -76,7 +76,7 @@ final class ConsoleRuntime {
         var authorizer = ConsoleTokenComposition.bearerAccessTokenAuthorizer(token,
                 HttpJwksSource.forConfiguration(token), clock);
         var db = AwsRuntime.db();
-        var mandates = new HostedDemoMandates(db, registry, token.issuer(), token.demoSubject());
+        var mandates = new HostedDemoMandates(token.issuer(), token.demoSubject(), HostedDemoMandates.Purpose.HTTP);
         var history = new ConsoleHistoryRoute(authorizer, mandates,
                 context -> DynamoEventStore.readHead(db, events, context),
                 new DynamoEventHistoryReader(db, events), "test", clock);
