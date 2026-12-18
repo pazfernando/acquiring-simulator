@@ -29,6 +29,8 @@ def aws(*args):
         check_policy_result(result, "Test release (s3api get-bucket-policy-status)")
     if args[:2] == GET_PARAMETER:
         check_parameter_result(result)
+    if args[:2] == ("s3api", "get-bucket-versioning"):
+        require(not result.stderr, "ambiguous versioning response")
     return result.stdout
 
 

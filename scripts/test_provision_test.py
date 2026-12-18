@@ -702,6 +702,8 @@ class StackDispatch(unittest.TestCase):
         if action == "list-certificates":
             return {"CertificateSummaryList": []}
         if service == "ssm":
+            if action == "describe-parameters":
+                return {"Parameters": []}
             self.assertIn("--no-with-decryption", args)
             name = args[1].split(":")[0]
             return dict(ARN=f"arn:aws:ssm:us-east-2:{BACKEND['account']}:parameter{name}",
@@ -1035,7 +1037,7 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(steps["binding"]["env"], steps["stack"]["env"])
         self.env.update(resolve(steps["binding"]["env"], context))
 
-    def federated_fixture(self, *, saved_permissions=False):
+    def federated_fixture(self):
         import terraform_test_plan as config
         from test_deploy_product import IDS, environment
         from test_terraform_root import supply
@@ -1049,19 +1051,13 @@ class StackDispatch(unittest.TestCase):
         account = BACKEND["account"]
         target = provision.installation.scope(BACKEND, "test.example", "ZFIXTURE")
         prefix = "/test/acq/" + provision.installation.digest(target)
-        custody = dict(target=target, evidence_sha256="e"*64, valid_until=4102444800,
-                       history=[], active_backend=True, region="us-east-1", complete_history=True,
-                       transport_enforced=True, recovery_denied=True, state_equivalent_access=True,
-                       encrypted_runner_scratch=True)
-        if saved_permissions:
-            custody.update(isolated_plan_permissions=True, exclusive_prefix=True, no_removal_barriers=True)
         kms = f"arn:aws:kms:us-east-2:{account}:key/{KEY_ID}"
         from test_installation import registration_fixture
         refs = {name: dict(parameter_name="/test/acq/"+group+name, parameter_version=3, kms_key_arn=kms,
                            assertion_key_id=group+name+"-v3", extension_arn=supply()["extension"])
                 for group, names in [("svc-", ("console","acl")), ("evidence-", ("issuer","network"))]
                 for name in names}
-        records = {prefix+"/custody": custody, prefix+"/registration": registration_fixture(refs)}
+        records = {prefix+"/registration": registration_fixture(refs)}
 
         def lookup(env, stage, service, action, *args, **kwargs):
             if action == "get-parameter" and args[1].startswith(prefix):
@@ -1098,7 +1094,7 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(self.planning_inputs["test_acl_identity"]["extension_arn"], supply()["extension"])
 
     def test_console_absence_at_inspection_save_and_consumption(self):
-        lookup = self.federated_fixture(saved_permissions=True)
+        lookup = self.federated_fixture()
         self.enterContext(patch.object(provision, "aws_json", lookup))
         denied = BUCKET_ABSENT.replace(b"NoSuchBucket", b"AccessDenied")
         cases = [(254, b'{"LocationConstraint":null}', BUCKET_ABSENT), (254, None, BUCKET_ABSENT),
@@ -1170,13 +1166,32 @@ class StackDispatch(unittest.TestCase):
     def test_parameter_boundary(self):
         import terraform_test_plan as config
         lookup = self.federated_fixture()
-        labels = ["custody", "registration", "svc-console", "svc-acl", "evidence-issuer", "evidence-network"]
+        labels = ["registration", "svc-console", "svc-acl", "evidence-issuer", "evidence-network"]
         secret = b"CANARY-DO-NOT-PRINT"
-        missing = b"An error occurred (ParameterNotFound) when calling the GetParameter operation: " + secret
+        empty = b"An error occurred (ParameterNotFound) when calling the GetParameter operation: "
+        missing = empty + b"Parameter not found"
         cases = [
+            (254, b"", empty[:-1], "not found"),
+            (254, b"", empty + b"\n\n", "not found"),
+            (254, b"", b"\r\naws: [ERROR]: " + empty + b"\r\n\r\n", "not found"),
+            (254, b"", empty + b" ", "unknown"),
+            (254, b"", empty + b"\n\n\n", "unknown"),
+            (254, b"", empty + b"request timed out", "unknown"),
+            (254, b"", empty + b"Unknown error", "unknown"),
+            (254, b"", empty + b"AccessDenied", "unknown"),
+            (254, b"", empty + b"\n" + missing, "unknown"),
+            (254, b"", empty + b"conflicting result", "unknown"),
+            (254, b"", empty + b"timeout", "unknown"),
+            (254, b"", empty.replace(b"ParameterNotFound", b"AccessDenied"), "unknown"),
+            (254, b" ", empty, "unknown"),
+            (255, b"", empty, "unknown"),
             (254, b"", missing, "not found"),
-            (254, b"", missing.replace(b"ParameterNotFound", b"ParameterVersionNotFound"), "version absent"),
-            (254, b"", missing.replace(b"ParameterNotFound", b"AccessDeniedException"), "access denied"),
+            (254, b"", empty + secret, "unknown"),
+            (254, b"", empty.replace(b"ParameterNotFound", b"ParameterVersionNotFound")
+             + b"Parameter version not found", "version absent"),
+            (254, b"", empty.replace(b"ParameterNotFound", b"AccessDeniedException")
+             + b"User: arn:fixture:" + secret + b" is not authorized to perform: ssm:GetParameter"
+             + b" on resource: arn:fixture:parameter/test", "access denied"),
             (254, b"", missing.replace(b"GetParameter ", b"GetParameters "), "unknown"),
             (254, b"", missing + b"\n" + secret, "unknown"),
             (254, b"", missing + missing, "unknown"),
@@ -1184,16 +1199,17 @@ class StackDispatch(unittest.TestCase):
             (254, b"", missing + b"x"*1025, "unknown"),
             (254, b"{}", missing, "unknown"),
             (255, b"", missing, "unknown"),
-            (0, b'{"a":1,"a":2}', b"", "unknown"),
-            (0, b'{"a":NaN}', b"", "unknown"),
-            (0, b"{"+secret, b"", "unknown"),
-            (0, b"", b"", "unknown"),
-            (0, b"[]", b"", "unknown"),
-            (0, b"\xff", b"", "unknown"),
+            (0, b'{"a":1,"a":2}', b"", "malformed response"),
+            (0, b'{"a":NaN}', b"", "malformed response"),
+            (0, b"{"+secret, b"", "malformed response"),
+            (0, b"", b"", "malformed response"),
+            (0, b"[]", b"", "malformed response"),
+            (0, b"["*2000+b"]"*2000, b"", "malformed response"),
+            (0, b"\xff", b"", "malformed response"),
             (0, b"timeout", b"", "unknown"),
-            (0, b"drift", b"", "unknown"),
+            (0, b"drift", b"", "malformed response"),
             (0, None, missing, "unknown"),
-            (0, None, b"", "unknown"),
+            (0, None, b"", "malformed response"),
         ]
 
         def provider(cmd, **options):
@@ -1240,16 +1256,69 @@ class StackDispatch(unittest.TestCase):
                         if case[3] == "access denied":
                             hint = "Verify protected TEST read scope; do not expand permissions."
                         elif case[3] in ("not found", "version absent"):
-                            hint = {"custody": "Verify independent TEST backend history, recovery and custody evidence.",
-                                    "registration": "Verify the independent public registration for the current key versions."
+                            hint = {"registration": "Verify the independent public registration for the current key versions."
                                     }.get(label, "Verify the registered SecureString version with the key custodian; do not rotate.")
+                        phase = " Initial discovery." if position == 1 else ""
                         self.assertEqual(text, f"::error::Test provisioning readback (ssm get-parameter): "
-                                         f"{label}: {case[3]}. {hint}\n")
+                                         f"{label}: {case[3]}. {hint}{phase}\n")
             position = 0
             reads.clear()
             self.dispatch("execute")
-            self.assertEqual(reads, labels + labels[:2])
+            self.assertEqual(reads, labels + labels[:1])
             self.assertEqual(self.verbs, ["init", "plan", "show"])
+
+    def test_registration_and_revalidation_boundary(self):
+        import terraform_test_plan as config
+        lookup = self.federated_fixture()
+        missing = b"aws: [ERROR]: An error occurred (ParameterNotFound) when calling the GetParameter operation:\n\n"
+
+        def boundary(env, stage, service, action, *args, **kwargs):
+            data = lookup(env, stage, service, action, *args, **kwargs)
+            if action == "get-parameter" and args[1].endswith("/registration"):
+                reads.append(action)
+                if len(reads) == position:
+                    if isinstance(value, bytes):
+                        result = subprocess.CompletedProcess([], 254, b"", value)
+                        with patch.object(subprocess, "run", return_value=result):
+                            return config.aws_json(env, stage, service, action, *args)
+                    item = data["Parameter"]
+                    item["Value"] = value if isinstance(value, str) else json.dumps(json.loads(item["Value"]) | value)
+            return data
+
+        with patch.object(provision, "aws_json", boundary):
+            self.dispatch("bind")
+            cases = [
+                    (1, "CANARY", "malformed response"),
+                    (1, "["*2000 + "]"*2000, "malformed response"),
+                    (2, "CANARY", "malformed response"),
+                    (2, missing, "not found")]
+            envelope = missing.rstrip(b"\n") + b" "
+            for phase in (1, 2):
+                for detail in (b"Access denied", b"is not authorized", b"ThrottlingException",
+                               b"Access   Denied", b"Throttling Exception", b"request timed out",
+                               b"Time Out", b"UnauthorizedOperation", b"InternalServerError",
+                               b"Parameter not found. Access denied", b"Parameter not found: CANARY"):
+                    cases.append((phase, envelope + detail, "unknown"))
+                cases.append((phase, envelope.replace(b"ParameterNotFound", b"AccessDenied")
+                              + b"Access denied", "access denied"))
+            for i, (position, value, reason) in enumerate(cases):
+                reads = []
+                self.verbs.clear()
+                self.objects.clear()
+                with self.subTest(case=i, reason=reason):
+                    text = self.dispatch("execute", 1)
+                    if reason == "unknown":
+                        phase = "Initial discovery" if position == 1 else "Revalidation"
+                        self.assertEqual(text, "::error::Test provisioning readback (ssm get-parameter): "
+                                         "registration: unknown. Check TEST scope, approved record/version and "
+                                         f"read access; stop on drift. {phase}.\n")
+                    self.assertIn("registration: " + reason + ".", text)
+                    self.assertIn("Initial discovery." if position == 1 else "Revalidation.", text)
+                    self.assertNotRegex(text, "CANARY|/test/|ParameterNotFound")
+                    self.assertEqual(len(reads), position)
+                    self.assertEqual(self.verbs, [] if position == 1 else ["init", "plan", "show"])
+                    self.assertEqual(bool(self.objects), position == 2)
+                    self.assertNotIn("outcome=", (self.work / "output").read_text())
 
     def test_federated_recheck_refuses_record_drift(self):
         lookup = self.federated_fixture()
@@ -1270,9 +1339,11 @@ class StackDispatch(unittest.TestCase):
         self.assertNotIn("outcome=", (self.work / "output").read_text())
 
     def test_release_parameter_boundary(self):
-        error = b"An error occurred (AccessDenied) when calling the GetParameter operation: CANARY"
+        error = b"An error occurred (AccessDenied) when calling the GetParameter operation: Access denied"
+        empty = error.replace(b"AccessDenied", b"ParameterNotFound").removesuffix(b"Access denied")
         for status, out, err, reason in [(254, b"", error, "access denied"), (0, b"{}", error, "unknown"),
-                                         (254, b"CANARY", error, "unknown"), (0, b"{", b"", "unknown")]:
+                                         (254, b"CANARY", error, "unknown"), (0, b"{", b"", "malformed response"),
+                                         (254, b"", empty, "not found"), (254, b"", empty + error, "unknown")]:
             def read(*args):
                 return provision.strict_json(deploy_product.aws(*args))
             result = subprocess.CompletedProcess([], status, out, err)
@@ -1294,10 +1365,8 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(self.env["OPERATION"], "PLAN")
         self.dispatch("bind")
         message = self.dispatch("execute", 1)
-        self.assertIn("readback", message)
+        self.assertIn("svc-console: no matching SecureString metadata", message)
         profile_fixture(self)
-        review = next(iter(provision.reviewed_bindings().values()))
-        del review["isolated_plan_permissions"]
         self.dispatch("bind")
         self.assertIn("dispatch manifest", self.dispatch("execute", 1, CANDIDATE="101:105:" + "f"*64))
         self.assertFalse(self.objects or self.verbs)
@@ -1535,14 +1604,135 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(self.objects, {key: b"preserve"})
         self.assertFalse(self.verbs)
 
-    def test_unreviewed_backend_region_stops_before_init(self):
+    def test_saved_plan_barriers_block_review(self):
+        self.product_route(full=True)
+        saved = (BACKEND["state_bucket"], "plans/test/202.tfplan")
+        for source, fields in (
+            ("head-object", dict(ObjectLockLegalHoldStatus="ON")),
+            ("head-object", dict(ObjectLockMode="COMPLIANCE", ObjectLockRetainUntilDate="2101-01-01T00:00:00Z")),
+            ("head-object", dict(ObjectLockLegalHoldStatus=None)),
+            ("head-object", dict(ObjectLockMode="GOVERNANCE")),
+            ("head-object", dict(ObjectLockMode="GOVERNANCE", ObjectLockRetainUntilDate="2020-01-01")),
+            ("put-object", dict(ObjectLockRetainUntilDate="invalid")),
+            ("list-object-versions", dict(ObjectLockLegalHoldStatus="ON")),
+        ):
+            def blocked(env, stage, service, action, *args, **kwargs):
+                result = self.aws(env, stage, service, action, *args, **kwargs)
+                if action == source and saved[1] in args:
+                    target = result["Versions"][0] if source == "list-object-versions" else result
+                    target.update(fields)
+                return result
+
+            with self.subTest(source=source, fields=fields), patch.object(provision, "aws_json", blocked):
+                self.assertIn("removal", self.dispatch("execute", 1))
+                self.assert_no_dispatch()
+                self.assertEqual(self.objects[saved], self.plan_bytes)
+            self.objects.pop(saved, None)
+
+    def test_saved_plan_barriers_block_reservation(self):
+        self.current_only()
+        self.plan()
+        before = self.objects.copy()
+        for action_name, fields in (
+            ("get-object", dict(ObjectLockLegalHoldStatus="ON")),
+            ("get-object", dict(ObjectLockMode="GOVERNANCE", ObjectLockRetainUntilDate="2101-01-01T00:00:00Z")),
+            ("get-object", dict(Expiration='expiry-date="Fri, 01 Jan 2027 00:00:00 GMT", rule-id="other"')),
+            ("head-object", dict(ObjectLockLegalHoldStatus="ON")),
+            ("head-object", dict(ObjectLockMode="COMPLIANCE", ObjectLockRetainUntilDate="2101-01-01T00:00:00Z")),
+        ):
+            shows = self.verbs.count("show")
+
+            def blocked(env, stage, service, action, *args, **kwargs):
+                result = self.aws(env, stage, service, action, *args, **kwargs)
+                if action == action_name and "plans/test/202.tfplan" in args and (
+                        action == "get-object" or self.verbs.count("show") > shows):
+                    result.update(fields)
+                return result
+
+            with self.subTest(action=action_name, fields=fields), patch.object(provision, "aws_json", blocked):
+                self.assertIn("removal", self.dispatch("execute", 1))
+                self.assertEqual(self.objects, before)
+                self.assertNotIn("apply", self.verbs)
+
+    def test_expired_retention_requires_consistent_reads(self):
+        self.product_route(full=True)
+        conflict = False
+
+        def expired(env, stage, service, action, *args, **kwargs):
+            result = self.aws(env, stage, service, action, *args, **kwargs)
+            if "plans/test/202.tfplan" in args and action in ("head-object", "get-object"):
+                result.update(ObjectLockLegalHoldStatus="OFF", ObjectLockMode="COMPLIANCE",
+                              ObjectLockRetainUntilDate="2020-01-01T00:00:00+00:00")
+                if conflict and action == "get-object":
+                    result["ObjectLockMode"] = "GOVERNANCE"
+            return result
+
+        with patch.object(provision, "aws_json", expired):
+            self.plan()
+            before = self.objects.copy()
+            conflict = True
+            self.assertIn("removal", self.dispatch("execute", 1))
+            self.assertEqual(self.objects, before)
+            conflict = False
+            self.dispatch("execute")
+            self.assertEqual(self.verbs.count("apply"), 1)
+
+    def prefix_race(self, phase):
+        self.product_route(full=True)
+        bucket = BACKEND["state_bucket"]
+        foreign = bucket, "plans/test/unrelated"
+        saved = bucket, "plans/test/202.tfplan"
+        if phase not in ("planning", "upload"):
+            self.plan()
+            (self.work / "output").unlink()
+            (self.work / "summary").unlink()
+
+        def render(args, **kwargs):
+            result = self.tool(args, **kwargs)
+            if phase in ("planning", "approval") and args[0] == "terraform" and args[2] == "show":
+                self.objects[foreign] = b"preserve"
+            return result
+
+        def drift(env, stage, service, action, *args, **kwargs):
+            result = self.aws(env, stage, service, action, *args, **kwargs)
+            if ((phase == "upload" and action == "put-object" and saved[1] in args)
+                    or (phase == "reservation" and self.prefix+"attempts/202/start" in args)
+                    or (phase == "deletion" and action == "delete-object")):
+                self.objects[foreign] = b"preserve"
+            return result
+
+        with patch.object(provision.subprocess, "run", render), patch.object(provision, "aws_json", drift):
+            message = self.dispatch("execute", 1)
+        self.assert_no_dispatch()
+        self.assertEqual(self.objects[foreign], b"preserve")
+        self.assertEqual(saved in self.objects, phase not in ("planning", "deletion"))
+        self.assertEqual((bucket, self.prefix+"attempts/202/start") in self.objects,
+                         phase in ("reservation", "deletion"))
+        self.assertNotIn("empty history verified", message)
+
+    def test_prefix_drift_before_storage(self):
+        self.prefix_race("planning")
+
+    def test_prefix_drift_before_readiness(self):
+        self.prefix_race("upload")
+
+    def test_prefix_drift_before_reservation(self):
+        self.prefix_race("approval")
+
+    def test_prefix_drift_before_consumption(self):
+        self.prefix_race("reservation")
+
+    def test_prefix_drift_before_mutation(self):
+        self.prefix_race("deletion")
+
+    def test_conflicting_backend_region_stops_before_init(self):
         publication = self.product_route()
         def changed(env, stage, service, action, *args):
             if action == "get-bucket-location":
                 return {"LocationConstraint": "us-west-2"}
             return self.aws(env, stage, service, action, *args)
         with patch.object(provision, "aws_json", changed):
-            self.assertIn("unreviewed backend location", self.dispatch("execute", 1))
+            self.assertIn("conflicting backend location", self.dispatch("execute", 1))
         publication.assert_not_called()
         self.assertFalse(self.verbs or self.objects)
 
@@ -2043,8 +2233,6 @@ class StackDispatch(unittest.TestCase):
         self.unversioned = True
         self.product_route(full=True)
         del self.rule["NoncurrentVersionExpiration"]
-        self.assertIn("verified custody", self.dispatch("execute", 1))
-        next(iter(provision.reviewed_bindings().values()))["unversioned"] = True
         self.plan()
         self.assertIn("empty history verified", self.dispatch("execute"))
         self.assertEqual(self.state, "null")
@@ -2065,7 +2253,6 @@ class StackDispatch(unittest.TestCase):
         self.unversioned = True
         self.product_route(full=True)
         del self.rule["NoncurrentVersionExpiration"]
-        next(iter(provision.reviewed_bindings().values()))["unversioned"] = True
 
     def assert_no_dispatch(self):
         self.assertNotIn("apply", self.verbs)
@@ -2108,6 +2295,25 @@ class StackDispatch(unittest.TestCase):
                 self.assertFalse(self.objects)
                 self.assertFalse(self.verbs)
                 self.assert_no_dispatch()
+
+    def test_current_only_requires_successful_unambiguous_read_on_first_use(self):
+        self.current_only()
+        def changed(env, stage, service, action, *args, **kwargs):
+            if action == "get-bucket-versioning" and BACKEND["state_bucket"] in args:
+                if response is None:
+                    raise provision.PlanError("denied")
+                return response
+            return self.aws(env, stage, service, action, *args, **kwargs)
+
+        for response in (None, {"Status": None}, {"Status": ""}, {"MFADelete": "Disabled"}, []):
+            with patch.object(provision, "aws_json", changed):
+                self.assertIn("verified custody", self.dispatch("execute", 1))
+                self.assertFalse(self.objects or self.verbs)
+                self.assert_no_dispatch()
+
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"", b"denied")):
+            with self.assertRaises(ReleaseRefused):
+                deploy_product.aws("s3api", "get-bucket-versioning")
 
     def test_current_only_put_race_removes_exact_version(self):
         self.current_only()
@@ -2182,6 +2388,18 @@ class StackDispatch(unittest.TestCase):
         self.assertIn("reviewed inputs changed", self.dispatch("execute", 1))
         self.assertNotIn("apply", self.verbs)
         self.assertIn((BACKEND["state_bucket"], "plans/test/202.tfplan"), self.objects)
+
+    def test_first_apply_binds_discovery_and_exclusions(self):
+        self.product_route(full=True)
+        self.plan()
+        observed, = provision.storage_observations()
+        before = self.objects.copy()
+        for delta in (dict(dependencies="d"*64), dict(history=["previous-bucket"])):
+            with patch.dict(observed, delta):
+                self.assertIn("reviewed inputs changed", self.dispatch("execute", 1))
+                self.assertEqual(self.objects, before)
+                self.assertNotIn("apply", self.verbs)
+                self.assertEqual(self.verbs.count("plan"), 1)
 
     def test_unversioned_update_and_handoff(self):
         self.unversioned, self.state = True, "null"
@@ -2325,7 +2543,9 @@ class StackDispatch(unittest.TestCase):
 
                     def replace(env, stage, service, action, *args):
                         nonlocal reads
-                        if action == "list-object-versions" and key[1] in args:
+                        reserved = (key[0], self.prefix+"attempts/202/start") in self.objects
+                        if action == "list-object-versions" and (
+                                key[1] in args or reserved and provision.PLAN_PREFIX in args):
                             reads += 1
                             if reads == at_read:
                                 self.version, self.objects[key] = "v2", content
@@ -2519,11 +2739,12 @@ class StackDispatch(unittest.TestCase):
         self.assertIn("backend changed", self.dispatch("execute", 1))
         self.assertFalse(self.objects)
 
-    def test_missing_history_or_scratch_proof_blocks_both_modes(self):
+    def test_conflicting_discovery_blocks_both_modes(self):
         self.product_route(full=True)
-        review = next(iter(provision.reviewed_bindings().values()))
-        for field in ("history", "complete_history", "encrypted_runner_scratch"):
-            with patch.dict(review, {field: None}):
+        observed, = provision.storage_observations()
+        for delta in (dict(history=None), dict(history=[BACKEND["state_bucket"]]),
+                      dict(backend_region="us-west-1"), dict(dependencies="")):
+            with patch.dict(observed, delta):
                 for operation in ("PLAN", "APPLY"):
                     self.dispatch("execute", 1, OPERATION=operation)
         self.assertFalse(self.verbs or self.objects)
@@ -2536,6 +2757,14 @@ class StackDispatch(unittest.TestCase):
                 self.assertIn("budget", self.dispatch("execute", 1))
             self.assertEqual(len(self.objects), 1)
             self.assertNotIn("apply", self.verbs)
+
+    def test_full_prefix_readback_preserves_preflight_budget(self):
+        self.product_route(full=True)
+        self.plan()
+        start = int(self.env["TEST_BUDGET_START"])
+        with patch.object(provision.time, "clock_gettime", return_value=start+60):
+            self.dispatch("execute")
+        self.assertEqual(self.verbs.count("apply"), 1)
 
     def test_digest_tampering_fails_before_reservation(self):
         self.plan()

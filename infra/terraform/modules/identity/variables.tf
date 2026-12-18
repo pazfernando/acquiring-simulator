@@ -69,7 +69,7 @@ variable "truststore_uris" {
 }
 
 variable "legacy_state_bucket_names" {
-  description = "Reviewed historical state bucket inventory, explicitly supplied even when empty."
+  description = "Base: reviewed historical state bucket inventory, explicitly supplied even when empty. Isolated TEST: known exclusions only; empty means none known."
   type        = set(string)
   nullable    = false
 

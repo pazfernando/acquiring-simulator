@@ -32,7 +32,7 @@ def context(env):
 def target(env):
     check_scope(env)
     return stack.fingerprint([backend_binding(env), env["BASE_DOMAIN"], env["DNS_ZONE_ID"],
-                              stack.backend_review(backend_binding(env)), env["OUTSIDE_SCOPE"]])
+                              stack.backend_snapshot(backend_binding(env)), env["OUTSIDE_SCOPE"]])
 
 
 def receipt(env, current, outcome, review, package):
@@ -277,9 +277,8 @@ def deploy(env, binding, data, runtime, smoke, work):
             f"arn:aws:sts::{account}:assumed-role/{binding['role'].split('/')[-1]}/test-release", "wrong writer")
     binding = binding.copy()
     private = bucket = stack.backend_args(call, binding)
-    review = stack.backend_review(binding)
-    require(review["region"] == binding["backend_region"], "backend protections changed")
-    retention = stack.plan_retention(call, private, binding["state_key"], review)
+    stack.backend_snapshot(binding)
+    retention = stack.plan_retention(call, private, binding["state_key"])
     require(retention, "backend protections changed")
     call = stack.custody_reader(call, binding["state_bucket"], retention)
     require(stack.candidate_run(env["GITHUB_SHA"]) == run, "CI candidate changed")

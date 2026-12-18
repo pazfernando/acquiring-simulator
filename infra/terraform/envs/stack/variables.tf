@@ -141,7 +141,7 @@ variable "state_key" {
 }
 
 variable "legacy_state_bucket_names" {
-  description = "Reviewed historical state bucket inventory. Supply an empty set only after confirming none exist."
+  description = "Base: reviewed historical state bucket inventory; confirm absence before supplying an empty set. Isolated TEST: known exclusions only; empty means none known."
   type        = set(string)
 }
 

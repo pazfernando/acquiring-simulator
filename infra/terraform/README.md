@@ -92,19 +92,20 @@ and serial. Unversioned loss can be undetectable and unrecoverable. Under the
 [test demo ADR](../../docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md),
 new and existing stacks use native locking and require verified private custody
 and current expiry for saved plans. Noncurrent expiry is required unless
-custody review and a successful empty versioning-status check confirm a
-never-versioned bucket with no conflicting history or object responses.
+a successful empty versioning-status check shows no configuration
+and no observed real versions or delete markers contradict it.
 Complete history listing remains mandatory even without versioning. Standalone
 PLAN and dual-expiry custody need no backend versioning-status check. Only the existing
 backend bucket and exclusive `plans/test/` prefix are eligible. State, locks,
 audit, attempts and recovery stay outside that prefix; release storage stays
 separate. Remove only the approved temporary object by version or conditional
 ETag and verify empty history before mutation. No environment input
-can attest historical safety or effective permissions. Full custody evidence
-is absent. Standalone PLAN independently checks the owner-bound location,
+can attest historical safety or effective permissions. Neither TEST nor production
+uses an SSM custody record. Standalone PLAN independently checks the owner-bound location,
 private storage, current state, writer and incident metadata, and compatible
-TEST identity before init and after planning. Both paths require reviewed
-historical exclusions, recovery isolation and encrypted private runner scratch.
+TEST identity before init and after planning. Both paths reject known collisions.
+See the [owner decision](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-no-custody-record-20261217.md)
+for unverified history, access, recovery and runner protections.
 Standalone PLAN discards its local copy without remote custody. Expiry never
 authorizes deleting a replacement version. See the [manual procedure](../../docs/aws-operation-a.md#manual-test-terraform).
 A missing state bucket, ambiguous history,
@@ -146,7 +147,7 @@ These are shared root inputs, not a list of GitHub variables. The isolated TEST 
 | Account/region/environment | `aws_account_id`, `environment`, `availability_zones` (region defaults to `us-east-2` and is validated) |
 | Domains/DNS | `console_fqdn`, `api_fqdn`, `auth_fqdn`, `ws_fqdn`, `acl_fqdn`, `processor_fqdn`, `dns_zone_id`, `console_bucket_name` |
 | Certificates | `console_certificate_arn` (us-east-1), `api_certificate_arn`, `auth_certificate_arn`, `ws_certificate_arn`, `acl_certificate_arn`, `processor_certificate_arn` (us-east-2) |
-| State and publication isolation | `state_bucket_arn`, `state_key`, `release_artifact_bucket_name`; `legacy_state_bucket_names` (internally reviewed exclusions for TEST custody, never a TEST operator input; empty only with affirmative evidence) |
+| State and publication isolation | `state_bucket_arn`, `state_key`, `release_artifact_bucket_name`; `legacy_state_bucket_names` (known internal exclusions in isolated TEST, never a TEST operator input; empty means none known, not complete history) |
 | Connections and history | WebSocket connections use `expiresAt`. HTTP event history uses `after` and `limit` with current login and mandate checks. Legacy cursor state stops controlled Test operations for separate private reconciliation; leave resources intact. |
 | Deployment identity | Test: the GitHub `test` Environment's existing `AWS_ROLE_ARN` and same-account `AWS_ACCOUNT_ID`. Base production root: `github_oidc_subject`, `create_oidc_provider`, `existing_oidc_provider_arn`. |
 | Audiences/identity | `console_audience`, `acl_audience`, `simulator_audience`, `ws_audience`, `demo_subject` |

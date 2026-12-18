@@ -24,25 +24,22 @@ from verify_test_release import ReleaseRefused
 IDS = dict(acl_api_id="a123456789", processor_api_id="b123456789", console_distribution_id="E123456789")
 
 
-def reviewed_storage(test):
-    key = tuple(BACKEND[k] for k in ("account", "role", "state_bucket", "state_key"))
-    review = dict(history=["fixture-historical-state"], region="us-east-1", valid_until=4102444800,
-                  active_backend=True, complete_history=True, recovery_denied=True, transport_enforced=True,
-                  state_equivalent_access=True, encrypted_runner_scratch=True, isolated_plan_permissions=True, exclusive_prefix=True,
-                  no_removal_barriers=True)
-    test.enterContext(patch.object(stack, "reviewed_bindings", return_value={key: review}))
-    return review
+def observed_storage(test):
+    observed = BACKEND | dict(backend_region="us-east-1", dependencies="c"*64)
+    test.enterContext(patch.object(stack, "storage_observations", return_value=[observed]))
+    return observed
+
 
 
 def profile_fixture(test):
-    reviewed_storage(test)
+    observed_storage(test)
     values = workload_fixture() | OPTIONAL_FIXTURE
     profile = deepcopy({k: values[k] for k in ("keycloak_image_digest", "test_acl_identity")})
     test.enterContext(patch.object(root_config, "supply", return_value={"live": False}))
     profile["keycloak_image_digest"] = f"{ACCOUNT}.dkr.ecr.us-east-2.amazonaws.com/keycloak@sha256:" + "b"*64
     layer = dict(arn=profile["test_acl_identity"]["extension_arn"], sha256_b64="A"*43 + "=")
     profile.update(account=BACKEND["account"], region=tf.REGION, issuer="https://auth.test.example/realms/acq-test",
-                   claims=tf.IDENTITY.copy(), valid_until=4102444800)
+                   claims=tf.IDENTITY.copy())
     test.enterContext(patch.object(root_config, "extension_pin", return_value=profile["test_acl_identity"]["extension_arn"]))
     services = dict(processor_identity=profile["test_acl_identity"] | dict(
         parameter_name="/test/synthetic-acl", assertion_key_id="synthetic-acl"),
@@ -71,21 +68,26 @@ def environment():
 
 class ProductGate(unittest.TestCase):
     def setUp(self):
-        reviewed_storage(self)
+        self.observed = observed_storage(self)
 
-    def test_incomplete_backend_review_blocks_full_plan(self):
+    def test_known_exclusions_and_contradictions(self):
         profile_fixture(self)
-        review = reviewed_storage(self)
-        for delta in (dict(history=None), dict(history=[tf.release_bucket(BACKEND)]), dict(valid_until=0),
-                      dict(history=[BACKEND["state_bucket"]]), dict(complete_history=False),
-                      dict(recovery_denied=False), dict(transport_enforced=False), dict(no_removal_barriers=False),
-                      dict(exclusive_prefix=False), dict(state_equivalent_access=False), dict(isolated_plan_permissions=False)):
-            with patch.dict(review, delta), self.assertRaises((ReleaseRefused, tf.PlanError)):
-                stack.configure(environment(), BACKEND.copy())
-        with patch.object(stack, "reviewed_bindings", return_value={}), self.assertRaises(ReleaseRefused):
-            stack.configure(environment(), BACKEND.copy())
-        with patch.dict(review, history=[]):
-            self.assertEqual(stack.configure(environment(), BACKEND.copy())["legacy_state_bucket_names"], [])
+        observed = observed_storage(self)
+        def configure():
+            return stack.configure(environment(), BACKEND.copy())["legacy_state_bucket_names"]
+        self.assertEqual(configure(), [])
+        for history in (None, [tf.release_bucket(BACKEND)], [BACKEND["state_bucket"]],
+                        [tf.console_bucket(BACKEND)], ["same", "same"]):
+            with patch.dict(observed, history=history), self.assertRaises((ReleaseRefused, tf.PlanError)):
+                configure()
+        other = observed | dict(state_key="other", history=["fixture-historical-state"])
+        with patch.object(stack, "storage_observations", return_value=[observed, other]):
+            self.assertEqual(configure(), other["history"])
+            for delta in (dict(backend_region="us-west-1"), dict(history=[tf.release_bucket(BACKEND)]),
+                          dict(state_key=observed["state_key"]), dict(state_bucket=tf.console_bucket(BACKEND)),
+                          dict(region="us-west-2"), dict(recovery_denied=False)):
+                with patch.dict(other, delta), self.assertRaises((ReleaseRefused, tf.PlanError)):
+                    configure()
 
     def test_console_reuse_and_partial_or_ambiguous_history(self):
         store = FakeAdapters()
@@ -369,6 +371,10 @@ class ProductGate(unittest.TestCase):
             with patch.object(stack, "github", return_value=run) as lookup:
                 self.assertEqual(product.terminal(case), json.loads(raw))
                 lookup.assert_called_once_with("actions/runs/202")
+                for change in (dict(dependencies="d"*64), dict(backend_region="us-west-1"),
+                               dict(history=["previous-bucket"])):
+                    with patch.dict(self.observed, change), self.assertRaisesRegex(ReleaseRefused, "wrong stack receipt"):
+                        product.terminal(case)
                 run.update(status="completed", conclusion="cancelled")
                 with self.assertRaisesRegex(ReleaseRefused, "invalid current run"):
                     product.terminal(case)
@@ -511,7 +517,7 @@ class ProductGate(unittest.TestCase):
             stack.configure(env, BACKEND.copy())
         for name in tf.BACKENDS:
             self.assertTrue(inputs[name + "_backend_lambda_invoke_arn"].endswith(f"{name}:test/invocations"))
-        for delta in (dict(issuer="foreign"), dict(claims={}), dict(valid_until=0), dict(trust={}),
+        for delta in (dict(issuer="foreign"), dict(claims={}), dict(trust={}),
                       dict(account="999999999999"), dict(region="us-east-1")):
             with patch.dict(profile, delta), self.assertRaises(ReleaseRefused):
                 stack.configure(env, BACKEND.copy())

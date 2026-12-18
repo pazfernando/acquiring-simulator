@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import sys
-from time import time
 from zipfile import ZipFile
 
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS, PROVENANCE, ROOT, files, handlers
@@ -130,7 +129,6 @@ def plan_configuration(inputs):
         "keycloak_image_digest": "Keycloak image digest",
         "issuer": "issuer target", "claims": "proposed audiences and demo subject",
         "test_acl_identity": "ACL assertion, SSM version and KMS binding",
-        "valid_until": "identity validity",
     }
     missing = [label for key, label in evidence.items() if not profile.get(key)]
     if not pin:
@@ -143,8 +141,6 @@ def plan_configuration(inputs):
     issuer = f"https://{derived_hosts(inputs['base_domain'])['auth_fqdn']}/realms/acq-test"
     require(profile["issuer"] == issuer and profile["claims"] == IDENTITY,
             "verify TEST issuer enrollment and registered claims against derived hosts and identities")
-    require(type(profile["valid_until"]) is int and profile["valid_until"] > time() + 1200,
-            "renew reviewed TEST identity generation; more than 20 minutes of validity required")
     require(live_trace_validators(profile["account"])["test_acl_identity"](profile["test_acl_identity"])
             and profile["test_acl_identity"]["extension_arn"] == pin, "unverified TEST assertion reference")
     settings = {"KEYCLOAK_IMAGE_DIGEST": profile["keycloak_image_digest"]}
