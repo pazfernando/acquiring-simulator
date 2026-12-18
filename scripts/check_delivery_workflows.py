@@ -662,6 +662,11 @@ def check_release(doc: dict, report: Report) -> None:
     }
     test_jobs = sorted(name for name, env in envs.items() if env == "test")
     production_jobs = sorted(name for name, env in envs.items() if env == "production")
+    report.check(
+        "unconfigured promotion handoffs still fail closed",
+        all(run_text(job_map.get(name, {})).rstrip().endswith("exit 1")
+            for name in ("test-deploy", "test-verify", "production-deploy")),
+    )
 
     report.check(
         "the promotion has exactly one production stage",
@@ -1110,6 +1115,16 @@ def main(argv: list[str]) -> int:
     terraform_report = Report(f"terraform.yml — {terraform_path}")
     check_terraform(terraform_doc, terraform_report)
     product_doc, product_text = load(terraform_path.with_name("deploy-product.yml"))
+    helpers = ("installation", "provision_test", "deploy_product", "terraform_test_plan",
+               "verify_test_release", "test_bootstrap_operator", "private_test_install",
+               "stage_test_release", "deploy_test_release")
+    sources = [release_text, terraform_text, product_text]
+    sources.extend((REPO_ROOT / "scripts" / f"{name}.py").read_text() for name in helpers)
+    terraform_report.check(
+        "TEST and production delivery have no custody parameter or retired review consumer",
+        not any(re.search(r"""(?i)/custody\b|['"]custody['"]\s*[,)]|backend_review|reviewed_bindings""",
+                          text) for text in sources),
+    )
     check_product(product_doc, terraform_doc, terraform_report)
     static_doc, _ = load(ci_path.with_name("terraform-checks.yml"))
     static_jobs = jobs(static_doc)

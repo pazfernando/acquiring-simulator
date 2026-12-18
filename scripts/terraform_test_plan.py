@@ -313,7 +313,7 @@ def stack_inputs(environ, binding, *, discover_package=False, discover_network=F
     required = SUPPLIED - {"base_domain"}
     if product:
         if not isinstance(history, list):
-            raise PlanError("reviewed historical inventory required")
+            raise PlanError("invalid known exclusions")
         inputs["legacy_state_bucket_names"] = history
         for backend in BACKENDS:
             field = f"{backend}_backend_lambda_invoke_arn"
@@ -330,7 +330,7 @@ def stack_inputs(environ, binding, *, discover_package=False, discover_network=F
         inputs["release_artifact_bucket_name"] = release_bucket(binding)
     selected = required | OPTIONAL
     if product:
-        selected.remove("legacy_state_bucket_names")  # Only the reviewed inventory above is authoritative.
+        selected.remove("legacy_state_bucket_names")  # Internal exclusions only, not an assertion of completeness.
     for field in sorted(selected):
         raw = environ.get(input_name(field), "")
         if raw:
@@ -402,37 +402,52 @@ def check_parameter_result(result):
         record = re.fullmatch(
             rb"(?:\r?\n)?(?:aws: \[ERROR\]: )?An error occurred "
             rb"\((ParameterNotFound|ParameterVersionNotFound|AccessDeniedException|AccessDenied)\) "
-            rb"when calling the GetParameter operation: ([!-~][ -~]{0,1023})(?:\r?\n)?", result.stderr)
-        if record and not re.search(rb"error occurred|when calling|AccessDenied|Parameter(?:Version)?NotFound",
-                                    record[2], re.I):
-            reason = {b"ParameterNotFound": "not found", b"ParameterVersionNotFound": "version absent",
-                      b"AccessDeniedException": "access denied", b"AccessDenied": "access denied"}[record[1]]
+            rb"when calling the GetParameter operation:(?: ([!-~][ -~]{0,1023})| ?)(?:\r?\n){0,2}", result.stderr)
+        if record:
+            # Only corroborating detail can refine the generic failure. Never echo it.
+            code, detail = record.groups()
+            if code == b"ParameterNotFound":
+                if detail is None or re.fullmatch(
+                        rb"(?:The )?(?:specified )?parameter (?:not found|does not exist|could not be found)\.?",
+                        detail, re.I):
+                    reason = "not found"
+            elif code == b"ParameterVersionNotFound":
+                if detail and re.fullmatch(
+                        rb"(?:The )?(?:specified )?parameter version (?:not found|does not exist)\.?", detail, re.I):
+                    reason = "version absent"
+            elif detail and re.fullmatch(
+                    rb"(?:Access denied|User: arn:[\w:/+=,.@-]+ is not authorized to perform: ssm:GetParameter"
+                    rb" on resource: arn:[\w:/+=,.@-]+(?: because no identity-based policy allows the "
+                    rb"ssm:GetParameter action)?)\.?", detail, re.I):
+                reason = "access denied"
     raise ParameterFailure(reason)
 
 
 @contextmanager
-def parameter_check(label):
-    if label not in ("custody", "registration", "enrollment", "svc-console", "svc-acl",
+def parameter_check(label, *, recheck=None):
+    if label not in ("registration", "enrollment", "svc-console", "svc-acl",
                      "evidence-issuer", "evidence-network", "legacy identity"):
         raise PlanError("invalid parameter check")
     try:
         yield
         return
     except ParameterFailure as failure:
-        reason = str(failure) if str(failure) in ("not found", "version absent", "access denied") else "unknown"
-    except (PlanError, OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError,
-            AttributeError, IndexError, RecursionError, OverflowError):
+        reason = str(failure) if str(failure) in (
+            "not found", "version absent", "access denied", "malformed response") else "unknown"
+    except (PlanError, OSError, subprocess.SubprocessError):
         reason = "unknown"
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError, OverflowError):
+        reason = "malformed response"
     action = "Check TEST scope, approved record/version and read access; stop on drift."
     if reason in ("not found", "version absent"):
         action = {
-            "custody": "Verify independent TEST backend history, recovery and custody evidence.",
             "registration": "Verify the independent public registration for the current key versions.",
             "enrollment": "Verify independent enrollment and invocation review for the running TEST task.",
         }.get(label, "Verify the registered SecureString version with the key custodian; do not rotate.")
     elif reason == "access denied":
         action = "Verify protected TEST read scope; do not expand permissions."
-    raise PlanError(f"Test provisioning readback (ssm get-parameter): {label}: {reason}. {action}") from None
+    phase = "" if recheck is None else (" Revalidation." if recheck else " Initial discovery.")
+    raise PlanError(f"Test provisioning readback (ssm get-parameter): {label}: {reason}. {action}{phase}") from None
 
 
 class NoBucketPolicy(PlanError):
@@ -461,10 +476,11 @@ def check_policy_result(result, stage):
 def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
     policy = args[:2] == POLICY_STATUS
     parameter = args[:2] == GET_PARAMETER
+    versioning = args[:2] == ("s3api", "get-bucket-versioning")
     result = subprocess.run(
         ["aws", *([] if "--region" in args else ["--region", REGION]), "--output", "json", *args],
         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE if policy or parameter else subprocess.DEVNULL,
+        stderr=subprocess.PIPE if policy or parameter or versioning else subprocess.DEVNULL,
         timeout=timeout, check=False, pass_fds=pass_fds,
     )
     readback = stage == "Test provisioning readback"
@@ -474,7 +490,14 @@ def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
         check_policy_result(result, stage)
     if parameter:
         check_parameter_result(result)
-    if result.returncode:
+        try:
+            metadata = strict_json(result.stdout)
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            raise ParameterFailure("malformed response") from None
+        if not isinstance(metadata, dict):
+            raise ParameterFailure("malformed response")
+        return metadata
+    if result.returncode or (versioning and result.stderr):
         raise PlanError(f"{stage} request failed")
     if readback and not result.stdout.strip() and (
             args[:2] == ("s3api", "get-bucket-versioning")

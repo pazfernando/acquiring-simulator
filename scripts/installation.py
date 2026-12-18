@@ -44,10 +44,10 @@ def scope(binding, domain, zone):
         region=REGION, domain=domain, zone=zone)
 
 
-def parameter(read, target, label):
-    require(label in ("custody", "registration", "enrollment"), "unexpected TEST record")
+def parameter(read, target, label, *, recheck=None):
+    require(label in ("registration", "enrollment"), "unexpected TEST record")
     name = "/test/acq/" + digest(target) + "/" + label
-    with parameter_check(label):
+    with parameter_check(label, recheck=recheck):
         result = read("ssm", "get-parameter", "--name", name, "--no-with-decryption")
         item = result["Parameter"]
         require(result.keys() == {"Parameter"}
@@ -96,8 +96,11 @@ def reference(read, account, client):
 
 
 def discovery(read, target, release=False):
+    recheck = False
+
     @cache
     def load():
+        nonlocal recheck
         account, domain = target["account"], target["domain"]
         session = "test-release" if release else SESSION
         caller = read("sts", "get-caller-identity")
@@ -115,21 +118,11 @@ def discovery(read, target, release=False):
                          "--query", "{arn:LayerVersionArn,arch:CompatibleArchitectures,digest:Content.CodeSha256}")
         require(layer["arn"] == arn and layer["arch"] == ["arm64"]
                 and matches("[A-Za-z0-9+/]{43}=", layer["digest"]), "unexpected Ohio extension")
-        review, revision = parameter(read, target, "custody")
-        with parameter_check("custody"):
-            require(review.pop("target") == target and matches("[a-f0-9]{64}", review["evidence_sha256"])
-                    and review.keys() <= {"evidence_sha256", "valid_until", "region", "history", "active_backend",
-                                          "complete_history", "recovery_denied", "transport_enforced",
-                                          "state_equivalent_access", "encrypted_runner_scratch", "unversioned",
-                                          "isolated_plan_permissions", "exclusive_prefix", "no_removal_barriers"}
-                    and type(review["valid_until"]) is int and review["valid_until"] > time() + 1200
-                    and review.setdefault("region", location["backend_region"]) == location["backend_region"],
-                    "wrong or stale TEST custody decision")
         refs = {name: reference(read, account, "svc-" + name) for name in ("console", "acl")}
         evidence = {name: reference(read, account, "evidence-" + name) for name in ("issuer", "network")}
         from test_realm import SERVICE_SUBJECTS, public_registration
-        public, generation = parameter(read, target, "registration")
-        with parameter_check("registration"):
+        public, generation = parameter(read, target, "registration", recheck=recheck)
+        with parameter_check("registration", recheck=recheck):
             require(public.keys() == {"references", "public", "evidence"}
                     and digest(public["references"]) == digest(refs | evidence),
                     "wrong TEST public key generation")
@@ -145,13 +138,13 @@ def discovery(read, target, release=False):
             require(keys["issuer"][1] != keys["network"][1], "shared evidence key")
         image = f"{account}.dkr.ecr.{REGION}.amazonaws.com/keycloak@" + pins["keycloak"]["linux_amd64"]
         identity = dict(account=account, region=REGION, issuer=f"https://auth.{domain}/realms/acq-test",
-                        claims=IDENTITY.copy(), valid_until=review["valid_until"],
+                        claims=IDENTITY.copy(),
                         keycloak_image_digest=image, test_acl_identity=refs["console"])
         services = dict(evidence=evidence, processor_identity=refs["acl"], release_role=target["role"])
-        review["dependencies"] = digest([revision, generation, registration, public, pins, layer])
+        dependencies = digest([target, location["backend_region"], generation, registration, public, pins, layer])
         result = dict(identity=identity, registration=registration, services=services,
                       extension=dict(arn=arn, sha256_b64=layer["digest"]),
-                      storage={"bindings": [target | {"review": review}]})
+                      storage=[target | dict(backend_region=location["backend_region"], dependencies=dependencies)])
         if release:
             with prerequisite("verify one running pinned Keycloak task before independent enrollment."):
                 task = verify_task(read, account, image)
@@ -168,6 +161,7 @@ def discovery(read, target, release=False):
             result["enrollment"] = (installed, revision)
             result["subjects"] = installed["subjects"]
             services.update({k: installed[k] for k in ("critical_max", "critical_slots")})
+        recheck = True
         return result
     return load
 

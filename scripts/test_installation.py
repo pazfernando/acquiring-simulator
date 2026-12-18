@@ -295,8 +295,7 @@ class Installation(unittest.TestCase):
         registration = registration_fixture(refs)
         document = private.public_registration(target["domain"], refs, registration["public"])
         options = dict(critical_max=5, critical_slots=8, invocation_review=invocation_fixture(target))
-        records = {prefix+"/custody": dict(target=target, evidence_sha256="c"*64, valid_until=4102444800),
-                   prefix+"/registration": registration}
+        records = {prefix+"/registration": registration}
         def read(service, action, *args):
             if service == "sts":
                 return dict(Account=ACCOUNT, Arn=f"arn:aws:sts::{ACCOUNT}:assumed-role/FixtureWriter/test-release")
@@ -446,19 +445,11 @@ class Installation(unittest.TestCase):
     def test_release_storage_requires_distinct_operator_and_versioning(self):
         target = installation.scope(BACKEND, "test.invalid", "ZTEST")
         decision = dict(target=target)
-        custody = dict(target=target, history=["previous-bucket"], evidence_sha256="a"*64,
-                       valid_until=int(time())+3600, active_backend=True, complete_history=True,
-                       recovery_denied=True, transport_enforced=True, state_equivalent_access=True,
-                       encrypted_runner_scratch=True)
         writes = []
         def aws(service, action, **params):
             if service == "sts":
                 return dict(Account=ACCOUNT, Arn=f"arn:aws:sts::{ACCOUNT}:assumed-role/{role}/private")
-            if service == "ssm":
-                self.assertEqual(params["Name"], "/test/acq/"+installation.digest(target)+"/custody")
-                self.assertIs(params["WithDecryption"], False)
-                return dict(Parameter=dict(Name=params["Name"], ARN=f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{params['Name']}",
-                                           Type="String", Version=1, Value=accept_test.encoded(custody).decode()))
+            self.assertNotEqual(service, "ssm")
             self.assertEqual(params["Bucket"], operator.release_bucket(target))
             writes.append(action)
             return dict(Status=status, PolicyStatus=dict(IsPublic=False))
@@ -468,13 +459,8 @@ class Installation(unittest.TestCase):
                 operator.produce("releases", target, decision)
             self.assertFalse(writes)
             role = "ExistingFoundation"
-            for delta in (dict(valid_until=0), dict(target={}), dict(complete_history=False),
-                          dict(history=None), dict(history=[operator.release_bucket(target)]),
-                          dict(history=[target["state_bucket"]]), dict(history=["same", "same"])):
-                with patch.dict(custody, delta), self.assertRaises((ReleaseRefused, PlanError)):
-                    operator.produce("releases", target, decision)
-            with patch.dict(custody, {}, clear=True), self.assertRaises(ReleaseRefused):
-                operator.produce("releases", target, decision)
+            with self.assertRaises(ReleaseRefused):
+                operator.produce("custody", target, decision)
             self.assertFalse(writes)
             status = "Suspended"
             with self.assertRaises(ReleaseRefused):

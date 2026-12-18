@@ -413,6 +413,10 @@ class ReadbackTests(unittest.TestCase):
         result = subprocess.CompletedProcess([], 0, stdout=b" \n")
         with patch.object(plan.subprocess, "run", return_value=result):
             self.assertEqual(plan.aws_json(*args), {})
+            result.stderr = b"AccessDenied"
+            with self.assertRaisesRegex(plan.PlanError, "request failed"):
+                plan.aws_json(*args)
+            result.stderr = b""
             for action in ("put-object", "head-object", "get-object", "list-object-versions"):
                 with self.assertRaisesRegex(plan.PlanError, "blank output"):
                     plan.aws_json(*args[:-1], action)
