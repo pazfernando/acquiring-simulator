@@ -487,8 +487,8 @@ def breakdown(plan, root, inputs):
 
 # Includes the certificate predicates, provider aliases/account restrictions,
 # attachment references and overrides. Re-review before changing the pin.
-ACM_ROOT = "3eb5c1320ba8fde8209d394c54aa5586c453bfe63b990666ab97098fcde9fc3f"
-MANAGED_ROOT = "8c0fee0274ab70e22848905484c9cdb05dfceaa7b0aedbfdaebf81d505ba3685"
+ACM_ROOT = "d135930d6aee07ae39aaaa6c44a628cd44aba5505175fb7887c17ae78aa2811a"
+MANAGED_ROOT = "021766af746950cc276c2d7b43b51c6b34cc0c32475b477acde82d4b74bbe9bc"
 STORAGE_ROOT = "1694d332a45a3b4312f0d7fb422cf6170d9e4047812fef1c355d6f31dddf14a1"
 
 

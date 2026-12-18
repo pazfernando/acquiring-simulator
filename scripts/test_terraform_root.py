@@ -242,9 +242,10 @@ def specialize_services(root, modules):
             '  create_nat_gateways     = false', 1)
     replace(root / "main.tf", r'^  create_waf                 = var.create_keycloak_waf$',
             '  create_waf                 = true', 1)
-    for path in (root / "variables_inputs.tf", modules / "network/variables.tf"):
-        replace(path, r'^  description = "(?:Create )?NAT gateways [^\n]+"$',
-                '  description = "NAT gateways are disabled for TEST."', 1)
+    for name in ("create_nat_gateways", "create_keycloak_waf"):
+        replace(root / "variables_inputs.tf", rf'^variable "{name}" \{{[^}}]*^\}}\n\n', "", 1)
+    replace(modules / "network/variables.tf", r'^  description = "(?:Create )?NAT gateways [^\n]+"$',
+            '  description = "NAT gateways are disabled for TEST."', 1)
     # The inline policy already grants scoped log writes and secret reads.
     replace(keycloak, r'^resource "aws_iam_role_policy_attachment" "execution_managed" \{.*?^\}\n\n', '', 1)
     replace(keycloak, r'^    subnets          = var.private_subnet_ids$', '    subnets          = var.public_subnet_ids', 1)
