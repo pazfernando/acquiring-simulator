@@ -25,6 +25,7 @@ from test_terraform_test_plan import BACKEND, enrolled, workload_fixture
 from test_terraform_root import guard_state, guard_plan, issuer_policies, ISSUER, SOURCE_DENY, check_issuer_state
 from verify_test_release import DEPENDENCIES, ReleaseRefused
 
+ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
 ARTIFACT = {"bucket": "fixture-artifacts", "key": "releases/test/" + "b"*64 + "/lambda.zip",
             "version": "fixture-version", "sha256_b64": "A"*43 + "="}
 
@@ -44,7 +45,7 @@ def signing_fixture(plan, existing):
     key_id = "12345678-0000-0000-0000-000000000001"
     arn = f"arn:aws:kms:us-east-2:{account}:key/{key_id}"
     policy, deny = issuer_policies(account, arn)
-    key = dict(customer_master_key_spec="ECC_NIST_EDWARDS25519", key_usage="SIGN_VERIFY",
+    key = dict(customer_master_key_spec=ISSUER_CURVE, key_usage="SIGN_VERIFY",
                multi_region=False, enable_key_rotation=False, is_enabled=True, policy=json.dumps(policy))
     source = dict(name="test-issuer-source", role="acq-sim-test-issuer")
     if existing:
@@ -947,7 +948,7 @@ class StackDispatch(unittest.TestCase):
                                 suffixes = [f'["{stem}{key}"]' for key in keys]
                             attrs = {"name": name}
                             if kind == "aws_kms_key":
-                                attrs.update(customer_master_key_spec="ECC_NIST_EDWARDS25519", key_usage="SIGN_VERIFY",
+                                attrs.update(customer_master_key_spec=ISSUER_CURVE, key_usage="SIGN_VERIFY",
                                              multi_region=False, enable_key_rotation=False, is_enabled=True)
                             if kind == "aws_api_gateway_method":
                                 attrs.update(authorization="AWS_IAM", http_method="GET" if name == "version" else "POST")

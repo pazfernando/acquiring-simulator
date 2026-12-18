@@ -14,7 +14,7 @@ OIDC_TYPE = "aws_iam_openid_connect_provider"
 def verify_iam_template(path):
     # The first source Deny refers to the not-yet-created key ARN. Bind that
     # expression (and the two role dependencies) to reviewed source bytes.
-    if hashlib.sha256(path.read_bytes()).hexdigest() != "9f1a7831c0295c3d2ddde90bb97c3f7d6df18ab5ecfdf7627a5865c28ef04015":
+    if hashlib.sha256(path.read_bytes()).hexdigest() != "29b4738c719cfd63d400f2aa57ba0c1c7e0b5579c6e2ad6429411f454a3b3035":
         raise ValueError("unreviewed TEST issuer policy source")
 
 

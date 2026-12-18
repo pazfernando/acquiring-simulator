@@ -24,6 +24,7 @@ from verify_test_release import ReleaseRefused
 from test_realm import subjects
 from test_terraform_test_plan import KEY_ID
 KEY = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}"
+ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
 IDS = dict(issuer_key_sha256=stack.hashlib.sha256(KEY.encode()).hexdigest(), acl_api_id="a123456789", processor_api_id="b123456789", console_distribution_id="E123456789")
 
 
@@ -463,7 +464,7 @@ class ProductGate(unittest.TestCase):
                 add("resource", "proxy", id="proxy", parent_id="root", path_part="{proxy+}", path="/{proxy+}")
                 add("method", "proxy_any", resource_id="proxy", http_method="POST", authorization="AWS_IAM")
         snapshot["resources"].append(dict(mode="managed", type="aws_kms_key", name="issuer",
-            instances=[dict(attributes=dict(arn=KEY, key_usage="SIGN_VERIFY", customer_master_key_spec="ECC_NIST_EDWARDS25519",
+            instances=[dict(attributes=dict(arn=KEY, key_usage="SIGN_VERIFY", customer_master_key_spec=ISSUER_CURVE,
                                            is_enabled=True, multi_region=False))]))
         for backend in tf.BACKENDS:
             api_id = IDS[backend+"_api_id"]

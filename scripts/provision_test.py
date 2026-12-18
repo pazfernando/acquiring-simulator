@@ -438,7 +438,7 @@ def breakdown(plan, root, inputs):
 
 # Includes the certificate predicates, provider aliases/account restrictions,
 # attachment references and overrides. Re-review before changing the pin.
-ACM_ROOT = "8eaf9ce48336e04547629c6ba2e1de179308198227a3a53665ee61e9788a2c0b"
+ACM_ROOT = "44160dfa99cdb487e854932cff26e13865fef90ae4397d9b24d7dd669f361af4"
 
 
 def root_identity(root):

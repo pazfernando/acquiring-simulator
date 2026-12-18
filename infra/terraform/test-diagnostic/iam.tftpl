@@ -1,6 +1,7 @@
 locals {
   function_prefix = "arn:aws:lambda:us-east-2:${var.aws_account_id}:function:acq-sim-test-"
   account_root    = "arn:aws:iam::${var.aws_account_id}:root"
+  issuer_curve    = "ECC_NIST_EDWARDS25519"
 }
 
 resource "aws_iam_role_policy" "console_dispatch" {
@@ -35,7 +36,7 @@ resource "aws_kms_key" "issuer" {
   depends_on               = [module.mtls_acl, module.mtls_processor]
   description              = "TEST Operation A issuer decisions"
   key_usage                = "SIGN_VERIFY"
-  customer_master_key_spec = "ECC_NIST_EDWARDS25519"
+  customer_master_key_spec = local.issuer_curve
   multi_region             = false
   enable_key_rotation      = false
   tags                     = local.common_tags

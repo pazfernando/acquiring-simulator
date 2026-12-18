@@ -9,6 +9,8 @@ from test_terraform_test_plan import BACKEND, KEY_ID, enrolled
 from test_terraform_root import materialize, guard_resource
 from terraform_test_plan import DOMAINS, stack_inputs
 
+ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
+
 
 class PreviewChecks(unittest.TestCase):
     def test_full_release_bucket_is_reserved_before_identity(self):
@@ -63,7 +65,7 @@ class PreviewChecks(unittest.TestCase):
                            BACKEND["role"], BACKEND["state_bucket"], preview.PlanError)
 
     def test_deny_retired_or_wrong_test_resources(self):
-        key = dict(key_usage="SIGN_VERIFY", customer_master_key_spec="ECC_NIST_EDWARDS25519",
+        key = dict(key_usage="SIGN_VERIFY", customer_master_key_spec=ISSUER_CURVE,
                    multi_region=False, is_enabled=True)
         for kind, values in [
             ("aws_lambda_function", {"layers": ["legacy"]}),

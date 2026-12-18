@@ -25,6 +25,8 @@ from test_terraform_test_plan import ACCOUNT, BACKEND, KEY_ID
 from test_terraform_root import supply
 from verify_test_release import ReleaseRefused, backend_settings, bootstrap_scope, parse
 
+ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
+
 def invocation_fixture(target):
     prefix = f"arn:aws:lambda:us-east-2:{target['account']}:function:acq-sim-test-"
     return dict(target_sha256=installation.digest(target), evidence_sha256="a"*64, valid_until=int(time())+2500,
@@ -133,7 +135,7 @@ class Installation(unittest.TestCase):
     def test_key_readback_rejects_disabled_foreign_and_wrong_algorithm(self):
         arn = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}"
         der = bytes.fromhex("302a300506032b6570032100") + bytes(range(32))
-        common = dict(KeyUsage="SIGN_VERIFY",KeySpec="ECC_NIST_EDWARDS25519", SigningAlgorithms=["ED25519_SHA_512"])
+        common = dict(KeyUsage="SIGN_VERIFY", KeySpec=ISSUER_CURVE, SigningAlgorithms=["ED25519_SHA_512"])
         meta = dict(**common,Arn=arn,KeyState="Enabled",KeyManager="CUSTOMER",Origin="AWS_KMS",MultiRegion=False)
         public = dict(**common,KeyId=arn,PublicKey=b64encode(der).decode())
         key, deny = installation.issuer_policies(ACCOUNT,arn)
