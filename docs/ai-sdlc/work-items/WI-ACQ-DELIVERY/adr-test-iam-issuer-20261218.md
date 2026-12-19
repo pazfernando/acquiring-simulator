@@ -10,7 +10,7 @@ For hosted TEST only, this supersedes conflicting service identity, signing and 
 
 ## Authority
 
-The presenter uses Keycloak `acq-test`, authorization code and S256 PKCE. HTTP `console.demo` and WSS `ws.observe` have separate audiences. Preserve HTTPS/WSS, origin verification and revocation. WSS conveys observations only.
+The presenter uses Keycloak `acq-test`, authorization code and S256 PKCE. HTTP `console.demo` and WSS `ws.observe` have separate audiences. Preserve HTTPS/WSS, origin verification and explicit access denials. [Session withdrawal alone](adr-test-presenter-expiry-20261219.md) need not invalidate issued tokens before their original expiry. WSS conveys observations only.
 
 | Caller | Only permitted service hop | Independent check |
 | --- | --- | --- |

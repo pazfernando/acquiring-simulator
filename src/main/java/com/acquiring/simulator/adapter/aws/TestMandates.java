@@ -33,7 +33,7 @@ record TestMandates(String issuer, String demo, String console, String acl,
         String table = AwsRuntime.env("REGISTRY_TABLE");
         return new TestMandates(AwsRuntime.env("OIDC_ISSUER_URL"), AwsRuntime.env("DEMO_SUBJECT"),
                 AwsRuntime.env("CONSOLE_SUBJECT"), AwsRuntime.env("ACL_SUBJECT"),
-                (pk, sk) -> AwsRuntime.db().getItem(b -> b.tableName(table).key(key(pk, sk))
+                (pk, sk) -> AwsRuntime.guardedDb().getItem(b -> b.tableName(table).key(key(pk, sk))
                         .consistentRead(true)).item());
     }
 

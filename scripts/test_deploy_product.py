@@ -12,6 +12,7 @@ from zipfile import ZipFile
 import check_delivery_workflows as policy
 import deploy_product as product
 import provision_test as stack
+import stage_initial_zip as publication
 import stage_test_release as staging
 import terraform_test_plan as tf
 import test_terraform_root as root_config
@@ -65,6 +66,361 @@ def environment():
     return env | dict(CANDIDATE="101:105:" + "b"*64, GITHUB_SHA="a"*40, OPERATION="APPLY",
                       GITHUB_RUN_ID="202", GITHUB_RUN_ATTEMPT="1",
                       GITHUB_WORKFLOW_REF=stack.TEST_REPOSITORY + "/.github/workflows/deploy-product.yml@refs/heads/main")
+
+
+class RepeatDelivery(unittest.TestCase):
+    """Exercise main's release writer against persistent synthetic S3 and Lambda state."""
+
+    def setUp(self):
+        observed_storage(self)
+        self.tmp = self.enterContext(TemporaryDirectory())
+        self.objects, self.latest, self.versions, self.aliases, self.grants = {}, {}, {}, {}, {}
+        self.events = []
+        self.failure = None
+        self.candidates = {}
+        self.prefix = f"first-test/{BACKEND['state_bucket']}/"
+        self.backends = ("issuer", "network", "processor", "acl")
+        self.functions = ("ws-notifier", "ws-authorizer", "console-api")
+        self.state = dict(resources=IDS, serial=2, lineage="fixture", version="one",
+                          issuer_key_arn=KEY, issuer_public_sha256="b"*64, functions={})
+        for name in self.functions:
+            arn = self.arn(name)
+            config = dict(FunctionArn=arn, Handler=name, Runtime="java25")
+            self.state["functions"]["acq-sim-test-"+name] = config
+            self.latest[arn] = config | dict(Version="$LATEST", CodeSha256=stack.INACTIVE_B64,
+                State="Active", LastUpdateStatus="Successful", RevisionId="inactive")
+
+        def mock(module, name, **kwargs):
+            return self.enterContext(patch.object(module, name, **kwargs))
+
+        image = stack.installation.keycloak_image()
+        profile = dict(account=ACCOUNT, region=tf.REGION, keycloak_image_digest=image)
+        mock(stack, "verify_source")
+        mock(stack, "federated", return_value=lambda: {"services": {}, "task": "original"})
+        mock(stack, "bootstrap_evidence", side_effect=lambda k: profile if k == "identity" else discovered(k))
+        mock(stack.installation, "verify_task", return_value="original")
+        mock(stack.installation, "verify_issuer_key", return_value="b"*64)
+        mock(stack, "observe_backend", return_value=self.state)
+        mock(stack, "plan_retention", return_value="both")
+        mock(stack, "github", side_effect=lambda path: dict(id=int(path.split("/")[-1]), event="workflow_dispatch",
+            head_branch="main", head_sha=self.env["GITHUB_SHA"], path=".github/workflows/deploy-product.yml",
+            run_attempt=1, status="in_progress", conclusion=None, repository=dict(id=1464183820),
+            head_repository=dict(id=1464183820)))
+        mock(stack, "candidate_run", side_effect=lambda sha: self.env["CANDIDATE"].split(":")[0])
+        for module in (stack, publication):
+            mock(module, "require_current_main")
+            mock(module, "verify_private_bucket")
+            mock(module, "history", side_effect=self.history)
+        mock(publication.release_storage, "verify")
+        mock(publication, "candidate_zip", side_effect=self.candidate)
+        mock(stack, "verified_runtime", side_effect=lambda *args: {"backends": self.specs})
+        mock(product, "aws", side_effect=lambda *args: json.dumps(self.aws(*args)))
+        mock(product, "inspect_console", return_value={})
+        mock(product, "stage_console", return_value={})
+        mock(product, "serve_console", side_effect=lambda *args: self.events.append("console"))
+        mock(product, "resolve_smoke_runner", return_value=self.smoke)
+        for name in ("check_payloads", "check_staged_payloads", "check_runner_cutover"):
+            mock(product, name)
+
+    def arn(self, name):
+        return f"arn:aws:lambda:{tf.REGION}:{ACCOUNT}:function:acq-sim-test-{name}"
+
+    def smoke(self, *args):
+        self.events.append("smoke")
+        if self.failure == "grant":
+            self.grants[self.arn("acl")].clear()
+        if self.failure == "late":
+            self.latest[self.arn("ws-notifier")]["RevisionId"] = "foreign"
+
+    def candidate(self, work, commit, run, artifact, digest):
+        path = work / "lambda.zip"
+        path.write_bytes(self.body)
+        return path, artifact, digest
+
+    def history(self, read, args, prefix, **kwargs):
+        return [dict(Key=k, VersionId="v"+str(i), IsLatest=True, Size=len(body), LastModified=i)
+                for i, (k, body) in enumerate(self.objects.items()) if k.startswith(prefix)], []
+
+    def aws(self, service, action, *args):
+        def arg(flag):
+            return args[args.index(flag)+1]
+
+        if service == "sts":
+            return dict(Account=ACCOUNT, Arn=f"arn:aws:sts::{ACCOUNT}:assumed-role/FixtureWriter/test-release")
+        if service == "cloudfront":
+            return {"Distribution": dict(Id=arg("--id"), Status="Deployed",
+                DistributionConfig={"Aliases": {"Items": ["console.test.example"]}})}
+        if action == "get-bucket-location":
+            return {"LocationConstraint": None}
+        if service == "s3api":
+            key = arg("--key")
+            if action == "put-object":
+                self.assertEqual(arg("--if-none-match"), "*")
+                self.assertNotIn(key, self.objects)
+                self.objects[key] = Path(arg("--body")).read_bytes()
+                self.events.append(key.split("/")[-1])
+            body = self.objects[key]
+            if action == "get-object":
+                Path(args[-1]).write_bytes(body)
+            version = "v"+str(list(self.objects).index(key))
+            if "--version-id" in args:
+                self.assertEqual(arg("--version-id"), version)
+            return dict(VersionId=version, ServerSideEncryption="AES256",
+                        ContentLength=len(body), ChecksumSHA256=stack.checksum_of(body))
+        self.assertEqual(service, "lambda")
+        arn = arg("--function-name")
+        name = arn.split(":acq-sim-test-")[1]
+        if action == "list-aliases":
+            return {"Aliases": []}
+        if action == "get-function-configuration":
+            return self.versions[arn, arg("--qualifier")] if "--qualifier" in args else self.latest[arn]
+        if action == "get-alias":
+            return self.aliases[arn]
+        if action == "get-policy":
+            if arn not in self.grants:
+                raise subprocess.CalledProcessError(254, [], output=b"", stderr=(
+                    b"An error occurred (ResourceNotFoundException) when calling the GetPolicy operation: "
+                    b"The resource you requested does not exist."))
+            return {"Policy": json.dumps({"Statement": self.grants[arn]})}
+        if action == "add-permission":
+            self.events.append("grant")
+            self.grants.setdefault(arn, []).append(dict(Sid=arg("--statement-id"), Effect="Allow",
+                Principal={"Service": arg("--principal")}, Action=arg("--action"), Resource=arn+":test",
+                Condition={"ArnLike": {"AWS:SourceArn": arg("--source-arn")}}))
+            return {}
+        if action == "wait":
+            return {}
+        if action in ("create-alias", "update-alias"):
+            if action == "update-alias":
+                self.assertEqual(arg("--revision-id"), self.aliases[arn]["RevisionId"])
+                if self.failure == name:
+                    raise ReleaseRefused("lost alias race")
+            else:
+                self.assertNotIn(arn, self.aliases)
+            self.events.append("alias:"+name)
+            version = arg("--function-version")
+            self.aliases[arn] = dict(AliasArn=arn+":test", FunctionVersion=version, RevisionId="alias"+version)
+            return self.aliases[arn]
+        if action == "create-function":
+            self.assertNotIn(arn, self.latest)
+            config = json.loads(arg("--cli-input-json"))
+            code = json.loads(arg("--code"))
+            key, version = code["S3Key"], code["S3ObjectVersion"]
+        else:
+            self.assertEqual(action, "update-function-code")
+            config = self.latest[arn]
+            self.assertEqual(arg("--revision-id"), config["RevisionId"])
+            key, version = arg("--s3-key"), arg("--s3-object-version")
+        self.assertEqual(version, "v"+str(list(self.objects).index(key)))
+        self.events.append(name)
+        live = config | dict(FunctionArn=arn, State="Active", LastUpdateStatus="Successful",
+            Version="$LATEST", RevisionId="code"+version, CodeSha256=stack.checksum_of(self.objects[key]))
+        self.latest[arn] = live
+        if "--publish" in args:
+            number = str(11 + len(self.versions))
+            self.versions[arn, number] = live | dict(FunctionArn=arn+":"+number, Version=number)
+            return self.versions[arn, number]
+        return live
+
+    def prepare(self, run, body, digest):
+        self.events.clear()
+        self.body = body
+        review = stack.fingerprint([run, digest])
+        candidate = self.candidates.setdefault(digest, f"{run+100}:{run+200}:{digest}")
+        self.env = environment() | dict(RUNNER_TEMP=self.tmp, GITHUB_RUN_ID=str(run), GITHUB_SHA=digest[:40],
+            CANDIDATE=candidate, STACK="success", GITHUB_JOB="apply",
+            OUTCOME="applied", REVIEW_DIGEST=review, REVIEW="", READY="")
+        for phase in ("start", "success"):
+            self.objects[f"{self.prefix}stack/attempts/{run}/{phase}"] = f"{run}:{review}".encode()
+        self.attempt = f"{self.prefix}product/attempts/{run}/"
+        self.specs = {name: dict(configuration=dict(Handler=name, Runtime="java25",
+            Role=f"arn:aws:iam::{ACCOUNT}:role/{name}"), sha256_b64=stack.checksum_of(body))
+            for name in self.backends}
+        with TemporaryDirectory() as tmp:
+            intent = product.stage(self.aws, Path(tmp), ACCOUNT, digest[:40],
+                (tf.release_bucket(BACKEND), *self.env["CANDIDATE"].split(":")), role=BACKEND["role"])
+        attempts = stack.fingerprint(stack.journal(self.aws, (), BACKEND["state_bucket"]))
+        self.env["RELEASE"] = product.receipt(self.env, self.state, "applied", review, intent, attempts)
+
+    def deliver(self, run, body, digest):
+        self.prepare(run, body, digest)
+        product.main(self.env, "deploy")
+        proof = json.loads(self.objects[self.attempt+"success"])
+        self.assertEqual(proof["review"], self.env["REVIEW_DIGEST"])
+        self.assertEqual(proof["package"]["key"], f"releases/test/{digest}/lambda.zip")
+        self.assertEqual(proof["package"]["sha256_b64"], stack.checksum_of(body))
+        targets = [self.versions[arn, alias["FunctionVersion"]] for arn, alias in self.aliases.items()]
+        targets.extend(self.latest[self.arn(name)] for name in self.functions)
+        self.assertEqual(len(targets), 7)
+        self.assertEqual({v["CodeSha256"] for v in targets}, {stack.checksum_of(body)})
+        self.assertEqual(self.events[-3:], ["console", "smoke", "success"])
+
+    def test_successive_releases(self):
+        self.deliver(201, b"A", "a"*64)
+        for run, body, digest in ((202, b"B", "b"*64), (203, b"C", "c"*64)):
+            self.deliver(run, body, digest)
+            self.assertEqual(self.events, ["start", "lambda.zip",
+                *(event for name in self.backends for event in (name, "alias:"+name)),
+                *self.functions, "console", "smoke", "success"])
+        self.deliver(204, b"C", "c"*64)
+        self.assertEqual(self.events, ["start", "console", "smoke", "success"])
+        self.deliver(205, b"C", "d"*64)
+        self.assertEqual(self.events, ["start", "lambda.zip", "console", "smoke", "success"])
+
+    def test_late_grant_change(self):
+        self.deliver(201, b"A", "a"*64)
+        self.failure = "grant"
+        self.prepare(202, b"B", "b"*64)
+        with self.assertRaisesRegex(ReleaseRefused, "grant"):
+            product.main(self.env, "deploy")
+        self.assertNotIn(self.attempt+"success", self.objects)
+
+    def test_same_bytes_and_consumed_review(self):
+        self.deliver(201, b"A", "a"*64)
+        self.deliver(202, b"A", "a"*64)
+        self.events.clear()
+        with self.assertRaises(ReleaseRefused):
+            product.main(self.env, "deploy")
+        self.assertFalse(self.events)
+
+    def test_changed_candidate_does_not_authorize_drift_or_partial_retry(self):
+        self.deliver(201, b"A", "a"*64)
+        prior = self.attempt+"success"
+        self.prepare(202, b"B", "b"*64)
+        for change in (dict(STACK="failure"), dict(REVIEW_DIGEST=""), dict(OUTCOME="unchanged")):
+            with self.assertRaises(ReleaseRefused):
+                product.main(self.env | change, "deploy")
+        for target, change in ((self.latest[self.arn("console-api")], dict(CodeSha256=stack.checksum_of(b"B"))),
+                               (self.aliases[self.arn("acl")], dict(RevisionId="foreign")),
+                               (self.specs["issuer"]["configuration"], dict(Handler="foreign"))):
+            with patch.dict(target, change), self.assertRaises(ReleaseRefused):
+                product.main(self.env, "deploy")
+        with patch.dict(self.objects, {"releases/test/"+"a"*64+"/lambda.zip": b"foreign"}), \
+                self.assertRaises(ReleaseRefused):
+            product.main(self.env, "deploy")
+        proof = json.loads(self.objects[prior])
+        with patch.dict(self.objects, {prior: json.dumps(proof | dict(installed="0"*64)).encode()}), \
+                self.assertRaisesRegex(ReleaseRefused, "unproven prior"):
+            product.main(self.env, "deploy")
+        self.assertFalse(self.events)
+        self.failure = "network"
+        with self.assertRaisesRegex(ReleaseRefused, "lost alias race"):
+            product.main(self.env, "deploy")
+        self.assertEqual(self.events, ["start", "lambda.zip", "issuer", "alias:issuer", "network"])
+        self.assertIn(self.attempt+"start", self.objects)
+        self.assertNotIn(self.attempt+"success", self.objects)
+        self.prepare(203, b"B", "b"*64)
+        with self.assertRaises(ReleaseRefused):
+            product.main(self.env, "deploy")
+        self.assertFalse(self.events)
+
+    def test_drift_after_smoke(self):
+        self.deliver(201, b"A", "a"*64)
+        self.prepare(202, b"B", "b"*64)
+        self.failure = "late"
+        with self.assertRaisesRegex(ReleaseRefused, "installed TEST identity"):
+            product.main(self.env, "deploy")
+        self.assertEqual(self.events[-1], "smoke")
+        self.assertNotIn(self.attempt+"success", self.objects)
+
+
+class AliasRevision(unittest.TestCase):
+    def check_interference(self, backend, mode, fault):
+        delivery = RepeatDelivery()
+        try:
+            delivery.setUp()
+            self.run_attempt(delivery, backend, mode, fault)
+        finally:
+            delivery.doCleanups()
+
+    def run_attempt(self, delivery, backend, mode, fault):
+        if mode != "create-alias":
+            delivery.deliver(201, b"A", "a"*64)
+        delivery.prepare(202, b"A" if mode == "reuse" else b"B", "b"*64)
+        arn = delivery.arn(backend)
+        prior = delivery.aliases.get(arn, {}).get("RevisionId")
+        original = delivery.aws
+
+        def interfere(service, action, *args):
+            response = original(service, action, *args)
+            reuse = mode == "reuse" and action == "wait" and "published-version-active" in args
+            if arn in args and (action == mode or reuse):
+                if fault == "writer":
+                    delivery.aliases[arn] = dict(delivery.aliases[arn], RevisionId="other-writer",
+                                                  Description="foreign")
+                elif fault == "read":
+                    delivery.aliases[arn] = delivery.aliases[arn].copy()
+                    del delivery.aliases[arn]["RevisionId"]
+                elif fault == "stale":
+                    delivery.aliases[arn] = response = dict(response, RevisionId=prior)
+                else:
+                    response = response.copy()
+                    if fault == "missing":
+                        del response["RevisionId"]
+                    else:
+                        response["RevisionId"] = fault
+            return response
+
+        delivery.aws = interfere
+        with self.assertRaisesRegex(ReleaseRefused, "alias"):
+            product.main(delivery.env, "deploy")
+        self.assertIn(delivery.attempt+"start", delivery.objects)
+        self.assertNotIn(delivery.attempt+"success", delivery.objects)
+        self.assertNotIn("console", delivery.events)
+        self.assertNotIn("smoke", delivery.events)
+
+    def test_competing_revision(self):
+        for backend in ("issuer", "network", "processor", "acl"):
+            for mode in ("create-alias", "update-alias", "reuse"):
+                with self.subTest(backend=backend, mode=mode):
+                    self.check_interference(backend, mode, "writer")
+
+    def test_final_private_alias_revision(self):
+        for backend in ("issuer", "network"):
+            for mode in ("create", "change", "reuse"):
+                for revision in ("other-writer", None, " ", 1):
+                    with self.subTest(backend=backend, mode=mode, revision=revision):
+                        delivery = RepeatDelivery()
+                        try:
+                            delivery.setUp()
+                            self.check_final_read(delivery, backend, mode, revision)
+                        finally:
+                            delivery.doCleanups()
+
+    def check_final_read(self, delivery, backend, mode, revision):
+        if mode != "create":
+            delivery.deliver(201, b"A", "a"*64)
+        delivery.prepare(202, b"A" if mode == "reuse" else b"B", "b"*64)
+        arn = delivery.arn(backend)
+        original = delivery.aws
+        reads = 0
+
+        def interfere(service, action, *args):
+            nonlocal reads
+            if action == "get-alias" and arn in args and "smoke" in delivery.events:
+                reads += 1
+                if reads == 3:
+                    alias = delivery.aliases[arn].copy()
+                    if revision is None:
+                        del alias["RevisionId"]
+                    else:
+                        alias["RevisionId"] = revision
+                    delivery.aliases[arn] = alias
+            return original(service, action, *args)
+
+        delivery.aws = interfere
+        with self.assertRaisesRegex(ReleaseRefused, "alias"):
+            product.main(delivery.env, "deploy")
+        self.assertEqual(reads, 3)
+        self.assertIn(delivery.attempt+"start", delivery.objects)
+        self.assertNotIn(delivery.attempt+"success", delivery.objects)
+
+    def test_incomplete_or_wrong_revision(self):
+        self.check_interference("acl", "update-alias", "stale")
+        for mode in ("create-alias", "update-alias", "reuse"):
+            for fault in (("read",) if mode == "reuse" else ("read", "missing", "", " ", 1, "wrong")):
+                with self.subTest(mode=mode, fault=fault):
+                    self.check_interference("acl", mode, fault)
 
 
 class ProductGate(unittest.TestCase):
@@ -179,22 +535,29 @@ class ProductGate(unittest.TestCase):
         alias_revision = "first"
         def read(service, action, *args):
             if action == "head-object":
-                return dict(VersionId="v1", ChecksumSHA256=proof)
+                return dict(VersionId="v1", ChecksumSHA256=checksum, ServerSideEncryption="AES256")
             arn = args[1]
             if action == "get-alias":
                 return dict(AliasArn=arn+":test", FunctionVersion="1", RevisionId=alias_revision)
             self.assertEqual(action, "get-function-configuration")
             return dict(FunctionArn=arn+":1", CodeSha256=checksum, State="Active", Handler=arn.split("-")[-1])
 
-        with patch.object(stack, "history", return_value=(versions, [])):
+        def history(call, args, key, **kwargs):
+            if key == "package":
+                return [dict(Key=key, VersionId="v1", IsLatest=True)], []
+            return versions, []
+        with patch.object(stack, "history", side_effect=history), patch.object(product, "prior_delivery") as prior:
             def observe():
-                return product.ownership(read, (), prefix, ACCOUNT, IDS, specs)
+                return product.ownership(read, (), prefix, ACCOUNT, IDS, specs, {}, "fixture")
             self.assertTrue(all(s["new"] for s in observe().values()))
             versions.extend(dict(Key=prefix+"/attempts/1/"+k, VersionId="v1", LastModified="today",
                                  IsLatest=True) for k in ("start", "success"))
-            proof = product.ownership_checksum({
+            proof = stack.fingerprint({
                 name: product.installed_backend(read, ACCOUNT, IDS[name+"_api_id"], name, spec["configuration"])
                 for name, spec in specs.items()})
+            prior.return_value = dict(installed=proof, lineage="fixture", functions=stack.fingerprint({}),
+                                      package=dict(bucket=tf.release_bucket(BACKEND), key="package", version="v1",
+                                                   sha256_b64=checksum))
             self.assertFalse(any(s["new"] for s in observe().values()))
             alias_revision = "replaced"
             with self.assertRaises(ReleaseRefused):
@@ -336,9 +699,11 @@ class ProductGate(unittest.TestCase):
                        ("PLAN", "success", "storage_inspected", "skipped", "skipped", ""),
                        ("APPLY", "success", "storage_changed", "skipped", "success", "success"),
                        ("APPLY", "success", "unchanged", "success", "skipped", ""),
-                       ("APPLY", "success", "changed", "skipped", "success", "success")):
+                       ("APPLY", "success", "review", "skipped", "success", "success")):
             env = dict(zip(("OPERATION", "PLAN", "OUTCOME", "PLAN_PRODUCT", "APPLY", "APPLY_PRODUCT"), values))
-            env.update(dict.fromkeys(("STORAGE", "WAIT", "CONTINUED"), "success" if values[2] == "storage_changed" else "skipped"))
+            if values[2] not in ("review", "inspected"):
+                self.assertNotEqual(subprocess.run(["bash", "-c", script], env=env).returncode, 0)
+                continue
             self.assertEqual(subprocess.run(["bash", "-c", script], env=env).returncode, 0)
             for key in env:
                 for value in ("failure", "cancelled", "skipped", "", "success"):
@@ -368,12 +733,14 @@ class ProductGate(unittest.TestCase):
         fields = dict(STACK="success", READY="", REVIEW="")
         saved = env | dict(STACK="success", GITHUB_JOB="plan", OUTCOME="changed", RELEASE="",
                            READY="true", REVIEW=review)
-        self.assertIsNone(product.terminal(saved))
+        with self.assertRaises(ReleaseRefused):
+            product.terminal(saved)
+        with self.assertRaises(ReleaseRefused):
+            product.validate(env, noop)
         for delta in ({"READY": ""}, {"REVIEW": ""}, {"RELEASE": noop}):
             with self.assertRaises(ReleaseRefused):
                 product.terminal(saved | delta)
         for raw, branch in [
-            (noop, dict(GITHUB_JOB="plan", OUTCOME="unchanged", RELEASE=noop)),
             (applied, dict(GITHUB_JOB="apply", OUTCOME="applied", RELEASE=applied,
                            REVIEW_DIGEST=review)),
         ]:
@@ -640,7 +1007,7 @@ class ProductGate(unittest.TestCase):
                     raise subprocess.CalledProcessError(254, "fixture", output=b"", stderr=absence)
                 if action in ("create-function", "create-alias"):
                     writes.append(action)
-                    return {"Version": "1"}
+                    return {"Version": "1"} if action == "create-function" else {"RevisionId": "alias"}
                 if action == "get-alias":
                     return dict(AliasArn=arn+":test", FunctionVersion="1", RevisionId="alias")
                 if action == "get-function-configuration":
@@ -660,7 +1027,7 @@ class ProductGate(unittest.TestCase):
                     self.assertEqual(reuse()["version"], "1")
                     self.assertEqual(writes, ["create-function", "create-alias"])
                     writes.clear()
-                product.private_grants(call, arn, "1")
+                product.private_grants(call, arn, "1", "alias")
                 self.assertEqual(reads[-3:], [None, "test", "1"])
             for fail_at in range(1, 7):
                 for fault in ({}, {"Policy": '{"Statement":[{"Principal":"*","Effect":"Allow"}]}'},
@@ -699,8 +1066,9 @@ class ProductGate(unittest.TestCase):
                                          FunctionArn=arn + (":2" if published else ""),
                                          CodeSha256="checksum" if published else "previous")
                 if action == "get-alias":
-                    return dict(AliasArn=arn + ":test", RevisionId="alias",
-                                FunctionVersion="2" if new or "update-alias" in calls else "1")
+                    moved = new or "update-alias" in calls
+                    return dict(AliasArn=arn + ":test", RevisionId="next" if moved else "alias",
+                                FunctionVersion="2" if moved else "1")
                 if action == "get-policy":
                     source = f"arn:aws:execute-api:us-east-2:{account}:{IDS['acl_api_id']}/v1/"
                     return dict(Policy=json.dumps({"Statement": [dict(Sid=sid, Effect="Allow",
@@ -710,6 +1078,8 @@ class ProductGate(unittest.TestCase):
                                          ("AllowVersionRead","GET/version"))]}))
                 if action.startswith("update"):
                     self.assertIn("--revision-id", args)
+                if action in ("create-alias", "update-alias"):
+                    return {"RevisionId": "next"}
                 return {"Version": "2"}
 
             product.install(call, account, IDS["acl_api_id"], "acl", spec, package, lambda: None)
@@ -721,10 +1091,13 @@ class ProductGate(unittest.TestCase):
     def test_product_sequence_stops_on_state_lambda_console_or_smoke_failure(self):
         env = environment()
         state = dict(resources=IDS, serial=2, lineage="fixture", version="one")
-        package = {"version": "zip-version"}
-        env["RELEASE"] = product.receipt(env, state, "unchanged", "", package, stack.fingerprint([[], {}]))
+        package = dict(version="zip-version", bucket="fixture", key="key", sha256_b64="checksum")
+        intent = package | dict(run="101", artifact_id="105")
+        env["RELEASE"] = product.receipt(env, state, "applied", "d"*64, intent, "c"*64)
+        self.enterContext(patch.object(stack, "product_history", return_value="c"*64))
         data = product.validate(env, env["RELEASE"])
-        runtime = {"backends": {"issuer": {}, "network": {}, "acl": {}, "processor": {}}}
+        runtime = {"backends": dict.fromkeys(("issuer", "network", "acl", "processor"),
+                                              dict(configuration={}, sha256_b64="checksum"))}
 
         self.enterContext(patch.object(stack, "plan_retention", return_value="current"))
 
@@ -758,7 +1131,7 @@ class ProductGate(unittest.TestCase):
                 self.assertEqual(api, IDS.get(backend + "_api_id"))
                 self.assertEqual(artifact, package)
                 record(backend)
-                return dict(arn=backend, version="1")
+                return dict(arn=backend, version="1", revision="rev-"+backend)
 
             with self.subTest(failure=failure), TemporaryDirectory() as tmp, ExitStack() as mocks:
                 def mock(module, name, **kwargs):
@@ -776,8 +1149,12 @@ class ProductGate(unittest.TestCase):
                 marker = mock(stack, "put_once", return_value={"ChecksumSHA256": "verified"},
                               side_effect=stack.put_once if failure == "reservation" else None)
                 mock(product, "install", side_effect=install)
-                mock(product, "private_grants")
-                mock(product, "ownership", side_effect=lambda *args: args[-1])
+                grants = mock(product, "verify_grant")
+                mock(product, "ownership", side_effect=lambda *args: args[-3])
+                mock(product, "live_functions", return_value={})
+                mock(product, "install_functions", return_value={})
+                mock(product, "installed_backend", side_effect=lambda *args: dict(
+                    arn=args[-2], version="1", revision="rev-"+args[-2]))
                 mock(product, "inspect_console", return_value={},
                      side_effect=ReleaseRefused("conflict") if failure == "preflight" else None)
                 mock(product, "stage_console", side_effect=lambda *args, **kw: record("console"))
@@ -794,7 +1171,10 @@ class ProductGate(unittest.TestCase):
                     self.assertEqual(marker.call_count, 0 if early else 1)
                 else:
                     product.deploy(*args)
-                    self.assertIs(publication.call_args.kwargs["publish"], False)
+                    self.assertEqual([c.args[1] for c in grants.call_args_list], list(runtime["backends"]))
+                    self.assertEqual([c.args[3] for c in grants.call_args_list],
+                                     ["rev-"+name for name in runtime["backends"]])
+                    self.assertEqual(publication.call_args.kwargs["authorized"], intent)
                     self.assertEqual(events, sequence)
                     self.assertTrue(marker.call_args.args[2].endswith("/success"))
                     start = marker.call_args_list[0].args[2]
@@ -802,7 +1182,8 @@ class ProductGate(unittest.TestCase):
 
     def test_managed_attempt_loss_before_product_reservation(self):
         env = environment()
-        package = {"version": "zip-version"}
+        package = dict(version="zip-version", run="101", artifact_id="105")
+        self.enterContext(patch.object(product, "live_functions", return_value={}))
         bucket = BACKEND["state_bucket"]
         prefix = f"first-test/{bucket}/"
         review = "d"*64
@@ -833,8 +1214,11 @@ class ProductGate(unittest.TestCase):
                          LastModified="2026-12-18T12:00:00+00:00")
                     for k, body in objects.items() if k.startswith(scope)])
             key = args[args.index("--key")+1]
-            if action == "head-object":
-                return dict(VersionId=version, ServerSideEncryption="AES256",
+            if action in ("head-object", "get-object"):
+                if action == "get-object":
+                    Path(args[-1]).write_bytes(objects[key])
+                return dict(VersionId=version, ServerSideEncryption="AES256", ETag='"fixture"',
+                            ContentLength=len(objects[key]),
                             ChecksumSHA256=stack.base64.b64encode(stack.hashlib.sha256(objects[key]).digest()).decode())
             self.assertEqual(action, "put-object")
             writes.append(key)
@@ -845,24 +1229,16 @@ class ProductGate(unittest.TestCase):
         for version in ("ver1", "null"):
             state = dict(resources=IDS, serial=3, lineage="test", version=version,
                          managed_storage=True, storage_only=False)
-            storage = {prefix+"storage/attempts/101/"+k: b"storage" for k in ("start","success")}
+            storage = {prefix+"storage/attempts/101/start": b"101:" + b"a"*64,
+                       prefix+"storage/attempts/101/success": b"s"*32}
             stack_keys = {prefix+"stack/attempts/202/"+k: f"202:{review}".encode() for k in ("start","success")}
             objects = storage | stack_keys
             args = ("--bucket", bucket)
-            noop = stack.product_history(read, args, bucket, state, "203", "")
-            next_env = env | {"GITHUB_RUN_ID": "203"}
-            next_env["RELEASE"] = product.receipt(next_env, state, "unchanged", "", package, noop)
-            next_data = product.validate(next_env, next_env["RELEASE"])
-            writes.clear()
-            with patch.dict(objects, {BACKEND["state_key"]: b"state"}), patch.object(stack, "read_state", return_value=state):
-                with self.assertRaisesRegex(ReleaseRefused, "reached reservation"):
-                    product.deploy(next_env, BACKEND, next_data, {"backends": {}}, None, work)
-            self.assertEqual(writes, [prefix+"product/attempts/203/start"])
-            with self.assertRaisesRegex(ReleaseRefused, "does not match"):
+            with self.assertRaisesRegex(ReleaseRefused, "approved APPLY"):
                 stack.product_history(read, args, bucket, state, "202", "")
             with patch.dict(objects, {prefix+"stack/attempts/202/start": b"changed"}):
-                with self.assertRaisesRegex(ReleaseRefused, "inconsistent stack"):
-                    stack.product_history(read, args, bucket, state, "203", "")
+                with self.assertRaisesRegex(ReleaseRefused, "attempt receipt changed"):
+                    stack.product_history(read, args, bucket, state, "202", review)
             with self.assertRaisesRegex(ReleaseRefused, "storage receipt changed"):
                 stack.product_history(read, args, bucket, state, "202", review,
                                       storage_proof=(prefix+"storage/attempts/101/success", b"prior"))
@@ -938,7 +1314,7 @@ class ProductGate(unittest.TestCase):
                     delay("before-update")
                     return json.dumps(config | dict(FunctionArn=arn, State="Active", LastUpdateStatus="Successful",
                                                     CodeSha256="previous", RevisionId="revision"))
-                return json.dumps(config | dict(FunctionArn=arn+":2", State="Active", CodeSha256="checksum"))
+                return json.dumps(config | dict(FunctionArn=arn+":2", State="Active", CodeSha256="A"*43+"="))
             if action == "get-alias":
                 return json.dumps(dict(AliasArn=arn+":test", RevisionId="alias",
                                        FunctionVersion="2" if spec["new"] else "1"))
@@ -946,6 +1322,8 @@ class ProductGate(unittest.TestCase):
                 return json.dumps({"Policy": json.dumps({"Statement": grant[arn]})})
             writes.append(action)
             delay(action)
+            if action == "create-alias":
+                return '{"RevisionId":"alias"}'
             if action == "add-permission":
                 grant.setdefault(arn, []).append(dict(Sid=args[args.index("--statement-id")+1], Effect="Allow", Principal={"Service": "apigateway.amazonaws.com"},
                              Action="lambda:InvokeFunction", Resource=arn+":test",
@@ -956,14 +1334,18 @@ class ProductGate(unittest.TestCase):
         self.enterContext(patch.object(product, "aws", side_effect=aws))
         self.enterContext(patch.object(product, "stage_console", side_effect=lambda *a, **k: delay("console")))
         self.enterContext(patch.object(product, "serve_console"))
-        self.enterContext(patch.object(product, "ownership", side_effect=lambda *args: args[-1]))
+        self.enterContext(patch.object(product, "ownership", side_effect=lambda *args: args[-3]))
+        self.enterContext(patch.object(product, "live_functions", return_value={}))
+        self.enterContext(patch.object(product, "install_functions", return_value={}))
         self.enterContext(patch.object(product, "check_runner_cutover", side_effect=lambda *a, **k: delay("verified")))
         full = (["start"] + ["create-function", "create-alias"]*2
                 + ["create-function", "create-alias", "add-permission"]*2 + ["add-permission", "smoke", "success"])
-        for outcome in ("unchanged", "applied"):
+        for outcome in ("applied",):
+            package["sha256_b64"] = spec["sha256_b64"] = "A"*43+"="
             clock.return_value = 1000
             env = environment()
-            env["RELEASE"] = product.receipt(env, state, outcome, "" if outcome == "unchanged" else "b"*64, package, "c"*64)
+            env["RELEASE"] = product.receipt(env, state, outcome, "b"*64,
+                                             package | dict(run="101", artifact_id="105"), "c"*64)
             data = product.validate(env, env["RELEASE"])
             for stop, count in (("state", 0), ("after-start", 1), ("wait", 2), ("create-alias", 3),
                                 ("console", 12), ("verified", 13)):

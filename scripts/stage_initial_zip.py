@@ -1,4 +1,6 @@
-"""Immutable publication inside the protected full PLAN; APPLY can only read."""
+"""Observe immutable delivery intent. Only the reserved release writer may publish."""
+import base64
+import hashlib
 from installation import prerequisite
 from provision_test import (
     candidate_zip, history, put_once, require, require_current_main, verify_artifact, verify_private_bucket,
@@ -8,7 +10,7 @@ from terraform_test_plan import BACKENDS, release_bucket
 import release_storage
 
 
-def stage(read, work, account, commit, coordinates, *, role, publish=True):
+def stage(read, work, account, commit, coordinates, *, role, absent=False, authorized=None):
     bucket, run, artifact, digest = coordinates
     binding = dict(account=account, role=role)
     require(bucket == release_bucket(binding), "unexpected ZIP storage")
@@ -18,6 +20,11 @@ def stage(read, work, account, commit, coordinates, *, role, publish=True):
             "incomplete TEST REST backend package; refusing publication")
     args = ("--bucket", bucket, "--expected-bucket-owner", account)
     key = f"releases/test/{manifest}/lambda.zip"
+    intent = dict(bucket=bucket, key=key, version=None, run=run, artifact_id=artifact_id,
+                  size=path.stat().st_size, sha256_b64=base64.b64encode(hashlib.sha256(path.read_bytes()).digest()).decode())
+    if absent:
+        require(authorized is None, "cannot publish to absent storage")
+        return intent
     with prerequisite("verify existing private versioned Ohio release storage and read access before ZIP staging."):
         verify_private_bucket(read, args)
         release_storage.verify(read, binding)
@@ -26,12 +33,17 @@ def stage(read, work, account, commit, coordinates, *, role, publish=True):
     require_current_main()
     if versions:
         result, = versions
+        intent["version"] = result["VersionId"]
+        require(authorized is None or intent == authorized, "reviewed ZIP changed")
     else:
-        require(publish, "missing reviewed publication: immutable CI Lambda ZIP version absent; read-only phase cannot stage it")
+        if authorized is None:
+            return intent
+        require(intent == authorized, "reviewed ZIP disappeared or changed")
         result = put_once(read, args, key, path)
         versions, deletes = history(read, args, key)
     require(not deletes and len(versions) == 1 and versions[0]["Key"] == key and versions[0]["IsLatest"]
             and versions[0]["VersionId"] == result["VersionId"], "unconfirmed ZIP publication; reconcile")
     release_storage.verify(read, binding)
     package = verify_artifact(read, path, {"bucket": bucket, "key": key, "version": result["VersionId"]}, account)
-    return package | {"run": run, "artifact_id": artifact_id}
+    require(package["sha256_b64"] == intent["sha256_b64"], "changed CI ZIP")
+    return intent | package

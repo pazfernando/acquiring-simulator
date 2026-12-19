@@ -16,4 +16,8 @@ flowchart TB
   CON -->|"Owner check on each HTTP page"| STORE
   STORE -->|"Stream"| WS["Notifier · observation only"]
   WS -->|"WSS · observation JWT and owner check"| UI
-  REL["Release session"] -->|"IAM · GET /version only"| ACL
+  PLAN["Full TEST plan · stack and applicable ZIP storage"] -->|"Independent review · even no change"| APPLY["Apply exact saved plan once"]
+  APPLY -->|"Verify state and storage · clear session"| WAIT["New versioning: wait 905 seconds"]
+  WAIT --> REL["Release session · reserve and verify immutable ZIP"]
+  REL -->|"Install four backends and three stack functions"| READY["Check code and configuration · serve console last"]
+  REL -->|"IAM · GET /version only"| ACL

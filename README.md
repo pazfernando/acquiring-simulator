@@ -55,15 +55,12 @@ Defaults are local-development placeholders only; no credentials are committed.
 ## Delivery configuration
 
 CI tests and publishes one immutable protected-main candidate. **deploy-product**
-is the single TEST operator workflow. Its full Terraform PLAN approval covers
-product execution only on verified no-change. Changes require independent
-APPLY approval and successful application of the exact reviewed plan. The
-terminal job verifies deployed outputs, installs product Lambdas, stages the
-console and runs technical smoke. On confirmed first-use storage absence,
-standalone **PLAN** previews storage only. **APPLY** uses separate exact
-storage and stack reviews in one dispatch. Otherwise **PLAN** inspects the
-full stack and may conditionally stage the missing verified CI ZIP in
-existing release storage. It cannot pass a plan to APPLY or release. Both
+is the single TEST operator workflow. PLAN inspects the full stack, including
+the release bucket and controls on confirmed fresh absence. It never stages
+software. APPLY requires independent review of its own exact saved plan,
+even with zero changes. Only after successful application, state and storage
+verification may the release session publish the immutable CI ZIP, install
+all seven functions, serve the console and run technical smoke. Both
 use the existing `test` Environment and its OIDC role. No local AWS setup.
 
 **Hosted delivery remains blocked.** See [TEST operation and limits](docs/aws-operation-a.md#manual-test-terraform)

@@ -84,7 +84,9 @@ public final class WsConnectAuthorizerHandler implements RequestStreamHandler {
         var lease = new WsNotifierHandler.Lease(principal, mandate,
                 Math.min(expires.getEpochSecond(), now.plusSeconds(900).getEpochSecond()),
                 java.util.UUID.randomUUID().toString(), null, null, false);
-        authority.set(WireJson.write(lease));
+        var serialized = WireJson.write(lease);
+        if (clock.instant().getEpochSecond() >= lease.expiry()) return null;
+        authority.set(serialized);
         return principal.subject();
     }
 }

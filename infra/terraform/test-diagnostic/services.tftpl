@@ -57,17 +57,17 @@ locals {
           Null                      = { "dynamodb:LeadingKeys" = "false" }
         }
       }
-    ], local.test_processor ? [] : [{
-      Effect   = "Allow"
-      Action   = "dynamodb:ConditionCheckItem"
-      Resource = local.registry
-      Condition = {
-        StringEquals = { "dynamodb:EnclosingOperation" = "TransactWriteItems" }
-        "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = [
-          "ENV#test#MANDATE#*"
-        ] }
-        Null = { "dynamodb:LeadingKeys" = "false" }
-      }
+      ], local.test_processor ? [] : [{
+        Effect   = "Allow"
+        Action   = "dynamodb:ConditionCheckItem"
+        Resource = local.registry
+        Condition = {
+          StringEquals = { "dynamodb:EnclosingOperation" = "TransactWriteItems" }
+          "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = [
+            "ENV#test#MANDATE#*"
+          ] }
+          Null = { "dynamodb:LeadingKeys" = "false" }
+        }
     }], [for grant in local.network_grants : grant if local.test_processor])
   }
 }

@@ -140,7 +140,7 @@ public final class ConsoleHistoryRoute {
             EventContext context = contextOf(mandate, transactionId);
             Page response;
             try {
-                response = page(context, query, now, mandate);
+                response = page(context, query, now, mandate, principal);
             } finally {
                 reauthenticateAfterRead(request, principal, mandate);
             }
@@ -155,14 +155,22 @@ public final class ConsoleHistoryRoute {
 
     private record Page(String json, Instant expiresAt) { }
 
-    private Page page(EventContext context, ConsoleHistoryQuery query, Instant started, Mandate mandate) {
+    private void requireLive(ConsolePrincipal principal) {
+        if (expired(principal, clock.instant())) throw new HistoryRefusal(error(401, "UNAUTHENTICATED", null));
+    }
+
+    private Page page(EventContext context, ConsoleHistoryQuery query, Instant started, Mandate mandate,
+            ConsolePrincipal principal) {
+        requireLive(principal);
         EventHead head = requireHead(context);
         if (!mandate.owns(head)) throw new HistoryRefusal(error(403, "CONTEXT_DENIED", null));
         if (head == null) throw new HistoryRefusal(error(404, "NOT_FOUND", null));
         if (query.afterSequence() > head.lastSequence()) throw new HistoryRefusal(error(400, "INVALID_CURSOR", null));
         long start = Math.max(query.afterSequence(), head.firstRetainedSequence() - 1);
+        requireLive(principal);
         List<RecordedEvent> rows = start == head.lastSequence() ? List.of()
                 : readRange(context, start, head.lastSequence(), query.limit());
+        requireLive(principal);
         EventHead current = requireHead(context);
         if (!mandate.owns(current)) throw new HistoryRefusal(error(403, "CONTEXT_DENIED", null));
         if (current == null) throw new HistoryRefusal(error(404, "NOT_FOUND", null));
@@ -401,6 +409,7 @@ public final class ConsoleHistoryRoute {
 
     private void reauthenticateAfterRead(ConsoleHttpRequest request, ConsolePrincipal before,
             Mandate mandate) {
+        requireLive(before);
         Instant now = clock.instant();
         ConsolePrincipal after;
         try {
@@ -415,6 +424,7 @@ public final class ConsoleHistoryRoute {
                 || !after.audience().equals(before.audience())) {
             throw new HistoryRefusal(error(401, "UNAUTHENTICATED", null));
         }
+        requireLive(before);
         Mandate mandateAfter;
         try {
             mandateAfter = requireMandate(after);

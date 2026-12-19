@@ -25,9 +25,11 @@ class InitialZip(unittest.TestCase):
         self.path.write_bytes(b"synthetic verified CI bytes")
         self.digest = base64.b64encode(hashlib.sha256(self.path.read_bytes()).digest()).decode()
         self.calls = []
-        self.stage = partial(staging.stage, role=BACKEND["role"])
+        self.inspect = partial(staging.stage, role=BACKEND["role"])
         self.enterContext(patch.object(staging, "require_current_main"))
         self.enterContext(patch.object(staging, "candidate_zip", return_value=(self.path, "105", "b"*64)))
+        intent = self.inspect(self.store, self.work, ACCOUNT, "a"*40, self.coords, absent=True)
+        self.stage = partial(self.inspect, authorized=intent)
 
     def store(self, service, action, *args):
         self.assertEqual(service, "s3api")
@@ -60,8 +62,8 @@ class InitialZip(unittest.TestCase):
 
     def test_single_verified_write_produces_consumable_receipt(self):
         receipt = self.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
-        self.assertTrue(plan.package_valid(receipt))
-        self.assertEqual(receipt, self.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords))
+        self.assertTrue(plan.package_valid({k:v for k,v in receipt.items() if k != "size"}))
+        self.assertEqual(receipt, self.inspect(self.store, self.work, ACCOUNT, "a"*40, self.coords))
         self.assertEqual(self.calls.count("put-object"), 1)
         self.assertEqual(self.calls[-1], "head-object")
 
@@ -108,7 +110,7 @@ class InitialZip(unittest.TestCase):
     def test_rejected_ci_never_reaches_storage(self):
         staging.candidate_zip.side_effect = ReleaseRefused("unverified")
         with self.assertRaises(ReleaseRefused):
-            self.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
+            self.inspect(self.store, self.work, ACCOUNT, "a"*40, self.coords)
         self.assertFalse(self.calls)
 
     def test_conditional_conflict_or_changed_history_never_retries(self):
@@ -132,12 +134,11 @@ class InitialZip(unittest.TestCase):
         self.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
         self.path.write_bytes(b"changed candidate")
         with self.assertRaisesRegex(ReleaseRefused, "differs"):
-            self.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
+            self.inspect(self.store, self.work, ACCOUNT, "a"*40, self.coords)
         self.assertEqual(self.calls.count("put-object"), 1)
 
     def test_apply_never_republishes(self):
-        with self.assertRaises(ReleaseRefused):
-            self.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords, publish=False)
+        self.assertIsNone(self.inspect(self.store, self.work, ACCOUNT, "a"*40, self.coords)["version"])
         self.assertNotIn("put-object", self.calls)
 
     def test_uncertain_completion_requires_readback_and_never_rewrites(self):
@@ -148,6 +149,6 @@ class InitialZip(unittest.TestCase):
             return result
         with self.assertRaises(TimeoutError):
             self.stage(interrupted, self.work, ACCOUNT, "a"*40, self.coords)
-        self.stage(self.store, self.work, ACCOUNT, "a"*40, self.coords)
+        self.inspect(self.store, self.work, ACCOUNT, "a"*40, self.coords)
         self.assertEqual(self.calls.count("put-object"), 1)
         self.assertEqual(self.calls[-1], "head-object")

@@ -68,7 +68,7 @@ jobs:
 
   plan:
     name: Plan the test stack
-    outputs: &plan_outputs
+    outputs:
       outcome: ${{ steps.stack.outputs.outcome }}
       product: ${{ steps.product.outcome }}
       apply_ready: ${{ steps.stack.outputs.apply_ready }}
@@ -131,9 +131,12 @@ jobs:
       - name: Clear Terraform session before product binding
         if: always()
         run: printf '%s\n' AWS_ACCESS_KEY_ID= AWS_SECRET_ACCESS_KEY= AWS_SESSION_TOKEN= >> "$GITHUB_ENV"
+      - name: Allow newly enabled ZIP versioning to propagate without credentials
+        if: github.job == 'apply' && steps.stack.outputs.propagation == 'true'
+        run: sleep 905
       - name: Verify stack handoff and terminal authorization
         id: terminal
-        if: inputs.operation == 'APPLY' && github.job != 'storage_apply' && steps.stack.outputs.outcome != 'storage_changed'
+        if: inputs.operation == 'APPLY' && github.job == 'apply'
         env: &product_inputs
           OPERATION: ${{ inputs.operation }}
           CANDIDATE: ${{ inputs.candidate }}
@@ -174,53 +177,15 @@ jobs:
         env: *product_inputs
         run: python3 -B scripts/deploy_product.py deploy
 
-  storage_apply:
-    name: Apply the reviewed TEST ZIP storage plan
+  apply:
+    name: Apply the reviewed test stack
     needs: [route, plan]
-    if: inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' && needs.plan.outputs.outcome == 'storage_changed' && needs.plan.outputs.product == 'skipped' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != ''
+    if: inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' && needs.plan.outputs.outcome == 'review' && needs.plan.outputs.product == 'skipped' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != ''
     environment: ${{ inputs.target }}
     env:
       REVIEW_DIGEST: ${{ needs.plan.outputs.review_digest }}
     runs-on: ubuntu-latest
-    timeout-minutes: 24
-    concurrency: *writer
-    permissions: *writer_permissions
-    outputs: *plan_outputs
-    steps: *writer_steps
-
-  propagation:
-    needs: storage_apply
-    if: needs.storage_apply.result == 'success' && needs.storage_apply.outputs.outcome == 'storage_applied' && needs.storage_apply.outputs.product == 'skipped'
-    permissions: {}
-    runs-on: ubuntu-latest
-    timeout-minutes: 18
-    steps:
-      - run: sleep 905
-
-  continued_plan:
-    name: Plan the full TEST stack after storage verification
-    needs: [route, propagation]
-    if: inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.propagation.result == 'success'
-    environment: ${{ inputs.target }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 24
-    concurrency: *writer
-    permissions: *writer_permissions
-    outputs: *plan_outputs
-    steps: *writer_steps
-
-  apply:
-    name: Apply the reviewed test stack
-    needs: [route, plan, storage_apply, propagation, continued_plan]
-    if: >-
-      !cancelled() && inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.route.result == 'success' && needs.plan.result == 'success' && needs.plan.outputs.product == 'skipped' && needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != '' &&
-      ((needs.plan.outputs.outcome == 'changed' && needs.storage_apply.result == 'skipped' && needs.propagation.result == 'skipped' && needs.continued_plan.result == 'skipped') ||
-      (needs.plan.outputs.outcome == 'storage_changed' && needs.storage_apply.result == 'success' && needs.propagation.result == 'success' && needs.continued_plan.result == 'success' && needs.continued_plan.outputs.outcome == 'changed' && needs.continued_plan.outputs.product == 'skipped' && needs.continued_plan.outputs.apply_ready == 'true' && needs.continued_plan.outputs.review_digest != '' && needs.continued_plan.outputs.review_digest != needs.plan.outputs.review_digest))
-    environment: ${{ inputs.target }}
-    env:
-      REVIEW_DIGEST: ${{ needs.continued_plan.result == 'success' && needs.continued_plan.outputs.review_digest || needs.plan.outputs.review_digest }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 24
+    timeout-minutes: 58
     concurrency: *writer
     permissions: *writer_permissions
     outputs:
@@ -228,7 +193,7 @@ jobs:
     steps: *writer_steps
 
   result:
-    needs: [plan, storage_apply, propagation, continued_plan, apply]
+    needs: [plan, apply]
     if: ${{ !cancelled() }}
     permissions: {}
     runs-on: ubuntu-latest
@@ -242,19 +207,10 @@ jobs:
           PLAN_PRODUCT: ${{ needs.plan.outputs.product }}
           APPLY: ${{ needs.apply.result }}
           APPLY_PRODUCT: ${{ needs.apply.outputs.product }}
-          STORAGE: ${{ needs.storage_apply.result }}
-          WAIT: ${{ needs.propagation.result }}
-          CONTINUED: ${{ needs.continued_plan.result }}
         run: |
-          case "$OUTCOME:$STORAGE:$WAIT:$CONTINUED" in
-            storage_changed:success:success:success) ;;
-            inspected:skipped:skipped:skipped|storage_inspected:skipped:skipped:skipped|changed:skipped:skipped:skipped|unchanged:skipped:skipped:skipped) ;;
-            *) echo "::error::Invalid TEST storage transition"; exit 1 ;;
-          esac
           case "$OPERATION:$PLAN:$OUTCOME:$PLAN_PRODUCT:$APPLY:$APPLY_PRODUCT" in
-            PLAN:success:storage_inspected:skipped:skipped:) echo "STORAGE ONLY; full stack not inspected; no deployment" ;;
             PLAN:success:inspected:skipped:skipped:) echo "INSPECTED; no deployment" ;;
-            APPLY:success:unchanged:success:skipped:|APPLY:success:changed:skipped:success:success|APPLY:success:storage_changed:skipped:success:success) echo "DEPLOYED; acceptance NOT_RUN" ;;
+            APPLY:success:review:skipped:success:success) echo "DEPLOYED; acceptance NOT_RUN" ;;
             PLAN:*) echo "::error::TEST inspection failed or incomplete"; exit 1 ;;
             *) echo "::error::DEPLOYMENT_FAILED; check plan, approval, apply and terminal product results"; exit 1 ;;
           esac

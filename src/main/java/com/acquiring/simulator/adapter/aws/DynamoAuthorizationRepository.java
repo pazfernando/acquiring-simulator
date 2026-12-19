@@ -18,7 +18,12 @@ import software.amazon.awssdk.services.dynamodb.model.*;
 public final class DynamoAuthorizationRepository implements AuthorizationRepository {
     private final DynamoDbClient db;
     private final String table;
+    private final Runnable beforeAccess;
     public DynamoAuthorizationRepository(DynamoDbClient db, String table) {
+        this(db, table, () -> {});
+    }
+    DynamoAuthorizationRepository(DynamoDbClient db, String table, Runnable beforeAccess) {
+        this.beforeAccess = Objects.requireNonNull(beforeAccess);
         this.db = db;
         this.table = Objects.requireNonNull(table);
     }
@@ -54,6 +59,7 @@ public final class DynamoAuthorizationRepository implements AuthorizationReposit
         return item;
     }
     private Optional<Map<String, AttributeValue>> get(String pk, String sk) {
+        beforeAccess.run();
         var item = db.getItem(GetItemRequest.builder().tableName(table).key(key(pk, sk))
                 .consistentRead(true).build()).item();
         return item == null || item.isEmpty() ? Optional.empty() : Optional.of(item);
@@ -298,6 +304,7 @@ public final class DynamoAuthorizationRepository implements AuthorizationReposit
     }
     @Override public void appendRejection(RejectionAudit r) { append(item("REJ#" + r.id(), "META", r)); }
     private void append(Map<String, AttributeValue> item) {
+        beforeAccess.run();
         db.putItem(PutItemRequest.builder().tableName(table).item(item)
                 .conditionExpression("attribute_not_exists(pk)").build());
     }

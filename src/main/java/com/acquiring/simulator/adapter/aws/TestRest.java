@@ -133,9 +133,11 @@ final class TestRest {
             TestMandates.match(binding, ChannelRequestValidator.validate(body), body);
         }
         Runnable recheck = () -> {
+            check(clock.instant().isBefore(binding.validUntil()));
             check(binding.equals(mandates.current(reference, clock.instant())));
             check(clock.instant().isBefore(binding.validUntil()));
         };
+        check(clock.instant().isBefore(binding.validUntil()));
         Reply reply = application.apply(new Request(binding, body, recheck));
         recheck.run();
         return reply;

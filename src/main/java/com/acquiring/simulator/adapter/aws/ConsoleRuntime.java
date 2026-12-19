@@ -75,7 +75,7 @@ final class ConsoleRuntime {
         String events = required(environment, "EVENT_TABLE");
         var authorizer = ConsoleTokenComposition.bearerAccessTokenAuthorizer(token,
                 HttpJwksSource.forConfiguration(token), clock);
-        var db = AwsRuntime.db();
+        var db = AwsRuntime.guardedDb();
         var mandates = new HostedDemoMandates(token.issuer(), token.demoSubject(), HostedDemoMandates.Purpose.HTTP);
         var history = new ConsoleHistoryRoute(authorizer, mandates,
                 context -> DynamoEventStore.readHead(db, events, context),
@@ -86,11 +86,13 @@ final class ConsoleRuntime {
                 ? new ConsoleAuthorizationRoute(authorizer, mandates,
                         (principal, mandate, request, body, now) -> {
                             var binding = TestMandates.issue(principal, mandate, request, body, now);
+                            if (!clock.instant().isBefore(binding.validUntil())) return ConsoleHttpResponse.empty(401);
                             TestMandates.save(db, registry, binding);
+                            if (!clock.instant().isBefore(binding.validUntil())) return ConsoleHttpResponse.empty(401);
                             var reply = TestAclTransport.from(environment, token.issuer(), clock)
-                                    .submit(request, body, binding.mandateRef());
-                            if (!mandate.equals(mandates.currentMandate(principal, "test"))
-                                    || !clock.instant().isBefore(binding.validUntil())) {
+                                    .submit(request, body, binding.mandateRef(), binding.validUntil());
+                            if (!clock.instant().isBefore(binding.validUntil())
+                                    || !mandate.equals(mandates.currentMandate(principal, "test"))) {
                                 return ConsoleHttpResponse.empty(403);
                             }
                             return reply;

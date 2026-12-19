@@ -25,6 +25,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import software.amazon.awssdk.core.SdkBytes;
+import software.amazon.awssdk.core.retry.RetryPolicy;
 import software.amazon.awssdk.services.apigatewaymanagementapi.ApiGatewayManagementApiClient;
 import software.amazon.awssdk.services.apigatewaymanagementapi.model.GoneException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
@@ -41,7 +42,11 @@ public final class WsNotifierHandler implements RequestStreamHandler {
     private final DynamoDbClient db;
     private final ConsoleHistoryMandateRegistry mandates;
     private final DynamoEventHistoryReader history;
-    private final BiConsumer<String, byte[]> post;
+    @FunctionalInterface
+    private interface Post {
+        void send(String connection, byte[] bytes, Duration remaining);
+    }
+    private final Post post;
     private final Consumer<String> disconnect;
     private final String table;
     private final String eventTable;
@@ -64,14 +69,18 @@ public final class WsNotifierHandler implements RequestStreamHandler {
         protocol = AwsRuntime.env("SUBPROTOCOL_NAME");
         eventTable = AwsRuntime.env("EVENT_TABLE");
         stream = AwsRuntime.env("EVENT_STREAM_ARN");
-        db = AwsRuntime.db();
+        db = AwsRuntime.guardedDb();
         history = new DynamoEventHistoryReader(db, eventTable);
         mandates = new HostedDemoMandates(AwsRuntime.env("OIDC_ISSUER_URL"), AwsRuntime.env("DEMO_SUBJECT"),
                 HostedDemoMandates.Purpose.OBSERVATION);
         var management = ApiGatewayManagementApiClient.builder().endpointOverride(endpoint).build();
         clock = Clock.systemUTC();
-        post = (connection, bytes) -> management.postToConnection(
-                b -> b.connectionId(connection).data(SdkBytes.fromByteArray(bytes)));
+        // A transport retry would skip the lease and routing checks. Keep cleanup independent.
+        var delivery = ApiGatewayManagementApiClient.builder().endpointOverride(endpoint)
+                .overrideConfiguration(c -> c.retryPolicy(RetryPolicy.none())).build();
+        post = (connection, bytes, remaining) -> delivery.postToConnection(
+                b -> b.connectionId(connection).data(SdkBytes.fromByteArray(bytes))
+                        .overrideConfiguration(c -> c.apiCallTimeout(remaining)));
         disconnect = connection -> management.deleteConnection(b -> b.connectionId(connection));
     }
 
@@ -81,7 +90,7 @@ public final class WsNotifierHandler implements RequestStreamHandler {
         this.clock = clock;
         this.db = db;
         this.mandates = mandates;
-        this.post = post;
+        this.post = (connection, bytes, remaining) -> post.accept(connection, bytes);
         this.disconnect = disconnect;
         this.table = table;
         this.eventTable = eventTable;
@@ -208,6 +217,7 @@ public final class WsNotifierHandler implements RequestStreamHandler {
             return control(connection, old, action, requested, generation);
         } catch (ConditionalCheckFailedException raced) {
             // Resolve the winner's binding instead of losing the protocol reply to a generic 409.
+            if (!live(lease)) return Map.of("statusCode", 403);
             var winner = read(connection);
             if (winner == null || !lease.equals(winner.state().lease())) return Map.of("statusCode", 409);
             if (winner.state().closing() || !current(lease)) {
@@ -257,10 +267,12 @@ public final class WsNotifierHandler implements RequestStreamHandler {
                 return reject(connection, old, requested, "SUBSCRIPTION_CONFLICT");
             }
             if (lease.mandate().terminalRef() != null && !watchable(lease, requested, true)) return Map.of("statusCode", 403);
+            if (!live(lease)) return Map.of("statusCode", 403);
             existing = new Control(action, requested, state.controls().size() + 1L, null);
             old = save(connection, old, state.change(requested.requestId(), existing));
         }
         if (existing.ack() == null) {
+            if (!live(lease)) return Map.of("statusCode", 403);
             var head = DynamoEventStore.readHead(db, eventTable, target(lease, requested));
             if (!lease.mandate().owns(head.orElse(null)) && !(head.isEmpty() && pending(lease, requested))) {
                 return Map.of("statusCode", 403);
@@ -269,11 +281,14 @@ public final class WsNotifierHandler implements RequestStreamHandler {
                     head.map(value -> value.firstRetainedSequence()).orElse(1L),
                     head.map(value -> value.expiryRevision()).orElse(0L));
             existing = new Control(action, requested, existing.generation(), ack);
+            if (!live(lease)) return Map.of("statusCode", 403);
             old = save(connection, old, old.state().change(requested.requestId(), existing));
         }
+        if (!live(lease)) return Map.of("statusCode", 403);
         if (lease.mandate().terminalRef() != null && !watchable(lease, requested, existing.ack().headSequence() == 0)) {
             return Map.of("statusCode", 403);
         }
+        if (!live(lease)) return Map.of("statusCode", 403);
         var response = frame("subscribed", lease, requested);
         response.put("generation", existing.generation());
         response.put("headSequence", existing.ack().headSequence());
@@ -324,6 +339,10 @@ public final class WsNotifierHandler implements RequestStreamHandler {
             var state = stored.state();
             var active = active(state);
             if (state.closing() || active == null || !target.equals(target(state.lease(), active.tuple()))) return;
+            if (!current(state.lease())) {
+                closeRevoked(connection, stored);
+                return;
+            }
             var terminal = state.lease().mandate().terminalRef();
             if (terminal != null && (!terminal.equals(record.terminalRef()) || !owns(state.lease(), active.tuple()))) return;
             var message = frame("event", state.lease(), active.tuple());
@@ -406,7 +425,7 @@ public final class WsNotifierHandler implements RequestStreamHandler {
 
     private void send(String connection, Stored expected, Map<String, Object> message, boolean bindRoute) {
         byte[] bytes = WireJson.write(message).getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > 4096) return;
+        if (bytes.length > 4096 || !live(expected.state().lease())) return;
         var before = read(connection);
         if (!matches(expected, before, bindRoute)) return;
         if (!current(expected.state().lease())) {
@@ -414,9 +433,11 @@ public final class WsNotifierHandler implements RequestStreamHandler {
             return;
         }
         var latest = read(connection);
-        if (!matches(expected, latest, bindRoute) || !live(expected.state().lease())) return;
+        if (!matches(expected, latest, bindRoute)) return;
+        var remaining = Duration.between(clock.instant(), Instant.ofEpochSecond(expected.state().lease().expiry()));
+        if (remaining.toMillis() < 1) return;
         try {
-            post.accept(connection, bytes);
+            post.send(connection, bytes, remaining);
         } catch (GoneException gone) {
             retire(connection, latest);
         }

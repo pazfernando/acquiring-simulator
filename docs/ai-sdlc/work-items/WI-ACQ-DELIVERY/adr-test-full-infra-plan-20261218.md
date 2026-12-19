@@ -1,0 +1,11 @@
+# TEST Operation A — review one complete infrastructure plan
+
+**Decision, 18 December 2026 · WI-ACQ-DELIVERY AC-01–08.** Fernando Paz's correction supersedes storage-first planning and separate storage approval in the [first installation decision](adr-test-first-install-20261218.md), PLAN-time ZIP staging and release on an unchanged PLAN. Keep all other installation, [private custody](../WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md), access and acceptance requirements.
+
+One native locked Terraform plan covers the isolated TEST root and external backend. Confirmed fresh absence includes the six protected release storage creates in that graph. Managed storage requires six verified no-ops. Conforming external storage stays external. Refuse ambiguous discovery, ownership or history. Show resource and output actions, counts and unknowns before any change. Standalone inspection discards the plan.
+
+Terraform creates the three Java functions from a fixed, local 131-byte archive containing only `INACTIVE.txt`. No handler can run; invocations during installation may fail and alarm. Regenerate and verify the exact bytes in both jobs. Ignore only code selectors and the creation hash; never use these as proof of installed software. Neither candidate code nor a predicted S3 version enters the plan.
+
+An APPLY dispatch requires independent review of its own complete saved bytes, candidate and target, including zero changes. Consume the plan once without replanning. Verify state, outputs, storage controls, attempt evidence and cleanup. Clear Terraform credentials and allow new versioning to propagate before the separate release session. Reserve the writer before conditionally publishing or reusing the verified immutable ZIP. Install the four versioned backends and three stack functions, verify code and configuration, and publish the console last.
+
+Refuse unproven previous code, drift or ambiguous partial effects. Preserve failed reservations for private reconciliation. Never interpret plan success, bootstrap creation or smoke as acceptance. Reassess historical FI-01 against the [presenter expiry decision](adr-test-presenter-expiry-20261219.md) and remaining access controls. Hosted verification and release clearance remain outstanding.

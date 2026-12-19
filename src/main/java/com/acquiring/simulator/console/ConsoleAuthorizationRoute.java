@@ -141,6 +141,8 @@ public final class ConsoleAuthorizationRoute {
         Objects.requireNonNull(acl);
         this.dispatch = (principal, submitted, body, now) -> {
             try {
+                var expiry = principal.expiresAt();
+                if (expiry == null || !clock.instant().isBefore(expiry)) return ConsoleHttpResponse.empty(401);
                 var mandate = mandates.currentMandate(principal.identity(), "test");
                 if (mandate == null || !mandate.acquirerRef().equals(submitted.acquirerRef())
                         || !mandate.merchantRef().equals(submitted.merchantRef())
@@ -148,7 +150,10 @@ public final class ConsoleAuthorizationRoute {
                             && !mandate.terminalRef().equals(submitted.terminalRef()))) {
                     return denial(Denial.CONTEXT_DENIED, now);
                 }
-                return acl.submit(principal, mandate, submitted, body, now);
+                var verifiedAt = clock.instant();
+                if (!verifiedAt.isBefore(expiry)) return ConsoleHttpResponse.empty(401);
+                var reply = acl.submit(principal, mandate, submitted, body, verifiedAt);
+                return clock.instant().isBefore(expiry) ? reply : ConsoleHttpResponse.empty(401);
             } catch (RuntimeException unavailable) {
                 return ConsoleHttpResponse.empty(503);
             }

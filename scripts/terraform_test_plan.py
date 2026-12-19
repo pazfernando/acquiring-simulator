@@ -78,6 +78,54 @@ class PlanError(Exception):
     pass
 
 
+_ABSENT = object()
+
+
+def same_value(left, right):
+    """JSON equality without Python's True == 1 coercion."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(same_value(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(map(same_value, left, right))
+    return left == right
+
+
+def reconcile(after, planned, mask):
+    """Check both projections against the unknown tree; return whether anything is pending."""
+    def valid(ok):
+        if not ok:
+            raise PlanError("inconsistent Terraform values or unknown mask")
+
+    if mask is True:
+        valid(after in (None, _ABSENT) and planned in (None, _ABSENT))
+        return True
+    if mask is False:
+        valid(after is not _ABSENT and same_value(after, planned))
+        return False
+    valid(isinstance(mask, (list, dict)))
+
+    def collection(side):
+        if side in (None, _ABSENT):
+            # Missing descendants must all be masked; a known leaf will fail below.
+            valid(mask)
+            return [_ABSENT] * len(mask) if isinstance(mask, list) else {}
+        valid(type(side) is type(mask))
+        return side
+
+    after, planned = collection(after), collection(planned)
+    pending = False
+    if isinstance(mask, list):
+        valid(len(after) == len(planned) == len(mask))
+        for parts in zip(after, planned, mask):
+            pending |= reconcile(*parts)
+    else:
+        for key in after.keys() | planned.keys() | mask.keys():
+            pending |= reconcile(after.get(key, _ABSENT), planned.get(key, _ABSENT), mask.get(key, False))
+    return pending
+
+
 def input_name(field):
     if field == "enable_test_live_trace":
         return "ENABLE_LIVE_TRACE"
@@ -595,6 +643,7 @@ def read_state(env, binding, work):
             return result
         if binding.get("release_outputs"):
             resources = release_outputs(snapshot, binding, writer_base=env.get("BASE_DOMAIN"))
+            result["functions"] = stack_functions(snapshot, binding["account"])
             from installation import verify_issuer_key
             issuer = next(r for r in snapshot["resources"] if r["mode"] == "managed" and r["type"] == "aws_kms_key")
             arn = issuer["instances"][0]["attributes"]["arn"]
@@ -603,8 +652,45 @@ def read_state(env, binding, work):
             return result | {"resources": resources, "issuer_public_sha256": public, "issuer_key_arn": arn}
         if binding.get("discover_network"):
             from test_preview import existing
+            if binding.get("product"):
+                from deploy_product import live_functions, previous_release
+                from provision_test import fingerprint
+                def read(*args):
+                    return aws_json(env, "TEST prior installation", *args)
+                functions = live_functions(read, {"functions": stack_functions(snapshot, binding["account"])})
+                proof = previous_release(read, backend_args(read, binding), f"first-test/{binding['state_bucket']}/product",
+                                         binding["account"], functions, result["lineage"])
+                result["code_proof"] = fingerprint([functions, proof])
             return result | existing(snapshot, binding)
         return result
+
+
+def stack_functions(snapshot, account):
+    from verify_test_release import RELEASE_FUNCTION_NAMES, RELEASE_FUNCTIONS, require
+    from package_candidate import handlers, ROOT
+    from test_terraform_root import INACTIVE_B64
+    result = {}
+    for row in snapshot["resources"]:
+        if row["mode"] != "managed" or row["type"] != "aws_lambda_function":
+            continue
+        address = f'{row["module"]}.aws_lambda_function.{row["name"]}'
+        instance, = row["instances"]
+        require(address in RELEASE_FUNCTION_NAMES and address not in result and
+                not {"index_key", "deposed", "status"} & instance.keys(), "foreign TEST function")
+        name = RELEASE_FUNCTION_NAMES[address]
+        v = instance["attributes"]
+        arn = f"arn:aws:lambda:{REGION}:{account}:function:{name}"
+        require(v["arn"] == arn and v["id"] == v["function_name"] == name and v["runtime"] == "java25"
+                and v["architectures"] == ["arm64"] and v["filename"] == "./inactive.zip"
+                and v["source_code_hash"] == INACTIVE_B64 and not v.get("layers")
+                and v["handler"] == handlers(ROOT)[RELEASE_FUNCTIONS[address]]
+                and v["role"] == f"arn:aws:iam::{account}:role/{name}", "unowned TEST function")
+        environment, = v["environment"]
+        result[name] = dict(FunctionArn=arn, FunctionName=name, Handler=v["handler"], Runtime="java25",
+                            Role=v["role"], Architectures=["arm64"], MemorySize=v["memory_size"],
+                            Timeout=v["timeout"], Environment=dict(Variables=environment["variables"]))
+    require(result.keys() == set(RELEASE_FUNCTION_NAMES.values()), "missing TEST functions")
+    return result
 
 
 def release_outputs(snapshot, binding, *, writer_base=None):
