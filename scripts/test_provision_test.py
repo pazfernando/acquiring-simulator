@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -740,6 +741,78 @@ BUCKET_ABSENT = (b"An error occurred (NoSuchBucket) when calling the GetBucketLo
                  b"The specified bucket does not exist")
 
 
+class PlanDiagnostics(unittest.TestCase):
+    def setUp(self):
+        temp = self.enterContext(TemporaryDirectory())
+        self.root = Path(temp)
+        self.tool = self.root / "terraform"
+        self.tool.write_text(f"#!{sys.executable} -I\n" + """
+import os, sys, time
+assert sys.argv[1:5] == ['plan', '-input=false', '-lock=true', '-lock-timeout=60s']
+assert sys.argv[5:] == ['-detailed-exitcode', '-out=private']
+os.write(1, b'private stdout')
+sys.stderr.buffer.write(open('fixture', 'rb').read())
+sys.stderr.flush()
+code = int(os.environ['STATUS'])
+if code < 0:
+    os.kill(os.getpid(), -code)
+if code == 99:
+    try:
+        time.sleep(10)
+    except KeyboardInterrupt:
+        sys.stderr.buffer.write(b'x' * 200000)
+        sys.stderr.flush()
+        os.unlink('fixture')
+sys.exit(code)
+""")
+        self.tool.chmod(0o700)
+
+    def run_plan(self, status, data, standalone=True):
+        (self.root / "fixture").write_bytes(data)
+        return provision.locked_process("plan", self.root, {"PATH": str(self.root), "STATUS": str(status)},
+                                        "-detailed-exitcode", "-out=private", standalone=standalone)
+
+    def test_real_child_status_and_private_failure(self):
+        data = "\n╷\n│ \033[31mError: \033[0mInvalid count argument\n│ private diagnostic\n╵\n".encode()
+        for status in (0, 2):
+            self.assertEqual(self.run_plan(status, data), status)
+        for status, standalone, message in (
+            (1, True, "plan failed (exit 1); invalid count; check plan-time inputs"),
+            (7, True, "plan failed (exit 7); invalid count; check plan-time inputs"),
+            (-15, True, "plan failed (signal 15); check runner termination privately"),
+            (1, False, "plan failed"),
+        ):
+            with self.subTest(status=status, standalone=standalone), self.assertRaises(ReleaseRefused) as caught:
+                self.run_plan(status, data, standalone)
+            self.assertEqual(str(caught.exception), message)
+        self.assertEqual(set(self.root.iterdir()), {self.tool, self.root / "fixture"})
+
+    def test_real_child_fallback_and_drain(self):
+        header = "╷\n│ Error: Error acquiring the state lock\n╵\n".encode()
+        for data in (b"", b"private AccessDenied", header + b"\xff", header + b"\r::error::private",
+                     b"warning\n" + header, header + b"x" * 2_000_000,
+                     "╷\n│ Error: private AccessDenied\n│ Invalid count argument\n".encode()):
+            with self.assertRaises(ReleaseRefused) as caught:
+                self.run_plan(1, data)
+            self.assertEqual(str(caught.exception),
+                             "plan failed (exit 1); diagnostic unavailable; reconcile privately")
+        self.assertEqual(self.run_plan(2, b"x" * 2_000_000), 2)
+
+    def test_real_child_timeout_closes_pipe(self):
+        with patch.object(provision, "PLAN_TIMEOUT", 1), self.assertRaises(subprocess.TimeoutExpired):
+            self.run_plan(99, b"private")
+        self.assertEqual(set(self.root.iterdir()), {self.tool})
+
+    def test_only_fixed_hints(self):
+        for summary, expected in (
+            ("Error acquiring the state lock", "state lock; check active writers privately"),
+            ("Invalid provider configuration", "provider configuration; check provider settings"),
+            ("reading private: operation error EC2: DescribeImages, https response error StatusCode: 403, "
+             "RequestID: private, api error UnauthorizedOperation: private", "AWS authorization; check role permissions privately"),
+        ):
+            self.assertEqual(provision.plan_hint(f"╷\n│ Error: {summary}\n│ private\n╵\n".encode()), expected)
+
+
 class StackDispatch(unittest.TestCase):
     """Exercise bind and execute with synthetic tool responses and private storage."""
 
@@ -1103,7 +1176,14 @@ class StackDispatch(unittest.TestCase):
         self.assertIn("-lock=true", args)
         if "-json" not in args:
             self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
-        self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+        if args[1] == "plan" and os.environ["OPERATION"] == "PLAN":
+            sink = kwargs["stderr"]
+            self.assertTrue(stat.S_ISFIFO(os.fstat(sink.fileno()).st_mode))
+            self.assertFalse(os.get_inheritable(sink.fileno()))
+            sink.write(b"private diagnostic\n::error::private diagnostic\n")
+            self.addCleanup(lambda: self.assertTrue(sink.closed))
+        else:
+            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
         manager = MagicMock()
         process = manager.__enter__.return_value
         if args[1] == "plan":
@@ -3130,6 +3210,20 @@ class StackDispatch(unittest.TestCase):
     def test_fresh_install_without_provenance_cannot_save(self):
         self.assertIn("independent CI", self.dispatch("execute", 1, LAMBDA_PACKAGE=json.dumps(ARTIFACT)))
         self.assertFalse(self.objects or self.downloads)
+
+    def test_failed_inspection_only_emits_fixed_annotation(self):
+        def fail(args, **kwargs):
+            manager = self.locked(args, **kwargs)
+            manager.__enter__.return_value.wait.return_value = 1
+            return manager
+
+        with patch.object(provision.subprocess, "Popen", fail):
+            logs = self.dispatch("execute", 1, OPERATION="PLAN")
+        self.assertEqual(logs, "::error::plan failed (exit 1); diagnostic unavailable; reconcile privately\n")
+        self.assertEqual(self.verbs, ["init", "plan"])
+        self.assertFalse(self.objects or list(self.work.rglob("review.tfplan")))
+        for name in ("output", "summary"):
+            self.assertFalse((self.work / name).exists())
 
     def test_plan_timeout_allows_lock_cleanup_without_custody_write(self):
         with patch.object(provision.subprocess, "Popen") as popen:
