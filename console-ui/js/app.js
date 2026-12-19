@@ -42,6 +42,10 @@ const ui = {
 let tokenClient = null;
 let serverHistory = null;
 let liveTrace = null;
+let httpCredential = null;
+let loginGeneration = 0;
+let pendingPurchase = null;
+let interruptedReference = null;
 
 start().catch((error) => {
   showGlobal("error", "The console could not start: " + messageOf(error));
@@ -55,8 +59,9 @@ async function start() {
   }
   const submissionPath = apiBasePath + SUBMISSION_PATH;
   tokenClient = createTokenClient(config, (message) => {
-    showGlobal("info", message);
     updateCredentialState();
+    showGlobal("info", message + (interruptedReference === null ? ""
+      : " Purchase outcome unknown. Check authorized history; do not resubmit."));
   });
   if (config.history?.mode === "http-only" && config.history.serverReadImplemented === true) {
     serverHistory = mountServerHistory(tokenClient, apiBasePath);
@@ -69,6 +74,12 @@ async function start() {
   fillDefaultReferences(ui.form);
 
   if (config.mode === OIDC_MODE) {
+    window.addEventListener("pagehide", updateCredentialState);
+    ui.form.addEventListener("input", () => {
+      if (interruptedReference !== null && pendingPurchase === null) {
+        ui.submit.disabled = ui.form.elements.namedItem("paymentRef").value.trim() === interruptedReference;
+      }
+    });
     document.getElementById("session-title").textContent = "1. Demo sign-in";
     document.getElementById("credential-label").textContent = "memory only";
     document.getElementById("credential-description").textContent =
@@ -147,6 +158,13 @@ async function submitAuthorization(submissionPath) {
     return;
   }
 
+  const hosted = tokenClient.mode === OIDC_MODE;
+  const generation = loginGeneration;
+  const deadline = tokenClient.expiresAtMillis();
+  const current = () => !hosted || (tokenClient.token() === token
+    && generation === loginGeneration && Date.now() < deadline);
+  if (!current() || submission.paymentRef === interruptedReference) return;
+  pendingPurchase = submission.paymentRef;
   ui.submit.disabled = true;
   let status = 0;
   let body = null;
@@ -165,7 +183,13 @@ async function submitAuthorization(submissionPath) {
       cache: "no-store",
       redirect: "error"
     });
+    if (!current()) return;
     status = response.status;
+    if (hosted && (status === 401 || status === 403)) {
+      // Clear while the reference is still pending, even if the body never arrives.
+      tokenClient.clear();
+      return;
+    }
     const text = await response.text();
     if (text !== "") {
       try {
@@ -176,12 +200,14 @@ async function submitAuthorization(submissionPath) {
     }
   } catch (error) {
     transportError = messageOf(error);
-    showGlobal("error", "Network failure: " + transportError + ". Nothing can be concluded.");
-  } finally {
-    ui.submit.disabled = false;
   }
 
-  if (!transportError) {
+  if (!current()) return;
+  pendingPurchase = null;
+  ui.submit.disabled = false;
+  if (transportError !== null) {
+    showGlobal("error", "Network failure: " + transportError + ". Nothing can be concluded.");
+  } else {
     renderResult(status, body);
     history.add({
       paymentRef: submission.paymentRef,
@@ -192,13 +218,13 @@ async function submitAuthorization(submissionPath) {
     renderHistory();
   }
 
-  if ((status === 401 || status === 403) && tokenClient.token() === token) {
+  if (!hosted && (status === 401 || status === 403) && tokenClient.token() === token) {
     tokenClient.clear();
     updateCredentialState();
     showGlobal(
       "error",
       "The route refused the credential (HTTP " + status + "). The in-memory token was discarded. "
-        + (tokenClient.mode === OIDC_MODE ? "Sign in again." : "Acquire a new dev stub credential to continue.")
+        + "Acquire a new dev stub credential to continue."
     );
   }
 }
@@ -286,6 +312,25 @@ function renderHistory() {
 function updateCredentialState() {
   if (!tokenClient) return;
   const token = tokenClient.token();
+  if (tokenClient.mode === OIDC_MODE && token !== httpCredential) {
+    httpCredential = token;
+    loginGeneration++;
+    history.clear();
+    renderHistory();
+    hideFormError();
+    ui.resultEmpty.hidden = true;
+    ui.resultPanel.hidden = true;
+    ui.resultMeta.replaceChildren();
+    for (const field of [ui.resultBadge, ui.resultSummary, ui.resultNotice, ui.resultJson]) {
+      field.textContent = "";
+    }
+    if (pendingPurchase !== null) {
+      // Preserve the original reference for recovery. A late completion cannot unlock a resend.
+      interruptedReference = pendingPurchase;
+      pendingPurchase = null;
+      ui.submit.disabled = true;
+    }
+  }
   serverHistory?.credentialChanged(token);
   liveTrace?.credentialChanged();
   const oidc = tokenClient.mode === OIDC_MODE;

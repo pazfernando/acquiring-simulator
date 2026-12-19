@@ -140,7 +140,10 @@ export function mountLiveTrace(config, tokenClient) {
         recovering = false;
       }
     }
-    current.addEventListener("open", () => current.send(JSON.stringify({ action: "ready" })));
+    current.addEventListener("open", () => {
+      credentialChanged();
+      if (socket === current) current.send(JSON.stringify({ action: "ready" }));
+    });
     current.addEventListener("message", ({ data }) => {
       credentialChanged();
       if (socket !== current || typeof data !== "string" || data.length > 4096) return;

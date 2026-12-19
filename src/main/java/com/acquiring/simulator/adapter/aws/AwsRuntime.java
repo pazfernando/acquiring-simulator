@@ -68,7 +68,7 @@ final class AwsRuntime {
     private static class LambdaHolder { static final LambdaClient CLIENT = createLambda(); }
     static DynamoDbClient db() { return DynamoHolder.CLIENT; }
 
-    // Only hosted ACL claim/intent. A retry must return through the mandate checks.
+    // Hosted presenter operations and ACL claim/intent: retries must repeat authorization.
     private static class GuardedHolder {
         static final DynamoDbClient CLIENT = DynamoDbClient.builder()
                 .overrideConfiguration(c -> c.retryPolicy(RetryPolicy.none())).build();

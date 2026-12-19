@@ -5,6 +5,21 @@ import shutil
 import sys
 import json
 import hashlib
+import io
+import os
+import zipfile
+
+INACTIVE_HASH = "953a3cada9197fc4fb5c9997aecdc28d2423c5271d3d8d056c533d1cb1dcfc88"
+INACTIVE_B64 = "lTo8rakZf8T7XJmXrs3CjSQjxScdPY0FbFM9HLHc/Ig="
+
+
+def inactive_archive(root):
+    path = root / "inactive.zip"
+    if (path.is_symlink() or not path.is_file() or path.stat().st_mode != 0o100600
+            or path.stat().st_nlink != 1 or path.stat().st_size != 131
+            or hashlib.sha256(path.read_bytes()).hexdigest() != INACTIVE_HASH):
+        raise ValueError("unverified TEST creation archive")
+    return ["./inactive.zip", INACTIVE_HASH, 131]
 
 SOURCE = Path(__file__).resolve().parents[1] / "infra/terraform"
 DEPLOY_TYPES = {"aws_iam_role", "aws_iam_policy", "aws_iam_role_policy_attachment"}
@@ -130,6 +145,31 @@ def specialize_services(root, modules):
             raise ValueError(f"unexpected TEST service wiring: {path.name}")
         path.write_text(body)
 
+    # No classes or handlers: invocation fails closed until authorized delivery.
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        entry = zipfile.ZipInfo("INACTIVE.txt")
+        entry.create_system = 3
+        entry.external_attr = 0o100600 << 16
+        archive.writestr(entry, b"INACTIVE\n")
+    with (root / "inactive.zip").open("xb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(buffer.getvalue())
+    inactive_archive(root)
+    replace(root / "main.tf", r"^  \w*artifact += var.(?:console_api|ws_authorizer|ws_notifier)_artifact\n", "", 3)
+    replace(root / "variables_inputs.tf", r'^variable "(?:console_api|ws_authorizer|ws_notifier)_artifact" \{.*?^\}\n', "", 3)
+    for module, count in (("api", 1), ("ws", 2)):
+        main = modules / module / "main.tf"
+        replace(main, r'^  s3_bucket += var\.\w*artifact.bucket\n.*?^  source_code_hash += var\.\w*artifact.sha256_b64$',
+                '  filename          = "./inactive.zip"\n  source_code_hash  = filebase64sha256("./inactive.zip")', count)
+        replace(main, r'^  function_name += "\$\{var.name_prefix\}-(?:console-api|ws-authorizer|ws-notifier)".*?^  source_code_hash += [^\n]+$',
+                lambda match: match[0].replace("  =", " ="), count)
+        replace(modules / module / "variables.tf", r'^variable "\w*artifact" \{.*?^\}\n', "", count)
+        ignore = "    ignore_changes = [filename, source_code_hash, s3_bucket, s3_key, s3_object_version]"
+        if module == "api":
+            replace(main, r"^  lifecycle \{$", "  lifecycle {\n" + ignore, 1)
+        else:
+            replace(main, r'^resource "aws_lambda_function" "\w+" \{$', r'\g<0>' + "\n  lifecycle {\n" + ignore + "\n  }", 2)
     replace(root / "main.tf", r"^  truststore_\w+ + = [^\n]+\n", "", 5)
     replace(root / "variables_inputs.tf", r'^variable "\w+_truststore_\w+" \{.*?^\}\n', "", 4)
     replace(modules / "identity/variables.tf", r'^variable "truststore_uris" \{.*?^\}\n', "", 1)

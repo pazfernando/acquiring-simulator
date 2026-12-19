@@ -934,7 +934,8 @@ def check_terraform(doc: dict, report: Report) -> None:
             {"run": helper + "execute", "env": enrolled, "id": "stack"},
             {"if": "always()", "run": "printf '%s\\n' AWS_ACCESS_KEY_ID= AWS_SECRET_ACCESS_KEY= AWS_SESSION_TOKEN= "
                                       '>> "$GITHUB_ENV"'},
-            {"id": "terminal", "if": "inputs.operation == 'APPLY' && github.job != 'storage_apply' && steps.stack.outputs.outcome != 'storage_changed'", "env": product_env,
+            {"if": "github.job == 'apply' && steps.stack.outputs.propagation == 'true'", "run": "sleep 905"},
+            {"id": "terminal", "if": "inputs.operation == 'APPLY' && github.job == 'apply'", "env": product_env,
              "run": "python3 -B scripts/deploy_product.py bind"},
             session | {"if": terminal},
             {"id": "product", "if": terminal, "env": product_env, "run": "python3 -B scripts/deploy_product.py deploy"},
@@ -942,47 +943,25 @@ def check_terraform(doc: dict, report: Report) -> None:
     )
     report.check(
         "only protected TEST writers grant OIDC; no alternate workflow-level configuration",
-        set(job_map) == {"static", "route", "plan", "storage_apply", "propagation", "continued_plan", "apply", "result"}
+        set(job_map) == {"static", "route", "plan", "apply", "result"}
         and set(doc) in ({"name", "on", "permissions", "jobs"}, {"name", True, "permissions", "jobs"})
         and doc.get("permissions") == {"contents": "read"}
         and route.get("permissions") == {"contents": "read"}
         and plan.get("permissions") == {"contents": "read", "actions": "read", "id-token": "write"},
     )
     ready = ("inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' "
-             "&& needs.plan.outputs.outcome == 'changed' && needs.plan.outputs.product == 'skipped' "
+             "&& needs.plan.outputs.outcome == 'review' && needs.plan.outputs.product == 'skipped' "
              "&& needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != ''")
-    report.check("only successful saved changes with a plan digest reach APPLY",
+    report.check("only successful saved full plan with a plan digest reach APPLY",
                  plan.get("outputs") == {key: "${{ steps.stack.outputs." + key + " }}"
                                          for key in ("apply_ready", "review_digest", "outcome")}
                  | {"product": "${{ steps.product.outcome }}"})
     writer = {key: value for key, value in plan.items() if key not in ("name", "outputs")}
-    storage = ready.replace("'changed'", "'storage_changed'")
-    report.check("only an independently gated storage plan can continue to full planning",
-                 job_map.get("storage_apply") == writer | {
-                     "name": "Apply the reviewed TEST ZIP storage plan", "needs": ["route", "plan"],
-                     "if": storage, "outputs": plan["outputs"],
-                     "env": {"REVIEW_DIGEST": "${{ needs.plan.outputs.review_digest }}"}}
-                 and job_map.get("propagation") == {
-                     "needs": "storage_apply", "permissions": {}, "runs-on": "ubuntu-latest", "timeout-minutes": 18,
-                     "if": "needs.storage_apply.result == 'success' && needs.storage_apply.outputs.outcome == 'storage_applied' && needs.storage_apply.outputs.product == 'skipped'",
-                     "steps": [{"run": "sleep 905"}]}
-                 and job_map.get("continued_plan") == writer | {
-                     "name": "Plan the full TEST stack after storage verification", "needs": ["route", "propagation"],
-                     "if": "inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.propagation.result == 'success'",
-                     "outputs": plan["outputs"]})
-    join = ("!cancelled() && inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.route.result == 'success' "
-            "&& needs.plan.result == 'success' && needs.plan.outputs.product == 'skipped' && needs.plan.outputs.apply_ready == 'true' "
-            "&& needs.plan.outputs.review_digest != '' && ((needs.plan.outputs.outcome == 'changed' && needs.storage_apply.result == 'skipped' "
-            "&& needs.propagation.result == 'skipped' && needs.continued_plan.result == 'skipped') || "
-            "(needs.plan.outputs.outcome == 'storage_changed' && needs.storage_apply.result == 'success' && needs.propagation.result == 'success' "
-            "&& needs.continued_plan.result == 'success' && needs.continued_plan.outputs.outcome == 'changed' "
-            "&& needs.continued_plan.outputs.product == 'skipped' && needs.continued_plan.outputs.apply_ready == 'true' "
-            "&& needs.continued_plan.outputs.review_digest != '' && needs.continued_plan.outputs.review_digest != needs.plan.outputs.review_digest))")
-    report.check("same-run APPLY requires saved changes and reuses the exact test writer",
+    report.check("same-run APPLY requires saved full plan and reuses the exact test writer",
                  job_map.get("apply") == writer | {
-                     "name": "Apply the reviewed test stack", "needs": ["route", "plan", "storage_apply", "propagation", "continued_plan"],
-                     "if": join, "outputs": {"product": "${{ steps.product.outcome }}"},
-                     "env": {"REVIEW_DIGEST": "${{ needs.continued_plan.result == 'success' && needs.continued_plan.outputs.review_digest || needs.plan.outputs.review_digest }}"},
+                     "name": "Apply the reviewed test stack", "needs": ["route", "plan"],
+                     "if": ready, "timeout-minutes": 58, "outputs": {"product": "${{ steps.product.outcome }}"},
+                     "env": {"REVIEW_DIGEST": "${{ needs.plan.outputs.review_digest }}"},
                  })
 
     report.check("manual Terraform uses the same static checks",
@@ -1033,25 +1012,17 @@ def check_product(doc, terraform, report):
                               "candidate": "${{ needs.candidate.outputs.candidate }}"},
                  })
     report.check("status only: require product success on exactly the terminal branch",
-                 gate == {"needs": ["plan", "storage_apply", "propagation", "continued_plan", "apply"], "permissions": {}, "runs-on": "ubuntu-latest",
+                 gate == {"needs": ["plan", "apply"], "permissions": {}, "runs-on": "ubuntu-latest",
                           "timeout-minutes": 5, "if": "${{ !cancelled() }}",
                           "steps": [{"name": "Require full inspection or successful product completion",
                                      "env": {"OPERATION": "${{ inputs.operation }}",
                                              "PLAN": "${{ needs.plan.result }}", "APPLY": "${{ needs.apply.result }}",
                                              "OUTCOME": "${{ needs.plan.outputs.outcome }}",
                                              "PLAN_PRODUCT": "${{ needs.plan.outputs.product }}",
-                                             "STORAGE": "${{ needs.storage_apply.result }}",
-                                             "WAIT": "${{ needs.propagation.result }}",
-                                             "CONTINUED": "${{ needs.continued_plan.result }}",
                                              "APPLY_PRODUCT": "${{ needs.apply.outputs.product }}"},
-                                     "run": 'case "$OUTCOME:$STORAGE:$WAIT:$CONTINUED" in\n'
-                                            '  storage_changed:success:success:success) ;;\n'
-                                            '  inspected:skipped:skipped:skipped|storage_inspected:skipped:skipped:skipped|changed:skipped:skipped:skipped|unchanged:skipped:skipped:skipped) ;;\n'
-                                            '  *) echo "::error::Invalid TEST storage transition"; exit 1 ;;\nesac\n'
-                                            'case "$OPERATION:$PLAN:$OUTCOME:$PLAN_PRODUCT:$APPLY:$APPLY_PRODUCT" in\n'
-                                            '  PLAN:success:storage_inspected:skipped:skipped:) echo "STORAGE ONLY; full stack not inspected; no deployment" ;;\n'
+                                     "run": 'case "$OPERATION:$PLAN:$OUTCOME:$PLAN_PRODUCT:$APPLY:$APPLY_PRODUCT" in\n'
                                             '  PLAN:success:inspected:skipped:skipped:) echo "INSPECTED; no deployment" ;;\n'
-                                            '  APPLY:success:unchanged:success:skipped:|APPLY:success:changed:skipped:success:success|APPLY:success:storage_changed:skipped:success:success) echo "DEPLOYED; acceptance NOT_RUN" ;;\n'
+                                            '  APPLY:success:review:skipped:success:success) echo "DEPLOYED; acceptance NOT_RUN" ;;\n'
                                             '  PLAN:*) echo "::error::TEST inspection failed or incomplete"; exit 1 ;;\n'
                                             '  *) echo "::error::DEPLOYMENT_FAILED; check plan, approval, apply and terminal product results"; exit 1 ;;\nesac\n'}]})
     report.check("no error suppression in release graph",
@@ -1065,7 +1036,7 @@ def check_environments(files: dict, report: Report) -> None:
         (label, name, job_environment(job))
         for label, (doc, _) in files.items() for name, job in jobs(doc).items()
         if job_environment(job) is not None and str(job_environment(job)) not in ALLOWED_ENVIRONMENTS
-        and not (label == "terraform.yml" and name in ("plan", "storage_apply", "continued_plan", "apply")
+        and not (label == "terraform.yml" and name in ("plan", "apply")
                  and job_environment(job) == "${{ inputs.target }}")
     ]
     report.check(
@@ -1104,7 +1075,6 @@ def check_environments(files: dict, report: Report) -> None:
             expected = "${{ inputs.target }}" if label == "terraform.yml" else "test"
             guarded = (label, name) in {
                 ("terraform.yml", "plan"), ("terraform.yml", "apply"),
-                ("terraform.yml", "storage_apply"), ("terraform.yml", "continued_plan"),
             }
             if environment is None:
                 ungated.append(f"{label}:{name}")

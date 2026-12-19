@@ -11,7 +11,7 @@ Use server-authenticated HTTPS (WSS for notifications) and validate the exact is
 | Caller → receiver | Authority, audience and limit |
 |---|---|
 | Presenter → Keycloak → CloudFront / console HTTP API | Existing authorization code + PKCE public login; one presenter. JWT for acq-test-console, console.demo, current fixed synthetic mandate. Preserve API origin verification and no direct bypass. |
-| Presenter → API Gateway WebSocket | Separate observation token acq-test-observation, ws.observe, exact Origin, bounded lease, revalidate and revoke. No send or payment authority. |
+| Presenter → API Gateway WebSocket | Separate observation token acq-test-observation, ws.observe, exact Origin, bounded lease. Recheck current authority and original expiry before delivery. No send or payment authority. |
 | Console service / ACL → Keycloak token endpoint | Distinct svc-console / svc-acl private_key_jwt confidential clients. Validate registered signing key, client issuer and subject, token endpoint audience, signature, time and replay. Never send the assertion to a resource API. Keep keys private and distinct from evidence signing. |
 | Console service → ACL REST custom domain | svc-console access token for acq-test-acl, console.dispatch; verified client and service subject plus current mandate for the exact request. |
 | ACL → processor REST custom domain | svc-acl access token for acq-test-simulator, sim.iso87a.authorize. Only authorized bound ISO C2 request and context. |
@@ -19,7 +19,7 @@ Use server-authenticated HTTPS (WSS for notifications) and validate the exact is
 | Notifier → connections / event store | Unchanged IAM, one stage and authorized records only. |
 | Protected GitHub TEST jobs → AWS | Scoped OIDC for STS, distinct release session. No payment mandate. |
 
-Retain custom-domain routing, server certificates, disabled bypass endpoints and uncached authorization. At service boundaries verify access-token class, issuer, signature, allowed algorithms, time, audience, scope, client and subject independently of the request; bind that identity to current authority before any disclosure, admission or dispatch. Deny unavailable, ambiguous or revoked authority. No browser token forwarding as service identity. Removing the second credential increases exposure to bearer-token theft; retain short lifetimes, redaction, least privilege and independent Security review.
+Retain custom-domain routing, server certificates, disabled bypass endpoints and uncached authorization. At service boundaries verify access-token class, issuer, signature, allowed algorithms, time, audience, scope, client and subject independently of the request; bind that identity to current authority before any disclosure, admission or dispatch. Deny unavailable, ambiguous or revoked authority. [Keycloak session withdrawal alone](../WI-ACQ-DELIVERY/adr-test-presenter-expiry-20261219.md) does not require immediate invalidation of issued TEST credentials. No browser token forwarding as service identity. Removing the second credential increases exposure to bearer-token theft; retain short lifetimes, redaction, least privilege and independent Security review.
 
 ## Delivery and evidence
 

@@ -37,6 +37,7 @@ export function createOidcBrowserFlow(runtimeConfig, notify) {
   let pending = null;
   let http = null;
   let ws = null;
+  let expiryTimer;
   let observation = "disconnected";
 
   function retire(flow) {
@@ -50,9 +51,20 @@ export function createOidcBrowserFlow(runtimeConfig, notify) {
 
   function clear() {
     epoch++;
+    window.clearTimeout(expiryTimer);
     http = ws = null;
     observation = "disconnected";
     if (pending) retire(pending);
+  }
+
+  function scheduleExpiry() {
+    window.clearTimeout(expiryTimer);
+    if (!http) return;
+    const deadline = Math.min(http.expiresAt, ws?.expiresAt ?? Infinity);
+    expiryTimer = window.setTimeout(() => {
+      expire();
+      scheduleExpiry();
+    }, Math.max(0, deadline - Date.now()));
   }
 
   function expire() {
@@ -174,9 +186,11 @@ export function createOidcBrowserFlow(runtimeConfig, notify) {
       retire(flow);
       if (flow.resource === httpResource) {
         http = credential;
+        scheduleExpiry();
         begin(wsResource, true);
       } else {
         ws = credential;
+        scheduleExpiry();
         observation = "credential-ready";
         notify("Signed in. Observation credential is ready; observation is disconnected.");
       }
@@ -217,7 +231,10 @@ export function createOidcBrowserFlow(runtimeConfig, notify) {
     expiresAtMillis: () => http?.expiresAt ?? null,
     credentialKind: () => http ? "oidc" : "none",
     pending: () => pending !== null,
-    clear,
+    clear() {
+      clear();
+      notify("Local credentials cleared. Sign in again.");
+    },
     logout() {
       clear();
       const query = new URLSearchParams({ client_id: config.clientId });

@@ -15,6 +15,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.function.Function;
@@ -43,11 +44,13 @@ record TestAclTransport(HttpClient acl, URI purchaseEndpoint, Clock clock) {
         return HttpClient.newBuilder().connectTimeout(TIMEOUT).followRedirects(HttpClient.Redirect.NEVER);
     }
 
-    ConsoleHttpResponse submit(ChannelAuthorizationRequest request, byte[] body, String reference) {
+    ConsoleHttpResponse submit(ChannelAuthorizationRequest request, byte[] body, String reference, Instant expiry) {
         try {
-            var reply = acl.send(post(body, Map.of("Content-Type", ConsoleAuthorizationRoute.MEDIA_TYPE,
-                    TestMandates.HEADER, reference)),
-                    HttpResponse.BodyHandlers.ofInputStream());
+            if (!clock.instant().isBefore(expiry)) return ConsoleHttpResponse.empty(401);
+            var signed = post(body, Map.of("Content-Type", ConsoleAuthorizationRoute.MEDIA_TYPE,
+                    TestMandates.HEADER, reference));
+            if (!clock.instant().isBefore(expiry)) return ConsoleHttpResponse.empty(401);
+            var reply = acl.send(signed, HttpResponse.BodyHandlers.ofInputStream());
             try (var stream = reply.body()) {
                 byte[] bytes = stream.readNBytes(C3ResponseEnvelope.MAX_UTF8_BYTES + 1);
                 return response(request, reply.statusCode(), bytes);

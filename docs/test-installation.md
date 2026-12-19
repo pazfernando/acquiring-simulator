@@ -1,18 +1,18 @@
 # Operation A · TEST installation
 
-**Hosted validation pending.** See the [TEST installation decision](ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-first-install-20261218.md). The locked AWS provider 6.74.0 and Ohio KMS behavior have not been validated for this key. Stop on incompatibility; no fallback key or algorithm.
+**Hosted validation pending.** See the [full-plan decision](ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-full-infra-plan-20261218.md) for planning order and the [first installation decision](ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-first-install-20261218.md) for TEST scope and identity. The locked AWS provider 6.74.0 and Ohio KMS behavior have not been validated for this key. Stop on incompatibility; no fallback key or algorithm.
 
 ## Foundation and first PLAN
 
 Use only [Deploy Product](aws-operation-a.md#manual-test-terraform) on protected main. The workflow derives the target from the account, workflow role, backend bucket/key, Ohio, base domain and zone. The route captures fingerprints outside the Environment; the protected jobs compare them against effective settings before federation and execution. Fingerprints are internal, never operator inputs. Only Ohio may be shared. The legacy foundation commands are retired. No local AWS login, second role, private input, manual setup or additional setting applies.
 
-The workflow checks supply pins, assumes the existing OIDC role, verifies the caller and discovers backend location. It derives the presenter-only import from the protected revision and domain. Before ZIP staging it checks backend controls and history, network and DNS inputs, pinned metadata and the [official Quay Linux amd64 manifest](../infra/terraform/test-diagnostic/supply.json). PLAN validates the approved identity locally; only Fargate pulls the image. Publication requires verified private versioned SSE-S3 release storage separate from state, recovery and console buckets. PLAN may lock and conditionally stage a missing verified ZIP. It never creates foundation resources, generates or decrypts keys or issues a release receipt.
+The workflow checks supply pins, assumes the existing OIDC role, verifies the caller and discovers backend location. It derives the presenter-only import from the protected revision and domain. Before ZIP staging it checks backend controls and history, network and DNS inputs, pinned metadata and the [official Quay Linux amd64 manifest](../infra/terraform/test-diagnostic/supply.json). PLAN validates the approved identity locally; only Fargate pulls the image. Publication requires verified private versioned SSE-S3 release storage separate from state, recovery and console buckets. PLAN may lock and inspect package history but never stages a ZIP. It never creates foundation resources, generates or decrypts keys or issues a release receipt.
 
 Neither TEST nor production uses an SSM custody record. The [owner decision and residual risks](ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-no-custody-record-20261217.md) explain what discovery cannot prove. No known excluded bucket does not mean complete history. Keep [private saved-plan controls](aws-operation-a.md#private-review-and-apply).
 
 ### First ZIP storage
 
-For verified storage, continue directly to the full plan. If the target is fresh and the derived bucket is conclusively absent, **PLAN** previews just the six storage creates. It does not inspect the stack or stage a ZIP. **APPLY** saves that plan for independent review, consumes it once and verifies the new storage and state. The same dispatch waits for versioning outside any credential session, then plans the full stack using the real immutable ZIP version. Review the changed stack separately. Storage success is never deployment. [Review, permissions and recovery](aws-operation-a.md#first-zip-from-protected-ci).
+On confirmed fresh absence, review all six storage creates alongside the full stack. Existing managed storage must match; conforming external storage is never imported. Check each action, unknown and pending validation in the summary and inspect the private saved plan for APPLY. Even zero changes require independent approval and successful execution of those exact bytes. Three stack functions start with a non-executable archive. After state and storage verification, credentials are cleared. New versioning gets 905 seconds to propagate before the separate release session can reserve and publish. [Review, permissions and recovery](aws-operation-a.md#first-zip-from-protected-ci).
 
 ### Reading a refusal
 
@@ -26,7 +26,9 @@ Only the TEST Keycloak task receives a public IPv4, after public routes are asso
 
 The isolated root reconstructs `acq-test` from the fixed template and derived hosts. The task writes the public realm to its import directory and starts with `--import-realm`. No login credential is present. Existing realm drift must not be repaired by import. Keep administration private and `bootstrap_admin_secret_arn` null. Presenter credential setup can follow technical deployment.
 
-The [26.8.3 template](../scripts/test_realm.py) enables only the presenter public client, authorization code with S256 PKCE and separate HTTP and WSS grants. The realm token lifetime is 300 seconds. No service accounts, client assertions or administrative comparison. Confirm presenter readiness separately.
+The [26.8.3 template](../scripts/test_realm.py) enables only the presenter public client, authorization code with S256 PKCE and separate HTTP and WSS grants. It configures 300 seconds at issuance. The 900-second validation ceiling is measured from issuance and never extends a shorter deadline. No service accounts, client assertions or administrative comparison. Confirm presenter readiness separately.
+
+Apply the [TEST presenter expiry criteria](ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-presenter-expiry-20261219.md). Withdrawing only the Keycloak session need not terminate already-issued access immediately. Enforce explicit denial and the earlier applicable cutoff before each read, effect and disclosure, including delayed replies.
 
 ### Server authorization and write-time checks
 

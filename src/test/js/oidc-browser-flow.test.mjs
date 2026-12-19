@@ -32,6 +32,7 @@ function harness(t, options = {}) {
   Date.now = () => now;
   const events = new Map();
   const timers = new Set();
+  const deadlines = new Map();
   const children = [];
   const notices = [];
   const calls = [];
@@ -45,6 +46,8 @@ function harness(t, options = {}) {
     removeEventListener: (type, listener) => events.get(type)?.delete(listener),
     setInterval(listener) { timers.add(listener); return listener; },
     clearInterval: (listener) => timers.delete(listener),
+    setTimeout(listener, delay) { deadlines.set(listener, now + delay); return listener; },
+    clearTimeout: (listener) => deadlines.delete(listener),
     open(url, target, features) {
       assert.deepEqual([url, target, features], ["", "_blank", "popup"]);
       if (options.denyPopup?.(children.length)) return null;
@@ -136,6 +139,9 @@ function harness(t, options = {}) {
     exchanges: () => calls.filter(({ url }) => url === endpoint + "token").length,
     advance(millis) {
       now += millis;
+      for (const [tick, at] of [...deadlines]) {
+        if (at <= now && deadlines.delete(tick)) tick();
+      }
       for (const tick of timers) tick();
     }
   };
@@ -152,6 +158,173 @@ async function until(read) {
 
 async function opened(fixture, index = 0) {
   return until(() => fixture.children[index]?.destination && fixture.children[index]);
+}
+
+const denials = [401, 403].flatMap(status =>
+  ["delayed", "rejected", "never", "replaced"].map(timing => ({ status, timing })));
+for (const transition of ["valid", "expiry", "late", "logout", "restore", "replacement", "old401", "old403", "failure",
+  ...denials.map(({ status, timing }) => `${status}-${timing}`)]) {
+  test(`hosted purchase completion belongs only to its original login: ${transition}`, async (t) => {
+    const denial = denials.find(({ status, timing }) => transition === `${status}-${timing}`);
+    const headers = Promise.withResolvers();
+    let bodyReads = 0;
+    const f = harness(t, { ttl: { "console.demo": 300, "ws.observe": 120 } });
+    const elements = new Map();
+    const element = (id) => {
+      if (!elements.has(id)) elements.set(id, {
+        textContent: "", children: [], value: ({ amount: "1.00", currency: "USD" })[id] ?? "fixture",
+        addEventListener(name, listener) { this[name] = listener; },
+        append(...nodes) { this.children.push(...nodes); },
+        replaceChildren(...nodes) { this.children = nodes; }
+      });
+      return elements.get(id);
+    };
+    const form = element("authorization-form");
+    form.elements = { namedItem: element };
+    form.checkValidity = () => true;
+    const before = [globalThis.document, globalThis.WebSocket];
+    t.after(() => { [globalThis.document, globalThis.WebSocket] = before; });
+    let socket;
+    const frames = [];
+    globalThis.WebSocket = class {
+      constructor() { socket = this; }
+      addEventListener(name, listener) { this["on" + name] = listener; }
+      send(data) { frames.push(JSON.parse(data)); }
+      close() { this.closed = true; }
+    };
+    globalThis.document = { getElementById: element, createElement: () => element(Symbol()) };
+    const issuerFetch = globalThis.fetch;
+    let posts = 0;
+    const body = Promise.withResolvers();
+    const page = Promise.withResolvers();
+    let reads = 0;
+    globalThis.fetch = async (url, request) => {
+      if (url === "/config.json") {
+        return { ok: true, json: async () => ({ ...config, liveTraceImplemented: true,
+          wsUrl: "wss://observation.invalid", demoContext: { acquirerRef: "acq", merchantRef: "merchant" },
+          history: { mode: "http-only", serverReadImplemented: true } }) };
+      }
+      if (url === "/api/console/v1/transactions/fixture/events?after=0&limit=100") {
+        assert.equal(request.method, "GET");
+        reads++;
+        return { ok: true, json: () => page.promise };
+      }
+      if (url !== "/api/console/v1/authorizations") return issuerFetch(url, request);
+      assert.equal(request.method, "POST");
+      posts++;
+      if (denial) {
+        await headers.promise;
+        return { status: denial.status, text() {
+          bodyReads++;
+          if (denial.timing === "rejected") return Promise.reject(new Error("refusal-marker"));
+          return body.promise;
+        } };
+      }
+      return { status: ({ old401: 401, old403: 403 })[transition] ?? 200, text: () => body.promise };
+    };
+    await import(`../../../console-ui/js/app.js?${transition}`);
+    const login = async () => {
+      const index = f.children.length;
+      element("connect-button").click();
+      await f.callback(await opened(f, index));
+      await f.callback(await opened(f, index + 1));
+    };
+    await login();
+    element("live-start").click();
+    let subscription;
+    if (denial) {
+      socket.onopen();
+      socket.onmessage({ data: JSON.stringify({ version: 1, environmentId: config.environment,
+        action: "ready", connectionEpoch: "original" }) });
+      subscription = frames.pop();
+      assert.equal(subscription.action, "subscribe");
+      socket.onmessage({ data: JSON.stringify({ ...subscription, action: "subscribed", generation: 1,
+        headSequence: 0, expiryRevision: 0, firstRetainedSequence: 1 }) });
+    }
+    if (transition === "valid") {
+      socket.onopen();
+      assert.deepEqual(frames.pop(), { action: "ready" });
+    }
+    const historyRead = element("history-read").click();
+    const reference = element("paymentRef").value;
+    form.submit({ preventDefault() {} });
+    await new Promise(resolve => setImmediate(resolve));
+    if (denial) {
+      const replaced = denial.timing === "replaced";
+      if (replaced) {
+        element("forget-button").click();
+        await login(); // unchanged clock and identical signed token
+      }
+      headers.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(bodyReads, 0);
+      assert.equal(socket.closed, true);
+      assert.match(element("credential-badge").textContent, replaced ? /Signed in/ : /No credential/);
+      assert.match(element("global-notice").textContent, /outcome unknown/);
+      assert.equal(element("paymentRef").value, reference);
+      socket.onmessage({ data: JSON.stringify({ ...subscription, action: "event", generation: 1,
+        producerId: "test", eventId: "late", eventSha256: "fixture", authority: "RECORDED_EVENT",
+        sourceSequence: 1, record: { transactionId: subscription.transactionId, operationId: "op" } }) });
+      page.resolve({ version: 1, transactionId: "fixture", snapshotHead: 2, coveredThrough: 1,
+        gapRanges: [], expiredRanges: [], events: [{ sourceSequence: 1, eventSha256: "fixture",
+          event: { transactionId: "fixture", producerId: "test", eventId: "late" } }] });
+      await historyRead;
+      assert.equal(element("history-events").children.length, 0);
+      assert.equal(element("live-events").children.length, 0);
+      if (!replaced) {
+        await element("history-read").click();
+        assert.equal(reads, 1);
+        await login();
+      }
+      if (denial.timing === "delayed") body.resolve("refusal-marker");
+      form.input();
+      form.submit({ preventDefault() {} });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(element("submit-button").disabled, true);
+      assert.equal(posts, 1);
+      assert.match(element("credential-badge").textContent, /Signed in/);
+      assert.equal(element("result-json").textContent, "");
+      assert.doesNotMatch(element("global-notice").textContent, /refusal-marker/);
+      return;
+    }
+    if (transition === "restore") {
+      await f.emit("pagehide", {});
+      await f.emit("pageshow", { persisted: true });
+    } else if (["valid", "expiry", "late"].includes(transition)) {
+      f.advance(({ valid: 299999, expiry: 300000, late: 300001 })[transition]);
+    } else {
+      element("forget-button").click();
+      if (transition !== "logout") await login(); // same signed bytes and deadline
+    }
+    assert.equal(socket.closed, true);
+    socket.onopen();
+    socket.onmessage({ data: JSON.stringify({ action: "ready", connectionEpoch: "old" }) });
+    assert.equal(frames.length, 0);
+    if (transition === "failure") body.reject(new Error("old-marker"));
+    else body.resolve('{"authorizationReference":"old-marker"}');
+    page.resolve({ version: 1, transactionId: "fixture", snapshotHead: 2, coveredThrough: 1,
+      gapRanges: [], expiredRanges: [], events: [{ sourceSequence: 1, eventSha256: "fixture",
+        event: { transactionId: "fixture", producerId: "test", eventId: "old-marker" } }] });
+    await historyRead;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(posts, 1);
+    if (transition !== "valid") assert.equal(element("submit-button").disabled, true);
+    if (transition === "valid") {
+      assert.equal(element("history-events").children.length, 1);
+      assert.match(element("result-json").textContent, /old-marker/);
+      assert.equal(element("history-body").children.length, 1);
+      f.advance(1);
+    }
+    if (["old401", "old403", "replacement", "failure"].includes(transition)) {
+      assert.match(element("credential-badge").textContent, /Signed in/);
+    }
+    assert.doesNotMatch(element("global-notice").textContent, /old-marker/);
+    assert.equal(element("result-json").textContent, "");
+    assert.equal(element("history-body").children.length, 0);
+    assert.equal(element("history-events").children.length, 0);
+    await element("history-next").click();
+    assert.equal(reads, 1);
+  });
 }
 
 test("two fresh resource flows; consume once; independent credentials; no parent navigation", async (t) => {

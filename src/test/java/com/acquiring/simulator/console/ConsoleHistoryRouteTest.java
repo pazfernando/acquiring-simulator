@@ -283,6 +283,29 @@ class ConsoleHistoryRouteTest {
     }
 
     @Test
+    void expiryStopsFurtherReadsOnInitialAndContinuationPages() {
+        var expiry = NOW.plusSeconds(1);
+        for (int after : List.of(0, 1)) {
+            for (int boundary : List.of(0, 1, 2, 3)) {
+                clock.setInstant(NOW);
+                var calls = new AtomicInteger();
+                Runnable delay = () -> {
+                    if (calls.getAndIncrement() == boundary) clock.setInstant(expiry);
+                };
+                var route = new ConsoleHistoryRoute((header, now) ->
+                        new ConsolePrincipal(ISSUER, SUBJECT, AUTHORIZED_PARTY, AUDIENCE,
+                                Set.of("console.history"), expiry),
+                        (p, env) -> { if (calls.get() == 0) delay.run(); return MANDATE; },
+                        context -> { delay.run(); return head(3, 1, 0).head(context); },
+                        (context, start, end, limit) -> { delay.run(); return List.of(row(start + 1)); },
+                        ENVIRONMENT, clock);
+                assertError(route.handle(get("?after=" + after + "&limit=1")), 401, "UNAUTHENTICATED", null);
+                assertThat(calls).hasValue(boundary + 1);
+            }
+        }
+    }
+
+    @Test
     void tokenExpiryDuringTheStoreReadDisclosesNoPayload() {
         StubStore store = head(3, 1, 0);
         StubReader reader = rows(1, 2, 3);

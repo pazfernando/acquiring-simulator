@@ -59,6 +59,7 @@ public final class DynamoEventStore implements EventStore {
     private final com.acquiring.simulator.console.ConsoleHistoryMandateRegistry.Mandate owner;
     private final java.util.function.Function<EventSubmission,List<TransactWriteItem>> guards;
     private final java.time.Instant validUntil;
+    private final Runnable beforeAccess;
     private final List<EventCommitObserver> commitObservers = new CopyOnWriteArrayList<>();
 
     public DynamoEventStore(DynamoDbClient db, String table, EventManifest manifest) {
@@ -74,14 +75,15 @@ public final class DynamoEventStore implements EventStore {
             EventValidator validator, Clock clock, CriticalWriteComposer composer,
             com.acquiring.simulator.console.ConsoleHistoryMandateRegistry.Mandate owner,
             java.util.function.Supplier<List<TransactWriteItem>> guards) {
-        this(db, table, manifest, validator, clock, composer, owner, ignored -> guards.get(), null);
+        this(db, table, manifest, validator, clock, composer, owner, ignored -> guards.get(), null, () -> {});
     }
 
     DynamoEventStore(DynamoDbClient db, String table, EventManifest manifest,
             EventValidator validator, Clock clock, CriticalWriteComposer composer,
             com.acquiring.simulator.console.ConsoleHistoryMandateRegistry.Mandate owner,
             java.util.function.Function<EventSubmission,List<TransactWriteItem>> guards,
-            java.time.Instant validUntil) {
+            java.time.Instant validUntil, Runnable beforeAccess) {
+        this.beforeAccess = Objects.requireNonNull(beforeAccess);
         this.validUntil = validUntil;
         this.owner = owner;
         this.guards = guards;
@@ -188,6 +190,7 @@ public final class DynamoEventStore implements EventStore {
 
     @Override
     public Optional<StoredEvent> find(EventDedupeKey dedupeKey) {
+        beforeAccess.run();
         var item = db.getItem(GetItemRequest.builder()
                 .tableName(table)
                 .key(Map.of("pk", text(EventTableKeys.dedupePartition(dedupeKey.environment())),
@@ -219,6 +222,7 @@ public final class DynamoEventStore implements EventStore {
     /** Absolute HEAD read; absent means no event was ever committed for this partition. */
     @Override
     public Optional<EventHead> head(EventContext context) {
+        beforeAccess.run();
         return readHead(db, table, context);
     }
 
@@ -280,6 +284,7 @@ public final class DynamoEventStore implements EventStore {
                 "pk", text(EventTableKeys.dedupePartition(dedupeKey.environment())),
                 "sk", text(EventTableKeys.dedupeSortKey(dedupeKey)));
         try {
+            beforeAccess.run();
             db.updateItem(UpdateItemRequest.builder()
                     .tableName(table)
                     .key(key)

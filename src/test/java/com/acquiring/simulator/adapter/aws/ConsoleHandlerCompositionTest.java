@@ -137,7 +137,7 @@ class ConsoleHandlerCompositionTest {
         var baseline = resolver();
         try (var runtime = org.mockito.Mockito.mockStatic(AwsRuntime.class)) {
             var db = org.mockito.Mockito.mock(software.amazon.awssdk.services.dynamodb.DynamoDbClient.class);
-            runtime.when(AwsRuntime::db).thenReturn(db);
+            runtime.when(AwsRuntime::guardedDb).thenReturn(db);
             var handler = new ConsoleHandler(key -> settings.getOrDefault(key, baseline.apply(key)));
             for (int request = 0; request < 2; request++) {
                 var response = call(handler, "GET", "/api/console/v1/transactions/TXN-1/events", ORIGIN_VERIFY);

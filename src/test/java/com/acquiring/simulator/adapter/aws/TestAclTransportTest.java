@@ -66,12 +66,26 @@ class TestAclTransportTest {
         when(response.statusCode()).thenReturn(502);
         when(response.body()).thenReturn(new java.io.ByteArrayInputStream(body));
         doReturn(response).when(http).send(eq(post),any());
-        var result = transport.submit(request,body,"synthetic");
+        var result = transport.submit(request,body,"synthetic",Instant.MAX);
         assertEquals(503,result.status());
         var envelope = WireJson.tree(new String(result.body()));
         assertEquals("UNAVAILABLE",envelope.path("disposition").asText());
         assertEquals("BUSINESS_JOURNAL_UNAVAILABLE",envelope.path("error").asText());
         verify(http).send(eq(post),any());
+    }
+
+    @Test void signingAcrossOriginalExpiryCannotStartAnAclSend() {
+        var clock = new com.acquiring.simulator.MutableClock(Instant.EPOCH);
+        var deadline = Instant.EPOCH.plusSeconds(1);
+        var http = mock(java.net.http.HttpClient.class);
+        var transport = spy(new TestAclTransport(http, URI.create("https://acl.test.invalid"), clock));
+        doAnswer(call -> {
+            clock.setInstant(deadline);
+            return java.net.http.HttpRequest.newBuilder(transport.purchaseEndpoint()).build();
+        }).when(transport).post(any(), any());
+        var request = mock(com.acquiring.simulator.channel.ChannelAuthorizationRequest.class);
+        assertEquals(401, transport.submit(request, new byte[]{1}, "synthetic", deadline).status());
+        verifyNoInteractions(http);
     }
 
     private String authorization(String host, String mandate, byte[] body) {

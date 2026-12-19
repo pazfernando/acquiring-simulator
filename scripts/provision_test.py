@@ -18,7 +18,7 @@ import time
 import test_preview
 import installation
 import release_storage
-from terraform_test_plan import MissingBucket, missing_bucket, release_bucket
+from terraform_test_plan import MissingBucket, UUID, missing_bucket, release_bucket, reconcile, same_value
 from tempfile import mkdtemp, TemporaryDirectory
 from zipfile import BadZipFile
 
@@ -28,7 +28,9 @@ from terraform_test_plan import (
     aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, read_state, stack_inputs, strict_json,
     PLAN_PREFIX, TEST_VARIABLES, backend_args, verify_bucket, current_matches, object_selector, SESSION_SECONDS, AWS_TIMEOUT,
 )
-from test_terraform_root import guard_plan, materialize, check_issuer_plan, topology_identity
+from test_terraform_root import guard_plan, materialize, check_issuer_plan, topology_identity, inactive_archive, INACTIVE_B64
+from verify_test_release import RELEASE_FUNCTION_NAMES
+from package_candidate import handlers, ROOT
 from verify_test_release import (
     CODE_FIELDS, CONSOLE_SWITCH, RELEASE_FUNCTIONS, ReleaseRefused, product_release, require,
     bootstrap_evidence, bootstrap_scope, history, plan_configuration, sha256, state_version, validate_builds, verify_bundle,
@@ -198,11 +200,47 @@ def backend_snapshot(binding):
     return dict(backend_region=region, dependencies=selected["dependencies"], history=sorted(exclusions))
 
 
-def check_attempts(read, bucket, state_bucket, version, plan_run=None, *, product_writer=False):
-    # Metadata only. Surviving records contradict an apparently fresh backend.
+def journal(read, bucket, state_bucket):
     prefix = f"first-test/{state_bucket}/"
     versions, markers = history(read, bucket, prefix, backend=True)
-    require(not markers and (version is not None or not versions),
+    require(not markers, "previous apply incident or missing state; reconcile privately")
+    records = {}
+    for row in versions:
+        key = row["Key"]
+        require(key not in records and row["IsLatest"] and type(row["Size"]) is int and row["Size"] > 0
+                and re.fullmatch(
+            re.escape(prefix) + r"(storage|stack|product)/attempts/[1-9][0-9]*/(start|success)", key),
+            "previous apply incident; reconcile privately")
+        head = read("s3api", "head-object", *bucket, "--key", key, "--checksum-mode", "ENABLED")
+        checksum = head.get("ChecksumSHA256")
+        require(current_matches(head, listed_identity(row)) and matches("[A-Za-z0-9+/]{43}=", checksum),
+                "attempt receipt changed")
+        records[key] = (row, checksum)
+    return records
+
+
+def verify_transition(records, prior, writes):
+    """Allow only our exact conditional writes. Pin their first observed listing too."""
+    require(records.keys() == prior.keys() | writes.keys(), "attempt history changed")
+    for key, (row, checksum) in records.items():
+        if key in prior:
+            require(same_value(records[key][0], prior[key][0]) and checksum == prior[key][1],
+                    "attempt history changed")
+        else:
+            receipt = writes[key]
+            require(row["VersionId"] == receipt.get("VersionId", "null")
+                    and checksum == receipt["ChecksumSHA256"]
+                    and (row["VersionId"] != "null" or row["ETag"] == receipt["ETag"]),
+                    "attempt receipt changed")
+            prior[key] = records[key]
+
+
+def check_attempts(read, bucket, state_bucket, version, plan_run=None, *, product_writer=False, records=None):
+    prefix = f"first-test/{state_bucket}/"
+    if records is None:
+        records = journal(read, bucket, state_bucket)
+    versions = [row for row, _ in records.values()]
+    require(version is not None or not versions,
             "previous apply incident or missing state; reconcile privately")
     phases = ("storage", "stack", "product")
     require(all(v["Key"].startswith(tuple(prefix + p + "/" for p in phases)) for v in versions),
@@ -213,51 +251,103 @@ def check_attempts(read, bucket, state_bucket, version, plan_run=None, *, produc
         keys = validate_attempts([v for v in versions if v["Key"].startswith(scope)], scope + "attempts/")
         # Product follows the completed stack attempt in the same workflow run.
         completed[phase] = [v for v in versions if v["Key"] in keys and v["Key"].endswith("/success")]
-        if plan_run and phase != "storage" and not (product_writer and phase == "stack"):
+        if plan_run and not (product_writer and phase == "stack"):
             require(f"{scope}attempts/{plan_run}/start" not in keys, "previous apply consumed this plan")
     require(len(completed["storage"]) <= 1, "duplicate storage claims")
     return completed, versions
 
 
 def check_predecessors(state, completed):
-    require(bool(completed["storage"]) == bool(state.get("managed_storage")),
+    require(bool(completed["storage"] or completed.get("combined")) == bool(state.get("managed_storage")),
             "missing storage state or completed attempt")
     if state.get("managed_storage") and not state["storage_only"]:
         require(completed["stack"], "missing completed stack transition")
 
 
-def product_history(read, bucket, state_bucket, state, run, review, *, storage_proof=None):
+def listed_identity(row):
+    if row["VersionId"] == "null":
+        return dict(etag=row["ETag"], size=row["Size"])
+    return row["VersionId"]
+
+
+def checksum_of(body):
+    return base64.b64encode(hashlib.sha256(body).digest()).decode()
+
+
+def read_marker(read, bucket, row, records):
+    require(type(row["Size"]) is int and 0 < row["Size"] <= 512, "invalid attempt receipt size")
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "proof"
+        head = read("s3api", "get-object", *bucket, "--key", row["Key"], *object_selector(listed_identity(row)),
+                    "--checksum-mode", "ENABLED", str(path))
+        body = path.read_bytes()
+        require(len(body) == row["Size"] and current_matches(head, listed_identity(row))
+                and head["ChecksumSHA256"] == records[row["Key"]][1] == checksum_of(body), "attempt receipt changed")
+        return body
+
+
+def combined_proof(read, bucket, state_bucket, state, completed, records):
+    # Legacy markers contain just run:review. Combined creation also seals
+    # the resulting lineage and target. Never infer combined from absence.
+    for row in completed["storage"]:
+        run = row["Key"].split("/")[-2]
+        start = records[row["Key"].removesuffix("success")+"start"][0]
+        require(matches(f"{run}:{HASH}", read_marker(read, bucket, start, records).decode())
+                and len(read_marker(read, bucket, row, records)) == 32, "invalid legacy storage receipt")
+    reviews = {}
+    for row in completed["stack"]:
+        run = row["Key"].split("/")[-2]
+        body = read_marker(read, bucket, row, records)
+        review = body.decode().partition(":")[2].partition(":")[0]
+        require(matches(HASH, review), "invalid stack review")
+        reviews[run] = review
+        start = f"{run}:{review}".encode()
+        require(records[row["Key"].removesuffix("success")+"start"][1] == checksum_of(start),
+                "attempt receipt changed")
+        if body == start:
+            continue
+        require(matches(UUID, state["lineage"]) and body == combined_marker(run, review, state_bucket, state),
+                "foreign combined stack completion")
+        require(not completed.get("combined") and not completed["storage"], "conflicting storage provenance")
+        completed["combined"] = row
+    for row in completed["product"]:
+        from deploy_product import prior_delivery
+        run = row["Key"].split("/")[-2]
+        proof = prior_delivery(read, bucket, row, expected_checksum=records[row["Key"]][1])
+        require(proof["lineage"] == state["lineage"] and proof["review"] == reviews.get(run),
+                "missing or foreign stack approval for prior product")
+
+
+def combined_marker(run, review, bucket, state):
+    return f"{run}:{review}:full:{bucket}:{state['lineage']}".encode()
+
+
+def product_history(read, bucket, state_bucket, state, run, review, *, storage_proof=None,
+                    reservation=None, expected=None):
     """Bind both halves of the observed attempts across the stack/product job boundary."""
-    completed, versions = check_attempts(read, bucket, state_bucket, state["version"], run, product_writer=True)
+    require(matches(HASH, review), "approved APPLY required")
+    records = journal(read, bucket, state_bucket)
+    if expected is not None:
+        require(fingerprint(records) == fingerprint(expected), "stack history changed before handoff")
+    if reservation:
+        key = f"first-test/{state_bucket}/product/attempts/{run}/start"
+        receipt, pinned = reservation
+        require(key in records, "product reservation lost")
+        verify_transition({key: records.pop(key)}, pinned, {key: receipt})
+    completed, _ = check_attempts(read, bucket, state_bucket, state["version"], run,
+                                  product_writer=True, records=records)
+    combined_proof(read, bucket, state_bucket, state, completed, records)
     check_predecessors(state, completed)
     require(not state.get("storage_only"), "missing full stack")
     prefix = f"first-test/{state_bucket}/stack/attempts/{run}/"
-    require(any(v["Key"] == prefix + "success" for v in completed["stack"]) == bool(review),
+    require(any(v["Key"] == prefix + "success" for v in completed["stack"]),
             "stack completion does not match this run")
-    expected = base64.b64encode(hashlib.sha256(f"{run}:{review}".encode()).digest()).decode()
-    receipts = {}
-    previous = None
-    if not review and completed["stack"]:
-        latest = max(completed["stack"], key=lambda v: v["LastModified"])
-        require(sum(v["LastModified"] == latest["LastModified"] for v in completed["stack"]) == 1,
-                "ambiguous stack completion")
-        previous = latest["Key"].removesuffix("success")
-    for item in versions:
-        key = item["Key"]
-        if key.startswith(prefix) or item in completed["storage"] or (previous and key.startswith(previous)):
-            head = read("s3api", "head-object", *bucket, "--key", key, "--checksum-mode", "ENABLED")
-            checksum = head.get("ChecksumSHA256")
-            require(head.get("VersionId", "null") == item["VersionId"] and is_sse_s3(head)
-                    and not head.get("DeleteMarker") and matches("[A-Za-z0-9+/]{43}=", checksum)
-                    and (not key.startswith(prefix) or checksum == expected), "attempt receipt changed")
-            receipts[key] = checksum
-    if previous:
-        require(receipts[previous+"start"] == receipts[previous+"success"], "inconsistent stack markers")
+    require(records[prefix+"start"][1] == checksum_of(f"{run}:{review}".encode()), "attempt receipt changed")
     if storage_proof:
         key, marker = storage_proof
-        require(receipts.get(key) == base64.b64encode(hashlib.sha256(marker).digest()).decode(),
+        require(key in records and records[key][1] == checksum_of(marker),
                 "storage receipt changed during stack transition")
-    return fingerprint([sorted(versions, key=lambda item: item["Key"]), receipts])
+    return fingerprint(records)
 
 
 def storage_receipt(binding, state):
@@ -265,18 +355,26 @@ def storage_receipt(binding, state):
     return bytes.fromhex(fingerprint([target, state]))
 
 
-def observe_backend(read, env, work, binding, bucket, *, located=False, plan_run=None):
+def observe_backend(read, env, work, binding, bucket, *, located=False, plan_run=None, evidence=None):
     verify_private_bucket(read, bucket, backend=True, located=located)
     version = state_version(read, bucket, binding["state_key"])
     if binding.get("product"):
         require(backend_snapshot(binding) == binding["discovery"], "backend protections changed")
     completed = None
     if binding.get("product") or plan_run:
-        completed, _ = check_attempts(read, bucket, binding["state_bucket"], version, plan_run)
+        records = journal(read, bucket, binding["state_bucket"])
+        completed, _ = check_attempts(read, bucket, binding["state_bucket"], version, plan_run, records=records)
+        if evidence is not None:
+            evidence.update(records)
     if version is None:
         return None
     state = read_state(env, binding | {"state_version": version}, work)
     if completed is not None:
+        combined_proof(read, bucket, binding["state_bucket"], state, completed, records)
+        if plan_run and completed.get("combined"):
+            modified = datetime.fromisoformat(completed["combined"]["LastModified"])
+            require(modified.tzinfo and modified.timestamp() + 905 <= time.time(),
+                    "allow ZIP versioning to propagate before a new dispatch")
         check_predecessors(state, completed)
         if state.get("storage_only"):
             require(not completed["stack"] and not completed["product"], "lost full stack state")
@@ -447,6 +545,58 @@ def check_coverage(rows, expected):
     return unresolved
 
 
+def output_type(name, value, spec):
+    """Only the public shapes declared by the pinned TEST root."""
+    if name == "deploy_role_arn":
+        return value is None and spec in ("dynamic", "string")
+    if name == "console_api_endpoint_disabled":
+        return type(value) is bool and spec == "bool"
+    if name == "table_names":
+        return (isinstance(value, dict) and all(isinstance(v, str) for v in value.values())
+                and spec in (["map", "string"], ["object", dict.fromkeys(value, "string")]))
+    if name == "alarm_names":
+        return (isinstance(value, list) and all(isinstance(v, str) for v in value)
+                and spec in (["list", "string"], ["tuple", ["string"] * len(value)]))
+    return isinstance(value, str) and spec == "string"
+
+
+def check_action(change, pending):
+    action, = change["actions"]
+    before, after = change["before"], change.get("after")
+    equal = same_value(before, after)
+    require((action == "no-op" and equal and not pending)
+            or (action in ("create", "read") and before is None and (pending or after is not None))
+            or (action == "update" and before is not None and (pending or not equal)),
+            "inconsistent Terraform action")
+
+
+def check_output(name, change, view):
+    require(view["sensitive"] is change["after_sensitive"] is False
+            and change["before_sensitive"] is False, "inconsistent output sensitivity")
+    message = "inconsistent planned output"
+    after, mask = change.get("after"), change["after_unknown"]
+    # Terraform can omit the whole planned output when only part is known.
+    pending = reconcile(after, view.get("value", after), mask)
+    if pending:
+        require(name != "deploy_role_arn", message)
+        if mask is not True:
+            require((name == "table_names" and isinstance(mask, dict))
+                    or (name == "alarm_names" and isinstance(mask, list)), message)
+            if after is not None:
+                values = after.values() if isinstance(after, dict) else after
+                require(all(v is None or isinstance(v, str) for v in values), message)
+        if "type" in view:
+            spec = view["type"]
+            if name in ("table_names", "alarm_names"):
+                kinds = ("map", "object") if name == "table_names" else ("tuple", "list")
+                require(isinstance(spec, list) and len(spec) == 2 and spec[0] in kinds, message)
+            else:
+                require(spec == ("bool" if name == "console_api_endpoint_disabled" else "string"), message)
+    else:
+        require("after" in change and "value" in view and output_type(name, after, view["type"]), message)
+    check_action(change, pending)
+
+
 def breakdown(plan, root, inputs):
     declarations, checks, outputs = inventory(root, inputs)
     required = {a for a, fields in declarations.items() if fields[3] == "managed"}
@@ -464,8 +614,10 @@ def breakdown(plan, root, inputs):
         return component, kind
 
     seen = set()
+    changes = {}
     for item in plan["resource_changes"]:
         component, kind = validate(item, seen, item.get("module_address"))
+        changes[item["address"]] = item["change"]
         counts[component, kind, item["change"]["actions"][0]] += 1
     planned = plan["planned_values"]["root_module"]
     values, modules = set(), set()
@@ -475,31 +627,50 @@ def breakdown(plan, root, inputs):
         require(parent not in modules and (module is planned or not module.get("child_modules")), message)
         modules.add(parent)
         for item in module.get("resources", []):
-            validate(item, values, parent)
+            component, kind = validate(item, values, parent)
+            address = item["address"]
+            if address not in changes:
+                require(item["mode"] == "data" and isinstance(item.get("values"), dict), message)
+                counts[component, kind, "resolved"] += 1
+                continue
+            change = changes[address]
+            after = change["after"]
+            known = item.get("values")
+            mask = change.get("after_unknown", {})
+            require(isinstance(known, dict) and isinstance(after, dict) and isinstance(mask, dict), message)
+            try:
+                check_action(change, reconcile(after, known, mask))
+            except PlanError as error:
+                if kind.startswith("aws_acm_") or address == "aws_route53_record.validation[0]":
+                    raise PlanError("unproven pending ACM challenge: inconsistent values or mask") from error
+                raise
     # Data sources resolved during planning need not have a pending read.
-    require(modules == expected_modules and required <= seen and seen == values, message)
+    require(modules == expected_modules and required <= seen <= values, message)
     require(plan["output_changes"].keys() == plan["planned_values"]["outputs"].keys() == outputs,
             "incomplete full Test outputs")
-    for output in plan["output_changes"].values():
+    for name, output in plan["output_changes"].items():
+        check_output(name, output, plan["planned_values"]["outputs"][name])
         counts["stack", "output", output["actions"][0]] += 1
     return counts, check_coverage(plan.get("checks"), checks)
 
 
 # Includes the certificate predicates, provider aliases/account restrictions,
 # attachment references and overrides. Re-review before changing the pin.
-ACM_ROOT = "d135930d6aee07ae39aaaa6c44a628cd44aba5505175fb7887c17ae78aa2811a"
-MANAGED_ROOT = "021766af746950cc276c2d7b43b51c6b34cc0c32475b477acde82d4b74bbe9bc"
-STORAGE_ROOT = "1694d332a45a3b4312f0d7fb422cf6170d9e4047812fef1c355d6f31dddf14a1"
+ACM_ROOT = "ae6416f09ac5301b06f6751c71afb08e26d696e5c1c7e50aca38ae7d34c40e14"
+MANAGED_ROOT = "02042ba00893a178815470746bda510db86b700da86e392d6a8e54db46d60b95"
 
 
 def expected_root(binding):
-    if binding.get("phase") == "storage":
-        return STORAGE_ROOT
-    return MANAGED_ROOT if (binding.get("state") or {}).get("managed_storage") else ACM_ROOT
+    return MANAGED_ROOT if binding.get("create_storage") or (binding.get("state") or {}).get("managed_storage") else ACM_ROOT
 
 
-def root_identity(root):
-    return fingerprint({p.name: sha256(p) for p in root.iterdir() if p.name.endswith((".tf", ".tf.json"))})
+def root_identity(root, *, dynamic=False):
+    inactive_archive(root)
+    base = root.parents[1]
+    files = [*root.iterdir(), *(base / "modules").glob("*/*")]
+    return fingerprint({str(p.relative_to(base)): sha256(p) for p in files
+                        if (p.parent.name == "keycloak" or p.relative_to(base).as_posix() == "modules/mtls/grants.tf") == dynamic
+                        and p.name.endswith((".tf", ".tf.json", ".lock.hcl", ".zip"))})
 
 
 ORIGIN_CHECKS = {"module.api.var.edge_origin_verify", "module.console.var.origin_verify_secret"}
@@ -567,9 +738,9 @@ def pending_acm(plan, root, binding, inputs, unresolved):
         item, view = changes[address], planned[address]
         change = item["change"]
         resource, = [r for r in config if r["address"] == address.removesuffix("[0]")]
+        # breakdown already reconciled known fields and masked placeholders.
         require(resource["provider_config_key"] == provider and item["provider_name"] == view["provider_name"] == aws
-                and address not in prior and change["before"] is None and change["actions"] == ["create"]
-                and view["values"] == change["after"], message)
+                and address not in prior and change["before"] is None and change["actions"] == ["create"], message)
         for field, reference in dependencies.items():
             refs = resource["expressions"][field]["references"]
             require(isinstance(refs, list) and reference in refs
@@ -620,6 +791,62 @@ def pending_acm(plan, root, binding, inputs, unresolved):
     return True
 
 
+def inventory_summary(environ, plan, binding, counts):
+    # Addresses have already been matched to the independently expanded root.
+    # Never render producer-controlled values, nested map keys or diagnostics.
+    def unknown(mask):
+        if isinstance(mask, dict):
+            return any(map(unknown, mask.values()))
+        if isinstance(mask, list):
+            return any(map(unknown, mask))
+        require(type(mask) is bool, "invalid unknown mask")
+        return mask
+
+    mode = "create" if binding["create_storage"] else (
+        "managed" if (binding["state"] or {}).get("managed_storage") else "external")
+    candidate = binding["product"]
+    require(matches(CANDIDATE, candidate), "invalid review candidate")
+    lines = [f"TEST · release storage: {mode} · external state backend · CI `{candidate}`",
+             "", "| Address | Action | Changed fields | Unknown at plan |", "|---|---|---|---|"]
+    totals = Counter()
+    fields = {"name", "bucket", "arn", "id", "role", "policy", "version", "domain_name",
+              "function_name", "runtime", "handler", "architectures", "tags", "tags_all", "region",
+              "source_code_hash", "filename", "memory_size", "timeout", "zone_id", "records", "type",
+              "environment", "security_groups", "subnet_ids", "vpc_id", "certificate_arn", "value"}
+
+    def labels(keys):
+        return ", ".join(sorted(fields & keys) + (["other"] if keys - fields else [])) or "—"
+
+    def add(address, change, component, kind):
+        action, = change["actions"]
+        totals[component, kind, action] += 1
+        mask = change.get("after_unknown", {})
+        if kind == "output":
+            pending = {"value"} if unknown(mask) else set()
+            changed = set() if action == "no-op" else {"value"}
+        else:
+            before, after = change.get("before") or {}, change["after"]
+            pending = {k for k, v in mask.items() if unknown(v)}
+            changed = {k for k in before.keys() | after.keys() if not same_value(before.get(k), after.get(k))}
+        lines.append(f"| `{address}` | {action} | {labels(changed)} | {labels(pending)} |")
+
+    changed_addresses = set()
+    for row in sorted(plan["resource_changes"], key=lambda r: r["address"]):
+        changed_addresses.add(row["address"])
+        add(row["address"], row["change"], row.get("module_address", "stack").removeprefix("module."), row["type"])
+    root = plan["planned_values"]["root_module"]
+    for module in [root, *root.get("child_modules", [])]:
+        for item in module.get("resources", []):
+            if item["address"] not in changed_addresses:
+                totals[module.get("address", "stack").removeprefix("module."), item["type"], "resolved"] += 1
+                lines.append(f'| `{item["address"]}` | resolved | — | — |')
+    for name, change in sorted(plan["output_changes"].items()):
+        add("output." + name, change, "stack", "output")
+    require(totals == counts and totals, "inconsistent summary inventory")
+    with open(environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+        print(*lines, "", sep="\n", file=summary)
+
+
 def summarize(environ, run, counts, changed, unresolved=None, pending=None):
     require(matches("[a-f0-9]{40}", environ["GITHUB_SHA"]) and matches("[1-9][0-9]*", run),
             "invalid summary identity")
@@ -636,8 +863,7 @@ def summarize(environ, run, counts, changed, unresolved=None, pending=None):
     if pending:
         label = "ACM and origin" if pending & ORIGIN_CHECKS else "ACM"
         result = f"**PENDING {label} — checked during APPLY**: " + ", ".join(sorted(pending)) + ". No release yet."
-    title = "storage only; full stack not inspected" if any(c == "storage" for c, _, _ in counts) else "stack"
-    lines = ["### Terraform test / " + title, f"Commit: `{environ['GITHUB_SHA']}` · Run: `{run}`",
+    lines = ["### Terraform test / stack", f"Commit: `{environ['GITHUB_SHA']}` · Run: `{run}`",
              result, "",
              "| Component | Resource type | Action | Count |", "|---|---|---|---:|"]
     for (component, kind, action), number in sorted(counts.items()):
@@ -883,12 +1109,10 @@ def check_plan(plan, binding, inputs, fresh, read, env):
             and plan.get("complete") is True and plan.get("errored") is False
             and not any(plan.get(key) for key in ("resource_drift", "deferred_changes", "action_invocations")),
             "incomplete plan, drift or unsupported actions")
-    if binding.get("phase") == "storage":
-        require(fresh and not state and binding["root"] == STORAGE_ROOT, "unexpected storage transition")
-        release_storage.changes(plan, binding, True)
-        return []
-    if state.get("managed_storage"):
-        release_storage.changes(plan, binding, False)
+    creating = binding.get("create_storage", False)
+    require(not creating or fresh and not state, "unexpected storage transition")
+    if creating or state.get("managed_storage"):
+        release_storage.changes(plan, binding, creating)
     if binding.get("product"):
         check_keycloak(plan, inputs["auth_fqdn"])
         require(isinstance(plan.get("output_changes"), dict)
@@ -907,7 +1131,7 @@ def check_plan(plan, binding, inputs, fresh, read, env):
             continue
         create = actions == ["create"]
         before, after = change["before"], change["after"]
-        if state.get("managed_storage") and address == item["type"] + ".release" and item["type"] in release_storage.KINDS:
+        if (creating or state.get("managed_storage")) and address == item["type"] + ".release" and item["type"] in release_storage.KINDS:
             changes[address] = actions
             continue
         require(item["mode"] == "managed" and isinstance(after, dict) and (
@@ -956,6 +1180,16 @@ def check_plan(plan, binding, inputs, fresh, read, env):
                 require(all(before[field] == after[field] for field in ("name", "type", "zone_id")),
                         "DNS identity change")
         if address in RELEASE_FUNCTIONS:
+            if binding.get("product"):
+                expected = dict(function_name=RELEASE_FUNCTION_NAMES[address], runtime="java25",
+                                handler=handlers(ROOT)[RELEASE_FUNCTIONS[address]], architectures=["arm64"],
+                                filename="./inactive.zip", source_code_hash=INACTIVE_B64)
+                require(create == fresh and (create or actions == ["no-op"] and before == after)
+                        and all(after.get(k) == v for k, v in expected.items())
+                        and not any(after.get(k) for k in CODE_FIELDS if k != "source_code_hash")
+                        and not any(change.get("after_unknown", {}).get(k) is True for k in expected.keys() | CODE_FIELDS.keys()),
+                        "unexpected TEST Lambda creation or update")
+                continue
             artifact = inputs[RELEASE_FUNCTIONS[address]]
             require(all(after.get(field) == artifact[key] for field, key in CODE_FIELDS.items()),
                     "planned Lambda differs from stack artifact")
@@ -1019,16 +1253,16 @@ def operation(environ):
         "run_attempt": 1, "status": "in_progress", "conclusion": None,
     }.items()) and all(matches_id(record[key]["id"], 1464183820) for key in ("repository", "head_repository"))
             and type(record["run_attempt"]) is int, "invalid current run")
-    if job == "plan" or job == "continued_plan" and action == "APPLY":
+    if job == "plan":
         require(not environ.get("REVIEW_DIGEST"), "unexpected review digest")
         return run, None
     digest = environ.get("REVIEW_DIGEST", "")
-    require(job in ("storage_apply", "apply") and action == "APPLY" and re.fullmatch(HASH, digest), "missing reviewed plan binding")
+    require(job == "apply" and action == "APPLY" and re.fullmatch(HASH, digest), "missing reviewed plan binding")
     return run, digest
 
 
 def review_digest(run, commit, binding, inputs, plan):
-    payload = ["test", binding.get("phase", "stack"), run, commit, binding, inputs, sha256(plan)]
+    payload = ["test", "stack", run, commit, binding, inputs, sha256(plan)]
     return fingerprint(payload)
 
 
@@ -1303,7 +1537,13 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         retention = not standalone and custody and plan_retention(read, private, key)
         raw_read = read
         read = custody_reader(read, bucket, retention)
-        observed = observe_backend(read, env, work, binding, bucket_args, located=True, plan_run=plan_run)
+        evidence, writes = {}, {}
+        observed = observe_backend(read, env, work, binding, bucket_args, located=True, plan_run=plan_run,
+                                   evidence=evidence)
+
+        def continuity():
+            if binding.get("product"):
+                verify_transition(journal(read, private, bucket), evidence, writes)
         require(standalone or retention, "verified custody and retention required; APPLY unavailable")
         require(observed is not None or not ((inputs.get("enable_test_live_trace") and not binding.get("product"))
                                              or inputs.get("test_console_release_sha256")),
@@ -1314,42 +1554,32 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         storage = False
         if product:
             from stage_initial_zip import stage
-            job = environ["GITHUB_JOB"]
             args = ("--bucket", release_bucket(binding), "--expected-bucket-owner", account)
             require(inputs["release_artifact_bucket_name"] == args[1], "foreign release bucket")
             try:
                 location = read("s3api", "get-bucket-location", *args)
             except MissingBucket:
-                require(observed is None and job in ("plan", "storage_apply"), "missing existing release storage")
+                require(observed is None, "missing existing release storage")
                 storage = True
-                prefix = f"first-test/{bucket}/storage"
-                saved_key = f"{PLAN_PREFIX}{plan_run}.storage.tfplan"
             else:
-                require(location == {"LocationConstraint": REGION} and job != "storage_apply",
+                require(location == {"LocationConstraint": REGION},
                         "release storage collision or foreign location")
-            if job == "continued_plan":
-                require(observed and observed.get("storage_run") == plan_run, "missing storage predecessor")
-            if job == "plan":
-                require(not observed or observed.get("storage_run") != plan_run, "repeated initial plan")
             if not standalone:
                 check_plan_prefix(read, private, saved_key if approval else None)
             require(inputs["keycloak_image_digest"] == installation.keycloak_image(), "unapproved TEST Keycloak image")
             run, artifact_id, manifest = product.split(":")
             require(run == candidate_run(environ["GITHUB_SHA"]) and run != plan_run, "CI run changed")
             if storage or (observed or {}).get("managed_storage"):
-                release_storage.render(root, storage)
+                release_storage.render(root)
                 inputs = inputs | {"release_policy": json.dumps(release_storage.policy(binding), sort_keys=True)}
             if storage:
-                candidate_zip(work, environ["GITHUB_SHA"], run, artifact_id, manifest)
                 verify_absent_bucket(env, args)
-            else:
-                package = stage(read, work, account, environ["GITHUB_SHA"],
-                                (inputs["release_artifact_bucket_name"], run, artifact_id, manifest),
-                                role=role, publish=not approval)
-                require(package.pop("run") == run and package.pop("artifact_id") == artifact_id, "CI identity changed")
-                inputs = inputs | dict.fromkeys(RELEASE_FUNCTIONS.values(), package)
+            package = stage(read, work, account, environ["GITHUB_SHA"], (args[1], run, artifact_id, manifest),
+                            role=role, absent=storage)
+            require(package["run"] == run and package["artifact_id"] == artifact_id, "CI identity changed")
             binding = binding | {"candidate": [run, artifact_id], "state": observed, "retention": retention,
-                                 "phase": "storage" if storage else "stack"}
+                                 "attempts": fingerprint(evidence),
+                                 "create_storage": storage, "intent": package, "archive": inactive_archive(root)}
         else:
             if not environ.get("LAMBDA_PACKAGE"):
                 artifact, candidate = resolve_package(read, work, binding, inputs, environ["GITHUB_SHA"])
@@ -1361,6 +1591,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                    "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
         if product:
             binding["root"] = root_identity(root)
+            binding["specialization"] = root_identity(root, dynamic=True)
             require(binding["root"] == expected_root(binding), "changed TEST root")
             binding["topology"] = topology
         tf("init", "-input=false", "-lockfile=readonly", *backend)
@@ -1377,9 +1608,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             require(digest == approval, "saved plan or reviewed inputs changed; reconcile privately")
             check_reviewed_expiry(read, private, saved_key, identity)
         else:
-            variables = {k: inputs[k] for k in ("aws_account_id", "release_artifact_bucket_name",
-                                                 "release_policy")} if storage else inputs
-            path.write_text(json.dumps(variables, allow_nan=False).replace("${", "$${").replace("%{", "%%{"))
+            path.write_text(json.dumps(inputs, allow_nan=False).replace("${", "$${").replace("%{", "%%{"))
             require_budget(environ, PLAN_TIMEOUT + LOCK_CLEANUP_TIMEOUT + 8 * AWS_TIMEOUT)
             if not product and not standalone:
                 require(history(read, private, saved_key, backend=True) == ([], []), "previous saved plan history")
@@ -1387,15 +1616,12 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         rendered = strict_json(tf("show", "-json", str(plan)))
         if product:
             require(binding["root"] == root_identity(root) == expected_root(binding)
+                    and binding["specialization"] == root_identity(root, dynamic=True)
                     and topology_identity(work / "modules") == topology, "changed TEST root")
         installs = check_plan(rendered, binding, inputs, initial_stack, read, env)
-        validate_exit(2 if approval else status, rendered, installs)
-        if storage:
-            counts = Counter(("storage", kind, "create") for kind in release_storage.KINDS)
-            unresolved = set()
-        else:
-            counts, unresolved = breakdown(rendered, root, inputs) if product else (Counter(), set())
-            require(not (observed or {}).get("storage_only") or installs, "first stack requires creation")
+        validate_exit((0 if installs is None else 2) if approval else status, rendered, installs)
+        counts, unresolved = breakdown(rendered, root, inputs) if product else (Counter(), set())
+        require(not initial_stack or installs is not None, "first stack requires creation")
         pending = pending_origin(rendered, root, binding, unresolved)
         unresolved = unresolved - pending
         if unresolved and pending_acm(rendered, root, binding, inputs, unresolved):
@@ -1408,11 +1634,12 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             require(all(binding["candidate"]) and binding["candidate"][0] != plan_run,
                     "code installation requires independent CI run and artifact ID")
         if approval:
-            require(installs is not None, "no changes to apply")
+            require(product or installs is not None, "no changes to apply")
         if installs and not product and environ.get("LAMBDA_PACKAGE"):
             verify_installs(environ, work, read, installs, plan_run, account)
         require_current_main()
         require(observe_backend(read, env, work, binding, bucket_args) == observed, "backend changed")
+        continuity()
 
         if product:
             if bootstrap_scope.get() is not None:
@@ -1421,30 +1648,32 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                     and backend_snapshot(binding) == binding["discovery"],
                     "backend protections changed")
             require(operation(environ) == (plan_run, approval), "inactive plan run")
+            inventory_summary(environ, rendered, binding, counts)
 
         if standalone:
             summarize(environ, plan_run, counts, installs is not None, pending=pending)
             with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                print("outcome=storage_inspected" if storage else "outcome=inspected", file=output)
+                print("outcome=inspected", file=output)
             return
 
-        def publish(outcome):
-            from deploy_product import receipt
-            require(not (root / "errored.tfstate").exists(), "emergency state requires reconciliation")
-            current = observe_backend(read, env, work, binding | {"release_outputs": True}, bucket_args)
-            require(current is not None, "missing deployed TEST state")
-            outputs = strict_json(tf("output", "-json"))
-            selected = current["resources"] | {"console_bucket_name": inputs["console_bucket_name"]}
-            require(all(outputs.get(k) == {"type": "string", "sensitive": False, "value": v}
-                        and outputs[k]["sensitive"] is False
-                        for k, v in selected.items()), "missing, sensitive or inconsistent stack outputs")
-            if approval:
+        def confirm(current):
+            require(approval, "missing approved APPLY")
+            if installs is not None:
                 require(not observed or (current["lineage"] == observed["lineage"]
                                          and current["serial"] > observed["serial"]
                                          and current["version"] != observed["version"]), "invalid post-apply state")
             else:
                 require(all(current[k] == observed[k] for k in ("version", "serial", "lineage")),
                         "state changed after no-op")
+            outputs = strict_json(tf("output", "-json"))
+            selected = current["resources"] | {"console_bucket_name": inputs["console_bucket_name"]}
+            require(all(outputs.get(k) == {"type": "string", "sensitive": False, "value": v}
+                        and outputs[k]["sensitive"] is False
+                        for k, v in selected.items()), "missing, sensitive or inconsistent stack outputs")
+
+        def publish(current):
+            from deploy_product import receipt
+            require(not (root / "errored.tfstate").exists(), "emergency state requires reconciliation")
             require(operation(environ) == (plan_run, approval), "run or plan binding changed before handoff")
             require_current_main()
             require(observe_backend(read, env, work, binding | {"release_outputs": True}, bucket_args) == current,
@@ -1455,17 +1684,17 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                 storage_run = prior.pop("storage_run")
                 storage_proof = (f"first-test/{bucket}/storage/attempts/{storage_run}/success",
                                  storage_receipt(binding, prior))
-            attempts = product_history(read, private, bucket, current, plan_run, approval, storage_proof=storage_proof)
-            data = receipt(environ, current, outcome, approval or "", package, attempts)
+            attempts = product_history(read, private, bucket, current, plan_run, approval,
+                                       storage_proof=storage_proof, expected=evidence)
+            data = receipt(environ, current, "applied", approval, package, attempts, propagation=storage)
             check_plan_prefix(read, private)
             with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                print(f"outcome={outcome}\nrelease={data}", file=output)
+                print(f"outcome=applied\nrelease={data}", file=output)
+                print(f"propagation={str(storage).lower()}", file=output)
 
         if not approval:
-            if installs is None:
+            if not product and installs is None:
                 summarize(environ, plan_run, counts, False)
-                if product:
-                    publish("unchanged")
                 print("No changes. No saved plan or APPLY required.")
                 return
             # A mode change can race the last status check. Only a verified PUT
@@ -1487,13 +1716,14 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             digest = review_digest(plan_run, environ["GITHUB_SHA"], binding, inputs, plan)
             require(plan_identity(read, private, saved_key) == identity, "saved plan changed; reconcile privately")
             check_reviewed_expiry(read, private, saved_key, identity)
-            summarize(environ, plan_run, counts, True, pending=pending)
+            continuity()
+            summarize(environ, plan_run, counts, installs is not None, pending=pending)
             with open(environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
                 print(f"\nExpires (Unix seconds): {identity['expiry']}", f"Plan SHA-256: `{sha256(plan)}`",
                       f"Review SHA-256: `{digest}`", sep="\n\n", file=summary)
                 print("\nA separate test approval is required for this exact plan.", file=summary)
             with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                print("outcome=storage_changed" if storage else "outcome=changed", file=output)
+                print("outcome=review", file=output)
                 print(f"review_digest={digest}\napply_ready=true", file=output)
             return
         require(operation(environ) == (plan_run, digest), "run or plan binding changed")
@@ -1508,35 +1738,62 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         require(time.time() + APPLY_TIMEOUT + APPLY_GRACE + cleanup_budget < identity["expiry"],
                 "insufficient time before plan expiry")
         require_budget(environ, budget + cleanup_budget)
-        put_once(read, private, f"{attempt}/start", marker, backend=True)
+        if storage:
+            verify_absent_bucket(env, args)
+        continuity()
+        if product:
+            require(operation(environ) == (plan_run, approval), "inactive apply run")
+            require_budget(environ, budget + cleanup_budget)
+        writes[f"{attempt}/start"] = put_once(read, private, f"{attempt}/start", marker, backend=True)
+        continuity()
         # Consume the remote plan before mutation. Even an interrupted
         # apply then leaves only the private runner copy and the audit trail.
         require(plan_identity(read, private, saved_key, reserved=True) == identity,
                 "saved plan changed; reconcile privately")
+        continuity()
         remove_plan(read, private, saved_key, identity["version"])
         require(review_digest(plan_run, environ["GITHUB_SHA"], binding, inputs, plan) == approval,
                 "approved bytes changed")
         if storage:
             require(state_version(read, bucket_args, key) is None, "state appeared before storage creation")
             verify_absent_bucket(env, args)
+        if product:
+            if not storage:
+                verify_private_bucket(read, args)
+                release_storage.verify(read, binding)
+            latest = state_version(read, bucket_args, key)
+            expected = (observed or {}).get("version")
+            if isinstance(expected, dict):
+                expected = {k: expected[k] for k in ("etag", "size")}
+            require(latest == expected, "state changed before execution")
+            require(root_identity(root) == expected_root(binding) and binding["archive"] == inactive_archive(root)
+                    and binding["specialization"] == root_identity(root, dynamic=True),
+                    "changed TEST apply material")
+        continuity()
+        if product:
+            require(operation(environ) == (plan_run, approval), "inactive apply run")
         require_budget(environ, budget)
         require(time.time() + APPLY_TIMEOUT + APPLY_GRACE < identity["expiry"], "insufficient time before plan expiry")
         apply_saved(env, plan, root, recover, bucket_args, prefix, environ["GITHUB_RUN_ID"])
-        if storage:
+        if product:
             version = state_version(read, bucket_args, key)
-            require(version is not None, "missing storage state")
-            current = read_state(env, binding | {"state_version": version}, work)
-            require(current.get("storage_only"), "incomplete storage creation")
+            require(version is not None, "missing full state")
+            current = read_state(env, binding | {"state_version": version, "release_outputs": True}, work)
+            require(not current.get("storage_only") and bool(current.get("managed_storage")) ==
+                    bool(storage or (observed or {}).get("managed_storage")), "incomplete storage creation")
+            confirm(current)
             verify_private_bucket(read, args)
             release_storage.verify(read, binding)
             require(state_version(read, bucket_args, key) == version, "storage state changed")
-            marker.write_bytes(storage_receipt(binding, current))
-        put_once(read, private, f"{attempt}/success", marker, backend=True)
-        if storage:
-            with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                print("outcome=storage_applied", file=output)
-        elif product:
-            publish("applied")
+            if storage:
+                marker.write_bytes(combined_marker(plan_run, digest, bucket, current))
+        continuity()
+        if product:
+            require(operation(environ) == (plan_run, approval), "inactive apply run")
+        writes[f"{attempt}/success"] = put_once(read, private, f"{attempt}/success", marker, backend=True)
+        continuity()
+        if product:
+            publish(current)
 
 
 def validate_exit(status, rendered, installs):
@@ -1579,7 +1836,7 @@ def configure(environ, binding):
 def bind_plan(environ, binding):
     validate_request(environ, binding)
     installation.supply()
-    if environ["GITHUB_JOB"] in ("apply", "storage_apply"):
+    if environ["GITHUB_JOB"] == "apply":
         require(environ["OPERATION"] == "APPLY" and matches(HASH, environ.get("REVIEW_DIGEST", "")),
                 "missing reviewed APPLY")
         with TemporaryDirectory(dir=environ["RUNNER_TEMP"]) as tmp:

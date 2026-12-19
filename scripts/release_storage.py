@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from terraform_test_plan import PlanError, REGION, release_bucket, strict_json
+from terraform_test_plan import PlanError, REGION, release_bucket, strict_json, reconcile, same_value
 
 FRAGMENT = "5cfaea22a412d0de7357dff7eb7799b71a8ec40984bd62ed1658734d0eb1c943"
 KINDS = {"aws_s3_bucket" + suffix for suffix in (
@@ -53,29 +53,12 @@ def verify(read, binding):
 NO_LIFECYCLE = object()
 
 
-def render(root, only):
+def render(root):
     fragment = Path(__file__).resolve().parents[1] / "infra/terraform/test-diagnostic/release.tftpl"
     raw = fragment.read_bytes()
     check(hashlib.sha256(raw).hexdigest() == FRAGMENT)
-    if only:
-        for path in root.glob("*.tf"):
-            if path.name not in {"versions.tf", "backend.tf"}:
-                path.unlink()
-        (root / "main.tf").write_text('''variable "aws_account_id" { type = string }
-variable "release_artifact_bucket_name" { type = string }
-locals {
-  common_tags = {
-    app          = "acquiring-simulator"
-    environment  = "test"
-    "managed-by" = "terraform"
-  }
-}
-variable "aws_region" {
-  type    = string
-  default = "us-east-2"
-}
-''')
-    (root / "release.tf").write_bytes(raw)
+    with (root / "release.tf").open("xb") as stream:
+        stream.write(raw)
 
 
 def attributes(kind, values, binding):
@@ -128,18 +111,28 @@ def changes(plan, binding, create):
               and row["mode"] == "managed" and not row.get("previous_address") and not row.get("deposed")
               and row.get("index") is None and change.get("importing") is None
               and change["actions"] == (["create"] if create else ["no-op"])
-              and (change["before"] is None if create else change["before"] == change["after"]))
+              and (change["before"] is None if create else same_value(change["before"], change["after"])))
         attributes(row["type"], change["after"], binding)
+    planned = [r for r in plan["planned_values"]["root_module"]["resources"] if r["type"].startswith("aws_s3")]
+    check(len(planned) == len(selected) and all(r["mode"] == "managed" for r in planned)
+          and {r["address"] for r in planned} == {r["address"] for r in selected})
+    for row in selected:
+        change = row["change"]
+        view = next(r for r in planned if r["address"] == row["address"])
+        mask = change.get("after_unknown", {})
+        pending = reconcile(change["after"], view["values"], mask)
+        check(create or not pending)
+        # Optional absence is also a control, not a computed affirmative.
+        check(mask.get("region") is not True)
+        if row["type"].endswith("_encryption_configuration"):
+            for rule in mask.get("rule", []):
+                for default in rule.get("apply_server_side_encryption_by_default", []):
+                    check(default.get("kms_master_key_id") is not True)
     if not create:
         prior = plan["prior_state"]["values"]["root_module"]["resources"]
         previous = [r for r in prior if r["type"].startswith("aws_s3")]
         check(len(previous) == len(selected) and all(r["mode"] == "managed" for r in previous)
-              and {r["address"]: r["values"] for r in previous}
-              == {r["address"]: r["change"]["before"] for r in selected})
+              and same_value({r["address"]: r["values"] for r in previous},
+                             {r["address"]: r["change"]["before"] for r in selected}))
     else:
-        planned = plan["planned_values"]["root_module"]
-        check(len(selected) == len(plan["resource_changes"]) == len(planned["resources"])
-              and not planned.get("child_modules") and not plan.get("output_changes")
-              and not plan.get("checks") and not (plan.get("prior_state") or {}).get("values", {}).get("root_module")
-              and {r["address"]: r["values"] for r in planned["resources"]}
-              == {r["address"]: r["change"]["after"] for r in selected})
+        check(not (plan.get("prior_state") or {}).get("values", {}).get("root_module", {}).get("resources"))

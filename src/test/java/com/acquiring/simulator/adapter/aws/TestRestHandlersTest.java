@@ -24,6 +24,7 @@ class TestRestHandlersTest {
     // not emulate DynamoDB's evaluation of conditions or contention.
     private final Map<String,Map<String,AttributeValue>> rows = new HashMap<>();
     private final List<TransactWriteItemsRequest> transactions = new ArrayList<>();
+    private Runnable afterAccess = () -> {};
 
     private String address(Map<String,AttributeValue> item) {
         return item.get("pk").s()+"/"+item.get("sk").s();
@@ -33,6 +34,7 @@ class TestRestHandlersTest {
         var db = mock(DynamoDbClient.class, CALLS_REAL_METHODS);
         doAnswer(call -> {
             GetItemRequest get = call.getArgument(0);
+            afterAccess.run();
             return GetItemResponse.builder().item(rows.getOrDefault(address(get.key()),Map.of())).build();
         }).when(db).getItem(any(GetItemRequest.class));
         doAnswer(call -> {
@@ -40,6 +42,7 @@ class TestRestHandlersTest {
             if (rows.containsKey(address(put.item())) && "attribute_not_exists(pk)".equals(put.conditionExpression()))
                 throw ConditionalCheckFailedException.builder().build();
             rows.put(address(put.item()), put.item());
+            afterAccess.run();
             return PutItemResponse.builder().build();
         }).when(db).putItem(any(PutItemRequest.class));
         doAnswer(call -> {
@@ -52,6 +55,7 @@ class TestRestHandlersTest {
             for (var item : tx.transactItems()) {
                 if (item.put()!=null) rows.put(address(item.put().item()),item.put().item());
             }
+            afterAccess.run();
             return TransactWriteItemsResponse.builder().build();
         }).when(db).transactWriteItems(any(TransactWriteItemsRequest.class));
         doAnswer(call -> {
@@ -154,8 +158,206 @@ class TestRestHandlersTest {
     @Test void deadlineCrossedDuringReservationStopsSend() throws Exception { joined("deadline"); }
     @Test void assertionExpiresDuringReservationStopsSend() throws Exception { joined("expired"); }
     @Test void usedAssertionCannotSendSecondAuthorization() throws Exception { joined("used"); }
+    @Test void delegatedExpiryStopsAtEachProtectedRead() throws Exception {
+        for (int read = 1; read <= 4; read++) {
+            new TestRestHandlersTest().joined("cutoff", read, 0);
+            new TestRestHandlersTest().joined("cutoff", read, 1);
+        }
+    }
+    @Test void delegatedExpiryStopsBetweenReservations() throws Exception {
+        joined("cutoff", 5, 0);
+        new TestRestHandlersTest().joined("cutoff", 5, 1);
+    }
+    @Test void deniedBindingStopsSecondReservation() throws Exception { joined("denied", 5, -1); }
+    @Test void liveDelegationReservesAndSendsOnce() throws Exception { joined("live", 1, -1); }
+
+    @Test void processorStopsOnChangedTerminal() throws Exception {
+        processorWithdrawal(false);
+    }
+
+    @Test void processorStopsOnExplicitRefusal() throws Exception {
+        processorWithdrawal(true);
+    }
+
+    private void processorWithdrawal(boolean refuse) throws Exception {
+        joined("cutoff", 1, 0);
+        for (int operation = 1; operation <= 6; operation++)
+            processorCutoff(operation, 0, -1, refuse);
+    }
+
+    @Test void processorExpiryDuringEveryOperationAndGrant() throws Exception {
+        joined("cutoff", 1, 0);
+        for (int offset : List.of(0, 1)) {
+            for (int operation = 1; operation <= 6; operation++)
+                processorCutoff(operation, 0, offset, false);
+            // Initial grant, one before each protected operation, then before invoke.
+            for (int grant = 1; grant <= 8; grant++)
+                processorCutoff(Math.max(0, grant - 2), grant, offset, false);
+        }
+    }
+
+    private void processorCutoff(int permitted, int grant, int offset, boolean refuse) throws Exception {
+        var fixture = new TestRestHandlersTest();
+        fixture.rows.putAll(rows);
+        var db = fixture.memory();
+        var saved = rows.entrySet().stream().filter(e -> e.getKey().startsWith("ENV#test#MANDATE#"))
+                .findFirst().orElseThrow();
+        var payload = saved.getValue().get("payload").s();
+        var assertion = WireJson.read(payload, TestMandates.Binding.class);
+        var clock = new com.acquiring.simulator.MutableClock(assertion.validUntil().minusMillis(refuse ? 5000 : 1));
+        var dispatch = rows.entrySet().stream().filter(e -> e.getKey().startsWith("ENV#test#C2#"))
+                .findFirst().orElseThrow().getValue();
+        var id = WireJson.read(dispatch.get("payload").s(), TestPurchase.Dispatch.class).decision().authorizationId();
+        var original = new DynamoOriginalInstructionReader(db,"journal").readPersistedOriginal0100(id).orElseThrow();
+        var event = hop(true,Base64.getEncoder().encodeToString(original),ACL,assertion.mandateRef());
+        var operations = new AtomicInteger();
+        var lookups = new AtomicInteger();
+        fixture.afterAccess = () -> {
+            if (operations.incrementAndGet() != permitted || grant != 0) return;
+            if (offset >= 0) clock.setInstant(assertion.validUntil().plusMillis(offset));
+            else if (!refuse) fixture.rows.put(saved.getKey(),
+                    Map.of("payload",text(payload.replace("TERM-SIM-001","FOREIGN"))));
+        };
+        var access = new TestMandates(ISSUER,HostedDemoMandates.PRESENTER,CONSOLE_SUB,ACL_SUB,(pk,sk) -> {
+            assertTrue(clock.instant().isBefore(assertion.validUntil()), "late grant");
+            if (lookups.incrementAndGet() == grant) clock.setInstant(assertion.validUntil().plusMillis(offset));
+            TestMandates.check(!refuse || operations.get() < permitted);
+            return fixture.rows.get(pk+"/"+sk);
+        });
+        try (var rt = mockStatic(AwsRuntime.class); var cfg = mockStatic(AwsRuntime.AtomicConfig.class);
+             var network = mockStatic(TestNetworkHandler.class)) {
+            cfg.when(AwsRuntime.AtomicConfig::fromEnvironment).thenReturn(new AwsRuntime.AtomicConfig("events","test","QA-1"));
+            rt.when(AwsRuntime::db).thenReturn(mock(DynamoDbClient.class));
+            rt.when(AwsRuntime::guardedDb).thenReturn(db);
+            rt.when(() -> AwsRuntime.env("JOURNAL_TABLE")).thenReturn("journal");
+            rt.when(() -> AwsRuntime.env("REGISTRY_TABLE")).thenReturn("registry");
+            var rest = new TestRest(true,access,"abcdefghij",r -> new TestPurchase(r,clock).receive(),
+                    clock,"processor.test.invalid","");
+            var out = new ByteArrayOutputStream();
+            new TestProcessorHandler(rest).handleRequest(new ByteArrayInputStream(event.getBytes(StandardCharsets.UTF_8)),out,null);
+            var reply = WireJson.tree(out.toString(StandardCharsets.UTF_8));
+            assertEquals(403,reply.path("statusCode").asInt());
+            assertEquals("{}",reply.path("body").asText());
+            assertEquals(permitted,operations.get(),"protected processor operations");
+            assertEquals(grant != 0 ? grant : permitted + (offset < 0 ? 2 : 1),lookups.get());
+            assertEquals(Math.max(0,permitted-4),fixture.rows.keySet().stream().filter(k -> k.startsWith("ENV#test#SEND#")).count());
+            assertTrue(fixture.transactions.isEmpty());
+            network.verifyNoInteractions();
+        }
+    }
+
+    @Test void aclStopsBetweenFreshReadsWritesAndC2() throws Exception {
+        for (int offset : List.of(-1, 0, 1)) {
+            // Walk through the first C2 write, including the readbacks of both commits.
+            for (int boundary = 1; boundary <= 20; boundary++) {
+                if (new TestRestHandlersTest().aclCutoff(C1, boundary, offset, false)) break;
+                assertTrue(boundary < 20, "C2 not reached");
+            }
+        }
+    }
+
+    @Test void aclDoesNotReadAfterContendedHeadOrDeniedRetry() throws Exception {
+        for (int offset : List.of(-1, 0, 1))
+            new TestRestHandlersTest().aclCutoff(C1, 4, offset, true);
+    }
+
+    @Test void aclStopsWithinUnresolvedAndConfirmedReplay() throws Exception {
+        for (String seed : List.of("cutoff", "live")) {
+            var fixture = new TestRestHandlersTest();
+            fixture.joined(seed, 1, seed.equals("live") ? -1 : 0);
+            int reads = seed.equals("live") ? 7 : 6;
+            for (int offset : List.of(-1, 0, 1))
+                for (int i = 1; i <= reads; i++) fixture.aclCutoff(C1, i, offset, false);
+            for (int offset : List.of(0, 1))
+                for (int grant : List.of(1, 2, 4)) fixture.aclCutoff(C1, grant, offset, false, true);
+        }
+    }
+
+    @Test void aclStopsWithinUnsentAndLinkedReplay() throws Exception {
+        joined("intent");
+        String id = rows.values().stream().filter(r -> r.get("pk").s().startsWith("BIZ#"))
+                .findFirst().orElseThrow().get("id").s();
+        String linked = C1.replace("true}", "true,\"priorAuthorizationId\":\"" + id + "\"}");
+        for (int offset : List.of(0, 1)) {
+            for (int i = 1; i <= 6; i++) aclCutoff(C1, i, offset, false);
+            for (int i = 1; i <= 5; i++) aclCutoff(linked, i, offset, false);
+        }
+    }
+
+    private boolean aclCutoff(String body, int boundary, int offset, boolean race) throws Exception {
+        return aclCutoff(body, boundary, offset, race, false);
+    }
+
+    // Negative offset: still live but explicitly denied on the next authorization check.
+    private boolean aclCutoff(String body, int boundary, int offset, boolean race, boolean duringGrant) throws Exception {
+        boolean fresh = rows.isEmpty();
+        var now = Instant.now();
+        var clock = new com.acquiring.simulator.MutableClock(now);
+        var payload = body.getBytes(StandardCharsets.UTF_8);
+        var assertion = TestMandates.issue(new ConsolePrincipal(ISSUER, HostedDemoMandates.PRESENTER,
+                "console-demo","acq-test-console",Set.of("console.demo"),now.plusMillis(1)),
+                binding.context(),ChannelRequestValidator.validate(payload),payload,now);
+        var calls = new AtomicInteger();
+        var grantsRead = new AtomicInteger();
+        var access = new TestMandates(ISSUER,HostedDemoMandates.PRESENTER,CONSOLE_SUB,ACL_SUB,(pk,sk) -> {
+            assertTrue(clock.instant().isBefore(assertion.validUntil()), "late grant lookup");
+            TestMandates.check(offset >= 0 || calls.get() < boundary);
+            if (duringGrant && grantsRead.incrementAndGet() == boundary)
+                clock.setInstant(assertion.validUntil().plusMillis(offset));
+            return Map.of("payload",text(WireJson.write(assertion)));
+        });
+        var db = memory();
+        var guarded = mock(DynamoDbClient.class, org.mockito.AdditionalAnswers.delegatesTo(db));
+        var transport = mock(TestAclTransport.class);
+        var http = mock(java.net.http.HttpClient.class);
+        when(transport.acl()).thenReturn(http);
+        afterAccess = () -> {
+            assertTrue(clock.instant().isBefore(assertion.validUntil()), "late protected access");
+            if (calls.incrementAndGet() == boundary && !duringGrant)
+                clock.setInstant(assertion.validUntil().plusMillis(offset));
+        };
+        if (race) doAnswer(call -> {
+            afterAccess.run();
+            var none = CancellationReason.builder().code("None").build();
+            throw TransactionCanceledException.builder().cancellationReasons(none,none,
+                    CancellationReason.builder().code("ConditionalCheckFailed").build()).build();
+        }).when(db).transactWriteItems(any(TransactWriteItemsRequest.class));
+        try (var rt = mockStatic(AwsRuntime.class); var cfg = mockStatic(AwsRuntime.AtomicConfig.class);
+             var client = mockStatic(TestAclTransport.class)) {
+            cfg.when(AwsRuntime.AtomicConfig::fromEnvironment).thenReturn(new AwsRuntime.AtomicConfig("events","test","QA-1"));
+            rt.when(AwsRuntime::db).thenReturn(db);
+            rt.when(AwsRuntime::guardedDb).thenReturn(guarded);
+            rt.when(() -> AwsRuntime.env("JOURNAL_TABLE")).thenReturn("journal");
+            rt.when(() -> AwsRuntime.env("REGISTRY_TABLE")).thenReturn("registry");
+            rt.when(() -> AwsRuntime.env("CONSOLE_SUBJECT")).thenReturn(CONSOLE_SUB);
+            rt.when(() -> AwsRuntime.env("OIDC_ISSUER_URL")).thenReturn(ISSUER);
+            client.when(() -> TestAclTransport.from(any(),any(),any(),eq(true))).thenReturn(transport);
+            var rest = new TestRest(false,access,"abcdefghij",
+                    r -> new TestPurchase(r,clock).submit(ChannelRequestValidator.validate(r.body())),
+                    clock,"acl.test.invalid","");
+            var out = new ByteArrayOutputStream();
+            rest.handle(new ByteArrayInputStream(hop(false,body,CONSOLE,assertion.mandateRef())
+                    .getBytes(StandardCharsets.UTF_8)),out,null);
+            var reply = WireJson.tree(out.toString(StandardCharsets.UTF_8));
+            assertEquals(403,reply.path("statusCode").asInt());
+            assertEquals("{}",reply.path("body").asText());
+            if (duringGrant) assertEquals(boundary, grantsRead.get());
+            else assertEquals(boundary,calls.get(),"protected accesses at cutoff " + boundary);
+            verifyNoInteractions(http);
+            if (!fresh) verify(db,never()).transactWriteItems(any(TransactWriteItemsRequest.class));
+            boolean c2 = rows.keySet().stream().anyMatch(k -> k.startsWith("ENV#test#C2#"));
+            if (fresh && c2) verify(guarded).putItem(any(PutItemRequest.class));
+            return c2;
+        } finally {
+            afterAccess = () -> {};
+        }
+    }
 
     private void joined(String scenario) throws Exception {
+        joined(scenario, 6, 0);
+    }
+
+    private void joined(String scenario, int boundary, int offsetMillis) throws Exception {
         var db = memory();
         var guarded = mock(DynamoDbClient.class, org.mockito.AdditionalAnswers.delegatesTo(db));
         if ("cancel".equals(scenario)) {
@@ -185,7 +387,8 @@ class TestRestHandlersTest {
         when(transport.acl()).thenReturn(http);
         var observed = new AtomicInteger();
         var assertion = TestMandates.issue(new ConsolePrincipal(ISSUER,HostedDemoMandates.PRESENTER,"console-demo","acq-test-console",
-                Set.of("console.demo"),Instant.now().plusSeconds("expired".equals(scenario) ? 15 : 240)),
+                Set.of("console.demo"),Instant.now().plusSeconds(
+                        Set.of("expired","cutoff","denied","live").contains(scenario) ? 15 : 240)),
                 binding.context(),c,bytes,Instant.now());
         TestMandates.save(db, "registry", assertion);
         var access = new TestMandates(ISSUER, HostedDemoMandates.PRESENTER, CONSOLE_SUB, ACL_SUB,
@@ -196,6 +399,8 @@ class TestRestHandlersTest {
             TestMandates.check(assertion.equals(access.current(assertion.mandateRef(), Instant.now())));
         };
         var request = new TestRest.Request(assertion,bytes,check);
+        var processorClock = new com.acquiring.simulator.MutableClock(NOW);
+        var accesses = new AtomicInteger();
         if ("used".equals(scenario)) rows.put("ENV#test#SEND#C1#"+assertion.mandateRef()+"/BINDING",
                 Map.of("payload",text("AUTH-previous")));
         try (var rt=mockStatic(AwsRuntime.class); var cfg=mockStatic(AwsRuntime.AtomicConfig.class);
@@ -217,10 +422,13 @@ class TestRestHandlersTest {
             kms.when(TestIssuerKey::hosted).thenReturn(key);
             client.when(()->TestAclTransport.from(any(),any(),any(),eq(true))).thenReturn(transport);
             network.when(()->TestNetworkHandler.invoke(eq("MASTERCARD_FUNCTION"),any())).thenAnswer(call -> {
+                afterAccess = () -> {};
                 assertEquals(1,observed.incrementAndGet());
                 if ("lost".equals(scenario)) throw new IllegalStateException("lost invoke");
                 if ("error".equals(scenario)) throw new SecurityException("function error");
                 TestIssuerHandler.Instruction instruction = call.getArgument(1);
+                processorClock.setInstant(instruction.decision().dispatchedAt().plusSeconds(
+                        "late".equals(scenario) ? 32 : "live".equals(scenario) ? 16 : 2));
                 var at = Instant.ofEpochSecond(instruction.decision().dispatchedAt().getEpochSecond()
                         + ("late".equals(scenario) ? 31 : 1));
                 return new TestNetworkHandler.Return(TestIssuerHandler.issue(instruction,at,key.id(),data -> {
@@ -235,14 +443,28 @@ class TestRestHandlersTest {
                         && i.get("pk").s().startsWith("ENV#test#C2#")).findFirst().orElseThrow();
                 var d = WireJson.read(original.get("payload").s(),TestPurchase.Dispatch.class).decision();
                 var body = new DynamoOriginalInstructionReader(db,"journal").readPersistedOriginal0100(d.authorizationId()).orElseThrow();
-                var processorClock = mock(Clock.class);
-                when(processorClock.instant()).thenReturn(d.dispatchedAt(),d.dispatchedAt(),
-                        "expired".equals(scenario) ? assertion.validUntil() :
-                                d.dispatchedAt().plusSeconds("deadline".equals(scenario) ? 30 : 0),
-                        d.dispatchedAt().plusSeconds("late".equals(scenario) ? 32 : 2));
-                var result = new TestPurchase(new TestRest.Request(assertion,body,check),processorClock).receive();
-                assertEquals(200,result.statusCode());
-                throw new IOException("reply lost after receipt");
+                processorClock.setInstant(d.dispatchedAt());
+                // C2, C1 digest, META, ORIGINAL, SEND, SEND#C1. Advance on I/O, not clock calls.
+                afterAccess = () -> {
+                    if (accesses.incrementAndGet() != boundary) return;
+                    switch (scenario) {
+                        case "deadline" -> processorClock.setInstant(d.dispatchedAt().plusSeconds(30));
+                        case "expired", "cutoff", "live" ->
+                            processorClock.setInstant(assertion.validUntil().plusMillis(offsetMillis));
+                    }
+                };
+                Runnable current = () -> {
+                    TestMandates.check(processorClock.instant().isBefore(assertion.validUntil()));
+                    TestMandates.check(!"denied".equals(scenario) || accesses.get() < boundary);
+                    check.run();
+                };
+                try {
+                    var result = new TestPurchase(new TestRest.Request(assertion,body,current),processorClock).receive();
+                    assertEquals(200,result.statusCode());
+                    throw new IOException("reply lost after receipt");
+                } finally {
+                    afterAccess = () -> {};
+                }
             });
             if (Set.of("lookup","intent","race").contains(scenario)) {
                 assertThrows(SecurityException.class, () -> TestPurchase.authorize(request));
@@ -274,18 +496,20 @@ class TestRestHandlersTest {
                 network.verifyNoInteractions();
                 return;
             }
-            if (Set.of("lost","error","deadline","used","expired").contains(scenario)) {
+            if (Set.of("lost","error","deadline","used","expired","cutoff","denied").contains(scenario)) {
                 for (var reply : List.of(answer,TestPurchase.authorize(request))) {
                     assertEquals(202,reply.statusCode(),reply.body());
                     assertEquals("NOT_CONFIRMED",WireJson.tree(reply.body()).path("outcome").asText());
                 }
-                assertEquals(Set.of("deadline","used","expired").contains(scenario) ? 0 : 1,observed.get());
+                assertEquals(Set.of("lost","error").contains(scenario) ? 1 : 0,observed.get());
+                if (!"used".equals(scenario)) assertEquals(boundary, accesses.get(), scenario);
                 assertEquals(2,transactions.size());
                 assertFalse(rows.keySet().stream().anyMatch(k -> k.endsWith("/NETWORK_RETURN")));
                 verify(http,times(1)).send(any(),any());
                 return;
             }
             assertEquals(200,answer.statusCode(),answer.body());
+            assertEquals(6, accesses.get());
             var result = WireJson.tree(answer.body());
             assertEquals("APPROVED",result.path("outcome").asText());
             assertEquals("COMPLETED",result.path("disposition").asText());
@@ -312,6 +536,36 @@ class TestRestHandlersTest {
             assertEquals(3,transactions.size());
             verify(http,times(1)).send(any(),any());
         }
+    }
+
+    @Test void watchabilityLookupCrossingExpiryCannotSaveOrAcknowledge() throws Exception {
+        var db = memory();
+        var clock = new com.acquiring.simulator.MutableClock(NOW);
+        var policy = new HostedDemoMandates(ISSUER, HostedDemoMandates.PRESENTER, HostedDemoMandates.Purpose.OBSERVATION);
+        var ws = new WsNotifierHandler(clock, db, policy, (id, data) -> fail("expired ACK"),
+                ignored -> {}, "leases", "events", "stream", "ttl", "trace");
+        var lease = new WsNotifierHandler.Lease(new ConsolePrincipal(ISSUER, HostedDemoMandates.PRESENTER,
+                "console-demo", "acq-test-observation", Set.of("ws.observe")), binding.context(),
+                NOW.plusSeconds(1).getEpochSecond(), "epoch", null, null, false);
+        assertEquals(200, invokeWs(ws, Map.of("requestContext", Map.of("routeKey", "$connect",
+                "eventType", "CONNECT", "connectionId", "c1", "authorizer", Map.of("lease", WireJson.write(lease))))));
+        var initial = Map.copyOf(rows);
+        var reads = new AtomicInteger();
+        doAnswer(call -> {
+            GetItemRequest get = call.getArgument(0);
+            if ("events".equals(get.tableName())) {
+                reads.incrementAndGet();
+                clock.advance(Duration.ofSeconds(1));
+            }
+            return GetItemResponse.builder().item(rows.getOrDefault(address(get.key()), Map.of())).build();
+        }).when(db).getItem(any(GetItemRequest.class));
+        var subscribe = Map.of("requestContext", Map.of("routeKey", "subscribe", "connectionId", "c1"),
+                "body", WireJson.write(Map.of("version", 1, "action", "subscribe", "connectionEpoch", "epoch",
+                        "environmentId", "test", "requestId", "req", "subscriptionId", "sub", "transactionId", c.paymentRef(),
+                        "context", Map.of("acquirerRef", c.acquirerRef(), "merchantRef", c.merchantRef()))));
+        assertEquals(403, invokeWs(ws, subscribe));
+        assertEquals(1, reads.get());
+        assertEquals(initial, rows);
     }
 
     private void observe(DynamoDbClient db) throws Exception {
@@ -391,7 +645,7 @@ class TestRestHandlersTest {
         assertEquals(403,history.handle(page(0)).status());
         invokeWs(ws,delivery);
         rows.put(partition+"/HEAD",head);
-        var expired = new WsNotifierHandler(Clock.offset(clock,Duration.ofSeconds(101)),db,registry,
+        var expired = new WsNotifierHandler(Clock.fixed(Instant.ofEpochSecond(lease.expiry()),ZoneOffset.UTC),db,observation,
                 (id,data)->frames.add(new String(data)),ignored->{}, "leases","events","stream","ttl","trace");
         invokeWs(expired,delivery);
         assertEquals(2,frames.size());
@@ -445,14 +699,7 @@ class TestRestHandlersTest {
     private int invoke(boolean processor, String body, String token, String ref, boolean revoke,
                        java.util.function.UnaryOperator<String> alter) throws IOException {
         String domain = processor ? "processor.test.invalid" : "acl.test.invalid";
-        var headers = new HashMap<>(Map.of("Content-Type",processor ? "application/octet-stream" : "application/json",
-                TestMandates.HEADER,ref));
-        if (processor) headers.put("X-Simulator-Profile",HttpApiV2RequestDecoder.PROFILE);
-        String path = processor ? HttpApiV2RequestDecoder.INTERNAL_PATH : ConsoleAuthorizationRoute.PATH;
-        var event = Map.of("path",path,"resource","/{proxy+}","pathParameters",Map.of("proxy",path.substring(1)),
-                "requestContext",Map.of("domainName",domain,"stage","v1","apiId","abcdefghij","accountId",ACCOUNT,
-                        "resourcePath","/{proxy+}","httpMethod","POST","identity",Map.of("userArn",token,"accountId",ACCOUNT)),
-                "httpMethod","POST","body",body,"isBase64Encoded",processor,"headers",headers);
+        String event = hop(processor,body,token,ref);
         var rest = new TestRest(processor, grants, "abcdefghij",
                 request -> {
                     if (processor) TestPurchase.bind(request, dispatch(), row(), original(), NOW, TestPurchase.assertionDigest(binding));
@@ -463,8 +710,21 @@ class TestRestHandlersTest {
                 },CLOCK,domain,"");
         RequestStreamHandler handler = processor ? new TestProcessorHandler(rest) : new TestAclHandler(rest);
         var out = new ByteArrayOutputStream();
-        handler.handleRequest(new ByteArrayInputStream(alter.apply(WireJson.write(event)).getBytes(StandardCharsets.UTF_8)),out,null);
+        handler.handleRequest(new ByteArrayInputStream(alter.apply(event).getBytes(StandardCharsets.UTF_8)),out,null);
         return WireJson.tree(out.toString(StandardCharsets.UTF_8)).get("statusCode").asInt();
+    }
+
+    private static String hop(boolean processor, String body, String token, String ref) {
+        String domain = processor ? "processor.test.invalid" : "acl.test.invalid";
+        var headers = new HashMap<>(Map.of("Content-Type",processor ? "application/octet-stream" : "application/json",
+                TestMandates.HEADER,ref));
+        if (processor) headers.put("X-Simulator-Profile",HttpApiV2RequestDecoder.PROFILE);
+        String path = processor ? HttpApiV2RequestDecoder.INTERNAL_PATH : ConsoleAuthorizationRoute.PATH;
+        var event = Map.of("path",path,"resource","/{proxy+}","pathParameters",Map.of("proxy",path.substring(1)),
+                "requestContext",Map.of("domainName",domain,"stage","v1","apiId","abcdefghij","accountId",ACCOUNT,
+                        "resourcePath","/{proxy+}","httpMethod","POST","identity",Map.of("userArn",token,"accountId",ACCOUNT)),
+                "httpMethod","POST","body",body,"isBase64Encoded",processor,"headers",headers);
+        return WireJson.write(event);
     }
 
     private AuthorizationRecord row() {
@@ -486,6 +746,34 @@ class TestRestHandlersTest {
         return new TestPurchase.Dispatch(binding.mandateRef(),TestMandates.hash(original()),
                 new SimulatedDecisionRequest("AUTH-1","CORR-1",CredentialDecision.APPROVE,Route.DOMESTIC,NOW,
                         Duration.ofSeconds(30)));
+    }
+
+    @Test void hostedPostStopsAtOriginalExpiryEvenAcrossBlockingWork() {
+        var post = new ConsoleHttpRequest("POST", ConsoleAuthorizationRoute.PATH,
+                Map.of("Authorization", List.of("Bearer synthetic"), "Content-Type", List.of("application/json")), bytes);
+        var expiry = binding.validUntil();
+        for (String delay : List.of("verification", "mandate", "response", "none")) {
+            var clock = new com.acquiring.simulator.MutableClock(NOW);
+            var calls = new AtomicInteger();
+            var route = new ConsoleAuthorizationRoute((header, now) -> {
+                if ("verification".equals(delay)) clock.setInstant(expiry);
+                return new ConsolePrincipal(ISSUER, HostedDemoMandates.PRESENTER, "console-demo",
+                        "acq-test-console", Set.of("console.demo"), expiry);
+            }, (principal, environment) -> {
+                assertNotEquals("verification", delay);
+                clock.setInstant("mandate".equals(delay) ? expiry : expiry.minusMillis(1));
+                return binding.context();
+            }, (principal, mandate, request, body, verifiedAt) -> {
+                assertEquals(expiry.minusMillis(1), verifiedAt);
+                calls.incrementAndGet();
+                if ("response".equals(delay)) clock.setInstant(expiry);
+                return ConsoleHttpResponse.json(200, "{\"protected\":true}");
+            }, ConsoleRateLimitHook.PERMISSIVE, clock);
+            var reply = route.handle(post);
+            assertEquals("none".equals(delay) ? 200 : 401, reply.status());
+            if (reply.status() == 401) assertEquals(0, reply.body().length);
+            assertEquals(List.of("none", "response").contains(delay) ? 1 : 0, calls.get());
+        }
     }
 
     @Test void independentlyBindsConsolePurchaseAndDeadlineBeforeSend() {

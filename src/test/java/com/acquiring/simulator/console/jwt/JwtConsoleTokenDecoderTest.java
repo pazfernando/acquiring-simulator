@@ -48,6 +48,36 @@ class JwtConsoleTokenDecoderTest {
     }
 
     @Test
+    void sessionWithdrawalAloneDoesNotMoveTheSignedDeadline() {
+        var decoder = new JwtConsoleTokenDecoder(JwtTestSupport.configuration(),
+                new JwtTestSupport.CountingJwksSource(JwtTestSupport.keySet(KID, JwtTestSupport.KEY_ONE.getPublic())),
+                FIXED, true);
+        for (int lifetime : List.of(10, 300, 301, 900, 901)) {
+            var claims = JwtTestSupport.defaultClaims(NOW);
+            claims.put("typ", "Bearer");
+            var expiry = NOW.plusSeconds(lifetime);
+            claims.put("iat", NOW.getEpochSecond());
+            claims.put("exp", expiry.getEpochSecond());
+            claims.put("sid", "withdrawn-session");
+            var token = JwtTestSupport.token(JwtTestSupport.KEY_ONE, KID, claims);
+            if (lifetime == 901) {
+                assertThat(reasonOf(decoder, token)).isEqualTo(Reason.TOKEN_LIFETIME_EXCEEDED);
+                continue;
+            }
+            // No issuer session endpoint; local verification uses the unchanged public key.
+            assertThat(decoder.decode(token, expiry.minusNanos(1)).expiresAt()).isEqualTo(expiry);
+            for (var instant : List.of(expiry, expiry.plusNanos(1))) {
+                try {
+                    decoder.decode(token, instant);
+                    throw new AssertionError("expired access");
+                } catch (ConsoleAuthenticationException refused) {
+                    assertThat(refused.reason()).isEqualTo(Reason.EXPIRED);
+                }
+            }
+        }
+    }
+
+    @Test
     void refusesAnUnknownAlgorithmWithoutConsultingAnyKey() {
         JwtTestSupport.CountingJwksSource source = new JwtTestSupport.CountingJwksSource(
                 JwtTestSupport.keySet(KID, JwtTestSupport.KEY_ONE.getPublic()));
