@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -1443,21 +1444,107 @@ def private_root(environ, inputs):
         shutil.rmtree(work)
 
 
-def locked_process(operation, root, env, *options, output=subprocess.DEVNULL):
+PLAN_STDERR_LIMIT = 64 * 1024
+PLAN_HINTS = {
+    "Error acquiring the state lock": "state lock; check active writers privately",
+    "Invalid count argument": "invalid count; check plan-time inputs",
+    "Invalid for_each argument": "invalid for_each; check plan-time keys",
+    "Invalid index": "invalid index; check collection keys",
+    "Unsupported attribute": "unsupported attribute; check module inputs",
+    "Invalid value for variable": "invalid variable; check reviewed inputs",
+    "Invalid provider configuration": "provider configuration; check provider settings",
+    "Plugin did not respond": "provider unresponsive; check provider health",
+    "No valid credential sources found": "provider credentials; check session privately",
+}
+
+
+def plan_hint(data):
+    fallback = "diagnostic unavailable; reconcile privately"
+    if len(data) > PLAN_STDERR_LIMIT:
+        return fallback
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return fallback
+    # Only interpret the first boxed Terraform error heading, never snippets,
+    # arbitrary keyword matches, resource addresses or source paths.
+    text = re.sub(r"\x1b\[[0-9;]{0,16}m", "", text)
+    if any(not c.isprintable() and c != "\n" for c in text):
+        return fallback
+    heading = re.match(r"\n*╷\n│ Error: ([^\n]{1,1024})\n", text)
+    if not heading or not re.search(r"^╵$", text, re.MULTILINE):
+        return fallback
+    summary = heading[1]
+    if re.fullmatch(r"(?:reading|listing|describing|getting) [^:\n]{1,512}: operation error "
+                    r"[\w-]+: \w+, https response error StatusCode: 403, RequestID: [\w-]+, "
+                    r"(?:api error )?(?:AccessDenied(?:Exception)?|UnauthorizedOperation): .*", summary):
+        return "AWS authorization; check role permissions privately"
+    return PLAN_HINTS.get(summary, fallback)
+
+
+@contextmanager
+def plan_pipe(enabled):
+    if not enabled:
+        yield None, subprocess.DEVNULL
+        return
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb", buffering=0) as source, os.fdopen(writer, "wb", buffering=0) as sink:
+        yield source, sink
+
+
+def wait_for_plan(process, source, timeout):
+    # Drain even after overflow: a full pipe must not block Terraform or
+    # consume a second planning budget. Keep draining during SIGINT cleanup.
+    deadline = time.monotonic() + timeout
+    poller = select.poll()
+    poller.register(source, select.POLLIN)
+    data = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("terraform plan", timeout)
+        if not poller.poll(min(100, remaining * 1000)):
+            if process.poll() is not None:
+                # A descendant still holds the writer; don't trust partial output.
+                return process.returncode, b""
+            continue
+        chunk = source.read(16384)
+        if not chunk:
+            source.close()
+            return process.wait(timeout=max(0, deadline - time.monotonic())), data
+        data.extend(chunk[:PLAN_STDERR_LIMIT + 1 - len(data)])
+
+
+def locked_process(operation, root, env, *options, output=subprocess.DEVNULL, standalone=False):
     applying = operation == "apply"
     args = ["terraform", operation, "-input=false", "-lock=true", "-lock-timeout=60s", *options]
-    with subprocess.Popen(args, env=env, cwd=root, start_new_session=True, stdin=subprocess.DEVNULL,
-                          stdout=output, stderr=subprocess.DEVNULL) as process:
+    with (plan_pipe(standalone and operation == "plan") as (source, sink),
+          subprocess.Popen(args, env=env, cwd=root, start_new_session=True, stdin=subprocess.DEVNULL,
+                           stdout=output, stderr=sink) as process):
         try:
-            status = process.wait(timeout=APPLY_TIMEOUT if applying else PLAN_TIMEOUT)
-            require(status == 0 or (status == 2 and "-detailed-exitcode" in options), f"{operation} failed")
-            return status
-        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            if source is None:
+                status = process.wait(timeout=APPLY_TIMEOUT if applying else PLAN_TIMEOUT)
+            else:
+                sink.close()  # Only the child should keep the writer open.
+                status, data = wait_for_plan(process, source, PLAN_TIMEOUT)
+            if status == 0 or (status == 2 and "-detailed-exitcode" in options):
+                return status
+            if source is None:
+                raise ReleaseRefused(f"{operation} failed")
+            if status < 0:
+                raise ReleaseRefused(f"plan failed (signal {-status}); check runner termination privately")
+            raise ReleaseRefused(f"plan failed (exit {status}); {plan_hint(data)}")
+        except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError) as exc:
+            if source is None and isinstance(exc, OSError):
+                raise
             # Give Terraform time to persist state and release its native lock.
             process.send_signal(signal.SIGINT)
             try:
-                process.wait(timeout=APPLY_GRACE if applying else LOCK_CLEANUP_TIMEOUT)
-            except subprocess.TimeoutExpired:
+                if source is not None and not source.closed:
+                    wait_for_plan(process, source, LOCK_CLEANUP_TIMEOUT)
+                else:
+                    process.wait(timeout=APPLY_GRACE if applying else LOCK_CLEANUP_TIMEOUT)
+            except (subprocess.TimeoutExpired, OSError):
                 os.killpg(process.pid, signal.SIGKILL)
             raise
 
@@ -1612,7 +1699,8 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             require_budget(environ, PLAN_TIMEOUT + LOCK_CLEANUP_TIMEOUT + 8 * AWS_TIMEOUT)
             if not product and not standalone:
                 require(history(read, private, saved_key, backend=True) == ([], []), "previous saved plan history")
-            status = locked_process("plan", root, env, "-detailed-exitcode", f"-var-file={path}", f"-out={plan}")
+            status = locked_process("plan", root, env, "-detailed-exitcode", f"-var-file={path}", f"-out={plan}",
+                                    standalone=standalone)
         rendered = strict_json(tf("show", "-json", str(plan)))
         if product:
             require(binding["root"] == root_identity(root) == expected_root(binding)
