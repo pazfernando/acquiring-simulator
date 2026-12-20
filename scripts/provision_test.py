@@ -636,8 +636,8 @@ def breakdown(plan, root, inputs):
 
 # Includes the certificate predicates, provider aliases/account restrictions,
 # attachment references and overrides. Re-review before changing the pin.
-ACM_ROOT = "ae6416f09ac5301b06f6751c71afb08e26d696e5c1c7e50aca38ae7d34c40e14"
-MANAGED_ROOT = "02042ba00893a178815470746bda510db86b700da86e392d6a8e54db46d60b95"
+ACM_ROOT = "d6fb68b722fbb7b06455e868e3bdd0bd900cef652424dd5ca1b562fdf9627890"
+MANAGED_ROOT = "1238408f621502a15177aaa730bafc92f4faefb86897466f457cd3958b7796c3"
 
 
 def expected_root(binding):
