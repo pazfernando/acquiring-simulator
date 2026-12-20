@@ -491,7 +491,7 @@ resource "aws_s3_object" "config" {
     scope       = "console.demo"
     pkce        = true
     history     = { mode = "http-only", serverReadImplemented = true }
-    }, var.test_oidc.live_context == null ? {} : {
+    }, var.test_oidc.live_context == null ? null : {
     environment          = "test"
     liveTraceImplemented = true
     demoContext          = var.test_oidc.live_context
