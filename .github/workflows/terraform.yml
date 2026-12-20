@@ -186,14 +186,12 @@ jobs:
             before=
             local status=0
             wait "$child" || status=$?
-            # timeout owns a separate group. Stop any remaining provider
-            # processes before the guard inspects state or removes scratch.
+            # Once Terraform exits, stop residual providers in its own group
+            # before the guard inspects state or removes scratch.
             kill -KILL -- "-$child" 2>/dev/null || :
             child=
             echo "Terraform $phase: exit $status"
             case $status in
-              124) echo "::error::Terraform $phase exceeded its timeout" ;;
-              137) echo "::error::Terraform $phase killed; check timeout and runner termination" ;;
               130|143) echo "::error::Terraform $phase interrupted" ;;
             esac
             printf '%s\n' "$status" >&8
@@ -216,31 +214,31 @@ jobs:
           export HOME="$work" TMPDIR="$work" AWS_REGION=us-east-2 AWS_PAGER=''
           export AWS_EC2_METADATA_DISABLED=true AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true
           export TF_WORKSPACE=default TF_IN_AUTOMATION=true CHECKPOINT_DISABLE=1
-          short=(env --default-signal=INT timeout -s INT -k 5 120)
+          # Restore INT for background commands and isolate each process group.
           ready init
-          "${short[@]}" terraform init -json -input=false -lockfile=readonly -backend-config="$work/backend.tfbackend" \
+          env --default-signal=INT setsid terraform init -json -input=false -lockfile=readonly -backend-config="$work/backend.tfbackend" \
             7<&- 8>&- >"$work/init.out" 2>"$work/init.err" &
           finish validation
           ready validate
-          "${short[@]}" terraform validate -json 7<&- 8>&- >"$work/validate.out" 2>"$work/validate.err" &
+          env --default-signal=INT setsid terraform validate -json 7<&- 8>&- >"$work/validate.out" 2>"$work/validate.err" &
           finish "plan preparation or saved-plan verification"
           if [[ $GITHUB_JOB == plan ]]; then
             ready plan
-            env --default-signal=INT timeout -s INT -k 20 600 terraform plan -json -input=false \
+            env --default-signal=INT setsid terraform plan -json -input=false \
               -lock=true -lock-timeout=60s -detailed-exitcode -var-file="$work/inputs.tfvars.json" \
               -out="$work/review.tfplan" 7<&- 8>&- >"$work/plan.out" 2>"$work/plan.err" &
             finish "plan integrity"
           fi
           ready show
-          "${short[@]}" terraform show -json "$work/review.tfplan" 7<&- 8>&- >"$work/show.out" 2>"$work/show.err" &
+          env --default-signal=INT setsid terraform show -json "$work/review.tfplan" 7<&- 8>&- >"$work/show.out" 2>"$work/show.err" &
           finish "plan classification and custody"
           if [[ $GITHUB_JOB == apply ]]; then
             ready apply
-            env --default-signal=INT timeout -s INT -k 60 720 terraform apply -json -input=false \
+            env --default-signal=INT setsid terraform apply -json -input=false \
               -lock=true -lock-timeout=60s "$work/review.tfplan" 7<&- 8>&- >"$work/apply.out" 2>"$work/apply.err" &
             finish "emergency state and applied state"
             ready output
-            "${short[@]}" terraform output -json 7<&- 8>&- >"$work/output.out" 2>"$work/output.err" &
+            env --default-signal=INT setsid terraform output -json 7<&- 8>&- >"$work/output.out" 2>"$work/output.err" &
             finish "outputs, storage and release receipt"
           fi
           IFS= read -r result <&7

@@ -313,13 +313,18 @@ class WorkflowTests(unittest.TestCase):
                          ("-lock-timeout=60s", "-lock-timeout=0s"), ("export -n", "export"),
                          ("terraform validate", "# terraform validate"), ("-json", "-no-color"),
                          ("finish validation", "exit 0"), ('>"$work/plan.out"', "| tee /dev/stderr"),
-                         ("-k 60 720", "-k 60 900"), ('"$work/review.tfplan" 7', "-auto-approve 7")):
+                         ("setsid terraform apply", "timeout -s INT -k 60 720 terraform apply"),
+                         ("setsid terraform", "terraform"), ("--default-signal=INT", ""),
+                         ('kill -INT "$child"', "true"), ('kill -KILL -- "-$child"', "true"),
+                         ('"$work/review.tfplan" 7', "-auto-approve 7")):
             altered = copy.deepcopy(self.doc)
             stack = job(altered, "plan")["steps"][6]
             self.assertIn(old, stack["run"])
             stack["run"] = stack["run"].replace(old, new)
             self.assertFalse(valid(altered), old)
         for mutate in (
+            lambda doc: job(doc, "plan").update({"timeout-minutes": 25}),
+            lambda doc: job(doc, "apply").update({"timeout-minutes": 59}),
             lambda doc: delivery.on_block(doc).update(workflow_dispatch=None),
             lambda doc: job(doc, "route")["steps"][-1]["env"].update(ACL_FQDN="${{ vars.ACL_FQDN }}"),
             lambda doc: job(doc, "plan")["steps"][3]["env"].update(HISTORY_CURSOR="${{ secrets.HISTORY_CURSOR }}"),

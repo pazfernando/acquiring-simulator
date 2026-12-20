@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 import check_delivery_workflows as delivery
@@ -55,6 +56,7 @@ import os, signal, sys, time
 from pathlib import Path
 base = Path(__file__).parent
 phase = sys.argv[1]
+assert os.getpid() == os.getpgrp() == os.getsid(0)
 assert Path.cwd() == Path.home() / "envs/stack"
 assert not (set(os.environ) & {"GH_TOKEN", "GITHUB_OUTPUT", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
                                "AWS_PROFILE", "TF_CLI_ARGS", "AWS_ENDPOINT_URL"})
@@ -77,14 +79,22 @@ if phase in ("plan", "apply"):
 failure, status = (base / "status").read_text().split()
 if phase == failure:
     if status == "descendant":
+        reader, writer = os.pipe()
         if os.fork() == 0:
             signal.signal(signal.SIGINT, signal.SIG_IGN)
+            os.write(writer, b"1")
             time.sleep(1)
             (base / "escaped").touch()
             os._exit(0)
+        os.close(writer)
+        assert os.read(reader, 1) == b"1"
+        (base / "started").touch()
         sys.exit(1)
     if status == "wait":
         def stop(*args):
+            assert Path.cwd().is_dir()
+            if phase == "apply":
+                Path("errored.tfstate").write_text("PRIVATE")
             (base / "interrupted").touch()
             sys.exit(1)
         signal.signal(signal.SIGINT, stop)
@@ -234,36 +244,47 @@ class NativeWriter(unittest.TestCase):
             self.assertIn("no raw diagnostic retained", self.logs)
             self.assertNotRegex(self.logs, "HeadBucket|403|AccessDenied")
 
-    def test_timeout_and_cancellation_interrupt_before_cleanup(self):
+    def test_direct_commands_and_unclassified_failures(self):
+        self.assertNotRegex(self.script, r"\b(?:gnu)?timeout\b(?![=])")
+        for status in (124, 137):
+            self.assertEqual(self.writer(code=f"plan {status}", ok=False), ["init", "validate", "plan"])
+            self.assertEqual(self.writer_status, status)
+            self.assertIn(f"Terraform plan: exit {status}", self.logs)
+            self.assertNotIn("timeout", self.logs)
+
+    def test_cleanup_stops_remaining_descendants(self):
         self.writer(code="plan descendant", ok=False)
+        self.assertTrue((self.base / "started").exists())
+        time.sleep(1.1)  # Give an escaped descendant time to write its marker.
+        self.assertFalse((self.base / "escaped").exists())
+
+    def test_cancellation_interrupts_before_cleanup(self):
+        (self.base / "saved").write_bytes(b"exact")
         waiting, interrupted = self.base / "waiting", self.base / "interrupted"
-        for mode, expected in (("timeout", 124), ("TERM", 143), ("INT", 130)):
-            with self.subTest(mode=mode):
-                waiting.unlink(missing_ok=True)
-                interrupted.unlink(missing_ok=True)
-                script = self.script
-                if mode == "timeout":
-                    # Natural expiry includes interpreter startup before the handler is ready.
-                    self.assertEqual(script.count("-k 20 600"), 1)
-                    script = script.replace("-k 20 600", "-k 5 5")
-                else:
-                    script = f"""(
+        for mode, expected in (("TERM", 143), ("INT", 130)):
+            script = f"""(
   while [[ ! -e waiting ]]; do
     (( SECONDS < 8 )) && kill -0 $$ || exit 1
     sleep .02
   done
   kill -{mode} $$
 ) &
-""" + script
-                calls = self.writer(code="plan wait", ok=False, script=script)
-                self.assertEqual(calls, ["init", "validate", "plan"], self.logs)
-                self.assertTrue(waiting.exists(), "handler never ready: " + self.logs)
-                self.assertTrue(interrupted.exists(), "interrupt not handled: " + self.logs)
-                self.assertEqual(self.writer_status, expected, self.logs)
-                if mode == "timeout":
-                    self.assertIn("Terraform plan: exit 124", self.logs)
-                    self.assertIn("plan exceeded its timeout", self.logs)
-        self.assertFalse((self.base / "escaped").exists())
+""" + self.script
+            for phase in ("plan", "show", "apply"):
+                with self.subTest(mode=mode, phase=phase):
+                    waiting.unlink(missing_ok=True)
+                    interrupted.unlink(missing_ok=True)
+                    job = "plan" if phase == "plan" else "apply"
+                    digest = "" if job == "plan" else "a"*64
+                    calls = self.writer(job, "APPLY", f"{phase} wait", digest, False, script)
+                    self.assertTrue(waiting.exists(), "handler never ready: " + self.logs)
+                    self.assertTrue(interrupted.exists(), "interrupt not handled: " + self.logs)
+                    self.assertEqual(self.writer_status, expected, self.logs)
+                    self.assertEqual(calls, ["init", "validate"] + (["show"] if phase == "apply" else []) + [phase])
+                    if phase == "apply":
+                        state, = self.base.glob("first-recovery-*/errored.tfstate")
+                        self.assertEqual(state.read_text(), "PRIVATE")
+                        state.unlink()
 
     @unittest.skipUnless(shutil.which("terraform"), "offline Terraform unavailable")
     def test_real_missing_module_and_required_input(self):

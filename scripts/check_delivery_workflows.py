@@ -906,7 +906,7 @@ def check_release(doc: dict, report: Report) -> None:
 
 # Pin the entire ordered shell, including redirects, traps and guard checkpoints.
 # Matching individual commands would also accept comments or unreachable branches.
-NATIVE_WRITER = "fb68dd5b97f6887ceb819dd51ab406431388edf2b6bd0cf360d2053e106ef09d"
+NATIVE_WRITER = "1bb7becf20fdc8028a24a510bdf4dfeff5a0e8bd40b17c09ecdddf374903ee72"
 
 
 def native_writer(step):
