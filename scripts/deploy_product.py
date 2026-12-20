@@ -159,23 +159,6 @@ def install_functions(call, state, previous, package, refresh):
     return expected
 
 
-def absent_functions(call, account, names):
-    # Use only the scoped configuration read, never account-wide enumeration.
-    for name in sorted(names):
-        arn = f"arn:aws:lambda:{REGION}:{account}:function:{name}"
-        try:
-            call("lambda", "get-function-configuration", "--function-name", arn)
-        except subprocess.CalledProcessError as exc:
-            if (exc.returncode == 254 and exc.stdout == b"" and isinstance(exc.stderr, bytes)
-                    and re.fullmatch(rb"(?:\r?\n)?(?:aws: \[ERROR\]: )?An error occurred "
-                                     rb"\(ResourceNotFoundException\) when calling the GetFunctionConfiguration "
-                                     rb"operation: Function not found: " + re.escape(arn.encode()) + rb"(?:\r?\n)?",
-                                     exc.stderr)):
-                continue
-            raise ReleaseRefused("unconfirmed TEST function absence") from None
-        raise ReleaseRefused("unexpected existing TEST function")
-
-
 def verified_backends(call, account, data, specs):
     result = {}
     for name, spec in specs.items():
@@ -195,7 +178,6 @@ def ownership(call, binding, data, specs, functions):
     account = binding["account"]
     generation, assets = serving_generation(call, console_bucket(binding), account)
     if generation is None:
-        absent_functions(call, account, {"acq-sim-test-" + name for name in specs})
         require(all(v["previous_sha256_b64"] == stack.INACTIVE_B64 for v in functions.values()),
                 "unproven initial TEST code")
         return {name: spec | {"new": True} for name, spec in specs.items()}, assets, stack.fingerprint(None)
@@ -222,8 +204,6 @@ def ownership(call, binding, data, specs, functions):
 
 def prior_installation(call, env, binding, state, bundle):
     if state is None:
-        absent_functions(call, binding["account"], set(stack.RELEASE_FUNCTION_NAMES.values()) |
-                         {"acq-sim-test-" + n for n in (*BACKENDS, "issuer", "network")})
         return stack.fingerprint(None)
     data = state["resources"]
     stack.bootstrap_evidence("services")["issuer_key_arn"] = state["issuer_key_arn"]

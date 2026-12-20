@@ -29,12 +29,6 @@ ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
 IDS = dict(issuer_key_sha256=stack.hashlib.sha256(KEY.encode()).hexdigest(), acl_api_id="a123456789", processor_api_id="b123456789", console_distribution_id="E123456789")
 
 
-def missing_function(arn):
-    return subprocess.CalledProcessError(254, [], output=b"", stderr=(
-        b"An error occurred (ResourceNotFoundException) when calling the GetFunctionConfiguration "
-        b"operation: Function not found: " + arn.encode()))
-
-
 def checksum(body):
     return stack.base64.b64encode(stack.hashlib.sha256(body).digest()).decode()
 
@@ -79,34 +73,17 @@ def environment():
 
 
 class FreshDiscovery(unittest.TestCase):
-    def test_only_exact_scoped_absence_allows_fresh_state(self):
-        seen = set()
-
-        def missing(service, action, flag, arn):
-            self.assertEqual((service, action, flag), ("lambda", "get-function-configuration", "--function-name"))
-            seen.add(arn)
-            raise missing_function(arn)
-
-        product.prior_installation(missing, {}, BACKEND, None, None)
-        self.assertEqual(seen, {f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:acq-sim-test-{name}"
-                                for name in ("issuer", "network", "processor", "acl",
-                                             "ws-notifier", "ws-authorizer", "console-api")})
-        for fault in ("exists", "wrong ARN", "denied", "mixed", "stdout", "exit"):
-            def uncertain(*args):
-                if fault == "exists":
-                    return {}
-                error = missing_function(args[-1])
-                if fault == "stdout":
-                    error.output = b"{}"
-                elif fault == "exit":
-                    error.returncode = 255
-                else:
-                    error.stderr = {"wrong ARN": missing_function("other").stderr, "denied": b"AccessDenied",
-                                    "mixed": error.stderr + b"\nAccessDenied"}[fault]
-                raise error
-
-            with self.subTest(fault=fault), self.assertRaises(ReleaseRefused):
-                product.prior_installation(uncertain, {}, BACKEND, None, None)
+    def test_no_generation_checks_inactive_code_without_backend_reads(self):
+        specs = {name: {} for name in ("issuer", "network", "processor", "acl")}
+        functions = {name: dict(previous_sha256_b64=stack.INACTIVE_B64)
+                     for name in stack.RELEASE_FUNCTION_NAMES.values()}
+        with patch.object(product, "serving_generation", return_value=(None, {})):
+            rows, _, identity = product.ownership(self.fail, BACKEND, IDS, specs, functions)
+            self.assertEqual(rows, {name: {"new": True} for name in specs})
+            self.assertEqual(identity, stack.fingerprint(None))
+            functions["acq-sim-test-console-api"]["previous_sha256_b64"] = checksum(b"foreign")
+            with self.assertRaisesRegex(ReleaseRefused, "unproven initial TEST code"):
+                product.ownership(self.fail, BACKEND, IDS, specs, functions)
 
 
 class RepeatDelivery(unittest.TestCase):
@@ -217,8 +194,7 @@ class RepeatDelivery(unittest.TestCase):
         if action == "list-aliases":
             return {"Aliases": []}
         if action == "get-function-configuration":
-            if arn not in self.latest:
-                raise missing_function(arn)
+            self.assertIn(arn, self.latest)
             return self.versions[arn, arg("--qualifier")] if "--qualifier" in args else self.latest[arn]
         if action == "get-alias":
             return self.aliases[arn]
@@ -248,7 +224,8 @@ class RepeatDelivery(unittest.TestCase):
             self.aliases[arn] = dict(AliasArn=arn+":test", FunctionVersion=version, RevisionId="alias"+version)
             return self.aliases[arn]
         if action == "create-function":
-            self.assertNotIn(arn, self.latest)
+            if arn in self.latest:
+                raise subprocess.CalledProcessError(254, [], stderr=b"ResourceConflictException")
             config = json.loads(arg("--cli-input-json"))
             code = json.loads(arg("--code"))
             key, version = code["S3Key"], code["S3ObjectVersion"]
@@ -291,6 +268,17 @@ class RepeatDelivery(unittest.TestCase):
         self.assertEqual(len(targets), 7)
         self.assertEqual({v["CodeSha256"] for v in targets}, {checksum(body)})
         self.assertEqual(self.events[-2:], ["console", "smoke"])
+
+    def test_create_conflict_stops_before_overwrite_or_console_publication(self):
+        self.latest[self.arn("issuer")] = dict(RevisionId="foreign")
+        before = deepcopy(self.latest)
+        self.prepare(201, b"A", "a"*64)
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            product.main(self.env, "deploy")
+        self.assertEqual(error.exception.stderr, b"ResourceConflictException")
+        self.assertEqual(self.latest, before)
+        self.assertEqual(self.events, ["lambda.zip"])
+        self.assertIsNone(self.generation)
 
     def test_successive_releases(self):
         self.deliver(201, b"A", "a"*64)

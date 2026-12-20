@@ -880,9 +880,8 @@ class StackDispatch(unittest.TestCase):
         if action == "get-layer-version-by-arn":
             return dict(arn=args[1], arch=["arm64"], digest="A"*43 + "=")
         self.assertNotEqual(service, "ecr")
-        if action == "get-function-configuration" and hasattr(self, "artifact"):
-            from test_deploy_product import missing_function
-            raise missing_function(args[-1])
+        if service == "lambda" and hasattr(self, "artifact"):
+            self.fail(f"unexpected pre-create Lambda call: {action}")
         if service == "lambda":
             return {"FunctionArn": args[-1], "State": "Active", "CodeSha256": "A"*43 + "="}
         bucket = args[args.index("--bucket")+1]
@@ -1157,7 +1156,10 @@ class StackDispatch(unittest.TestCase):
         self.assertNotIn(("fixture-test-state", "plans/test/202.tfplan"), self.objects)
         self.assertEqual(plan.read_bytes(), self.plan_bytes)
 
-        if self.failure:
+        if self.failure == "lambda-conflict":
+            (self.scratch / "apply.err").write_bytes(b"creating Lambda Function: ResourceConflictException")
+            sys.stdin.readline.return_value = "1\n"
+        elif self.failure:
             (root / "errored.tfstate").write_bytes(b"private emergency state")
             (self.scratch / "apply.err").write_bytes(b"private diagnostic")
             (root / "diagnostic-link").symlink_to(root / "errored.tfstate")
@@ -1407,7 +1409,7 @@ class StackDispatch(unittest.TestCase):
                 self.assertFalse(self.verbs)
 
     def check_cursor_admission(self, config):
-        from test_deploy_product import IDS, missing_function
+        from test_deploy_product import IDS
         account = BACKEND["account"]
         name = "/acq-sim/test/history-cursor"
         arn = f"arn:aws:secretsmanager:us-east-2:{account}:secret:{name}-ABC123"
@@ -1467,8 +1469,7 @@ class StackDispatch(unittest.TestCase):
                     if action == "list-aliases":
                         return {"Aliases": []}
                     self.assertEqual(action, "get-function-configuration")
-                    if args[-1].split(":")[-1] not in configs:
-                        raise missing_function(args[-1])
+                    self.assertIn(args[-1].split(":")[-1], configs)
                     return configs[args[-1].split(":")[-1]] | dict(State="Active", LastUpdateStatus="Successful",
                         CodeSha256=provision.INACTIVE_B64, RevisionId="fixture", Version="$LATEST")
                 if action in ("get-bucket-location", "list-object-versions"):
@@ -2289,7 +2290,9 @@ class StackDispatch(unittest.TestCase):
                 provision.root_identity(root)
 
     def test_first_storage_and_stack_one_review(self):
+        prior_installation = deploy_product.prior_installation
         self.product_route(full=True)
+        self.prior.side_effect = prior_installation
         self.missing_storage = True
         output = self.work / "output"
 
@@ -2310,13 +2313,24 @@ class StackDispatch(unittest.TestCase):
         fields = run()
         self.assertEqual(fields["outcome"], "applied")
         self.assertEqual(fields["propagation"], "true")
-        import deploy_product
         issued = json.loads(fields["release"])["issued"]
         with patch.object(deploy_product, "time", return_value=issued+904), self.assertRaises(ReleaseRefused):
             deploy_product.validate(self.env, fields["release"])
         with patch.object(deploy_product, "time", return_value=issued+905):
             self.check_terminal(fields)
         self.assertFalse(any(bucket == self.artifact["bucket"] for bucket, _ in self.objects))
+
+    def test_stack_lambda_collision_stops_without_release_handoff(self):
+        prior_installation = deploy_product.prior_installation
+        self.product_route(full=True)
+        self.prior.side_effect = prior_installation
+        self.missing_storage = True
+        self.failure = "lambda-conflict"
+        with patch.object(deploy_product, "handoff") as handoff:
+            self.assertIn("Terraform apply failed", self.dispatch("execute", 1))
+            handoff.assert_not_called()
+        self.assertEqual(self.verbs, ["init", "validate", "plan", "show", "apply"])
+        self.assertFalse(self.objects)
 
     def test_contradictions_at_both_reads(self):
         self.product_route(full=True)
@@ -2540,9 +2554,7 @@ class StackDispatch(unittest.TestCase):
                 if action == "list-aliases":
                     return '{"Aliases":[]}'
                 if action == "get-function-configuration":
-                    if arn not in live:
-                        from test_deploy_product import missing_function
-                        raise missing_function(arn)
+                    self.assertIn(arn, live)
                     row = live[arn] if "--qualifier" in args else live[arn] | dict(FunctionArn=arn, LastUpdateStatus="Successful")
                     return json.dumps(row)
                 if action == "update-function-code":
