@@ -232,7 +232,7 @@ class Installation(unittest.TestCase):
                         sha256_b64=b64encode(sha256(name.encode()).digest()).decode())
         staged = dict(release_sha256=candidate, lambda_inputs=dict.fromkeys(LAMBDA_INPUTS, location("lambda.zip")),
                       staged_console={name: location(name) for name in accept_test.CONSOLE_FILES})
-        run = dict(run_id="42", reservation="fixture", backend="test/fixture.tfstate", lineage="test",
+        run = dict(run_id="42", backend="test/fixture.tfstate", lineage="test",
                    serial=1, stage_receipt_sha256=pin(encode(staged)))
         config = dict(schema_version=1, serving_origin=origin, expected_outcome="APPROVED", expected_claims=1,
                       expected_sends=1, browser_config_sha256=pin(runtime), fixture_sha256=pin(encode(accept_test.FIXTURE)),

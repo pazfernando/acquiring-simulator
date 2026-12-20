@@ -63,8 +63,6 @@ jobs:
     needs: candidate
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    outputs:
-      test_lifecycle: ${{ steps.lifecycle.outputs.mode }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,13 +80,6 @@ jobs:
             echo "::error::Checked-out revision ${actual} is not the candidate ${EXPECTED_SHA}"
             exit 1
           fi
-
-      - name: Resolve the checked-in test lifecycle
-        id: lifecycle
-        run: |
-          set -euo pipefail
-          mode="$(python3 scripts/test_lifecycle.py)"
-          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
 
       - name: Check workflow properties
         run: |
@@ -648,22 +639,14 @@ jobs:
               )
           print("All required gates succeeded")
           PY
-      - name: Record the immutable candidate and pending test status
+      - name: Record the immutable candidate and manual TEST route
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
         env:
-          MODE: ${{ needs.workflow-policy.outputs.test_lifecycle }}
           ARTIFACT_ID: ${{ needs.release-artifact.outputs.artifact_id }}
           MANIFEST_SHA256: ${{ needs.release-artifact.outputs.manifest_sha256 }}
         run: |
           set -euo pipefail
           [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          case "$MODE" in
-            pending-first-provisioning)
-              echo "::notice::Test not deployed by CI: first provisioning pending. See docs/aws-operation-a.md#first-test-provisioning."
-              echo '**Test not deployed by CI.** Follow `docs/aws-operation-a.md#first-test-provisioning`.' >> "$GITHUB_STEP_SUMMARY"
-              ;;
-            ready) echo "::notice::Use deploy-product for TEST." ;;
-            *) echo "::error::Missing or invalid test lifecycle output"; exit 1 ;;
-          esac
+          echo '**Test not deployed by CI.** Use the manual deploy-product workflow for TEST.' >> "$GITHUB_STEP_SUMMARY"
           printf 'Candidate `%s` | run `%s` | artifact ID `%s` | manifest SHA-256 `%s`\n' \
             "$GITHUB_SHA" "$GITHUB_RUN_ID" "$ARTIFACT_ID" "$MANIFEST_SHA256" >> "$GITHUB_STEP_SUMMARY"

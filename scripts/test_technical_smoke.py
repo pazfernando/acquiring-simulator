@@ -32,7 +32,7 @@ class TechnicalSmoke(unittest.TestCase):
         staged = dict(release_sha256=digest, lambda_inputs=dict.fromkeys(LAMBDA_INPUTS, location("lambda.zip")),
                       staged_console={name: location(name) for name in CONSOLE_FILES})
         raw = encoded(staged)
-        request = RunnerSmokeRequest("fixture", "7", "held", "123456789012", "us-east-2", "test",
+        request = RunnerSmokeRequest("fixture", "7", "123456789012", "us-east-2", "test",
                                      "backend", "lineage", 3, "a"*40, digest, sha256(raw).hexdigest(), int(time()))
 
         def fetch(host, path, headers=None):

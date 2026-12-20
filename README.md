@@ -57,8 +57,8 @@ Defaults are local-development placeholders only; no credentials are committed.
 CI tests and publishes one immutable protected-main candidate. **deploy-product**
 is the single TEST operator workflow. PLAN inspects the full stack, including
 the release bucket and controls on confirmed fresh absence. It never stages
-software. APPLY requires independent review of its own exact saved plan,
-even with zero changes. Only after successful application, state and storage
+software. Authorize the candidate and TEST target once before APPLY plans.
+The same runner applies that private plan once, even with zero changes. Only after successful application, state and storage
 verification may the release session publish the immutable CI ZIP, install
 all seven functions, serve the console and run technical smoke. Both
 use the existing `test` Environment and its OIDC role. No local AWS setup.

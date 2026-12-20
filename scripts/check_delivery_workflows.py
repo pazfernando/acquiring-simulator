@@ -661,39 +661,27 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         "complete bundle producer precedes the only upload",
     )
     workflow_policy = job_map.get("workflow-policy") or {}
-    lifecycle_steps = [step for step in steps_of(workflow_policy)
-                       if step.get("id") == "lifecycle"]
-    report.check(
-        "a mandatory unprivileged gate resolves the explicit checked-in lifecycle",
-        len(lifecycle_steps) == 1
-        and lifecycle_steps[0].get("if") is None
-        and lifecycle_steps[0].get("continue-on-error") is None
-        and workflow_policy.get("continue-on-error") is None
-        and workflow_policy.get("outputs") == {
-            "test_lifecycle": "${{ steps.lifecycle.outputs.mode }}",
-        }
-        and lifecycle_steps[0].get("run", "").splitlines() == [
-            "set -euo pipefail", 'mode="$(python3 scripts/test_lifecycle.py)"',
-            """printf 'mode=%s\\n' "$mode" >> "$GITHUB_OUTPUT" """.strip(),
-        ],
-    )
+    report.check("mandatory workflow policy and offline regression gate",
+                 not workflow_policy.get("outputs") and not workflow_policy.get("continue-on-error")
+                 and len(steps_of(workflow_policy)) == 3 and "test_lifecycle" not in text
+                 and any(not step.get("if") and not step.get("continue-on-error")
+                         and "python3 scripts/check_delivery_workflows.py" in step.get("run", "")
+                         and "python3 -m unittest discover -s scripts" in step["run"]
+                         for step in steps_of(workflow_policy)))
     summary = job_map.get(SUMMARY_JOB)
     summary_needs = set(needs_of(summary)) if isinstance(summary, dict) else set()
     summary_run = run_text(summary) if isinstance(summary, dict) else ""
     status_steps = [step for step in steps_of(summary or {})
-                    if step.get("name") == "Record the immutable candidate and pending test status"]
+                    if step.get("name") == "Record the immutable candidate and manual TEST route"]
     report.check(
-        "pending first provisioning reports test not deployed and points to the manual path",
+        "CI reports test not deployed and points to the manual path",
         len(status_steps) == 1 and status_steps[0].get("if") == release_if
         and status_steps[0].get("continue-on-error") is None
         and status_steps[0].get("env") == {
-            "MODE": "${{ needs.workflow-policy.outputs.test_lifecycle }}",
             "ARTIFACT_ID": "${{ needs.release-artifact.outputs.artifact_id }}",
             "MANIFEST_SHA256": "${{ needs.release-artifact.outputs.manifest_sha256 }}",
         }
-        and "pending-first-provisioning)" in summary_run and "Test not deployed by CI" in summary_run
-        and "docs/aws-operation-a.md#first-test-provisioning" in summary_run
-        and "Missing or invalid test lifecycle output" in summary_run
+        and "Test not deployed by CI" in summary_run and "deploy-product" in summary_run
         and not any("provision_test.py" in run_text(job) for job in job_map.values()),
     )
     report.check(
@@ -906,7 +894,7 @@ def check_release(doc: dict, report: Report) -> None:
 
 # Pin the entire ordered shell, including redirects, traps and guard checkpoints.
 # Matching individual commands would also accept comments or unreachable branches.
-NATIVE_WRITER = "1bb7becf20fdc8028a24a510bdf4dfeff5a0e8bd40b17c09ecdddf374903ee72"
+NATIVE_WRITER = "0027f181fc6657affd6c540f7909468a55a86144308805d4a04556369b192af4"
 
 
 def native_writer(step):
@@ -963,7 +951,7 @@ def check_terraform(doc: dict, report: Report) -> None:
         ),
     )
 
-    plan = job_map.get("plan") or {}
+    plan = job_map.get("writer") or {}
     common_keys = {"name", "needs", "environment", "runs-on", "timeout-minutes", "steps"}
 
     def action(step):
@@ -1023,10 +1011,10 @@ def check_terraform(doc: dict, report: Report) -> None:
     product_env = enrolled.copy()
     product_env["STACK"] = "${{ steps.stack.outcome }}"
     product_env.update({key: "${{ steps.stack.outputs." + value + " }}" for key, value in {
-        "OUTCOME": "outcome", "RELEASE": "release", "READY": "apply_ready", "REVIEW": "review_digest"}.items()})
+        "OUTCOME": "outcome", "RELEASE": "release"}.items()})
     terminal = "steps.terminal.outputs.role != ''"
     session = assume("terminal")
-    session["with"]["role-session-name"] = "test-release"
+    session["with"].update({"role-session-name": "test-release", "role-duration-seconds": 1200})
     report.check(
         "both operations bind before OIDC and use only the exact guarded native Terraform writer",
         len(steps_of(plan)) > 6 and native_writer(steps_of(plan)[6]) and list(map(action, steps_of(plan))) == [
@@ -1042,8 +1030,8 @@ def check_terraform(doc: dict, report: Report) -> None:
             {"run": steps_of(plan)[6]["run"], "shell": "bash", "env": enrolled, "id": "stack"},
             {"if": "always()", "run": "printf '%s\\n' AWS_ACCESS_KEY_ID= AWS_SECRET_ACCESS_KEY= AWS_SESSION_TOKEN= "
                                       '>> "$GITHUB_ENV"'},
-            {"if": "github.job == 'apply' && steps.stack.outputs.propagation == 'true'", "run": "sleep 905"},
-            {"id": "terminal", "if": "inputs.operation == 'APPLY' && github.job == 'apply'", "env": product_env,
+            {"if": "inputs.operation == 'APPLY' && steps.stack.outputs.propagation == 'true'", "run": "sleep 905"},
+            {"id": "terminal", "if": "inputs.operation == 'APPLY'", "env": product_env,
              "run": "python3 -B scripts/deploy_product.py bind"},
             session | {"if": terminal},
             {"id": "product", "if": terminal, "env": product_env, "run": "python3 -B scripts/deploy_product.py deploy"},
@@ -1051,27 +1039,16 @@ def check_terraform(doc: dict, report: Report) -> None:
     )
     report.check(
         "only protected TEST writers grant OIDC; no alternate workflow-level configuration",
-        set(job_map) == {"static", "route", "plan", "apply", "result"}
+        set(job_map) == {"static", "route", "writer", "result"}
         and set(doc) in ({"name", "on", "permissions", "jobs"}, {"name", True, "permissions", "jobs"})
         and doc.get("permissions") == {"contents": "read"}
         and route.get("permissions") == {"contents": "read"}
         and plan.get("permissions") == {"contents": "read", "actions": "read", "id-token": "write"},
     )
-    ready = ("inputs.operation == 'APPLY' && github.run_attempt == '1' && needs.plan.result == 'success' "
-             "&& needs.plan.outputs.outcome == 'review' && needs.plan.outputs.product == 'skipped' "
-             "&& needs.plan.outputs.apply_ready == 'true' && needs.plan.outputs.review_digest != ''")
-    report.check("only successful saved full plan with a plan digest reach APPLY",
-                 plan.get("outputs") == {key: "${{ steps.stack.outputs." + key + " }}"
-                                         for key in ("apply_ready", "review_digest", "outcome")}
-                 | {"product": "${{ steps.product.outcome }}"})
-    writer = {key: value for key, value in plan.items() if key not in ("name", "outputs")}
-    report.check("same-run APPLY requires saved full plan and reuses the exact test writer",
-                 job_map.get("apply") == writer | {
-                     "name": "Apply the reviewed test stack", "needs": ["route", "plan"],
-                     "if": ready, "timeout-minutes": 58, "outputs": {"product": "${{ steps.product.outcome }}"},
-                     "env": {"REVIEW_DIGEST": "${{ needs.plan.outputs.review_digest }}"},
-                 })
-
+    report.check("one protected writer displays exact operation, revision and verified TEST candidate",
+                 plan.get("name") == "${{ inputs.operation }} TEST ${{ github.sha }} / ${{ inputs.candidate }}"
+                 and plan.get("outputs") == {"outcome": "${{ steps.stack.outputs.outcome }}",
+                                             "product": "${{ steps.product.outcome }}"})
     report.check("manual Terraform uses the same static checks",
                  job_map.get("static") == {"uses": TERRAFORM_CHECKS})
     report.check(
@@ -1083,7 +1060,7 @@ def check_terraform(doc: dict, report: Report) -> None:
 def check_product(doc, terraform, report):
     flow = jobs(doc)
     candidate = flow.get("candidate", {})
-    writer = jobs(terraform)["plan"]
+    writer = jobs(terraform)["writer"]
     gate = jobs(terraform).get("result", {})
     report.check("one serialized manual TEST entry; no cloud identity in candidate",
                  on_block(doc) == {"workflow_dispatch": {"inputs": {
@@ -1120,19 +1097,18 @@ def check_product(doc, terraform, report):
                               "candidate": "${{ needs.candidate.outputs.candidate }}"},
                  })
     report.check("status only: require product success on exactly the terminal branch",
-                 gate == {"needs": ["plan", "apply"], "permissions": {}, "runs-on": "ubuntu-latest",
+                 gate == {"needs": ["writer"], "permissions": {}, "runs-on": "ubuntu-latest",
                           "timeout-minutes": 5, "if": "${{ !cancelled() }}",
                           "steps": [{"name": "Require full inspection or successful product completion",
                                      "env": {"OPERATION": "${{ inputs.operation }}",
-                                             "PLAN": "${{ needs.plan.result }}", "APPLY": "${{ needs.apply.result }}",
-                                             "OUTCOME": "${{ needs.plan.outputs.outcome }}",
-                                             "PLAN_PRODUCT": "${{ needs.plan.outputs.product }}",
-                                             "APPLY_PRODUCT": "${{ needs.apply.outputs.product }}"},
-                                     "run": 'case "$OPERATION:$PLAN:$OUTCOME:$PLAN_PRODUCT:$APPLY:$APPLY_PRODUCT" in\n'
-                                            '  PLAN:success:inspected:skipped:skipped:) echo "INSPECTED; no deployment" ;;\n'
-                                            '  APPLY:success:review:skipped:success:success) echo "DEPLOYED; acceptance NOT_RUN" ;;\n'
+                                             "WRITER": "${{ needs.writer.result }}",
+                                             "OUTCOME": "${{ needs.writer.outputs.outcome }}",
+                                             "PRODUCT": "${{ needs.writer.outputs.product }}"},
+                                     "run": 'case "$OPERATION:$WRITER:$OUTCOME:$PRODUCT" in\n'
+                                            '  PLAN:success:inspected:skipped) echo "INSPECTED; no deployment" ;;\n'
+                                            '  APPLY:success:applied:success) echo "DEPLOYED; acceptance NOT_RUN" ;;\n'
                                             '  PLAN:*) echo "::error::TEST inspection failed or incomplete"; exit 1 ;;\n'
-                                            '  *) echo "::error::DEPLOYMENT_FAILED; check plan, approval, apply and terminal product results"; exit 1 ;;\nesac\n'}]})
+                                            '  *) echo "::error::DEPLOYMENT_FAILED; check authorization, stack and release"; exit 1 ;;\nesac\n'}]})
     report.check("no error suppression in release graph",
                  all("continue-on-error" not in node for job in [*flow.values(), gate]
                      for node in [job, *steps_of(job)]))
@@ -1144,7 +1120,7 @@ def check_environments(files: dict, report: Report) -> None:
         (label, name, job_environment(job))
         for label, (doc, _) in files.items() for name, job in jobs(doc).items()
         if job_environment(job) is not None and str(job_environment(job)) not in ALLOWED_ENVIRONMENTS
-        and not (label == "terraform.yml" and name in ("plan", "apply")
+        and not (label == "terraform.yml" and name == "writer"
                  and job_environment(job) == "${{ inputs.target }}")
     ]
     report.check(
@@ -1182,7 +1158,7 @@ def check_environments(files: dict, report: Report) -> None:
             environment = job_environment(job)
             expected = "${{ inputs.target }}" if label == "terraform.yml" else "test"
             guarded = (label, name) in {
-                ("terraform.yml", "plan"), ("terraform.yml", "apply"),
+                ("terraform.yml", "writer"),
             }
             if guarded and sum(native_writer(step) for step in steps_of(job)) == 1:
                 remaining = run_text({"steps": [s for s in steps_of(job) if not native_writer(s)]})
@@ -1229,12 +1205,13 @@ def main(argv: list[str]) -> int:
     product_doc, product_text = load(terraform_path.with_name("deploy-product.yml"))
     helpers = ("installation", "provision_test", "deploy_product", "terraform_test_plan",
                "verify_test_release", "test_bootstrap_operator", "private_test_install",
-               "stage_test_release", "deploy_test_release")
-    sources = [release_text, terraform_text, product_text]
+               "stage_test_release", "deploy_test_release", "stage_initial_zip", "release_storage",
+               "cutover_test_release")
+    sources = [ci_text, release_text, terraform_text, product_text]
     sources.extend((REPO_ROOT / "scripts" / f"{name}.py").read_text() for name in helpers)
     terraform_report.check(
         "TEST and production delivery have no custody parameter or retired review consumer",
-        not any(re.search(r"""(?i)/custody\b|['"]custody['"]\s*[,)]|backend_review|reviewed_bindings""",
+        not any(re.search(r"""(?i)/custody\b|['"]custody['"]\s*[,)]|backend_review|reviewed_bindings|first-test/|plans/test/|review_digest|apply_ready|test[-_]lifecycle|plan_retention|runtime_plan_sha256|\.test-release\b""",
                           text) for text in sources),
     )
     check_product(product_doc, terraform_doc, terraform_report)

@@ -172,7 +172,12 @@ def specialize_services(root, modules):
             replace(main, r'^resource "aws_lambda_function" "\w+" \{$', r'\g<0>' + "\n  lifecycle {\n" + ignore + "\n  }", 2)
     replace(root / "main.tf", r"^  truststore_\w+ + = [^\n]+\n", "", 5)
     replace(root / "variables_inputs.tf", r'^variable "\w+_truststore_\w+" \{.*?^\}\n', "", 4)
-    replace(modules / "identity/variables.tf", r'^variable "truststore_uris" \{.*?^\}\n', "", 1)
+    identity = modules / "identity/variables.tf"
+    replace(identity, r'^variable "truststore_uris" \{.*?^\}\n', "", 1)
+    replace(identity, "lock and reservation keys", "native lock key", 1)
+    replace(identity, r' && !endswith\(var.state_key, "\.test-release"\)', "", 1)
+    replace(identity, r'\.test-release', ".tflock", 1)
+    replace(identity, "release reservation", "native lock key", 1)
     service = modules / "mtls"
     shutil.copyfile(SOURCE / "test-diagnostic/iam.tftpl", root / "iam.tf")
     verify_iam_template(root / "iam.tf")

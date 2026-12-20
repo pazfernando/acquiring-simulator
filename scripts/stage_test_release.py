@@ -11,7 +11,7 @@ from zipfile import ZipFile
 
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS
 from terraform_test_plan import (POLICY_STATUS, check_policy_result, absent_lifecycle,
-                                 is_sse_s3, object_version)
+                                 is_sse_s3, object_version, valid_sha256_b64)
 from verify_test_release import history, parse, require, sha256
 
 MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -42,9 +42,7 @@ def read_stage_policy(path, digest):
     require(sha256(path) == digest, "unapproved test stage policy")
     config = parse(path.read_bytes())
     buckets_fields = {"artifact_bucket", "console_bucket"}
-    require(buckets_fields <= config.keys() <= buckets_fields | {"runtime_plan_sha256"}
-            and ("runtime_plan_sha256" not in config
-                 or re.fullmatch(r"[a-f0-9]{64}", config["runtime_plan_sha256"])),
+    require(config.keys() == buckets_fields,
             "invalid test staging policy fields")
     buckets = [config[key] for key in ("artifact_bucket", "console_bucket")]
     require(len(set(buckets)) == 2 and all(
@@ -153,7 +151,7 @@ def publish_console(bundle, bucket, account, digest, guard):
     return assets
 
 
-def serve_console(bundle, bucket, account, digest, staged, guard, call):
+def serving_generation(call, bucket, account):
     """Product owns only unprefixed assets. Never adopt foreign or partial serving state."""
     target = ("--bucket", bucket, "--expected-bucket-owner", account)
     previous = {}
@@ -174,16 +172,29 @@ def serve_console(bundle, bucket, account, digest, staged, guard, call):
                                        "Expires", "ContentLanguage", "MissingMeta"}
                 and head["CacheControl"] == "no-store" and head["ContentType"] == MIME[Path(name).suffix],
                 "unowned serving generation")
-        origin = call("s3api", "head-object", *target, "--key", f"releases/test/{generation}/{name}",
-                      "--checksum-mode", "ENABLED")
-        require(head["ChecksumSHA256"] == origin["ChecksumSHA256"]
-                and (generation != digest or head["ChecksumSHA256"] == staged["staged_console"][name]["sha256_b64"]),
+        key = f"releases/test/{generation}/{name}"
+        versions, deletes = history(call, target, key)
+        require(not deletes and len(versions) == 1 and versions[0]["Key"] == key and versions[0]["IsLatest"],
+                "ambiguous staged asset")
+        origin = call("s3api", "head-object", *target, "--key", key, "--checksum-mode", "ENABLED")
+        require(origin["VersionId"] == versions[0]["VersionId"] and is_sse_s3(origin)
+                and valid_sha256_b64(head.get("ChecksumSHA256"))
+                and head["ChecksumSHA256"] == origin.get("ChecksumSHA256"),
                 "serving bytes differ from prior release")
         generations.add(generation)
         previous[name] = head
     require(not previous or (previous.keys() == CONSOLE_FILES and len(generations) == 1),
             "partial serving generation; reconcile before retry")
-    if generations == {digest}:
+    return next(iter(generations), None), previous
+
+
+def serve_console(bundle, bucket, account, digest, staged, guard, call, expected=None):
+    target = ("--bucket", bucket, "--expected-bucket-owner", account)
+    generation, previous = serving_generation(call, bucket, account)
+    require(expected is None or previous == expected, "serving assets changed during installation")
+    if generation == digest:
+        require(all(head["ChecksumSHA256"] == staged["staged_console"][name]["sha256_b64"]
+                    for name, head in previous.items()), "serving bytes differ from candidate")
         return
     with ZipFile(bundle / "console/console.zip") as archive, TemporaryDirectory(dir=bundle.parent) as directory:
         scratch = Path(directory) / "asset"

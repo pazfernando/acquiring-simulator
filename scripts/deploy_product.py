@@ -14,7 +14,7 @@ import provision_test as stack
 from cutover_test_release import RunnerSmokeRequest, check_runner_cutover, check_staged_payloads
 from deploy_test_release import check_payloads, resolve_smoke_runner
 from stage_initial_zip import stage
-from stage_test_release import aws, inspect_console, serve_console, stage_console
+from stage_test_release import serving_generation, aws, inspect_console, serve_console, stage_console
 from terraform_test_plan import (
     BACKENDS, REGION, PlanError, backend_binding, check_scope, console_bucket, matches, release_bucket, strict_json,
 )
@@ -35,9 +35,9 @@ def target(env):
                               stack.backend_snapshot(backend_binding(env)), env["OUTSIDE_SCOPE"]])
 
 
-def receipt(env, current, outcome, review, package, attempts, *, propagation=False):
+def handoff(env, current, package, ownership, *, propagation=False):
     data = dict(context=context(env), target=target(env), state_digest=stack.fingerprint(current),
-                package=stack.fingerprint(package), outcome=outcome, review=review, attempts=attempts,
+                package=stack.fingerprint(package), ownership=ownership,
                 issued=int(time()), propagation=propagation, **current["resources"])
     return json.dumps(data, separators=(",", ":"))
 
@@ -47,30 +47,23 @@ def validate(env, raw):
     patterns = {"acl_api_id": "[a-z0-9]{10}", "processor_api_id": "[a-z0-9]{10}",
                 "console_distribution_id": "E[A-Z0-9]{8,19}", "target": stack.HASH,
                 "issuer_key_sha256": stack.HASH, "state_digest": stack.HASH, "package": stack.HASH,
-                "attempts": stack.HASH}
-    require(isinstance(data, dict) and data.keys() == patterns.keys() | {"context", "outcome", "review", "issued", "propagation"}
+                "ownership": stack.HASH}
+    require(isinstance(data, dict) and data.keys() == patterns.keys() | {"context", "issued", "propagation"}
             and all(matches(pattern, data[key]) for key, pattern in patterns.items())
             and data["acl_api_id"] != data["processor_api_id"] and data["context"] == context(env)
             and type(data["issued"]) is int and type(data["propagation"]) is bool
-            and 0 <= time() - data["issued"] - (905 if data["propagation"] else 0) < 1200
-            and data["outcome"] == "applied" and matches(stack.HASH, data["review"]),
-            "missing, stale or incompatible TEST receipt")
+            and 0 <= time() - data["issued"] - (905 if data["propagation"] else 0) < 1200,
+            "missing, stale or incompatible TEST handoff")
     return data
 
 
 def terminal(env, *, preflight=False):
     """Only the protected APPLY job can acquire a release session."""
     require(env["OPERATION"] == "APPLY" and env["STACK"] == "success", "incomplete stack")
-    job = env["GITHUB_JOB"]
-    review = env.get("REVIEW_DIGEST", "")
-    require(job == "apply" and env["OUTCOME"] == "applied" and matches(stack.HASH, review),
-            "missing reviewed APPLY")
-    require(not any(env[key] for key in ("REVIEW", "READY")), "ambiguous terminal result")
+    require(env["GITHUB_JOB"] == "writer" and env["OUTCOME"] == "applied", "missing authorized APPLY")
     data = validate(env, env["RELEASE"])
-    require(data["outcome"] == env["OUTCOME"] and data["review"] == review
-            and (preflight or data["target"] == target(env)), "wrong stack receipt")
-    require(stack.operation(env) == (env["GITHUB_RUN_ID"], review or None),
-            "run or plan binding changed")
+    require(preflight or data["target"] == target(env), "wrong TEST target")
+    require(stack.operation(env) == env["GITHUB_RUN_ID"], "inactive release")
     return data
 
 
@@ -166,73 +159,77 @@ def install_functions(call, state, previous, package, refresh):
     return expected
 
 
-def prior_delivery(call, private, marker, *, expected_checksum=None):
-    identity = stack.listed_identity(marker)
-    require(0 < marker["Size"] <= 8192, "invalid product proof size")
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / "delivery"
-        head = call("s3api", "get-object", *private, "--key", marker["Key"], *stack.object_selector(identity),
-                    "--checksum-mode", "ENABLED", str(path))
-        require(stack.current_matches(head, identity) and path.stat().st_size == marker["Size"]
-                and (expected_checksum is None or head["ChecksumSHA256"] == expected_checksum)
-                and head["ChecksumSHA256"] == stack.base64.b64encode(bytes.fromhex(stack.sha256(path))).decode(),
-                "changed prior delivery")
-        proof = strict_json(path.read_bytes())
-    from terraform_test_plan import package_valid
-    require(proof.keys() == {"installed", "functions", "package", "lineage", "review"}
-            and all(matches(stack.HASH, proof[key]) for key in ("review", "installed", "functions"))
-            and package_valid(proof["package"]), "unverified prior delivery")
-    return proof
+def absent_functions(call, account, names):
+    # Use only the scoped configuration read, never account-wide enumeration.
+    for name in sorted(names):
+        arn = f"arn:aws:lambda:{REGION}:{account}:function:{name}"
+        try:
+            call("lambda", "get-function-configuration", "--function-name", arn)
+        except subprocess.CalledProcessError as exc:
+            if (exc.returncode == 254 and exc.stdout == b"" and isinstance(exc.stderr, bytes)
+                    and re.fullmatch(rb"(?:\r?\n)?(?:aws: \[ERROR\]: )?An error occurred "
+                                     rb"\(ResourceNotFoundException\) when calling the GetFunctionConfiguration "
+                                     rb"operation: Function not found: " + re.escape(arn.encode()) + rb"(?:\r?\n)?",
+                                     exc.stderr)):
+                continue
+            raise ReleaseRefused("unconfirmed TEST function absence") from None
+        raise ReleaseRefused("unexpected existing TEST function")
 
 
-def previous_release(call, private, prefix, account, functions, lineage):
-    """Bind live stack code to an intact delivery and its immutable object."""
-    versions, deletes = stack.history(call, private, prefix + "/attempts/", backend=True)
-    require(not deletes, "ambiguous product ownership")
-    keys = stack.validate_attempts(versions, prefix + "/attempts/")
-    if not keys:
+def verified_backends(call, account, data, specs):
+    result = {}
+    for name, spec in specs.items():
+        api = data[name + "_api_id"] if name in BACKENDS else None
+        row = installed_backend(call, account, api, name, spec["configuration"])
+        latest = call("lambda", "get-function-configuration", "--function-name", row["arn"])
+        require(latest["FunctionArn"] == row["arn"] and latest["State"] == "Active"
+                and latest["LastUpdateStatus"] == "Successful" and matches_configuration(latest, spec["configuration"])
+                and latest["CodeSha256"] == row["previous_sha256_b64"], "partial backend update")
+        if api:
+            verify_grant(call, row["arn"], row["version"], row["revision"], integration_routes(account, api, name))
+        result[name] = row
+    return result
+
+
+def ownership(call, binding, data, specs, functions):
+    account = binding["account"]
+    generation, assets = serving_generation(call, console_bucket(binding), account)
+    if generation is None:
+        absent_functions(call, account, {"acq-sim-test-" + name for name in specs})
         require(all(v["previous_sha256_b64"] == stack.INACTIVE_B64 for v in functions.values()),
                 "unproven initial TEST code")
-        return None
-    successes = [v for v in versions if v["Key"].endswith("/success")]
-    newest = max(v["LastModified"] for v in successes)
-    latest = [v for v in successes if v["LastModified"] == newest]
-    require(len(latest) == 1, "ambiguous product completion")
-    marker = latest[0]
-    proof = prior_delivery(call, private, marker)
-    package = proof["package"]
-    require(proof["lineage"] == lineage and proof["functions"] == stack.fingerprint(functions)
-            and package["bucket"] == release_bucket(dict(account=account))
-            and all(v["previous_sha256_b64"] == package["sha256_b64"] for v in functions.values()),
-            "unproven prior stack code")
-    args = ("--bucket", package["bucket"], "--expected-bucket-owner", account)
-    versions, deletes = stack.history(call, args, package["key"])
-    require(not deletes and len(versions) == 1 and versions[0]["Key"] == package["key"]
-            and versions[0]["IsLatest"] and versions[0]["VersionId"] == package["version"],
-            "prior package history changed")
-    head = call("s3api", "head-object", *args, "--key", package["key"], "--version-id", package["version"],
-                "--checksum-mode", "ENABLED")
-    require(stack.current_matches(head, package["version"]) and head["ChecksumSHA256"] == package["sha256_b64"],
-            "prior package changed")
-    return proof
-
-
-def ownership(call, private, prefix, account, data, specs, functions, lineage):
-    """Only a prior successful writer can authorize updating either backend."""
-    proof = previous_release(call, private, prefix, account, functions, lineage)
-    if proof is None:
-        return {name: spec | {"new": True} for name, spec in specs.items()}
-    previous = {name: installed_backend(call, account, data[name + "_api_id"] if name in BACKENDS else None,
-                                        name, spec["configuration"])
-                for name, spec in specs.items()}
-    require(proof["installed"] == stack.fingerprint(previous | functions)
-            and all(v["previous_sha256_b64"] == proof["package"]["sha256_b64"]
-                    for v in (previous | functions).values()), "unproven prior TEST installation")
-    # The prior configuration is a fingerprint, not the executable candidate map.
-    return {name: spec | dict(new=False, version=previous[name]["version"],
-                              revision=previous[name]["revision"],
+        return {name: spec | {"new": True} for name, spec in specs.items()}, assets, stack.fingerprint(None)
+    # The exclusive, conditional-write ZIP bucket is the software source. Resolve
+    # the serving manifest, never a latest timestamp or a Terraform creation hash.
+    stack.release_storage.verify(call, binding)
+    args = ("--bucket", release_bucket(binding), "--expected-bucket-owner", account)
+    stack.verify_private_bucket(call, args)
+    key = f"releases/test/{generation}/lambda.zip"
+    versions, deletes = stack.history(call, args, key)
+    require(not deletes and len(versions) == 1 and versions[0]["Key"] == key and versions[0]["IsLatest"],
+            "ambiguous prior ZIP")
+    version = versions[0]["VersionId"]
+    head = call("s3api", "head-object", *args, "--key", key, "--version-id", version, "--checksum-mode", "ENABLED")
+    previous = verified_backends(call, account, data, specs)
+    require(stack.current_matches(head, version) and stack.is_sse_s3(head) and head["ContentLength"] > 0
+            and all(v["previous_sha256_b64"] == head["ChecksumSHA256"] for v in (previous | functions).values()),
+            "unproven prior TEST installation")
+    identity = stack.fingerprint([generation, version, previous, functions, assets])
+    return {name: spec | dict(new=False, version=previous[name]["version"], revision=previous[name]["revision"],
                               previous_sha256_b64=previous[name]["previous_sha256_b64"])
-            for name, spec in specs.items()}
+            for name, spec in specs.items()}, assets, identity
+
+
+def prior_installation(call, env, binding, state, bundle):
+    if state is None:
+        absent_functions(call, binding["account"], set(stack.RELEASE_FUNCTION_NAMES.values()) |
+                         {"acq-sim-test-" + n for n in (*BACKENDS, "issuer", "network")})
+        return stack.fingerprint(None)
+    data = state["resources"]
+    stack.bootstrap_evidence("services")["issuer_key_arn"] = state["issuer_key_arn"]
+    inputs = stack.test_preview.basic_inputs(env, binding) | {n + "_api_id": data[n + "_api_id"] for n in BACKENDS}
+    runtime = stack.product_release(inputs | dict(candidate=env["CANDIDATE"], release_role=binding["role"]), bundle)
+    return ownership(call, binding, data, runtime["backends"], live_functions(call, state))[2]
 
 
 def integration_routes(account, api, backend):
@@ -323,29 +320,27 @@ def install(call, account, api, backend, spec, package, refresh):
                 configuration=stack.fingerprint(config), previous_sha256_b64=checksum)
 
 
+def read_aws(*args):
+    raw = aws(*args)
+    if raw is stack.release_storage.NO_LIFECYCLE:
+        return raw
+    return strict_json(raw) if raw.strip() else {}
+
+
 def deploy(env, binding, data, runtime, smoke, work):
     account = binding["account"]
     run, artifact, digest = env["CANDIDATE"].split(":")
-    prefix = f"first-test/{binding['state_bucket']}/product"
-    attempt = f"{prefix}/attempts/{env['GITHUB_RUN_ID']}"
-    outstanding = None
-    state = None
-
     def fresh():
         require(validate(env, env["RELEASE"]) == data, "release changed")
 
     def call(*args):
         # Last boundary before every CLI invocation, including conditional
-        # markers, each Lambda write and permissions after alias creation.
+        # ZIP publication, each Lambda write and permissions after alias creation.
         fresh()
         if args[1] in {"put-object", "create-function", "update-function-code", "create-alias",
                        "update-alias", "add-permission", "update-function", "publish-function"}:
             authority()
-        from release_storage import NO_LIFECYCLE
-        raw = aws(*args)
-        if raw is NO_LIFECYCLE:
-            return raw
-        return strict_json(raw) if raw.strip() else {}
+        return read_aws(*args)
 
     def authority():
         task = stack.installation.verify_task(call, account, stack.installation.keycloak_image())
@@ -354,14 +349,8 @@ def deploy(env, binding, data, runtime, smoke, work):
         require(stack.hashlib.sha256(key.encode()).hexdigest() == data["issuer_key_sha256"]
                 and stack.installation.verify_issuer_key(call, account, key) == stack.bootstrap_evidence("issuer_public_sha256"),
                 "TEST issuer key changed")
-        if state is not None:
-            history_guard()
+        require(stack.operation(env) == env["GITHUB_RUN_ID"], "inactive release")
         fresh()
-
-    def history_guard():
-        require(stack.product_history(call, private, binding["state_bucket"], state, env["GITHUB_RUN_ID"],
-                                      data["review"], reservation=outstanding) == data["attempts"],
-                "attempt history changed")
 
     def refresh():
         stack.require_current_main()
@@ -376,11 +365,8 @@ def deploy(env, binding, data, runtime, smoke, work):
     require(caller["Account"] == account and caller["Arn"] ==
             f"arn:aws:sts::{account}:assumed-role/{binding['role'].split('/')[-1]}/test-release", "wrong writer")
     binding = binding.copy()
-    private = bucket = stack.backend_args(call, binding)
+    bucket = stack.backend_args(call, binding)
     stack.backend_snapshot(binding)
-    retention = stack.plan_retention(call, private, binding["state_key"])
-    require(retention, "backend protections changed")
-    call = stack.custody_reader(call, binding["state_bucket"], retention)
     require(stack.candidate_run(env["GITHUB_SHA"]) == run, "CI candidate changed")
     coordinates = (release_bucket(binding), run, artifact, digest)
     intent = stage(call, work, account, env["GITHUB_SHA"], coordinates, role=binding["role"])
@@ -395,16 +381,8 @@ def deploy(env, binding, data, runtime, smoke, work):
     existing = inspect_console(bundle, console, account, digest)
     state = refresh()
     functions = live_functions(call, state)
-    specs = ownership(call, private, prefix, account, data, runtime["backends"], functions, state["lineage"])
-    history_guard()
-    marker = work / "product"
-    marker.write_text(stack.fingerprint(data))
-    fresh()
-    reservation = stack.put_once(call, private, attempt + "/start", marker, backend=True)
-    outstanding = (reservation, {})
-    reservation_id = reservation.get("VersionId", "null")
-    if reservation_id == "null":
-        reservation_id = stack.fingerprint([attempt + "/start", reservation["ChecksumSHA256"]])
+    specs, assets, identity = ownership(call, binding, data, runtime["backends"], functions)
+    require(identity == data["ownership"], "installation changed since apply")
     refresh()
     with TemporaryDirectory(dir=work) as scratch:
         published = stage(call, Path(scratch), account, env["GITHUB_SHA"], coordinates,
@@ -422,7 +400,7 @@ def deploy(env, binding, data, runtime, smoke, work):
     staged = stage_console(bundle, console, account, digest, package, expected=existing, guard=authority)
     fresh()
     raw = json.dumps(staged, sort_keys=True).encode()
-    request = RunnerSmokeRequest(stack.TEST_REPOSITORY, env["GITHUB_RUN_ID"], reservation_id,
+    request = RunnerSmokeRequest(stack.TEST_REPOSITORY, env["GITHUB_RUN_ID"],
                                  account, REGION, "test", bucket[1] + "/" + binding["state_key"],
                                  state["lineage"], state["serial"], env["GITHUB_SHA"], digest,
                                  hashlib.sha256(raw).hexdigest(), int(time()))
@@ -430,22 +408,20 @@ def deploy(env, binding, data, runtime, smoke, work):
     functions = install_functions(call, state, functions, package, refresh)
     installed.update(functions)
     refresh()
-    serve_console(bundle, console, account, digest, staged, authority, call)
+    def verify_installed():
+        require(installed == live_functions(call, state) | verified_backends(call, account, data, specs)
+                and all(row["previous_sha256_b64"] == package["sha256_b64"] for row in installed.values()),
+                "installed TEST identity changed")
+
+    verify_installed()
+    serve_console(bundle, console, account, digest, staged, authority, call, assets)
     evidence = smoke(request, raw)
     fresh()
     check_runner_cutover(request, stage_receipt=raw, observed_payloads=check_payloads(staged, account),
                          smoke=evidence, now=int(time()))
     refresh()
-    for name in specs:
-        routes = integration_routes(account, data.get(name+"_api_id"), name)
-        row = installed[name]
-        verify_grant(call, row["arn"], row["version"], row["revision"], routes)
-    require(installed == live_functions(call, state) | {
-        name: installed_backend(call, account, data.get(name+"_api_id"), name, spec["configuration"])
-        for name, spec in specs.items()}, "installed TEST identity changed")
-    marker.write_text(json.dumps(dict(installed=stack.fingerprint(installed), functions=stack.fingerprint(functions),
-                                      package=package, lineage=state["lineage"], review=data["review"]), sort_keys=True))
-    stack.put_once(call, private, attempt + "/success", marker, backend=True)
+    verify_installed()
+    require(serving_generation(call, console, account)[0] == digest, "serving generation changed")
 
 
 def main(env, phase):
@@ -469,6 +445,7 @@ def run_phase(env, phase):
             _, artifact, digest = stack.candidate_zip(work, env["GITHUB_SHA"], run, None, None)
             with open(env["GITHUB_OUTPUT"], "a") as out:
                 print(f"candidate={run}:{artifact}:{digest}", file=out)
+            print(f"TEST candidate {env['GITHUB_SHA']} · CI {run} · artifact {artifact} · manifest {digest}")
             return
         binding = backend_binding(env)
         check_scope(env)
@@ -485,7 +462,7 @@ def run_phase(env, phase):
                     print(f"{name}={binding[name]}", file=out)
         else:
             basic = stack.test_preview.basic_inputs(env, binding)
-            read = lambda *args: strict_json(aws(*args))
+            read = read_aws
             bucket = stack.backend_args(read, binding)
             current = stack.observe_backend(read, env, work, binding | {"release_outputs": True}, bucket)
             require(current and stack.fingerprint(current) == data["state_digest"]

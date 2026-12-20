@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -9,6 +10,8 @@ import time
 import unittest
 
 import check_delivery_workflows as delivery
+from test_terraform_root import materialize
+from terraform_test_plan import valid_state_key
 
 
 # Use the real private directory, checkpoints, diagnostics and cleanup. StackDispatch
@@ -25,8 +28,6 @@ def materialize(work):
     shutil.copy("source", root / "example.tf")
     (work / "backend.tfbackend").touch()
     (work / "inputs.tfvars.json").write_text("{}")
-    if Path("saved").exists():
-        shutil.copy("saved", work / "review.tfplan")
     return root
 
 guard.materialize = materialize
@@ -34,8 +35,8 @@ assert sys.argv[1:] == ["guard"]
 with guard.private_root(os.environ, {}) as (work, root):
     sources = guard.diagnostic_sources(root)
     guard.checkpoint(work.name)
-    applying = os.environ["GITHUB_JOB"] == "apply"
-    phases = ["init", "validate"] + (["show", "apply", "output"] if applying else ["plan", "show"])
+    applying = os.environ["OPERATION"] == "APPLY"
+    phases = ["init", "validate"] + ["plan", "show"] + (["apply", "output"] if applying else [])
     for phase in phases:
         if phase == "apply" and Path("refuse").exists():
             sys.exit(1)
@@ -45,8 +46,6 @@ with guard.private_root(os.environ, {}) as (work, root):
             sys.exit(1)
         if phase == "apply" and (root / "errored.tfstate").exists():
             sys.exit(1)
-        if phase == "plan" and Path("save").exists():
-            shutil.copy(work / "review.tfplan", "saved")
 guard.checkpoint("complete")
 '''
 
@@ -109,7 +108,7 @@ print("{}")
 class NativeWriter(unittest.TestCase):
     def setUp(self):
         doc, _ = delivery.load(delivery.DEFAULT_TERRAFORM)
-        self.script = next(s["run"] for s in doc["jobs"]["plan"]["steps"] if s.get("id") == "stack")
+        self.script = next(s["run"] for s in doc["jobs"]["writer"]["steps"] if s.get("id") == "stack")
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.base / "scripts").mkdir()
         (self.base / "scripts/provision_test.py").write_text(GUARD)
@@ -124,12 +123,12 @@ class NativeWriter(unittest.TestCase):
                         ACTIONS_ID_TOKEN_REQUEST_TOKEN="PRIVATE", GITHUB_OUTPUT="PRIVATE", AWS_PROFILE="PRIVATE",
                         AWS_ENDPOINT_URL="PRIVATE", TF_CLI_ARGS="PRIVATE")
 
-    def writer(self, job="plan", operation="PLAN", code="none 0", digest="", ok=True, script=None):
+    def writer(self, operation="PLAN", code="none 0", ok=True, script=None):
         (self.base / "status").write_text(code)
         calls = self.base / "calls"
         calls.write_text("")
         result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script or self.script],
-                                env=dict(self.env, GITHUB_JOB=job, OPERATION=operation, REVIEW_DIGEST=digest),
+                                env=dict(self.env, GITHUB_JOB="writer", OPERATION=operation),
                                 cwd=self.base, capture_output=True, timeout=20, text=True)
         self.logs = result.stdout + result.stderr
         self.writer_status = result.returncode
@@ -142,25 +141,21 @@ class NativeWriter(unittest.TestCase):
         for operation in ("PLAN", "APPLY"):
             for exit_code in (0, 2):
                 self.assertEqual(self.writer(operation=operation, code=f"plan {exit_code}"),
-                                 ["init", "validate", "plan", "show"])
+                                 ["init", "validate", "plan", "show"] + (["apply", "output"] if operation == "APPLY" else []))
                 self.assertIn(f"Terraform plan: exit {exit_code}", self.logs)
             for phase in ("init", "validate", "plan", "show"):
                 self.assertEqual(self.writer(operation=operation, code=f"{phase} 1", ok=False)[-1], phase)
                 self.assertIn(f"Terraform {phase}: exit 1", self.logs)
-        self.assertEqual(self.writer("apply", "PLAN", digest="a"*64, ok=False), [])
-        self.assertEqual(self.writer("apply", "APPLY", ok=False), [])
-        self.assertEqual(self.writer("plan", "APPLY", digest="a"*64, ok=False), [])
         self.assertEqual(self.writer(code="show 0", ok=False)[-1], "show")  # malformed private document
-        (self.base / "saved").write_bytes(b"exact")
         for phase in ("apply", "output"):
-            self.assertEqual(self.writer("apply", "APPLY", f"{phase} 2", "a"*64, False)[-1], phase)
-        self.assertEqual(self.writer("apply", "APPLY", digest="a"*64),
-                         ["init", "validate", "show", "apply", "output"])
+            self.assertEqual(self.writer("APPLY", f"{phase} 2", False)[-1], phase)
+        self.assertEqual(self.writer("APPLY", ),
+                         ["init", "validate", "plan", "show", "apply", "output"])
         (self.base / "emergency").touch()
-        self.assertEqual(self.writer("apply", "APPLY", digest="a"*64, ok=False)[-1], "apply")
-        self.assertEqual(len(list(self.base.glob("first-recovery-*/errored.tfstate"))), 1)
+        self.assertEqual(self.writer("APPLY", ok=False)[-1], "apply")
+        self.assertEqual(len(list(self.base.glob("test-recovery-*/errored.tfstate"))), 1)
         (self.base / "refuse").touch()
-        self.assertEqual(self.writer("apply", "APPLY", digest="a"*64, ok=False)[-1], "show")
+        self.assertEqual(self.writer("APPLY", ok=False)[-1], "show")
 
     def test_diagnostics_ignore_untrusted_text_and_locations(self):
         def event(filename, line=1, column=2, severity="error"):
@@ -274,17 +269,36 @@ class NativeWriter(unittest.TestCase):
                 with self.subTest(mode=mode, phase=phase):
                     waiting.unlink(missing_ok=True)
                     interrupted.unlink(missing_ok=True)
-                    job = "plan" if phase == "plan" else "apply"
-                    digest = "" if job == "plan" else "a"*64
-                    calls = self.writer(job, "APPLY", f"{phase} wait", digest, False, script)
+                    calls = self.writer("APPLY", f"{phase} wait", False, script)
                     self.assertTrue(waiting.exists(), "handler never ready: " + self.logs)
                     self.assertTrue(interrupted.exists(), "interrupt not handled: " + self.logs)
                     self.assertEqual(self.writer_status, expected, self.logs)
-                    self.assertEqual(calls, ["init", "validate"] + (["show"] if phase == "apply" else []) + [phase])
+                    self.assertEqual(calls, ["init", "validate"] + ["plan", "show", "apply"][:["plan", "show", "apply"].index(phase)+1])
                     if phase == "apply":
-                        state, = self.base.glob("first-recovery-*/errored.tfstate")
+                        state, = self.base.glob("test-recovery-*/errored.tfstate")
                         self.assertEqual(state.read_text(), "PRIVATE")
                         state.unlink()
+
+    @unittest.skipUnless(shutil.which("terraform"), "offline Terraform unavailable")
+    def test_generated_identity_lock_key_boundaries(self):
+        self.tool.unlink()
+        materialize(self.base)
+        variables = (self.base / "modules/identity/variables.tf").read_text()
+        block = re.search(r'^variable "state_key" \{.*?^\}', variables, re.M | re.S)[0]
+        self.assertNotRegex(block, r"\.test-release|reservation")
+        (self.base / "main.tf").write_text(block + '\noutput "size" { value = length(var.state_key) }\n')
+        cases = {"test/" + "a" * (n-13) + ".tfstate": n <= 1017 for n in (1011, 1012, 1017, 1018)}
+        cases.update({"test/key.test-release": True, "test/key.tflock": False,
+                      "test/../key": False, "test/./key": False, "test/*": False})
+        for key, valid in cases.items():
+            with self.subTest(key=key):
+                self.assertEqual(valid_state_key(key), valid)
+                result = subprocess.run(["terraform", "plan", "-input=false", "-no-color", "-var", f"state_key={key}"],
+                                        cwd=self.base, env={"PATH": os.environ["PATH"], "CHECKPOINT_DISABLE": "1"},
+                                        capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0 if valid else 1, result.stderr)
+                if not valid:
+                    self.assertIn("Invalid value for variable", result.stderr)
 
     @unittest.skipUnless(shutil.which("terraform"), "offline Terraform unavailable")
     def test_real_missing_module_and_required_input(self):
@@ -318,12 +332,10 @@ class NativeWriter(unittest.TestCase):
         self.assertIn("Terraform plan: generated envs/stack/example.tf:5:17; unknown error; "
                       "inspect the declaration and inputs privately", self.logs)
         source.write_text('output "example" { value = "PRIVATE" }\n')
-        (self.base / "save").touch()
         self.writer(operation="APPLY")
         self.assertIn("Terraform plan: exit 2", self.logs)
-        self.writer("apply", "APPLY", digest="a"*64)
         self.assertIn("Terraform apply: exit 0", self.logs)
-        self.assertNotIn("Terraform plan:", self.logs)
         source.write_text("")
-        self.writer()
+        self.writer(operation="APPLY")
+        self.assertIn("Terraform apply: exit 0", self.logs)
         self.assertIn("Terraform plan: exit 0", self.logs)
