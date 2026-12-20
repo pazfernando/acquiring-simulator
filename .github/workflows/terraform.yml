@@ -124,10 +124,125 @@ jobs:
           unset-current-credentials: true
           translate-env-variables: false
           action-timeout-s: 60
-      - name: Execute the guarded stack phase
+      - name: Terraform init, validate, plan or approved apply
         id: stack
         env: *test_inputs
-        run: python3 -B scripts/provision_test.py execute
+        shell: bash
+        run: |
+          set -euCo pipefail
+          umask 077
+          case "$GITHUB_JOB:$OPERATION" in
+            plan:PLAN|plan:APPLY) test -z "${REVIEW_DIGEST:-}" ;;
+            apply:APPLY) [[ ${REVIEW_DIGEST:-} =~ ^[0-9a-f]{64}$ ]] ;;
+            *) exit 1 ;;
+          esac
+
+          # Keep live discovery, review and incident evidence in one isolated
+          # process. Exchange the private basename, fixed checkpoints and exits.
+          echo "::group::Verify TEST target, candidate and private inputs"
+          coproc CHECKS { exec setsid python3 -B scripts/provision_test.py guard 3>&1 >&2; }
+          guard=$CHECKS_PID
+          exec 7<&"${CHECKS[0]}" 8>&"${CHECKS[1]}"
+          writer=${CHECKS[1]}
+          exec {writer}>&-
+          phase=preparation
+          child=
+          before=
+          cleanup() {
+            local status=$?
+            trap '' INT TERM
+            # Cancellation may arrive between the background launch and finish.
+            if [[ -n $before && $! != "$before" ]]; then child=$!; fi
+            if [[ -n $child ]]; then
+              kill -INT "$child" 2>/dev/null || :
+              wait "$child" 2>/dev/null || :
+              kill -KILL -- "-$child" 2>/dev/null || :
+            elif [[ $phase != apply && $phase != "emergency state and applied state" ]] &&
+                 (( status == 130 || status == 143 )); then
+              kill -TERM "$guard" 2>/dev/null || :
+            fi
+            exec 8>&-
+            if ! wait "$guard" && (( status == 0 )); then status=1; fi
+            echo "::endgroup::"
+            if (( status )); then
+              echo "::error::TEST $GITHUB_JOB stopped during $phase; verify the attempt privately"
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          ready() {
+            local checkpoint
+            IFS= read -r checkpoint <&7
+            [[ $checkpoint == "$1" ]]
+            phase=$1
+            echo "::endgroup::"
+            echo "::group::Terraform $phase"
+            before=$!
+          }
+          finish() {
+            child=$!
+            before=
+            local status=0
+            wait "$child" || status=$?
+            # Once Terraform exits, stop residual providers in its own group
+            # before the guard inspects state or removes scratch.
+            kill -KILL -- "-$child" 2>/dev/null || :
+            child=
+            echo "Terraform $phase: exit $status"
+            case $status in
+              130|143) echo "::error::Terraform $phase interrupted" ;;
+            esac
+            printf '%s\n' "$status" >&8
+            if (( status != 0 )) && [[ $phase:$status != plan:2 ]]; then
+              exit "$status"
+            fi
+            phase=$1
+            echo "::endgroup::"
+            echo "::group::TEST $phase"
+          }
+
+          IFS= read -r directory <&7
+          [[ $directory =~ ^test-stack-[a-z0-9_]+$ ]]
+          work=$RUNNER_TEMP/$directory
+          cd "$work/envs/stack"
+          # Remove ambient exports without putting session credentials on argv.
+          mapfile -t inherited < <(compgen -e)
+          export -n "${inherited[@]}"
+          export PATH AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+          export HOME="$work" TMPDIR="$work" AWS_REGION=us-east-2 AWS_PAGER=''
+          export AWS_EC2_METADATA_DISABLED=true AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true
+          export TF_WORKSPACE=default TF_IN_AUTOMATION=true CHECKPOINT_DISABLE=1
+          # Restore INT for background commands and isolate each process group.
+          ready init
+          env --default-signal=INT setsid terraform init -json -input=false -lockfile=readonly -backend-config="$work/backend.tfbackend" \
+            7<&- 8>&- >"$work/init.out" 2>"$work/init.err" &
+          finish validation
+          ready validate
+          env --default-signal=INT setsid terraform validate -json 7<&- 8>&- >"$work/validate.out" 2>"$work/validate.err" &
+          finish "plan preparation or saved-plan verification"
+          if [[ $GITHUB_JOB == plan ]]; then
+            ready plan
+            env --default-signal=INT setsid terraform plan -json -input=false \
+              -lock=true -lock-timeout=60s -detailed-exitcode -var-file="$work/inputs.tfvars.json" \
+              -out="$work/review.tfplan" 7<&- 8>&- >"$work/plan.out" 2>"$work/plan.err" &
+            finish "plan integrity"
+          fi
+          ready show
+          env --default-signal=INT setsid terraform show -json "$work/review.tfplan" 7<&- 8>&- >"$work/show.out" 2>"$work/show.err" &
+          finish "plan classification and custody"
+          if [[ $GITHUB_JOB == apply ]]; then
+            ready apply
+            env --default-signal=INT setsid terraform apply -json -input=false \
+              -lock=true -lock-timeout=60s "$work/review.tfplan" 7<&- 8>&- >"$work/apply.out" 2>"$work/apply.err" &
+            finish "emergency state and applied state"
+            ready output
+            env --default-signal=INT setsid terraform output -json 7<&- 8>&- >"$work/output.out" 2>"$work/output.err" &
+            finish "outputs, storage and release receipt"
+          fi
+          IFS= read -r result <&7
+          [[ $result == complete ]]
       - name: Clear Terraform session before product binding
         if: always()
         run: printf '%s\n' AWS_ACCESS_KEY_ID= AWS_SECRET_ACCESS_KEY= AWS_SESSION_TOKEN= >> "$GITHUB_ENV"

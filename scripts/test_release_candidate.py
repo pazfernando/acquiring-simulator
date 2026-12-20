@@ -297,6 +297,41 @@ class Resolution(unittest.TestCase):
                 policy.check_ci(policy.yaml.safe_load(mutated), mutated, report)
                 self.assertTrue(any(not ok for _, ok, _ in report.rows))
 
+    def test_codeql_build_is_mandatory_and_isolated(self):
+        doc, text = policy.load(policy.DEFAULT_CI)
+
+        def failures():
+            report = policy.Report("scan")
+            policy.check_ci(doc, text, report)
+            return [name for name, ok, _ in report.rows if not ok]
+
+        self.assertEqual(failures(), [])
+        for label, change in (
+            ("missing build", lambda s: s.pop(4)),
+            ("wrong order", lambda s: s.insert(3, s.pop(4))),
+            ("skip", lambda s: s[4].update({"if": "false"})),
+            ("soft failure", lambda s: s[5].update({"continue-on-error": True})),
+            ("wrong language", lambda s: s[3]["with"].update(languages="python")),
+            ("autobuild", lambda s: s[3]["with"].update({"build-mode": "autobuild"})),
+            ("JDK", lambda s: s[2]["with"].update({"java-version": "21"})),
+            ("unpinned", lambda s: s[5].update(uses="github/codeql-action/analyze@main")),
+            ("duplicate", lambda s: s.append(s[4])),
+            ("raw Maven", lambda s: s[4].update(run="mvn clean package")),
+            ("upload", lambda s: s.append({"uses": "actions/upload-artifact@v4"})),
+        ):
+            with self.subTest(label=label):
+                doc = policy.yaml.safe_load(text)
+                change(doc["jobs"]["codeql"]["steps"])
+                self.assertIn("CodeQL requires candidate-bound Java/Kotlin compilation and analysis", failures())
+        doc = policy.yaml.safe_load(text)
+        doc["jobs"]["codeql"]["permissions"]["contents"] = "write"
+        self.assertIn("CodeQL requires candidate-bound Java/Kotlin compilation and analysis", failures())
+        for job in ("secret-scan", "release-artifact"):
+            with self.subTest(job=job):
+                doc = policy.yaml.safe_load(text)
+                doc["jobs"][job]["steps"].append({"run": "python3 -B scripts/maven_transfer.py package"})
+                self.assertIn("only the release job packages a deployable artifact", failures())
+
     def test_promotion_rejects_wrapped_build(self):
         doc, _ = policy.load(policy.DEFAULT_RELEASE)
         job = next(j for j in policy.jobs(doc).values() if "gh run download" in policy.run_text(j)

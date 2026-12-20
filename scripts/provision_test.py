@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import signal
 import subprocess
@@ -45,10 +44,13 @@ APPLY_GRACE = 60
 RECOVERY_TIMEOUT = 180  # Preserve the conservative recovery budget.
 
 
-def require_budget(environ, seconds):
+def require_budget(environ, seconds, phase=None):
     start = environ.get("TEST_BUDGET_START", "")
     require(matches(r"[0-9]+", start), "missing test job clock")
     elapsed = time.clock_gettime(time.CLOCK_BOOTTIME) - int(start)
+    if phase:
+        print(f"TEST {phase}: elapsed {elapsed:.3f}s; session remaining {SESSION_SECONDS-elapsed:.3f}s; "
+              f"required with margin {seconds+30}s", flush=True)
     require(0 <= elapsed <= SESSION_SECONDS - seconds - 30, "insufficient test session or recovery budget")
 
 
@@ -1349,7 +1351,7 @@ def remove_plan(read, private, key, version):
     confirmed = result in ({}, {"VersionId": "null"}) if isinstance(version, dict) else result.get("VersionId") == version
     require(confirmed and not result.get("DeleteMarker"), "plan cleanup unconfirmed; reconcile privately")
     check_plan_prefix(read, private)
-    print("Private plan removed; empty history verified.")
+    print("Private plan removed; empty history verified.", flush=True)
 
 
 def plan_identity(read, private, key, *, uploaded=None, reserved=False):
@@ -1421,8 +1423,14 @@ def private_root(environ, inputs):
         shutil.rmtree(work)
 
 
-PLAN_STDERR_LIMIT = 64 * 1024
-PLAN_HINTS = {
+DIAGNOSTIC_HINTS = {
+    "Unreadable module directory": "module directory unreadable; check materialized module paths",
+    "Module not installed": "module missing; verify init and module sources",
+    "Failed to download module": "module download failed; verify the pinned source and access",
+    "Invalid module source address": "invalid module source; check the module declaration",
+    "No value for required variable": "missing required input; compare prepared inputs with root variables",
+    "Missing required argument": "missing argument; compare declaration with module or provider schema",
+    "Reference to undeclared input variable": "undeclared input; check root and module variable declarations",
     "Error acquiring the state lock": "state lock; check active writers privately",
     "Invalid count argument": "invalid count; check plan-time inputs",
     "Invalid for_each argument": "invalid for_each; check plan-time keys",
@@ -1434,104 +1442,141 @@ PLAN_HINTS = {
     "No valid credential sources found": "provider credentials; check session privately",
 }
 
-
-def plan_hint(data):
-    fallback = "diagnostic unavailable; reconcile privately"
-    if len(data) > PLAN_STDERR_LIMIT:
-        return fallback
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return fallback
-    # Only interpret the first boxed Terraform error heading, never snippets,
-    # arbitrary keyword matches, resource addresses or source paths.
-    text = re.sub(r"\x1b\[[0-9;]{0,16}m", "", text)
-    if any(not c.isprintable() and c != "\n" for c in text):
-        return fallback
-    heading = re.match(r"\n*╷\n│ Error: ([^\n]{1,1024})\n", text)
-    if not heading or not re.search(r"^╵$", text, re.MULTILINE):
-        return fallback
-    summary = heading[1]
-    if re.fullmatch(r"(?:reading|listing|describing|getting) [^:\n]{1,512}: operation error "
-                    r"[\w-]+: \w+, https response error StatusCode: 403, RequestID: [\w-]+, "
-                    r"(?:api error )?(?:AccessDenied(?:Exception)?|UnauthorizedOperation): .*", summary):
-        return "AWS authorization; check role permissions privately"
-    return PLAN_HINTS.get(summary, fallback)
+# A single complete SDK error in an error diagnostic is reported context,
+# not a verified call. Never combine fragments or emit the captured text.
+BUCKET_CONTEXT = r"reading S3 Bucket(?: \([a-zA-Z0-9._-]{1,255}\))?"
+PROVIDER_DENIAL = re.compile(
+    rf"(?:(?:{BUCKET_CONTEXT}: )?operation error (?P<bucket>S3: HeadBucket)"
+    r"|operation error [A-Za-z][A-Za-z0-9]{0,63}: [A-Za-z][A-Za-z0-9]{0,127}), "
+    r"(?:https response error )?StatusCode: 403, "
+    r"(?:RequestID: [a-zA-Z0-9_-]{1,256}, )?(?:HostID: [a-zA-Z0-9+/=_-]{1,1024}, )?"
+    r"api error (?:(?P<denied>AccessDenied)(?:: Access Denied)?|Forbidden(?:: Forbidden)?)"
+)
+UNKNOWN_DIAGNOSTIC = ("unknown error; no raw diagnostic retained; check the bound revision "
+                      "with synthetic inputs offline")
 
 
-@contextmanager
-def plan_pipe(enabled):
-    if not enabled:
-        yield None, subprocess.DEVNULL
-        return
-    reader, writer = os.pipe()
-    with os.fdopen(reader, "rb", buffering=0) as source, os.fdopen(writer, "wb", buffering=0) as sink:
-        yield source, sink
-
-
-def wait_for_plan(process, source, timeout):
-    # Drain even after overflow: a full pipe must not block Terraform or
-    # consume a second planning budget. Keep draining during SIGINT cleanup.
-    deadline = time.monotonic() + timeout
-    poller = select.poll()
-    poller.register(source, select.POLLIN)
-    data = bytearray()
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise subprocess.TimeoutExpired("terraform plan", timeout)
-        if not poller.poll(min(100, remaining * 1000)):
-            if process.poll() is not None:
-                # A descendant still holds the writer; don't trust partial output.
-                return process.returncode, b""
+def diagnostic_sources(root, inputs=None):
+    """Snapshot only materialized declarations, before Terraform writes anything."""
+    work = root.parents[1]
+    sources = {}
+    for path in (*root.glob("*.tf"), *(work / "modules").glob("*/*.tf")):
+        relative = path.relative_to(work)
+        if path.is_symlink() or not re.fullmatch(r"[a-zA-Z0-9_/-]+\.tf", str(relative)):
             continue
-        chunk = source.read(16384)
-        if not chunk:
-            source.close()
-            return process.wait(timeout=max(0, deadline - time.monotonic())), data
-        data.extend(chunk[:PLAN_STDERR_LIMIT + 1 - len(data)])
+        body = path.read_bytes()
+        repo = ROOT / "infra/terraform" / relative
+        label = "repo infra/terraform/" if repo.is_file() and repo.read_bytes() == body else "generated "
+        sources[os.path.relpath(path, root)] = (label + str(relative), body.decode().splitlines())
+    addresses = inventory(root, inputs)[0] if inputs is not None else {}
+    return sources, {name: name.partition("[")[0] for name in addresses}
 
 
-def locked_process(operation, root, env, *options, output=subprocess.DEVNULL, standalone=False):
-    applying = operation == "apply"
-    args = ["terraform", operation, "-input=false", "-lock=true", "-lock-timeout=60s", *options]
-    with (plan_pipe(standalone and operation == "plan") as (source, sink),
-          subprocess.Popen(args, env=env, cwd=root, start_new_session=True, stdin=subprocess.DEVNULL,
-                           stdout=output, stderr=sink) as process):
-        try:
-            if source is None:
-                status = process.wait(timeout=APPLY_TIMEOUT if applying else PLAN_TIMEOUT)
+def diagnostic_hint(diagnostic, sources, addresses):
+    location = "source unavailable"
+    span = diagnostic.get("range")
+    if isinstance(span, dict) and isinstance(span.get("filename"), str) and isinstance(span.get("start"), dict):
+        filename = span["filename"].removeprefix("./")
+        label, lines = sources.get(filename, ("", ()))
+        line, column = span["start"].get("line"), span["start"].get("column")
+        if (type(line) is int and type(column) is int and 1 <= line <= len(lines)
+                and 1 <= column <= len(lines[line-1]) + 1):
+            location = f"{label}:{line}:{column}"
+    summary = diagnostic.get("summary")
+    detail = diagnostic.get("detail", "")
+    hint = DIAGNOSTIC_HINTS.get(summary) if isinstance(summary, str) else None
+    if isinstance(summary, str) and isinstance(detail, str):
+        denial = PROVIDER_DENIAL.fullmatch(detail or summary)
+        if denial and (not detail or (denial["bucket"] and re.fullmatch(BUCKET_CONTEXT, summary)
+                                      and detail.startswith("operation error "))):
+            if denial["bucket"] and denial["denied"]:
+                hint = "provider-reported S3 HeadBucket 403 AccessDenied; verify bucket target and session access"
             else:
-                sink.close()  # Only the child should keep the writer open.
-                status, data = wait_for_plan(process, source, PLAN_TIMEOUT)
-            if status == 0 or (status == 2 and "-detailed-exitcode" in options):
-                return status
-            if source is None:
-                raise ReleaseRefused(f"{operation} failed")
-            if status < 0:
-                raise ReleaseRefused(f"plan failed (signal {-status}); check runner termination privately")
-            raise ReleaseRefused(f"plan failed (exit {status}); {plan_hint(data)}")
-        except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError) as exc:
-            if source is None and isinstance(exc, OSError):
-                raise
-            # Give Terraform time to persist state and release its native lock.
-            process.send_signal(signal.SIGINT)
-            try:
-                if source is not None and not source.closed:
-                    wait_for_plan(process, source, LOCK_CLEANUP_TIMEOUT)
-                else:
-                    process.wait(timeout=APPLY_GRACE if applying else LOCK_CLEANUP_TIMEOUT)
-            except (subprocess.TimeoutExpired, OSError):
-                os.killpg(process.pid, signal.SIGKILL)
-            raise
+                hint = "provider-reported 403 authorization failure; verify target and session access"
+    address = diagnostic.get("address")
+    if isinstance(address, str) and address in addresses:
+        location += f"; declaration {addresses[address]}"
+    priority = (hint is None, location == "source unavailable")
+    if not hint and location != "source unavailable":
+        hint = "unknown error; inspect the declaration and inputs privately"
+    return priority, f"{location}; {hint or UNKNOWN_DIAGNOSTIC}"
 
 
-def apply_saved(env, plan, root, read, stack, prefix, apply_run):
+def report_failure(work, phase, sources):
+    """Render at most three safe errors. Never echo tool text, even on parse failure."""
+    hints = []
+    truncated = False
+    for stream in ("out", "err"):
+        if phase in ("show", "output") and stream == "out":
+            continue  # Private plan and output documents are never diagnostics.
+        try:
+            path = work / f"{phase}.{stream}"
+            if path.is_symlink() or not path.is_file():
+                continue
+            with path.open("rb") as source:
+                # UI events are newline-delimited. Prefer the tail on verbose
+                # failures, discarding a possible partial first record.
+                limit = 4 * 1024 * 1024
+                if path.stat().st_size > limit:
+                    truncated = True
+                    if phase == "validate":
+                        continue
+                    source.seek(-limit, os.SEEK_END)
+                    source.readline(limit)
+                data = source.read(limit)
+            if phase == "validate":
+                errors = strict_json(data)["diagnostics"]
+            else:
+                errors = []
+                lines = data.rstrip(b"\n").rsplit(b"\n", 4096)
+                truncated |= len(lines) > 4096
+                for line in lines[-4096:]:
+                    try:
+                        event = strict_json(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if (isinstance(event, dict) and event.get("type") == "diagnostic"
+                            and event.get("@level", "error") == "error"):
+                        errors.append(event.get("diagnostic"))
+            truncated |= len(errors) > 4096
+            for error in errors[:4096]:
+                if isinstance(error, dict) and error.get("severity") == "error":
+                    hints.append(diagnostic_hint(error, *sources))
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            continue
+    ranked = sorted(dict.fromkeys(hints), key=lambda item: item[0])
+    if not ranked:
+        print(f"::error::Terraform {phase}: source unavailable; {UNKNOWN_DIAGNOSTIC}", file=sys.stderr)
+    for _, hint in ranked[:3]:
+        print(f"::error::Terraform {phase}: {hint}", file=sys.stderr)
+    if truncated or len(ranked) > 3:
+        print("Terraform diagnostic output truncated; additional records omitted.", file=sys.stderr)
+
+
+def checkpoint(value):
+    os.write(3, (value + "\n").encode())
+
+
+def native_phase(work, phase, sources):
+    """Release exactly one workflow checkpoint and require its own exit code."""
+    checkpoint(phase)
+    status = sys.stdin.readline(5)
+    if status != "0\n" and not (phase == "plan" and status == "2\n"):
+        report_failure(work, phase, sources)
+        raise ReleaseRefused(f"Terraform {phase} failed or interrupted")
+    if phase in ("show", "output"):
+        path = work / f"{phase}.out"
+        require(path.is_file() and not path.is_symlink(), "missing private Terraform document")
+        return strict_json(path.read_bytes())
+    return int(status)
+
+
+def apply_saved(work, sources, root, read, stack, prefix, apply_run):
     require(matches(r"[1-9][0-9]*", apply_run), "invalid apply run")
     emergency = root / "errored.tfstate"
     previous = signal.signal(signal.SIGTERM, interrupted)
     try:
-        locked_process("apply", root, env, str(plan))
+        native_phase(work, "apply", sources)
     except (ReleaseRefused, OSError, subprocess.SubprocessError, KeyboardInterrupt):
         raise ReleaseRefused(f"Apply incident {apply_run}: stop and reconcile the reserved attempt privately") from None
     finally:
@@ -1582,9 +1627,6 @@ def run_stack(environ, binding, inputs, plan_run, approval):
 
         def recover(*args):
             return aws_json(env, "Test state recovery", *args, timeout=12)
-
-        def tf(*args):
-            return command("terraform", f"-chdir={root}", *args, env=env, timeout=INIT_TIMEOUT, cwd=root)
 
         caller = read("sts", "get-caller-identity")
         require(caller["Account"] == account and caller["Arn"] ==
@@ -1650,15 +1692,22 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                 inputs = inputs | dict.fromkeys(RELEASE_FUNCTIONS.values(), artifact)
                 binding = binding | {"candidate": candidate}
             binding = binding | {"state": observed, "dependencies": dependencies(read, inputs, binding["builds"])}
-        backend = (f"-backend-config=bucket={bucket}", f"-backend-config=key={key}",
-                   f"-backend-config=region={binding['backend_region']}", f'-backend-config=allowed_account_ids=["{account}"]',
-                   "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
+        backend = dict(bucket=bucket, key=key, region=binding["backend_region"],
+                       allowed_account_ids=[account], encrypt=True, use_lockfile=True)
+        with (work / "backend.tfbackend").open("x") as config:
+            for name, value in backend.items():
+                literal = json.dumps(value).replace("${", "$${").replace("%{", "%%{")
+                print(f"{name} = {literal}", file=config)
         if product:
             binding["root"] = root_identity(root)
             binding["specialization"] = root_identity(root, dynamic=True)
             require(binding["root"] == expected_root(binding), "changed TEST root")
             binding["topology"] = topology
-        tf("init", "-input=false", "-lockfile=readonly", *backend)
+        sources = diagnostic_sources(root, inputs if product else None)
+        checkpoint(work.name)
+        for phase in ("init", "validate"):
+            require_budget(environ, INIT_TIMEOUT)
+            native_phase(work, phase, sources)
         path, plan = work / "inputs.tfvars.json", work / "review.tfplan"
         if approval:
             identity = plan_identity(read, private, saved_key)
@@ -1676,9 +1725,12 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             require_budget(environ, PLAN_TIMEOUT + LOCK_CLEANUP_TIMEOUT + 8 * AWS_TIMEOUT)
             if not product and not standalone:
                 require(history(read, private, saved_key, backend=True) == ([], []), "previous saved plan history")
-            status = locked_process("plan", root, env, "-detailed-exitcode", f"-var-file={path}", f"-out={plan}",
-                                    standalone=standalone)
-        rendered = strict_json(tf("show", "-json", str(plan)))
+            status = native_phase(work, "plan", sources)
+        require(plan.is_file() and not plan.is_symlink(), "missing private plan")
+        reviewed = sha256(plan)
+        require_budget(environ, INIT_TIMEOUT)
+        rendered = native_phase(work, "show", sources)
+        require(sha256(plan) == reviewed, "plan changed during review")
         if product:
             require(binding["root"] == root_identity(root) == expected_root(binding)
                     and binding["specialization"] == root_identity(root, dynamic=True)
@@ -1730,7 +1782,8 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             else:
                 require(all(current[k] == observed[k] for k in ("version", "serial", "lineage")),
                         "state changed after no-op")
-            outputs = strict_json(tf("output", "-json"))
+            require_budget(environ, INIT_TIMEOUT)
+            outputs = native_phase(work, "output", sources)
             selected = current["resources"] | {"console_bucket_name": inputs["console_bucket_name"]}
             require(all(outputs.get(k) == {"type": "string", "sensitive": False, "value": v}
                         and outputs[k]["sensitive"] is False
@@ -1765,6 +1818,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
             # A mode change can race the last status check. Only a verified PUT
             # receipt authorizes cleanup of a newly discovered real version.
             check_plan_prefix(read, private)
+            require(not plan.is_symlink() and sha256(plan) == reviewed, "plan changed before custody")
             receipt = put_once(raw_read, private, saved_key, plan, backend=True)
             if retention == "current" and object_version(receipt.get("VersionId")):
                 try:
@@ -1778,6 +1832,7 @@ def run_stack(environ, binding, inputs, plan_run, approval):
                 require(plan_retention(read, private, key) == retention,
                         "plan retention changed after upload; reconcile privately")
             binding["plan"] = identity
+            require(sha256(plan) == reviewed, "plan changed during custody")
             digest = review_digest(plan_run, environ["GITHUB_SHA"], binding, inputs, plan)
             require(plan_identity(read, private, saved_key) == identity, "saved plan changed; reconcile privately")
             check_reviewed_expiry(read, private, saved_key, identity)
@@ -1798,67 +1853,79 @@ def run_stack(environ, binding, inputs, plan_run, approval):
         budget = APPLY_TIMEOUT + APPLY_GRACE + RECOVERY_TIMEOUT
         require(plan_identity(read, private, saved_key) == identity, "saved plan changed; reconcile privately")
         check_reviewed_expiry(read, private, saved_key, identity)
-        # Reserve, HEAD, list the full prefix, remove and verify it empty.
+        # Fixed allowance for the entire reservation-to-apply window, not a call count.
         cleanup_budget = 5 * AWS_TIMEOUT
         require(time.time() + APPLY_TIMEOUT + APPLY_GRACE + cleanup_budget < identity["expiry"],
                 "insufficient time before plan expiry")
-        require_budget(environ, budget + cleanup_budget)
+        require_budget(environ, budget + cleanup_budget, "reservation preflight")
         if storage:
             verify_absent_bucket(env, args)
         continuity()
         if product:
             require(operation(environ) == (plan_run, approval), "inactive apply run")
-            require_budget(environ, budget + cleanup_budget)
-        writes[f"{attempt}/start"] = put_once(read, private, f"{attempt}/start", marker, backend=True)
-        continuity()
-        # Consume the remote plan before mutation. Even an interrupted
-        # apply then leaves only the private runner copy and the audit trail.
-        require(plan_identity(read, private, saved_key, reserved=True) == identity,
-                "saved plan changed; reconcile privately")
-        continuity()
-        remove_plan(read, private, saved_key, identity["version"])
-        require(review_digest(plan_run, environ["GITHUB_SHA"], binding, inputs, plan) == approval,
-                "approved bytes changed")
-        if storage:
-            require(state_version(read, bucket_args, key) is None, "state appeared before storage creation")
-            verify_absent_bucket(env, args)
-        if product:
-            if not storage:
+            require_budget(environ, budget + cleanup_budget, "before reservation")
+        confirmed = "review verified; reservation unconfirmed"
+        try:
+            writes[f"{attempt}/start"] = put_once(read, private, f"{attempt}/start", marker, backend=True)
+            confirmed = "reservation verified; plan removal unconfirmed"
+            print("TEST reservation verified; saved plan removal pending.", flush=True)
+            continuity()
+            # Consume the remote plan before mutation. Even an interrupted
+            # apply then leaves only the private runner copy and the audit trail.
+            require(plan_identity(read, private, saved_key, reserved=True) == identity,
+                    "saved plan changed; reconcile privately")
+            continuity()
+            remove_plan(read, private, saved_key, identity["version"])
+            confirmed = "reservation verified; private plan removed and empty history verified"
+            require(review_digest(plan_run, environ["GITHUB_SHA"], binding, inputs, plan) == approval,
+                    "approved bytes changed")
+            if storage:
+                require(state_version(read, bucket_args, key) is None, "state appeared before storage creation")
+                verify_absent_bucket(env, args)
+            if product:
+                if not storage:
+                    verify_private_bucket(read, args)
+                    release_storage.verify(read, binding)
+                latest = state_version(read, bucket_args, key)
+                expected = (observed or {}).get("version")
+                if isinstance(expected, dict):
+                    expected = {k: expected[k] for k in ("etag", "size")}
+                require(latest == expected, "state changed before execution")
+                require(root_identity(root) == expected_root(binding) and binding["archive"] == inactive_archive(root)
+                        and binding["specialization"] == root_identity(root, dynamic=True),
+                        "changed TEST apply material")
+            continuity()
+            if product:
+                require(operation(environ) == (plan_run, approval), "inactive apply run")
+            require_budget(environ, budget, "before apply")
+            require(time.time() + APPLY_TIMEOUT + APPLY_GRACE < identity["expiry"], "insufficient time before plan expiry")
+            require(not plan.is_symlink() and sha256(plan) == reviewed, "approved plan changed before apply")
+            apply_saved(work, sources, root, recover, bucket_args, prefix, environ["GITHUB_RUN_ID"])
+            if product:
+                version = state_version(read, bucket_args, key)
+                require(version is not None, "missing full state")
+                current = read_state(env, binding | {"state_version": version, "release_outputs": True}, work)
+                require(not current.get("storage_only") and bool(current.get("managed_storage")) ==
+                        bool(storage or (observed or {}).get("managed_storage")), "incomplete storage creation")
+                confirm(current)
                 verify_private_bucket(read, args)
                 release_storage.verify(read, binding)
-            latest = state_version(read, bucket_args, key)
-            expected = (observed or {}).get("version")
-            if isinstance(expected, dict):
-                expected = {k: expected[k] for k in ("etag", "size")}
-            require(latest == expected, "state changed before execution")
-            require(root_identity(root) == expected_root(binding) and binding["archive"] == inactive_archive(root)
-                    and binding["specialization"] == root_identity(root, dynamic=True),
-                    "changed TEST apply material")
-        continuity()
-        if product:
-            require(operation(environ) == (plan_run, approval), "inactive apply run")
-        require_budget(environ, budget)
-        require(time.time() + APPLY_TIMEOUT + APPLY_GRACE < identity["expiry"], "insufficient time before plan expiry")
-        apply_saved(env, plan, root, recover, bucket_args, prefix, environ["GITHUB_RUN_ID"])
-        if product:
-            version = state_version(read, bucket_args, key)
-            require(version is not None, "missing full state")
-            current = read_state(env, binding | {"state_version": version, "release_outputs": True}, work)
-            require(not current.get("storage_only") and bool(current.get("managed_storage")) ==
-                    bool(storage or (observed or {}).get("managed_storage")), "incomplete storage creation")
-            confirm(current)
-            verify_private_bucket(read, args)
-            release_storage.verify(read, binding)
-            require(state_version(read, bucket_args, key) == version, "storage state changed")
-            if storage:
-                marker.write_bytes(combined_marker(plan_run, digest, bucket, current))
-        continuity()
-        if product:
-            require(operation(environ) == (plan_run, approval), "inactive apply run")
-        writes[f"{attempt}/success"] = put_once(read, private, f"{attempt}/success", marker, backend=True)
-        continuity()
-        if product:
-            publish(current)
+                require(state_version(read, bucket_args, key) == version, "storage state changed")
+                if storage:
+                    marker.write_bytes(combined_marker(plan_run, digest, bucket, current))
+            continuity()
+            if product:
+                require(operation(environ) == (plan_run, approval), "inactive apply run")
+            writes[f"{attempt}/success"] = put_once(read, private, f"{attempt}/success", marker, backend=True)
+            confirmed = "plan removal and stack success marker verified; handoff unconfirmed"
+            continuity()
+            if product:
+                publish(current)
+        except BaseException:
+            # Also report cancellation, without guessing the outcome of an in-flight write.
+            print(f"::error::TEST APPLY incident; last confirmed custody: {confirmed}; "
+                  "stop writers and reconcile the attempt privately", file=sys.stderr, flush=True)
+            raise
 
 
 def validate_exit(status, rendered, installs):
@@ -1925,7 +1992,7 @@ def main():
     token = bootstrap_scope.set(None)
     try:
         (mode,) = sys.argv[1:]
-        require(mode in {"bind", "execute"}, "unknown provisioning step")
+        require(mode in {"bind", "guard"}, "unknown provisioning step")
         os.umask(0o077)
         binding = backend_binding(os.environ)
         check_scope(os.environ)
@@ -1943,6 +2010,7 @@ def main():
                     print(f"{name}={binding[name]}", file=output)
         else:
             run_stack(os.environ, binding, inputs, plan_run, approval)
+            checkpoint("complete")
     except (PlanError, ReleaseRefused) as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1

@@ -6,7 +6,7 @@ import subprocess
 from contextlib import contextmanager
 from functools import cache
 
-from terraform_test_plan import (IDENTITY, REGION, SESSION, PlanError, backend_args, UUID,
+from terraform_test_plan import (IDENTITY, REGION, SESSION, PlanError, backend_args, UUID, READBACK_LABELS,
                                  matches)
 from test_terraform_root import supply, keycloak_image, issuer_policies, policy_matches
 from verify_test_release import ReleaseRefused, require
@@ -55,8 +55,10 @@ def prerequisite(hint):
     except ReleaseRefused:
         raise
     except (PlanError, OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError,
-            AttributeError, IndexError):
-        raise PlanError("TEST prerequisite unverified: " + hint) from None
+            AttributeError, IndexError) as error:
+        operation = getattr(error, "operation", None)
+        label = f" ({operation})" if operation in READBACK_LABELS.values() else ""
+        raise PlanError(f"TEST prerequisite unverified{label}: {hint}") from None
 
 
 def discovery(read, target, release=False):

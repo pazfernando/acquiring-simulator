@@ -44,6 +44,7 @@ not run (missing file, unparsable YAML, missing PyYAML).
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -265,6 +266,36 @@ def dispatch_inputs(doc: dict) -> dict:
         return {}
     inputs = dispatch.get("inputs")
     return inputs if isinstance(inputs, dict) else {}
+
+
+PACKAGE_COMMAND = "python3 -B scripts/maven_transfer.py package"
+
+
+def manual_codeql(job: dict) -> bool:
+    """Only the traced, disposable compilation may package outside the release job."""
+    revision = "${{ needs.candidate.outputs.sha }}"
+    pin = "d2aacf54c2fbc910db8d7ec338fdb54ea48c692d"
+    return job == {
+        "name": "SAST (CodeQL)", "needs": "candidate", "runs-on": "ubuntu-latest", "timeout-minutes": 30,
+        "permissions": {"contents": "read", "security-events": "write"},
+        "steps": [
+            {"name": "Checkout", "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+             "with": {"ref": revision, "persist-credentials": False}},
+            {"name": "Verify tested revision is the candidate", "env": {"EXPECTED_SHA": revision},
+             "run": '''set -euo pipefail
+if [ "$(git rev-parse HEAD)" != "${EXPECTED_SHA}" ]; then
+  echo "::error::Checked-out revision is not the candidate ${EXPECTED_SHA}"
+  exit 1
+fi
+'''},
+            {"name": "Set up JDK 25", "uses": "actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880",
+             "with": {"distribution": "temurin", "java-version": "25", "cache": "maven"}},
+            {"name": "Initialize CodeQL", "uses": f"github/codeql-action/init@{pin}",
+             "with": {"languages": "java-kotlin", "build-mode": "manual"}},
+            {"name": "Compile for CodeQL", "run": PACKAGE_COMMAND},
+            {"name": "Analyze", "uses": f"github/codeql-action/analyze@{pin}"},
+        ],
+    }
 
 
 def check_ci(doc: dict, text: str, report: Report) -> None:
@@ -530,16 +561,19 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         f"needs={sorted(release_needs)}",
     )
 
+    scan_ok = manual_codeql(job_map.get("codeql", {})) and "env" not in doc and "defaults" not in doc
+    report.check("CodeQL requires candidate-bound Java/Kotlin compilation and analysis", scan_ok)
     package_steps = [
-        name
-        for name, job in job_map.items()
-        if isinstance(job, dict)
-        and re.search(r"(?:\bmvn\b|maven_transfer\.py)[^\n]*\bpackage\b", run_text(job))
+        (name, index)
+        for name, job in job_map.items() if isinstance(job, dict)
+        for index, step in enumerate(steps_of(job))
+        if re.search(r"(?:\bmvnw?\b|maven_transfer\.py)[^\n]*\bpackage\b", step.get("run", ""))
+        and not (scan_ok and name == "codeql" and index == 4)
     ]
     report.check(
-        "the application artifact is packaged exactly once",
-        package_steps == [RELEASE_JOB],
-        f"packaging jobs={package_steps}",
+        "only the release job packages a deployable artifact",
+        package_steps == [(RELEASE_JOB, 4)],
+        f"release packaging steps={package_steps}",
     )
 
     uploads = steps_using(release, "actions/upload-artifact") if isinstance(release, dict) else []
@@ -592,7 +626,7 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         and release_steps[3].get("uses", "").startswith("actions/setup-java@")
         and release_steps[3].get("with", {}).get("java-version") == "25"
         and not release_steps[4].get("env")
-        and release_steps[4].get("run") == "python3 -B scripts/maven_transfer.py package"
+        and release_steps[4].get("run") == PACKAGE_COMMAND
         and release_steps[5].get("id") == "bundle"
         and release_steps[6].get("run") == resolver + "before-upload"
         and uploads == [release_steps[7]]
@@ -870,6 +904,19 @@ def check_release(doc: dict, report: Report) -> None:
     )
 
 
+# Pin the entire ordered shell, including redirects, traps and guard checkpoints.
+# Matching individual commands would also accept comments or unreachable branches.
+NATIVE_WRITER = "1bb7becf20fdc8028a24a510bdf4dfeff5a0e8bd40b17c09ecdddf374903ee72"
+
+
+def native_writer(step):
+    if not isinstance(step, dict):
+        return False
+    script = step.get("run")
+    return (step.get("id") == "stack" and step.get("shell") == "bash" and isinstance(script, str)
+            and hashlib.sha256(script.encode()).hexdigest() == NATIVE_WRITER)
+
+
 def check_terraform(doc: dict, report: Report) -> None:
     from terraform_test_plan import JOB_MINUTES, SESSION_SECONDS, TEST_VARIABLES
 
@@ -981,8 +1028,8 @@ def check_terraform(doc: dict, report: Report) -> None:
     session = assume("terminal")
     session["with"]["role-session-name"] = "test-release"
     report.check(
-        "both operations bind the same Environment role before OIDC and use only the guarded helper",
-        list(map(action, steps_of(plan))) == [
+        "both operations bind before OIDC and use only the exact guarded native Terraform writer",
+        len(steps_of(plan)) > 6 and native_writer(steps_of(plan)[6]) and list(map(action, steps_of(plan))) == [
             {"run": 'echo "TEST_BUDGET_START=$(cut -d. -f1 /proc/uptime)" >> "$GITHUB_ENV"'},
             checkout,
             verify,
@@ -992,7 +1039,7 @@ def check_terraform(doc: dict, report: Report) -> None:
                 "with": {"terraform_version": "1.17.2", "terraform_wrapper": False},
             },
             assume("binding"),
-            {"run": helper + "execute", "env": enrolled, "id": "stack"},
+            {"run": steps_of(plan)[6]["run"], "shell": "bash", "env": enrolled, "id": "stack"},
             {"if": "always()", "run": "printf '%s\\n' AWS_ACCESS_KEY_ID= AWS_SECRET_ACCESS_KEY= AWS_SESSION_TOKEN= "
                                       '>> "$GITHUB_ENV"'},
             {"if": "github.job == 'apply' && steps.stack.outputs.propagation == 'true'", "run": "sleep 905"},
@@ -1137,6 +1184,9 @@ def check_environments(files: dict, report: Report) -> None:
             guarded = (label, name) in {
                 ("terraform.yml", "plan"), ("terraform.yml", "apply"),
             }
+            if guarded and sum(native_writer(step) for step in steps_of(job)) == 1:
+                remaining = run_text({"steps": [s for s in steps_of(job) if not native_writer(s)]})
+                direct = any(re.search(pattern, remaining) for pattern in MUTATION_PATTERNS)
             if environment is None:
                 ungated.append(f"{label}:{name}")
             elif (helper and (direct or not guarded or environment != expected)) or (
@@ -1148,7 +1198,7 @@ def check_environments(files: dict, report: Report) -> None:
         f"without environment={ungated}" if ungated else "all mutating jobs are gated",
     )
     report.check(
-        "test helpers are restricted to the guarded test jobs; direct mutations require production",
+        "only the pinned native writer may mix TEST helpers and direct Terraform",
         not misdirected,
         f"wrong environment={misdirected}"
         if misdirected
