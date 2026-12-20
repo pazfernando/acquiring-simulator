@@ -43,6 +43,7 @@ not run (missing file, unparsable YAML, missing PyYAML).
 
 from __future__ import annotations
 
+import ast
 import re
 import sys
 from pathlib import Path
@@ -78,7 +79,7 @@ MUTATION_PATTERNS = [
 ]
 
 # Commands that would rebuild the reviewed artifact instead of consuming it.
-BUILD_PATTERN = r"\b(mvn|mvnw|gradle|gradlew|npm\s+run\s+build|docker\s+build|javac)\b"
+BUILD_PATTERN = r"\b(mvn|mvnw|maven_transfer\.py|gradle|gradlew|npm\s+run\s+build|docker\s+build|javac)\b"
 
 # Commands that would deploy, release or mutate infrastructure. None may appear
 # in a delivery workflow of this repository.
@@ -267,6 +268,11 @@ def dispatch_inputs(doc: dict) -> dict:
 
 
 def check_ci(doc: dict, text: str, report: Report) -> None:
+    report.check("main CI is serialized and only superseded PRs are cancelled",
+                 doc.get("concurrency") == {
+                     "group": "ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+                     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+                 })
     trigger = on_block(doc)
     trigger = trigger if isinstance(trigger, dict) else {}
     pull_request = trigger.get("pull_request")
@@ -334,9 +340,17 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     test_steps = steps_of(job_map.get("build-test", {}))
     test_commands = [step.get("run", "") for step in test_steps
                      if "if" not in step and not step.get("continue-on-error")]
+    wrapper = ast.parse((REPO_ROOT / "scripts/maven_transfer.py").read_text())
+    goals = [ast.literal_eval(node.value) for node in wrapper.body if isinstance(node, ast.Assign)
+             and any(isinstance(target, ast.Name) and target.id == "GOALS" for target in node.targets)]
     report.check(
         "general and isolated Maven suites and browser JS contracts are required",
-        "mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT,!WsNotifierHandlerIT' verify" in test_commands
+        test_commands.count("python3 -B scripts/maven_transfer.py verify") == 1
+        and goals == [{
+            "verify": ["-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT,!WsNotifierHandlerIT",
+                       "verify"],
+            "package": ["-DskipTests", "clean", "package"],
+        }]
         and any("bash src/test/h1/run-loopback.sh |" in command
                 and "bash src/test/h1/run-loopback.sh --purchase |" in command
                 and "bash src/test/h1/run-loopback.sh --notifier |" in command for command in test_commands)
@@ -503,16 +517,16 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     release = job_map.get(RELEASE_JOB)
     release_if = str(release.get("if", "")) if isinstance(release, dict) else ""
     report.check(
-        "release artifact job only runs for the initial push attempt on main",
+        "release artifact job is eligible on every protected main push attempt",
         release_if == ("github.event_name == 'push' && github.ref == 'refs/heads/main'"
-                       " && github.run_attempt == '1'"),
+                       " && github.ref_protected"),
         f"if: {release_if or 'MISSING'}",
     )
 
     release_needs = set(needs_of(release)) if isinstance(release, dict) else set()
     report.check(
         "release artifact is built only after every gate passed",
-        (set(GATE_JOBS) | {"candidate", TERRAFORM_GATE}).issubset(release_needs),
+        (set(GATE_JOBS) | {"candidate", TERRAFORM_GATE}) == release_needs,
         f"needs={sorted(release_needs)}",
     )
 
@@ -520,7 +534,7 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         name
         for name, job in job_map.items()
         if isinstance(job, dict)
-        and re.search(r"\bmvn\b[^\n]*\bpackage\b", run_text(job))
+        and re.search(r"(?:\bmvn\b|maven_transfer\.py)[^\n]*\bpackage\b", run_text(job))
     ]
     report.check(
         "the application artifact is packaged exactly once",
@@ -529,6 +543,7 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     )
 
     uploads = steps_using(release, "actions/upload-artifact") if isinstance(release, dict) else []
+    absent = "steps.lookup.outputs.existing == 'absent'"
     artifact_ok = False
     retention = None
     if len(uploads) == 1:
@@ -542,12 +557,12 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
             retention = None
         artifact_ok = (
             paths == "candidate-output/"
-            and "needs.candidate.outputs.sha" in name_expr
-            and retention is not None
-            and retention >= 30
+            and name_expr == "bundle-${{ needs.candidate.outputs.sha }}-${{ github.run_id }}"
+            and retention == 90
             and str(with_block.get("if-no-files-found", "")) == "error"
-            and step.get("if") is None
-            and not with_block.get("overwrite", False)
+            and step.get("if") == absent and step.get("id") == "store"
+            and step.get("name") == "Store complete release bundle"
+            and "overwrite" not in with_block
         )
     report.check(
         "the deployable artifact is stored with a retention policy",
@@ -556,14 +571,55 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     )
 
     release_steps = steps_of(release or {})
+    lookup_env = {"GH_TOKEN": "${{ github.token }}", "GATES": "${{ toJSON(needs) }}"}
+    resolver = "python3 -B scripts/release_candidate.py "
+    evidence = steps_using(job_map.get("build-test", {}), "actions/upload-artifact")
+    report.check(
+        "only confirmed absence permits production; both routes return verified evidence",
+        len(release_steps) == 9 and len(evidence) == 1
+        and evidence[0].get("with", {}).get("name") ==
+            "test-evidence-${{ needs.candidate.outputs.sha }}-${{ github.run_attempt }}"
+        and evidence[0].get("if") == "always()" and evidence[0]["with"].get("if-no-files-found") == "warn"
+        and release.get("name") == "Build release artifact (main only)"
+        and release.get("permissions") == {"contents": "read", "actions": "read"}
+        and not release.get("continue-on-error") and not release.get("env")
+        and all(not s.get("continue-on-error") and s.get("if") == (absent if 3 <= n <= 7 else None)
+                for n, s in enumerate(release_steps))
+        and release_steps[0].get("with") == {"ref": "${{ needs.candidate.outputs.sha }}", "persist-credentials": False}
+        and "git rev-parse HEAD" in release_steps[1].get("run", "")
+        and release_steps[2].get("id") == "lookup" and release_steps[2].get("run") == resolver + "inspect"
+        and release_steps[2].get("env") == release_steps[6].get("env") == lookup_env
+        and release_steps[3].get("uses", "").startswith("actions/setup-java@")
+        and release_steps[3].get("with", {}).get("java-version") == "25"
+        and not release_steps[4].get("env")
+        and release_steps[4].get("run") == "python3 -B scripts/maven_transfer.py package"
+        and release_steps[5].get("id") == "bundle"
+        and release_steps[6].get("run") == resolver + "before-upload"
+        and uploads == [release_steps[7]]
+        and release_steps[8].get("name") == "Verify stored release bundle"
+        and release_steps[8].get("id") == "verified" and release_steps[8].get("run") == resolver + "verify"
+        and release_steps[8].get("env") == lookup_env | {
+            "EXISTING": "${{ steps.lookup.outputs.existing }}", "UPLOADED_ID": "${{ steps.store.outputs.artifact-id }}",
+            "UPLOADED_DIGEST": "${{ steps.store.outputs.artifact-digest }}",
+            "MANIFEST": "${{ steps.bundle.outputs.manifest_sha256 }}"}
+        and release.get("outputs") == {k: "${{ steps.verified.outputs." + k + " }}"
+                                       for k in ("artifact_id", "manifest_sha256")},
+    )
     producers = [step for step in release_steps
                  if "python3 scripts/package_candidate.py candidate-output" in
                  [line.strip() for line in step.get("run", "").splitlines()]]
-    provenance_ok = (len(producers) == len(uploads) == 1
+    provenance_ok = (len(release_steps) == 9 and len(producers) == len(uploads) == 1
                      and release_steps.index(producers[0]) < release_steps.index(uploads[0])
-                     and set(producers[0].get("env", {})) == {
-                         "SOURCE_COMMIT", "SOURCE_REF", "WORKFLOW_RUN_ID",
-                         "WORKFLOW_RUN_ATTEMPT", "WORKFLOW_REF", "REPOSITORY",
+                     and producers == [release_steps[5]]
+                     and producers[0]["run"].splitlines() == [
+                         "set -euo pipefail", "python3 scripts/package_candidate.py candidate-output",
+                         'digest="$(sha256sum candidate-output/release-manifest.json)"',
+                         'echo "manifest_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"',
+                     ]
+                     and producers[0].get("env") == {
+                         "SOURCE_COMMIT": "${{ needs.candidate.outputs.sha }}", "SOURCE_REF": "${{ github.ref }}",
+                         "WORKFLOW_RUN_ID": "${{ github.run_id }}", "WORKFLOW_RUN_ATTEMPT": "${{ github.run_attempt }}",
+                         "WORKFLOW_REF": "${{ github.workflow_ref }}", "REPOSITORY": "${{ github.repository }}",
                      })
     report.check(
         "an immutable digest and provenance are recorded for the artifact",
@@ -608,8 +664,13 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     )
     report.check(
         "a required-check summary fails the workflow when any gate did not succeed",
-        (set(GATE_JOBS) | {RELEASE_JOB, TERRAFORM_GATE}).issubset(summary_needs)
-        and str(summary.get("if", "")).startswith("always()")
+        (set(GATE_JOBS) | {"candidate", RELEASE_JOB, TERRAFORM_GATE}) == summary_needs
+        and summary.get("if") == "always()" and "if needs.keys() != expected:" in summary_run
+        and not summary.get("continue-on-error") and len(steps_of(summary)) == 2
+        and steps_of(summary)[0].get("env") == {"NEEDS": "${{ toJSON(needs) }}"}
+        and not ({"if", "continue-on-error"} & steps_of(summary)[0].keys())
+        and 'if result != "success":' in summary_run
+        and 'os.environ["GITHUB_EVENT_NAME"] == "pull_request"' in summary_run
         and "::error::" in summary_run
         and "success" in summary_run,
         f"needs={sorted(summary_needs)}",

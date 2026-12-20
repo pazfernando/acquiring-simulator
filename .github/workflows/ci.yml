@@ -7,7 +7,7 @@ name: ci
 #   - pull_request -> main: gates run on the proposed integration result, i.e.
 #     the merge commit GitHub creates for the pull request (`github.sha`).
 #   - push -> main: the same gates re-run on the integrated revision, and the
-#     release job attempts to build one complete bundle from the initial run.
+#     release job verifies or publishes one complete bundle for the push.
 #     Missing runtime components block publication of the entire bundle.
 # A newer PR revision cancels older checks. Main writers finish or leave a
 # reconciliation marker; queued jobs recheck the protected main revision.
@@ -132,7 +132,7 @@ jobs:
           cache: maven
 
       - name: Verify non-isolated suites
-        run: mvn -B -ntp '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT,!WsNotifierHandlerIT' verify
+        run: python3 -B scripts/maven_transfer.py verify
 
       - name: Set up Node for the pinned browser fixture
         uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
@@ -165,7 +165,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-evidence-${{ needs.candidate.outputs.sha }}
+          name: test-evidence-${{ needs.candidate.outputs.sha }}-${{ github.run_attempt }}
           path: |
             target/surefire-reports/
             ${{ runner.temp }}/h1-loopback.log
@@ -507,17 +507,19 @@ jobs:
   terraform-static:
     uses: ./.github/workflows/terraform-checks.yml
 
-  # A rerun cannot create another release artifact for this push. A failed
-  # initial producer requires a new reviewed main revision to publish.
+  # Reruns must reuse the original verified bytes if already published.
   release-artifact:
     name: Build release artifact (main only)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
     needs: [candidate, workflow-policy, build-test, secret-scan, iac-and-dependency-scan, codeql, terraform-static]
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      manifest_sha256: ${{ steps.bundle.outputs.manifest_sha256 }}
-      artifact_id: ${{ steps.store.outputs.artifact-id }}
+      manifest_sha256: ${{ steps.verified.outputs.manifest_sha256 }}
+      artifact_id: ${{ steps.verified.outputs.artifact_id }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -541,7 +543,15 @@ jobs:
             exit 1
           fi
 
+      - name: Resolve immutable publication
+        id: lookup
+        env: &release_lookup
+          GH_TOKEN: ${{ github.token }}
+          GATES: ${{ toJSON(needs) }}
+        run: python3 -B scripts/release_candidate.py inspect
+
       - name: Set up JDK 25
+        if: steps.lookup.outputs.existing == 'absent'
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -549,9 +559,11 @@ jobs:
           cache: maven
 
       - name: Stage Lambda runtime layout
-        run: mvn -B -ntp -DskipTests clean package
+        if: steps.lookup.outputs.existing == 'absent'
+        run: python3 -B scripts/maven_transfer.py package
 
       - name: Package and bind the complete release bundle
+        if: steps.lookup.outputs.existing == 'absent'
         id: bundle
         env:
           SOURCE_COMMIT: ${{ needs.candidate.outputs.sha }}
@@ -566,7 +578,13 @@ jobs:
           digest="$(sha256sum candidate-output/release-manifest.json)"
           echo "manifest_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
 
+      - name: Recheck publication before upload
+        if: steps.lookup.outputs.existing == 'absent'
+        env: *release_lookup
+        run: python3 -B scripts/release_candidate.py before-upload
+
       - name: Store complete release bundle
+        if: steps.lookup.outputs.existing == 'absent'
         id: store
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -574,6 +592,17 @@ jobs:
           path: candidate-output/
           retention-days: 90
           if-no-files-found: error
+
+      - name: Verify stored release bundle
+        id: verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATES: ${{ toJSON(needs) }}
+          EXISTING: ${{ steps.lookup.outputs.existing }}
+          UPLOADED_ID: ${{ steps.store.outputs.artifact-id }}
+          UPLOADED_DIGEST: ${{ steps.store.outputs.artifact-digest }}
+          MANIFEST: ${{ steps.bundle.outputs.manifest_sha256 }}
+        run: python3 -B scripts/release_candidate.py verify
 
   # Fails the workflow if any required gate did not succeed. A skipped,
   # cancelled or failed gate is never treated as a pass.
@@ -593,6 +622,10 @@ jobs:
           import json, os
 
           needs = json.loads(os.environ["NEEDS"])
+          expected = {"candidate", "workflow-policy", "build-test", "secret-scan",
+                      "iac-and-dependency-scan", "codeql", "terraform-static", "release-artifact"}
+          if needs.keys() != expected:
+              raise SystemExit("::error::Incomplete gate evidence")
           failures = []
           for name, info in needs.items():
               result = info.get("result")
@@ -609,7 +642,7 @@ jobs:
           print("All required gates succeeded")
           PY
       - name: Record the immutable candidate and pending test status
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
         env:
           MODE: ${{ needs.workflow-policy.outputs.test_lifecycle }}
           ARTIFACT_ID: ${{ needs.release-artifact.outputs.artifact_id }}

@@ -25,7 +25,7 @@ export JAVA_HOME="$HOME/.local/opt/jdk-25"
 
 **Hosted release blocked.** `deploy-product.yml` is the only manual TEST entry. Select `target: test` and `operation: PLAN` (both defaults) for inspection or `operation: APPLY` for the release route. Other selections fail before entering an Environment. `terraform.yml` is reusable only. Standalone PLAN permits native locking but no provisioning, package writes or deployment. The plan stays on the runner, is discarded and cannot be promoted. The [test demo ADR](ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md) covers private plan custody.
 
-Both operations verify the unique first-attempt successful push CI run, artifact ID, manifest and bundle for current protected `main`. Both select the same starting phase from validated TEST state and storage. The outer release and inner test writer use distinct concurrency groups. The planning and apply jobs each hold the `test` writer lock through any product steps.
+Both operations verify the unique successful push CI run, artifact ID, archive digest, manifest and bundle for current protected `main`. CI may recover on a later attempt. It publishes only on confirmed absence, otherwise verifying and reusing the original immutable bundle and its producing attempt. A failed or in-progress CI run is ineligible. Both operations select the same starting phase from validated TEST state and storage. The outer release and inner test writer use distinct concurrency groups. The planning and apply jobs each hold the `test` writer lock through any product steps.
 
 Standalone PLAN ends at `inspected` only after complete stack inspection. APPLY starts its own full plan:
 
