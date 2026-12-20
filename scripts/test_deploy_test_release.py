@@ -703,6 +703,13 @@ class TestReleaseInputs(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "differs from the bound test role"):
                 release.load_request(*self.args)
 
+    def test_complete_request_cannot_authorize_rerun(self):
+        with patch.dict(os.environ, self.env | {"GITHUB_RUN_ATTEMPT": "2", "WORKFLOW_RUN_ATTEMPT": "2"}, clear=True), \
+                patch.object(release, "aws") as aws:
+            with self.assertRaisesRegex(ValueError, "initial protected main"):
+                release.load_request(*self.args)
+            aws.assert_not_called()
+
     def test_rejects_other_artifact_run_and_attempt(self):
         manifest = self.bundle / "release-manifest.json"
         original = manifest.read_bytes()

@@ -1019,15 +1019,11 @@ class StackDispatch(unittest.TestCase):
             if args[2].endswith("/branches/main"):
                 self.main_checks.append(os.environ["GITHUB_RUN_ID"])
                 return result({"protected": True, "commit": {"sha": self.env["GITHUB_SHA"]}})
-            if args[1] == "run":
-                self.downloads.append(args[3])
-                if hasattr(self, "bundle"):
-                    shutil.copytree(self.bundle, args[-1])
-                return result(b"")
-            if "actions/workflows/ci.yml/runs?" in args[2]:
-                return result({"total_count": 1, "workflow_runs": [{"id": 101}]})
-            if args[2].endswith("/artifacts"):
-                return result(b"105")
+            if any(part in args[2] for part in ("/runs/101", "/workflows/ci.yml/", "/actions/artifacts/")):
+                from test_release_candidate import Provider
+                if args[2].endswith("/zip"):
+                    self.downloads.append("101")
+                return result(Provider(self.env["GITHUB_SHA"], getattr(self, "bundle", None))(*args))
             run = int(args[2].split("/")[-1])
             repo = {"id": 1464183820}
             return result(dict(id=run, event="push" if run == 101 else "workflow_dispatch",
@@ -1631,7 +1627,7 @@ class StackDispatch(unittest.TestCase):
         self.plan()
         self.dispatch("bind")
         self.dispatch("execute")
-        self.assertEqual(self.main_checks, ["202"]*6)
+        self.assertEqual(self.main_checks, ["202"]*10)
         self.assertEqual(self.downloads, ["101", "101"])
         self.assertIn("previous apply", self.dispatch("execute", 1))
         self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply"])
@@ -2141,7 +2137,7 @@ class StackDispatch(unittest.TestCase):
         self.bundle = self.work / "candidate"
         packages = {}
         provenance = dict(source_commit=self.env["GITHUB_SHA"], source_ref="refs/heads/main",
-                          repository=provision.TEST_REPOSITORY, workflow_run_id="101", workflow_run_attempt="1",
+                          repository=provision.TEST_REPOSITORY, workflow_run_id="101", workflow_run_attempt="2",
                           workflow_ref=provision.TEST_REPOSITORY + "/.github/workflows/ci.yml@refs/heads/main")
         mapping = ci.handlers(ci.ROOT)
         classes = [h.split("::")[0].replace(".", "/") + ".class" for h in (mapping | handlers).values()]

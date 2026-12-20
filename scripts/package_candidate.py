@@ -182,11 +182,17 @@ def main():
         if (not all(provenance.values())
                 or not re.fullmatch(r"[0-9a-f]{40}", provenance["source_commit"])
                 or provenance["source_ref"] != "refs/heads/main"
-                or provenance["workflow_run_attempt"] != "1"
+                or not re.fullmatch(r"[1-9][0-9]*", provenance["workflow_run_attempt"])
                 or not re.fullmatch(r"[1-9][0-9]*", provenance["workflow_run_id"])
+                or any(provenance[key] != os.environ.get(variable) for key, variable in (
+                    ("workflow_run_attempt", "GITHUB_RUN_ATTEMPT"), ("workflow_run_id", "GITHUB_RUN_ID"),
+                    ("source_commit", "GITHUB_SHA"), ("source_ref", "GITHUB_REF"),
+                    ("repository", "GITHUB_REPOSITORY"), ("workflow_ref", "GITHUB_WORKFLOW_REF")))
+                or provenance["repository"] != "pazfernando/acquiring-simulator"
+                or os.environ.get("GITHUB_EVENT_NAME") != "push" or os.environ.get("GITHUB_REF_PROTECTED") != "true"
                 or provenance["workflow_ref"] !=
                 f"{provenance['repository']}/.github/workflows/ci.yml@refs/heads/main"):
-            raise ValueError("initial main CI run provenance is required")
+            raise ValueError("protected main CI provenance is required")
         package_release(args.output, provenance)
     except (OSError, ValueError, subprocess.SubprocessError, BadZipFile) as exc:
         parser.exit(1, f"Candidate packaging failed: {exc}\n")

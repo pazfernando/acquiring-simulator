@@ -19,6 +19,7 @@ import time
 import test_preview
 import installation
 import release_storage
+from release_candidate import Candidate
 from terraform_test_plan import MissingBucket, UUID, missing_bucket, release_bucket, reconcile, same_value
 from tempfile import mkdtemp, TemporaryDirectory
 from zipfile import BadZipFile
@@ -73,32 +74,8 @@ def verify_source(environ, event="workflow_dispatch"):
 
 
 def candidate_zip(work, commit, run, artifact_id, manifest):
-    prefix = f"repos/{TEST_REPOSITORY}/actions/runs/{run}"
-    record = strict_json(command("gh", "api", prefix))
-    require(all(record.get(key) == value for key, value in {
-        "id": int(run), "event": "push", "head_branch": "main", "head_sha": commit, "run_attempt": 1,
-        "status": "completed", "conclusion": "success", "path": ".github/workflows/ci.yml",
-    }.items()) and record["repository"]["id"] == record["head_repository"]["id"] == 1464183820,
-        "candidate must come from successful initial CI on this main revision")
-    name = f"bundle-{commit}-{run}"
-    found = command("gh", "api", prefix + "/artifacts", "--paginate", "--jq",
-                    f'.artifacts[] | select(.name == "{name}" and .expired == false) | .id')
-    ids = found.decode().splitlines()
-    require(len(ids) == 1 and matches("[1-9][0-9]*", ids[0]) and (artifact_id is None or ids == [artifact_id]),
-            "wrong or expired initial CI artifact")
-    bundle = work / "bundle"
-    command("gh", "run", "download", run, "--repo", TEST_REPOSITORY, "--name", name, "--dir", str(bundle))
-    require(command("gh", "api", prefix + "/artifacts", "--paginate", "--jq",
-                    f'.artifacts[] | select(.name == "{name}" and .expired == false) | .id') == found,
-            "CI artifact changed during download")
-    digest = verify_bundle(bundle, {
-        "source_commit": commit, "source_ref": "refs/heads/main", "repository": TEST_REPOSITORY,
-        "workflow_ref": f"{TEST_REPOSITORY}/.github/workflows/ci.yml@refs/heads/main",
-        "workflow_run_id": run, "workflow_run_attempt": "1",
-    })
-    require(matches(HASH, digest) and (manifest is None or digest == manifest),
-            "initial bundle differs from the dispatch manifest")
-    return bundle / "lambda/lambda.zip", ids[0], digest
+    identity, digest, _ = Candidate(command, commit, run).download(work, artifact_id, manifest, verifier=verify_bundle)
+    return work / "bundle/lambda/lambda.zip", identity, digest
 
 
 def candidate_run(commit):

@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -14,6 +15,25 @@ import package_candidate as candidate
 
 
 class PackagingTest(unittest.TestCase):
+    def test_cli_binds_actual_positive_attempt(self):
+        repo = "pazfernando/acquiring-simulator"
+        workflow = repo + "/.github/workflows/ci.yml@refs/heads/main"
+        env = dict(REPOSITORY=repo, GITHUB_REPOSITORY=repo, SOURCE_COMMIT="a"*40, GITHUB_SHA="a"*40,
+                   WORKFLOW_RUN_ID="101", GITHUB_RUN_ID="101", SOURCE_REF="refs/heads/main",
+                   GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="push", GITHUB_REF_PROTECTED="true",
+                   WORKFLOW_REF=workflow, GITHUB_WORKFLOW_REF=workflow)
+        for attempt, actual in (("1", "1"), ("17", "17"), ("1", "2"), ("0", "0"), ("02", "02"), ("", "")):
+            with self.subTest(attempt=attempt, actual=actual), patch("sys.argv", ["package", "out"]), \
+                    patch.dict(os.environ, env | dict(WORKFLOW_RUN_ATTEMPT=attempt, GITHUB_RUN_ATTEMPT=actual), clear=True), \
+                    patch.object(candidate, "package_release") as package, patch("sys.stderr"):
+                if attempt == actual and actual in ("1", "17"):
+                    candidate.main()
+                    self.assertEqual(package.call_args.args[1]["workflow_run_attempt"], actual)
+                else:
+                    with self.assertRaises(SystemExit):
+                        candidate.main()
+                    package.assert_not_called()
+
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
