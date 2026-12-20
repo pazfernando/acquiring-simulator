@@ -75,7 +75,9 @@ FQDN = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z
 
 
 class PlanError(Exception):
-    pass
+    def __init__(self, message, *, operation=None):
+        super().__init__(message)
+        self.operation = operation
 
 
 _ABSENT = object()
@@ -411,6 +413,7 @@ READBACK_LABELS = {
         "route53 get-hosted-zone", "route53 list-resource-record-sets",
         "s3api delete-object", "s3api get-bucket-encryption",
         "s3api get-bucket-lifecycle-configuration", "s3api get-bucket-location",
+        "s3api get-bucket-ownership-controls",
         "s3api get-bucket-policy", "s3api get-bucket-policy-status",
         "s3api get-bucket-versioning", "s3api get-object", "s3api get-public-access-block",
         "s3api head-object", "s3api list-object-versions", "s3api put-object",
@@ -447,7 +450,7 @@ class NoBucketPolicy(PlanError):
     """Only the external backend may tolerate this after checking all blocks."""
 
 
-def check_policy_result(result, stage):
+def check_policy_result(result, stage, operation=None):
     if not result.returncode and not result.stderr:
         return
     # CLI v2 service errors: one record, with or without the newer prefix.
@@ -460,10 +463,10 @@ def check_policy_result(result, stage):
         )
         if record:
             if record[1] == b"AccessDenied":
-                raise PlanError(f"{stage} request failed (AccessDenied)")
+                raise PlanError(f"{stage} request failed (AccessDenied)", operation=operation)
             if record[1] == b"NoSuchBucketPolicy" and record[2] == b"The bucket policy does not exist":
-                raise NoBucketPolicy(f"{stage} reported no bucket policy")
-    raise PlanError(f"{stage} request failed")
+                raise NoBucketPolicy(f"{stage} reported no bucket policy", operation=operation)
+    raise PlanError(f"{stage} request failed", operation=operation)
 
 
 def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
@@ -471,43 +474,49 @@ def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
     versioning = args[:2] == ("s3api", "get-bucket-versioning")
     location = args[:2] == ("s3api", "get-bucket-location")
     lifecycle = args[:2] == ("s3api", "get-bucket-lifecycle-configuration")
-    result = subprocess.run(
-        ["aws", *([] if "--region" in args else ["--region", REGION]), "--output", "json", *args],
-        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE if policy or versioning or lifecycle or location else subprocess.DEVNULL,
-        timeout=timeout, check=False, pass_fds=pass_fds,
-    )
     readback = stage == "Test provisioning readback"
+    operation = READBACK_LABELS.get(args[:2]) if readback else None
     if readback:
-        stage = f"{stage} ({READBACK_LABELS.get(args[:2], 'unknown operation')})"
+        stage = f"{stage} ({operation or 'unknown operation'})"
+    try:
+        result = subprocess.run(
+            ["aws", *([] if "--region" in args else ["--region", REGION]), "--output", "json", *args],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE if policy or versioning or lifecycle or location else subprocess.DEVNULL,
+            timeout=timeout, check=False, pass_fds=pass_fds,
+        )
+    except subprocess.TimeoutExpired:
+        if not readback:
+            raise
+        raise PlanError(f"{stage} timed out", operation=operation) from None
     if policy:
-        check_policy_result(result, stage)
+        check_policy_result(result, stage, operation)
     if location and missing_bucket(result):
-        raise MissingBucket("missing TEST bucket")
+        raise MissingBucket("missing TEST bucket", operation=operation)
     if lifecycle and absent_lifecycle(result, args):
         from release_storage import NO_LIFECYCLE
         return NO_LIFECYCLE
     if result.returncode or ((versioning or lifecycle or location) and result.stderr):
-        raise PlanError(f"{stage} request failed")
+        raise PlanError(f"{stage} request failed", operation=operation)
     if readback and not result.stdout.strip() and (
             args[:2] == ("s3api", "get-bucket-versioning")
             or args[:2] == ("s3api", "delete-object") and "--if-match" in args):
         # No versioning configuration, or conditional cleanup pending history verification.
         return {}
     if readback and not result.stdout.strip():
-        raise PlanError(f"{stage} returned blank output")
+        raise PlanError(f"{stage} returned blank output", operation=operation)
     try:
         metadata = strict_json(result.stdout)
     except RecursionError:
         if not readback:
             raise
-        raise PlanError(f"{stage} returned invalid JSON") from None
+        raise PlanError(f"{stage} returned invalid JSON", operation=operation) from None
     except (ValueError, UnicodeError):
         reason = "invalid JSON" if readback else "invalid metadata"
-        raise PlanError(f"{stage} returned {reason}") from None
+        raise PlanError(f"{stage} returned {reason}", operation=operation) from None
     if not isinstance(metadata, dict):
         reason = "non-object JSON" if readback else "invalid metadata"
-        raise PlanError(f"{stage} returned {reason}")
+        raise PlanError(f"{stage} returned {reason}", operation=operation)
     return metadata
 
 

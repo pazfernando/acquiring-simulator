@@ -14,6 +14,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 import check_delivery_workflows as delivery
+from installation import prerequisite
 import terraform_test_plan as plan
 from test_aws_binding import scope_digest
 
@@ -308,6 +309,16 @@ class WorkflowTests(unittest.TestCase):
                 return report.emit()
 
         self.assertTrue(valid(self.doc))
+        for old, new in (("ready apply", "true"), ("-lock=true", "-lock=false"),
+                         ("-lock-timeout=60s", "-lock-timeout=0s"), ("export -n", "export"),
+                         ("terraform validate", "# terraform validate"), ("-json", "-no-color"),
+                         ("finish validation", "exit 0"), ('>"$work/plan.out"', "| tee /dev/stderr"),
+                         ("-k 60 720", "-k 60 900"), ('"$work/review.tfplan" 7', "-auto-approve 7")):
+            altered = copy.deepcopy(self.doc)
+            stack = job(altered, "plan")["steps"][6]
+            self.assertIn(old, stack["run"])
+            stack["run"] = stack["run"].replace(old, new)
+            self.assertFalse(valid(altered), old)
         for mutate in (
             lambda doc: delivery.on_block(doc).update(workflow_dispatch=None),
             lambda doc: job(doc, "route")["steps"][-1]["env"].update(ACL_FQDN="${{ vars.ACL_FQDN }}"),
@@ -372,6 +383,21 @@ class WorkflowTests(unittest.TestCase):
 
 
 class ReadbackTests(unittest.TestCase):
+    def test_direct_operation_survives_prerequisite_translation(self):
+        pair = ("s3api", "get-bucket-ownership-controls")
+        self.check_failure(b"", "request failed", code=254, pair=pair,
+                           label=" (s3api get-bucket-ownership-controls)")
+        for action in ("get-bucket-location", "get-bucket-ownership-controls", "get-bucket-policy-status"):
+            for outcome in (subprocess.CompletedProcess([], 254, b"", b"PRIVATE"),
+                            subprocess.TimeoutExpired("PRIVATE", 30)):
+                with (patch.object(plan.subprocess, "run", side_effect=[outcome]),
+                      self.assertRaises(plan.PlanError) as error, prerequisite("check storage")):
+                    plan.aws_json({}, "Test provisioning readback", "s3api", action, "--bucket", "PRIVATE")
+                self.assertEqual(str(error.exception), f"TEST prerequisite unverified (s3api {action}): check storage")
+        with self.assertRaises(plan.PlanError) as error, prerequisite("check storage"):
+            raise plan.PlanError("PRIVATE", operation="s3api get-object\n::error::PRIVATE")
+        self.assertEqual(str(error.exception), "TEST prerequisite unverified: check storage")
+
     def check_failure(self, output, reason, *, code=0, pair=("sts", "get-caller-identity"),
                       label=" (sts get-caller-identity)", stage="Test provisioning readback"):
         result = subprocess.CompletedProcess([], code, stdout=output, stderr=b"private-stderr")

@@ -44,6 +44,7 @@ not run (missing file, unparsable YAML, missing PyYAML).
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -870,6 +871,19 @@ def check_release(doc: dict, report: Report) -> None:
     )
 
 
+# Pin the entire ordered shell, including redirects, traps and guard checkpoints.
+# Matching individual commands would also accept comments or unreachable branches.
+NATIVE_WRITER = "fb68dd5b97f6887ceb819dd51ab406431388edf2b6bd0cf360d2053e106ef09d"
+
+
+def native_writer(step):
+    if not isinstance(step, dict):
+        return False
+    script = step.get("run")
+    return (step.get("id") == "stack" and step.get("shell") == "bash" and isinstance(script, str)
+            and hashlib.sha256(script.encode()).hexdigest() == NATIVE_WRITER)
+
+
 def check_terraform(doc: dict, report: Report) -> None:
     from terraform_test_plan import JOB_MINUTES, SESSION_SECONDS, TEST_VARIABLES
 
@@ -981,8 +995,8 @@ def check_terraform(doc: dict, report: Report) -> None:
     session = assume("terminal")
     session["with"]["role-session-name"] = "test-release"
     report.check(
-        "both operations bind the same Environment role before OIDC and use only the guarded helper",
-        list(map(action, steps_of(plan))) == [
+        "both operations bind before OIDC and use only the exact guarded native Terraform writer",
+        len(steps_of(plan)) > 6 and native_writer(steps_of(plan)[6]) and list(map(action, steps_of(plan))) == [
             {"run": 'echo "TEST_BUDGET_START=$(cut -d. -f1 /proc/uptime)" >> "$GITHUB_ENV"'},
             checkout,
             verify,
@@ -992,7 +1006,7 @@ def check_terraform(doc: dict, report: Report) -> None:
                 "with": {"terraform_version": "1.17.2", "terraform_wrapper": False},
             },
             assume("binding"),
-            {"run": helper + "execute", "env": enrolled, "id": "stack"},
+            {"run": steps_of(plan)[6]["run"], "shell": "bash", "env": enrolled, "id": "stack"},
             {"if": "always()", "run": "printf '%s\\n' AWS_ACCESS_KEY_ID= AWS_SECRET_ACCESS_KEY= AWS_SESSION_TOKEN= "
                                       '>> "$GITHUB_ENV"'},
             {"if": "github.job == 'apply' && steps.stack.outputs.propagation == 'true'", "run": "sleep 905"},
@@ -1137,6 +1151,9 @@ def check_environments(files: dict, report: Report) -> None:
             guarded = (label, name) in {
                 ("terraform.yml", "plan"), ("terraform.yml", "apply"),
             }
+            if guarded and sum(native_writer(step) for step in steps_of(job)) == 1:
+                remaining = run_text({"steps": [s for s in steps_of(job) if not native_writer(s)]})
+                direct = any(re.search(pattern, remaining) for pattern in MUTATION_PATTERNS)
             if environment is None:
                 ungated.append(f"{label}:{name}")
             elif (helper and (direct or not guarded or environment != expected)) or (
@@ -1148,7 +1165,7 @@ def check_environments(files: dict, report: Report) -> None:
         f"without environment={ungated}" if ungated else "all mutating jobs are gated",
     )
     report.check(
-        "test helpers are restricted to the guarded test jobs; direct mutations require production",
+        "only the pinned native writer may mix TEST helpers and direct Terraform",
         not misdirected,
         f"wrong environment={misdirected}"
         if misdirected

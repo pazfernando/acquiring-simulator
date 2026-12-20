@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -741,78 +740,6 @@ BUCKET_ABSENT = (b"An error occurred (NoSuchBucket) when calling the GetBucketLo
                  b"The specified bucket does not exist")
 
 
-class PlanDiagnostics(unittest.TestCase):
-    def setUp(self):
-        temp = self.enterContext(TemporaryDirectory())
-        self.root = Path(temp)
-        self.tool = self.root / "terraform"
-        self.tool.write_text(f"#!{sys.executable} -I\n" + """
-import os, sys, time
-assert sys.argv[1:5] == ['plan', '-input=false', '-lock=true', '-lock-timeout=60s']
-assert sys.argv[5:] == ['-detailed-exitcode', '-out=private']
-os.write(1, b'private stdout')
-sys.stderr.buffer.write(open('fixture', 'rb').read())
-sys.stderr.flush()
-code = int(os.environ['STATUS'])
-if code < 0:
-    os.kill(os.getpid(), -code)
-if code == 99:
-    try:
-        time.sleep(10)
-    except KeyboardInterrupt:
-        sys.stderr.buffer.write(b'x' * 200000)
-        sys.stderr.flush()
-        os.unlink('fixture')
-sys.exit(code)
-""")
-        self.tool.chmod(0o700)
-
-    def run_plan(self, status, data, standalone=True):
-        (self.root / "fixture").write_bytes(data)
-        return provision.locked_process("plan", self.root, {"PATH": str(self.root), "STATUS": str(status)},
-                                        "-detailed-exitcode", "-out=private", standalone=standalone)
-
-    def test_real_child_status_and_private_failure(self):
-        data = "\n╷\n│ \033[31mError: \033[0mInvalid count argument\n│ private diagnostic\n╵\n".encode()
-        for status in (0, 2):
-            self.assertEqual(self.run_plan(status, data), status)
-        for status, standalone, message in (
-            (1, True, "plan failed (exit 1); invalid count; check plan-time inputs"),
-            (7, True, "plan failed (exit 7); invalid count; check plan-time inputs"),
-            (-15, True, "plan failed (signal 15); check runner termination privately"),
-            (1, False, "plan failed"),
-        ):
-            with self.subTest(status=status, standalone=standalone), self.assertRaises(ReleaseRefused) as caught:
-                self.run_plan(status, data, standalone)
-            self.assertEqual(str(caught.exception), message)
-        self.assertEqual(set(self.root.iterdir()), {self.tool, self.root / "fixture"})
-
-    def test_real_child_fallback_and_drain(self):
-        header = "╷\n│ Error: Error acquiring the state lock\n╵\n".encode()
-        for data in (b"", b"private AccessDenied", header + b"\xff", header + b"\r::error::private",
-                     b"warning\n" + header, header + b"x" * 2_000_000,
-                     "╷\n│ Error: private AccessDenied\n│ Invalid count argument\n".encode()):
-            with self.assertRaises(ReleaseRefused) as caught:
-                self.run_plan(1, data)
-            self.assertEqual(str(caught.exception),
-                             "plan failed (exit 1); diagnostic unavailable; reconcile privately")
-        self.assertEqual(self.run_plan(2, b"x" * 2_000_000), 2)
-
-    def test_real_child_timeout_closes_pipe(self):
-        with patch.object(provision, "PLAN_TIMEOUT", 1), self.assertRaises(subprocess.TimeoutExpired):
-            self.run_plan(99, b"private")
-        self.assertEqual(set(self.root.iterdir()), {self.tool})
-
-    def test_only_fixed_hints(self):
-        for summary, expected in (
-            ("Error acquiring the state lock", "state lock; check active writers privately"),
-            ("Invalid provider configuration", "provider configuration; check provider settings"),
-            ("reading private: operation error EC2: DescribeImages, https response error StatusCode: 403, "
-             "RequestID: private, api error UnauthorizedOperation: private", "AWS authorization; check role permissions privately"),
-        ):
-            self.assertEqual(provision.plan_hint(f"╷\n│ Error: {summary}\n│ private\n╵\n".encode()), expected)
-
-
 class StackDispatch(unittest.TestCase):
     """Exercise bind and execute with synthetic tool responses and private storage."""
 
@@ -889,7 +816,8 @@ class StackDispatch(unittest.TestCase):
         self.denied = set()
         self.local_process = subprocess.Popen
         self.enterContext(patch.object(provision.subprocess, "run", self.tool))
-        self.enterContext(patch.object(provision.subprocess, "Popen", self.locked))
+        self.enterContext(patch.object(provision, "checkpoint", self.checkpoint))
+        self.enterContext(patch.object(sys, "stdin", MagicMock()))
         self.enterContext(patch.object(provision, "aws_json", self.aws))
         for name in ("verify_absent_bucket", "verify_private_bucket"):
             self.legacy_fixtures.enter_context(patch.object(provision, name))
@@ -1034,10 +962,6 @@ class StackDispatch(unittest.TestCase):
                                head_repository=repo, actor=self.actor))
         self.assertEqual(args[0], "terraform")
         self.assertTrue(args[1].endswith("/envs/stack"))
-        if args[2] == "init":
-            self.assertIn("-backend-config=bucket=" + BACKEND["state_bucket"], args)
-            self.assertIn("-backend-config=use_lockfile=true", args)
-            self.assertIn("-backend-config=region=us-east-1", args)
         self.verbs.append(args[2])
         if args[2] == "output":
             return result({k: dict(type="string", sensitive=False, value=v)
@@ -1167,30 +1091,30 @@ class StackDispatch(unittest.TestCase):
             return result(plan)
         return result(b"")
 
-    def locked(self, args, **kwargs):
-        self.verbs.append(args[1])
-        self.assertIn("-lock=true", args)
-        if "-json" not in args:
-            self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
-        if args[1] == "plan" and os.environ["OPERATION"] == "PLAN":
-            sink = kwargs["stderr"]
-            self.assertTrue(stat.S_ISFIFO(os.fstat(sink.fileno()).st_mode))
-            self.assertFalse(os.get_inheritable(sink.fileno()))
-            sink.write(b"private diagnostic\n::error::private diagnostic\n")
-            self.addCleanup(lambda: self.assertTrue(sink.closed))
-        else:
-            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
-        manager = MagicMock()
-        process = manager.__enter__.return_value
-        if args[1] == "plan":
-            self.assertEqual(kwargs["cwd"].relative_to(kwargs["env"]["HOME"]), Path("envs/stack"))
-            self.assertIn("-detailed-exitcode", args)
-            self.assertNotIn("-json", args)
+    def checkpoint(self, phase):
+        if phase.startswith("test-stack-"):
+            self.scratch = self.work / phase
+            return
+        if phase == "complete":
+            return
+        root = self.scratch / "envs/stack"
+        plan = self.scratch / "review.tfplan"
+        sys.stdin.readline.return_value = "0\n"
+        if phase not in ("plan", "apply"):
+            if phase == "init":
+                config = (self.scratch / "backend.tfbackend").read_text()
+                self.assertIn('bucket = "' + BACKEND["state_bucket"] + '"', config)
+                self.assertIn("use_lockfile = true", config)
+                self.assertIn('region = "us-east-1"', config)
+            result = subprocess.run(["terraform", f"-chdir={root}", phase], env={}, cwd=root)
+            (self.scratch / f"{phase}.out").write_bytes(result.stdout)
+            return
+        self.verbs.append(phase)
+        if phase == "plan":
             if getattr(self, "missing_storage", False):
-                self.assertTrue({"release.tf", "iam.tf", "certificate.tf"} <= {f.name for f in kwargs["cwd"].glob("*.tf")})
+                self.assertTrue({"release.tf", "iam.tf", "certificate.tf"} <= {f.name for f in root.glob("*.tf")})
             if hasattr(self, "artifact"):
-                root = kwargs["cwd"]
-                path = next(Path(a.split("=", 1)[1]) for a in args if a.startswith("-var-file="))
+                path = self.scratch / "inputs.tfvars.json"
                 values = json.loads(path.read_text())
                 self.assertEqual(values["environment"], "test")
                 for field in provision.RELEASE_FUNCTIONS.values():
@@ -1207,31 +1131,20 @@ class StackDispatch(unittest.TestCase):
                                   if not any(re.search(r"^\s*default\s*=", block, re.M) for block in blocks)}
                                  - values.keys())
                 self.planning_inputs = values
-            Path(args[-1].removeprefix("-out=")).write_bytes(self.plan_bytes)
-            process.wait.return_value = 0 if self.noop else 2
-            return manager
-        self.assertEqual(args[1], "apply")
+            plan.write_bytes(self.plan_bytes)
+            sys.stdin.readline.return_value = "0\n" if self.noop else "2\n"
+            return
         if getattr(self, "missing_storage", False):
             self.missing_storage = False
         self.assertNotIn(("fixture-test-state", "plans/test/202.tfplan"), self.objects)
-        self.assertEqual(Path(args[-1]).read_bytes(), self.plan_bytes)
+        self.assertEqual(plan.read_bytes(), self.plan_bytes)
         self.assertTrue(self.objects["fixture-test-state", self.prefix+"attempts/202/start"].startswith(b"202:"))
 
-        def wait(timeout):
-            if not self.failure:
-                if hasattr(self, "deployed_outputs"):
-                    self.state = "null" if self.unversioned else "v2"
-                return 0
-            if isinstance(self.failure, (KeyboardInterrupt, subprocess.TimeoutExpired)):
-                if timeout == provision.APPLY_TIMEOUT:
-                    raise self.failure
-                self.assertEqual(timeout, provision.APPLY_GRACE)
-                process.send_signal.assert_called_once_with(provision.signal.SIGINT)
-            (kwargs["cwd"] / "errored.tfstate").write_bytes(b"private emergency state")
-            return 1
-
-        process.wait.side_effect = wait
-        return manager
+        if self.failure:
+            (root / "errored.tfstate").write_bytes(b"private emergency state")
+            sys.stdin.readline.return_value = "1\n" if self.failure != "zero" else "0\n"
+        elif hasattr(self, "deployed_outputs"):
+            self.state = "null" if self.unversioned else "v2"
 
     prefix = "first-test/fixture-test-state/stack/"
     audit_prefix = "first-test/fixture-test-state/"
@@ -1239,7 +1152,7 @@ class StackDispatch(unittest.TestCase):
 
     def dispatch(self, mode, expected=0, **delta):
         out = io.StringIO()
-        with (patch.dict(os.environ, self.env | delta, clear=True), patch.object(sys, "argv", ["script", mode]),
+        with (patch.dict(os.environ, self.env | delta, clear=True), patch.object(sys, "argv", ["script", "guard" if mode == "execute" else mode]),
               redirect_stdout(out), redirect_stderr(out)):
             status = provision.main()
         self.assertNotIn("private emergency state", out.getvalue())
@@ -1281,8 +1194,8 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(context[job["environment"]], "test")
         context.update({"${{ github.token }}": "fixture", "${{ github.ref_protected }}": "true"})
         context.update(variables(self.env))
-        for step, mode in (("binding", "bind"), ("stack", "execute")):
-            self.assertEqual(steps[step]["run"], "python3 -B scripts/provision_test.py " + mode)
+        self.assertEqual(steps["binding"]["run"], "python3 -B scripts/provision_test.py bind")
+        self.assertIn("python3 -B scripts/provision_test.py guard", steps["stack"]["run"])
         self.assertEqual(steps["binding"]["env"], steps["stack"]["env"])
         self.env.update(resolve(steps["binding"]["env"], context))
 
@@ -1319,7 +1232,7 @@ class StackDispatch(unittest.TestCase):
                 self.assertFalse(self.objects or self.verbs)
             self.failure = None
             self.dispatch("execute")
-        self.assertEqual(self.verbs, ["init", "plan", "show"])
+        self.assertEqual(self.verbs, ["init", "validate", "plan", "show"])
         self.assertTrue(self.planning_inputs["enable_test_live_trace"])
         self.assertNotIn("test_service_subjects", self.planning_inputs)
         self.assertNotIn("test_acl_identity", self.planning_inputs)
@@ -1408,7 +1321,7 @@ class StackDispatch(unittest.TestCase):
         self.assertFalse(self.objects or self.verbs)
         key = self.artifact["bucket"], self.artifact["key"]
         self.dispatch("execute")
-        self.assertEqual(self.verbs, ["init", "plan", "show"])
+        self.assertEqual(self.verbs, ["init", "validate", "plan", "show"])
         self.assertFalse(self.objects)
         self.objects[key] = (self.bundle / "lambda/lambda.zip").read_bytes()
         self.assertEqual((self.work / "output").read_text().splitlines()[-1], "outcome=inspected")
@@ -1427,15 +1340,9 @@ class StackDispatch(unittest.TestCase):
 
         with patch.object(provision, "aws_json", lookup):
             self.check_backend_refusals(lookup)
-            with patch.object(provision.subprocess, "Popen") as cancelled:
-                process = cancelled.return_value.__enter__.return_value
-                process.wait.side_effect = [KeyboardInterrupt, 1]
-                with self.assertRaises(KeyboardInterrupt):
-                    self.dispatch("execute")
-                process.send_signal.assert_called_once_with(provision.signal.SIGINT)
             logs = self.dispatch("execute")
             self.assertIn("| data | aws_dynamodb_table | create | 6 |", logs)
-            self.assertEqual(self.verbs, ["init", "init", "plan", "show"])
+            self.assertEqual(self.verbs, ["init", "validate", "plan", "show"])
             self.check_cursor_admission(config)
         summary = (self.work / "summary").read_text()
         for label in ("| api | aws_lambda_function | create | 1 |", "| stack | output | no-op |", "| update |"):
@@ -1568,7 +1475,7 @@ class StackDispatch(unittest.TestCase):
             self.verbs.clear()
             with patch.object(config, "aws_json", state_read):
                 result = self.dispatch("execute", expected=0 if valid and not drift else 1)
-            self.assertEqual(self.verbs, ["init", "plan", "show"] if valid else [])
+            self.assertEqual(self.verbs, ["init", "validate", "plan", "show"] if valid else [])
             success = "No changes." if self.noop else "Changes detected"
             self.assertIn("backend changed" if drift else success if valid else "cursor state", result)
             self.assertNotIn(arn, result)
@@ -1630,7 +1537,7 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(self.main_checks, ["202"]*10)
         self.assertEqual(self.downloads, ["101", "101"])
         self.assertIn("previous apply", self.dispatch("execute", 1))
-        self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply"])
+        self.assertEqual(self.verbs, ["init", "validate", "plan", "show", "init", "validate", "show", "apply"])
         self.assertEqual(len(self.objects), 2)
         self.assertIn("missing state", self.dispatch("execute", 1, OPERATION="PLAN", GITHUB_JOB="plan", GITHUB_RUN_ID="404", REVIEW_DIGEST=""))
 
@@ -1816,7 +1723,7 @@ class StackDispatch(unittest.TestCase):
         self.assertEqual(set(output), {"outcome", "release", "propagation"})
         self.assertEqual(json.loads(output["release"])["outcome"], "applied")
         self.check_terminal(output)
-        self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply", "output"])
+        self.assertEqual(self.verbs, ["init", "validate", "plan", "show", "init", "validate", "show", "apply", "output"])
         self.deployed_outputs.pop("acl_api_id")
         self.dispatch("execute", 1)
 
@@ -2297,7 +2204,7 @@ class StackDispatch(unittest.TestCase):
         self.assertIn("aws_route53_record.validation[0]", text)
         self.assertNotIn("release=", (self.work / "output").read_text())
         self.dispatch("execute")
-        self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply", "output"])
+        self.assertEqual(self.verbs, ["init", "validate", "plan", "show", "init", "validate", "show", "apply", "output"])
 
     def test_public_boundary_computed_create_ids_on_both_reads(self):
         self.pending_route()
@@ -2348,7 +2255,7 @@ class StackDispatch(unittest.TestCase):
         self.damage = first_create
         self.plan()
         self.dispatch("execute")
-        self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply", "output"])
+        self.assertEqual(self.verbs, ["init", "validate", "plan", "show", "init", "validate", "show", "apply", "output"])
 
     def test_pending_external_read_only_standalone(self):
         external = ["_" + "a"*32 + ".test.example", "_" + "b"*32 + ".abc.acm-validations.aws"]
@@ -2941,7 +2848,7 @@ class StackDispatch(unittest.TestCase):
         fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
         self.assertEqual(json.loads(fields["release"])["review"], self.env["REVIEW_DIGEST"])
         self.check_terminal(fields)
-        self.assertEqual(self.verbs, ["init", "plan", "show", "init", "show", "apply", "output"])
+        self.assertEqual(self.verbs, ["init", "validate", "plan", "show", "init", "validate", "show", "apply", "output"])
         self.assertNotIn((self.artifact["bucket"], self.artifact["key"]), self.objects)
 
     def test_unversioned_creation_and_handoff(self):
@@ -3207,28 +3114,26 @@ class StackDispatch(unittest.TestCase):
         self.assertIn("independent CI", self.dispatch("execute", 1, LAMBDA_PACKAGE=json.dumps(ARTIFACT)))
         self.assertFalse(self.objects or self.downloads)
 
-    def test_failed_inspection_only_emits_fixed_annotation(self):
-        def fail(args, **kwargs):
-            manager = self.locked(args, **kwargs)
-            manager.__enter__.return_value.wait.return_value = 1
-            return manager
+    def test_failed_inspection_never_saves_or_publishes(self):
+        def fail(phase):
+            self.checkpoint(phase)
+            if phase == "plan":
+                sys.stdin.readline.return_value = "1\n"
 
-        with patch.object(provision.subprocess, "Popen", fail):
+        with patch.object(provision, "checkpoint", fail):
             logs = self.dispatch("execute", 1, OPERATION="PLAN")
-        self.assertEqual(logs, "::error::plan failed (exit 1); diagnostic unavailable; reconcile privately\n")
-        self.assertEqual(self.verbs, ["init", "plan"])
+        self.assertIn("Terraform plan: source unavailable", logs)
+        self.assertEqual(self.verbs, ["init", "validate", "plan"])
         self.assertFalse(self.objects or list(self.work.rglob("review.tfplan")))
         for name in ("output", "summary"):
             self.assertFalse((self.work / name).exists())
 
-    def test_plan_timeout_allows_lock_cleanup_without_custody_write(self):
-        with patch.object(provision.subprocess, "Popen") as popen:
-            process = popen.return_value.__enter__.return_value
-            process.wait.side_effect = [subprocess.TimeoutExpired("terraform", 600), 1]
-            self.dispatch("execute", 1)
-            process.send_signal.assert_called_once_with(provision.signal.SIGINT)
-            process.wait.assert_called_with(timeout=provision.LOCK_CLEANUP_TIMEOUT)
-        self.assertFalse(self.objects)
+    def test_zero_exit_emergency_blocks_success(self):
+        self.plan()
+        self.failure = "zero"
+        self.assertIn("emergency state", self.dispatch("execute", 1))
+        self.assertNotIn("output", self.verbs)
+        self.assertNotIn((BACKEND["state_bucket"], self.prefix+"attempts/202/success"), self.objects)
 
     def test_cleanup_only_accepts_exact_temporary_plan_versions(self):
         read = MagicMock()
@@ -3247,9 +3152,25 @@ class StackDispatch(unittest.TestCase):
             return self.aws(env, stage, service, action, *args)
 
         with patch.object(provision, "aws_json", ambiguous):
-            self.assertIn("cleanup unconfirmed", self.dispatch("execute", 1))
+            logs = self.dispatch("execute", 1)
+            self.assertIn("cleanup unconfirmed", logs)
+            self.assertIn("last confirmed custody: reservation verified; plan removal unconfirmed", logs)
+            self.assertNotIn("empty history verified", logs)
         self.assertNotIn("apply", self.verbs)
         self.assertIn("previous apply incident", self.dispatch("execute", 1))
+
+    def test_interrupt_during_removal_reports_reservation_without_claiming_deletion(self):
+        self.plan()
+        logs = io.StringIO()
+        with (patch.dict(os.environ, self.env, clear=True), patch.object(sys, "argv", ["script", "guard"]),
+              patch.object(provision, "remove_plan", side_effect=KeyboardInterrupt),
+              redirect_stdout(logs), redirect_stderr(logs), self.assertRaises(KeyboardInterrupt)):
+            provision.main()
+        self.assertIn("APPLY incident; last confirmed custody: reservation verified; plan removal unconfirmed",
+                      logs.getvalue())
+        self.assertNotIn("empty history verified", logs.getvalue())
+        self.assertNotIn("apply", self.verbs)
+        self.assertFalse(list(self.work.rglob("review.tfplan")))
 
     def test_expiry_removes_version_without_apply(self):
         self.plan()
@@ -3388,7 +3309,7 @@ class StackDispatch(unittest.TestCase):
                              "NoncurrentVersionExpiration": {"NoncurrentDays": 1}}]
         self.assertIn("APPLY unavailable", self.dispatch("execute", 1))
         self.assertEqual(self.objects, before)
-        self.assertEqual(self.verbs, ["init", "plan", "show"])
+        self.assertEqual(self.verbs, ["init", "validate", "plan", "show"])
 
     def test_safe_extra_rules_allow_exact_plan_and_apply(self):
         self.extra_rules = [
@@ -3446,7 +3367,7 @@ class StackDispatch(unittest.TestCase):
         self.noop = False
         self.plan()
         self.assertIn("empty history verified", self.dispatch("execute"))
-        self.assertEqual(self.verbs[-3:], ["init", "show", "apply"])
+        self.assertEqual(self.verbs[-4:], ["init", "validate", "show", "apply"])
         self.assertFalse(self.downloads)
         provision.verify_absent_bucket.assert_not_called()
         self.assertFalse(list(self.work.rglob("review.tfplan")))
@@ -3485,7 +3406,7 @@ class StackDispatch(unittest.TestCase):
         self.plan()
         start = int(self.env["TEST_BUDGET_START"])
         for clock in ([start+121], [start, start+211]):
-            with patch.object(provision.time, "clock_gettime", side_effect=clock):
+            with patch.object(provision.time, "clock_gettime", side_effect=[start]*3 + clock):
                 self.assertIn("budget", self.dispatch("execute", 1))
             self.assertEqual(len(self.objects), 1)
             self.assertNotIn("apply", self.verbs)
@@ -3497,6 +3418,29 @@ class StackDispatch(unittest.TestCase):
         with patch.object(provision.time, "clock_gettime", return_value=start+60):
             self.dispatch("execute")
         self.assertEqual(self.verbs.count("apply"), 1)
+
+    def test_full_apply_reports_last_confirmed_custody_at_deadlines(self):
+        self.product_route(full=True)
+        self.plan()
+        start = int(self.env["TEST_BUDGET_START"])
+        saved = BACKEND["state_bucket"], "plans/test/202.tfplan"
+        reserved = BACKEND["state_bucket"], self.prefix+"attempts/202/start"
+        with patch.object(provision.time, "clock_gettime", return_value=start+60.001):
+            logs = self.dispatch("execute", 1)
+        self.assertIn("elapsed 60.001s", logs)
+        self.assertNotIn("APPLY incident", logs)
+        self.assertIn(saved, self.objects)
+        self.assertNotIn(reserved, self.objects)
+        with patch.object(provision.time, "clock_gettime",
+                          side_effect=lambda _: start + (210.001 if reserved in self.objects else 60)):
+            logs = self.dispatch("execute", 1)
+        self.assertIn("before apply: elapsed 210.001s", logs)
+        self.assertIn("APPLY incident; last confirmed custody: reservation verified; private plan removed "
+                      "and empty history verified", logs)
+        self.assertNotIn(saved, self.objects)
+        self.assertIn(reserved, self.objects)
+        self.assertNotIn("apply", self.verbs)
+        self.assertNotIn("release=", (self.work / "output").read_text())
 
     def test_digest_tampering_fails_before_reservation(self):
         self.plan()

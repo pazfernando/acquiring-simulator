@@ -35,6 +35,18 @@ Standalone PLAN ends at `inspected` only after complete stack inspection. APPLY 
 | Verified exit 2, allowed changes | Separate native approval, successful exact saved plan, matching review digest | Post-apply resources only |
 | Anything else, including cancellation or missing evidence | Never retry or replan in APPLY | Blocked |
 
+### Finding a TEST failure in Actions
+
+Open **Terraform init, validate, plan or approved apply** in the failed job. Expand the last group. The shell runs Terraform directly against the private, generated TEST tree. `init` binds the external backend; `validate` checks the final declarations, including any first-install storage. The planning job alone runs `plan`. The approved job retrieves the reviewed bytes instead. Both run `show` for private classification. Only after verified consumption may `apply` run, followed by state and `output` checks.
+
+Read the command exit and the accompanying annotation together. Only `plan` accepts exit 2. A successful command followed by a failed review, custody or recovery group is a failed run. Exit 124 indicates timeout; 137 alone does not identify the cause. Check attempts, locks and recovery evidence privately before taking further action.
+
+For example, `Terraform plan: generated envs/stack/example.tf:5:17; unknown error` points to the generated declaration even without a recognized category. A `repo infra/terraform/…` location instead matches checked-in bytes. For an unreadable module, check the generated module layout. For a missing required input, compare the prepared input names with the root variables.
+
+`provider-reported S3 HeadBucket 403 AccessDenied` describes one Terraform diagnostic. It does not independently confirm an AWS call or identify the necessary permission. Check the target and session privately. A direct readback label such as `s3api get-bucket-ownership-controls` identifies the command the guard actually requested. Never infer the failed operation from progress. If no useful category or location survives, reconstruct the bound revision offline using synthetic inputs. Do not replay APPLY or assume an IAM denial.
+
+Never paste raw logs, state, inputs or plans into a ticket. The runner discards private diagnostics with scratch and does not upload them. **NT-SEC-01:** the 4 MiB per-stream parsing limit does not cap bytes written. A noisy provider can compete with emergency state for runner disk. Assess scratch headroom against representative peak output during hosted readiness review.
+
 ### Before dispatch
 
 Dispatch `deploy-product` on protected, current `main`, first run attempt. GitHub Required reviewers on `test` alone governs human approval, including who may review a run they initiated. The scripts verify the caller, revision and active run, not the identities of the initiator or reviewers. With separate authorization, confirm actual required checks/review for `main` and the `test` Environment’s deployment restrictions. Confirm the existing role's scoped permissions and trust for the repository-issued immutable subject (`repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test`, audience `sts.amazonaws.com`). Confirm cross-environment and out-of-band writer isolation. These are provider controls and readbacks; the YAML alone does not verify them.
@@ -129,7 +141,9 @@ Confirm all writers respect locking. Fresh stacks allow only managed creates apa
 
 #### Failed APPLY and emergency state
 
-The Terraform session starts a conservative 1,200-second clock before checkout and OIDC. Allow at most 60 seconds to reach reservation, 150 for reservation and verified deletion (five 30-second calls), 720 for APPLY (including lock wait), 60 for interrupt cleanup, 180 for recovery (12 seconds per check/write), and 30 margin. The helper checks remaining time before reservation and again before APPLY. This is a ceiling, not evidence that Aurora and CloudFront will finish. If timings do not fit, stop for an owner decision on the operating window. A failure after reservation is an incident even if APPLY never started.
+The 1,200-second session clock starts before checkout and OIDC. The latest reservation check is at 60 seconds elapsed; the latest APPLY check is at 210 seconds. The 150-second allowance covers reservation, verified deletion **and** journal, target, storage, state and active-run rechecks. It is not a count of calls. Individual timeouts do not guarantee these deadlines will fit. The remaining allowance is 720 seconds for APPLY including lock wait, 60 for interrupt cleanup, 180 for recovery (12 seconds per check/write) and 30 margin. Use the elapsed and remaining session times at the checks. If the window is inadequate, stop for an owner decision.
+
+Any failure after reservation is an incident even if APPLY never started. Check the **last confirmed custody** annotation. An unconfirmed reservation or deletion may have taken effect. Only verified removal and empty history establish consumption; they do not prove APPLY ran. If interrupted before an annotation, verify both the attempt and plan history privately.
 
 Stop all writers. Keep attempt records, locks and every state version. Confirm plan cleanup separately. If Terraform leaves `errored.tfstate`, the run fails even if Terraform exits zero. Look up `first-test/<TF_STATE_BUCKET>/stack/incidents/<apply-run-id>/errored.tfstate` in the external state bucket. The writer rechecks privacy and uses an encrypted conditional write with checksum confirmation and a version ID when available. The incident key is never the live state or a temporary plan.
 
