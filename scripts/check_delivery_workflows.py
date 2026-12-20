@@ -268,6 +268,36 @@ def dispatch_inputs(doc: dict) -> dict:
     return inputs if isinstance(inputs, dict) else {}
 
 
+PACKAGE_COMMAND = "python3 -B scripts/maven_transfer.py package"
+
+
+def manual_codeql(job: dict) -> bool:
+    """Only the traced, disposable compilation may package outside the release job."""
+    revision = "${{ needs.candidate.outputs.sha }}"
+    pin = "d2aacf54c2fbc910db8d7ec338fdb54ea48c692d"
+    return job == {
+        "name": "SAST (CodeQL)", "needs": "candidate", "runs-on": "ubuntu-latest", "timeout-minutes": 30,
+        "permissions": {"contents": "read", "security-events": "write"},
+        "steps": [
+            {"name": "Checkout", "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+             "with": {"ref": revision, "persist-credentials": False}},
+            {"name": "Verify tested revision is the candidate", "env": {"EXPECTED_SHA": revision},
+             "run": '''set -euo pipefail
+if [ "$(git rev-parse HEAD)" != "${EXPECTED_SHA}" ]; then
+  echo "::error::Checked-out revision is not the candidate ${EXPECTED_SHA}"
+  exit 1
+fi
+'''},
+            {"name": "Set up JDK 25", "uses": "actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880",
+             "with": {"distribution": "temurin", "java-version": "25", "cache": "maven"}},
+            {"name": "Initialize CodeQL", "uses": f"github/codeql-action/init@{pin}",
+             "with": {"languages": "java-kotlin", "build-mode": "manual"}},
+            {"name": "Compile for CodeQL", "run": PACKAGE_COMMAND},
+            {"name": "Analyze", "uses": f"github/codeql-action/analyze@{pin}"},
+        ],
+    }
+
+
 def check_ci(doc: dict, text: str, report: Report) -> None:
     report.check("main CI is serialized and only superseded PRs are cancelled",
                  doc.get("concurrency") == {
@@ -531,16 +561,19 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         f"needs={sorted(release_needs)}",
     )
 
+    scan_ok = manual_codeql(job_map.get("codeql", {})) and "env" not in doc and "defaults" not in doc
+    report.check("CodeQL requires candidate-bound Java/Kotlin compilation and analysis", scan_ok)
     package_steps = [
-        name
-        for name, job in job_map.items()
-        if isinstance(job, dict)
-        and re.search(r"(?:\bmvn\b|maven_transfer\.py)[^\n]*\bpackage\b", run_text(job))
+        (name, index)
+        for name, job in job_map.items() if isinstance(job, dict)
+        for index, step in enumerate(steps_of(job))
+        if re.search(r"(?:\bmvnw?\b|maven_transfer\.py)[^\n]*\bpackage\b", step.get("run", ""))
+        and not (scan_ok and name == "codeql" and index == 4)
     ]
     report.check(
-        "the application artifact is packaged exactly once",
-        package_steps == [RELEASE_JOB],
-        f"packaging jobs={package_steps}",
+        "only the release job packages a deployable artifact",
+        package_steps == [(RELEASE_JOB, 4)],
+        f"release packaging steps={package_steps}",
     )
 
     uploads = steps_using(release, "actions/upload-artifact") if isinstance(release, dict) else []
@@ -593,7 +626,7 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         and release_steps[3].get("uses", "").startswith("actions/setup-java@")
         and release_steps[3].get("with", {}).get("java-version") == "25"
         and not release_steps[4].get("env")
-        and release_steps[4].get("run") == "python3 -B scripts/maven_transfer.py package"
+        and release_steps[4].get("run") == PACKAGE_COMMAND
         and release_steps[5].get("id") == "bundle"
         and release_steps[6].get("run") == resolver + "before-upload"
         and uploads == [release_steps[7]]

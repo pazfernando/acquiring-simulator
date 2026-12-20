@@ -122,6 +122,7 @@ class NativeWriter(unittest.TestCase):
                                 env=dict(self.env, GITHUB_JOB=job, OPERATION=operation, REVIEW_DIGEST=digest),
                                 cwd=self.base, capture_output=True, timeout=20, text=True)
         self.logs = result.stdout + result.stderr
+        self.writer_status = result.returncode
         self.assertNotIn("PRIVATE", self.logs)
         self.assertEqual(result.returncode == 0, ok, self.logs)
         self.assertFalse(list(self.base.glob("test-stack-*")), self.logs)
@@ -235,19 +236,33 @@ class NativeWriter(unittest.TestCase):
 
     def test_timeout_and_cancellation_interrupt_before_cleanup(self):
         self.writer(code="plan descendant", ok=False)
-        for mode in ("timeout", "TERM", "INT"):
-            marker = self.base / "interrupted"
-            marker.unlink(missing_ok=True)
-            (self.base / "waiting").unlink(missing_ok=True)
-            script = self.script
-            if mode == "timeout":
-                script = script.replace("-k 20 600", "-k 2 1")
-            else:
-                script = f'(while ! test -e waiting; do sleep .02; done; kill -{mode} $$) &\n' + script
-            self.writer(code="plan wait", ok=False, script=script)
-            self.assertTrue(marker.exists(), self.logs)
-            if mode == "timeout":
-                self.assertIn("plan exceeded its timeout", self.logs)
+        waiting, interrupted = self.base / "waiting", self.base / "interrupted"
+        for mode, expected in (("timeout", 124), ("TERM", 143), ("INT", 130)):
+            with self.subTest(mode=mode):
+                waiting.unlink(missing_ok=True)
+                interrupted.unlink(missing_ok=True)
+                script = self.script
+                if mode == "timeout":
+                    # Natural expiry includes interpreter startup before the handler is ready.
+                    self.assertEqual(script.count("-k 20 600"), 1)
+                    script = script.replace("-k 20 600", "-k 5 5")
+                else:
+                    script = f"""(
+  while [[ ! -e waiting ]]; do
+    (( SECONDS < 8 )) && kill -0 $$ || exit 1
+    sleep .02
+  done
+  kill -{mode} $$
+) &
+""" + script
+                calls = self.writer(code="plan wait", ok=False, script=script)
+                self.assertEqual(calls, ["init", "validate", "plan"], self.logs)
+                self.assertTrue(waiting.exists(), "handler never ready: " + self.logs)
+                self.assertTrue(interrupted.exists(), "interrupt not handled: " + self.logs)
+                self.assertEqual(self.writer_status, expected, self.logs)
+                if mode == "timeout":
+                    self.assertIn("Terraform plan: exit 124", self.logs)
+                    self.assertIn("plan exceeded its timeout", self.logs)
         self.assertFalse((self.base / "escaped").exists())
 
     @unittest.skipUnless(shutil.which("terraform"), "offline Terraform unavailable")
