@@ -48,6 +48,19 @@ def storage_fixture():
     return {kind: attrs | dict(bucket=provision.release_bucket(BACKEND)) for kind, attrs in values.items()}
 
 
+def computed_encryption(plan):
+    """AWS 6.74.0: omitted Optional+Computed key, with a known SSE-S3 algorithm."""
+    address = "aws_s3_bucket_server_side_encryption_configuration.release"
+    change = next(r["change"] for r in plan["resource_changes"] if r["address"] == address)
+    planned = next(r["values"] for r in plan["planned_values"]["root_module"]["resources"]
+                   if r["address"] == address)
+    field = "apply_server_side_encryption_by_default"
+    change["after_unknown"] = {"id": True, "rule": [
+        {"bucket_key_enabled": True, field: [{"kms_master_key_id": True}]}]}
+    change["after"]["rule"][0][field][0]["kms_master_key_id"] = None
+    return change, planned
+
+
 def saved_plan(changes):
     return {"format_version": "1.2", "terraform_version": "1.17.2",
             "applyable": True, "complete": True, "errored": False, "resource_changes": changes}
@@ -427,6 +440,50 @@ sys.exit({code})
 
 
 class ProvisioningChecks(unittest.TestCase):
+    def test_storage_key_unknown_is_only_for_absent_create_values(self):
+        storage = provision.release_storage
+        rows, views = [], []
+        for kind, values in storage_fixture().items():
+            address = kind + ".release"
+            rows.append(change(address, values, kind) | {"name": "release"})
+            views.append(dict(address=address, mode="managed", type=kind, values=deepcopy(values)))
+        plan = saved_plan(rows)
+        plan["planned_values"] = dict(root_module=dict(resources=views))
+        encryption, planned = computed_encryption(plan)
+        field = "apply_server_side_encryption_by_default"
+        after, view, mask = (values["rule"][0][field][0] for values in
+                             (encryption["after"], planned, encryption["after_unknown"]))
+        storage.changes(plan, BACKEND, True)
+        for target, key, invalid in (
+            (after, "kms_master_key_id", ("key", " ", "", False, 0, [], {})),
+            (view, "kms_master_key_id", ("key", "", False)),
+            (mask, "kms_master_key_id", (0, 1, None, "true", {"hidden": True}, [True])),
+            (after, "sse_algorithm", ("aws:kms", "aws:kms:dsse", None)),
+            (mask, "sse_algorithm", (True, 0)),
+            (encryption["after"], "rule", ([], [encryption["after"]["rule"][0]] * 2)),
+            (encryption["after_unknown"]["rule"][0], field, (True, [], [mask, mask])),
+            (encryption["after_unknown"], "region", (True, None)),
+            (encryption, "actions", (["update"], ["delete", "create"])),
+        ):
+            for value in invalid:
+                with (self.subTest(key=key, value=value), patch.dict(target, {key: value}),
+                      self.assertRaises(provision.PlanError)):
+                    storage.changes(plan, BACKEND, True)
+
+        # A refresh with just the key pending is not a verified no-op.
+        del after["kms_master_key_id"]
+        encryption["after_unknown"] = {"rule": [{field: [{"kms_master_key_id": True}]}]}
+        for row in rows:
+            row["change"].update(actions=["no-op"], before=deepcopy(row["change"]["after"]))
+        plan["prior_state"] = {"values": deepcopy(plan["planned_values"])}
+        with self.assertRaisesRegex(provision.PlanError, "no-op encryption key mask"):
+            storage.changes(plan, BACKEND, False)
+        encryption["after_unknown"] = {}
+        storage.changes(plan, BACKEND, False)
+        plan["prior_state"]["values"]["root_module"]["resources"][0]["values"]["bucket"] = "other"
+        with self.assertRaisesRegex(provision.PlanError, "no-op prior state"):
+            storage.changes(plan, BACKEND, False)
+
     def check_bucket(self, backend, rules, **overrides):
         responses = {
             "get-bucket-location": {"LocationConstraint": provision.REGION},
@@ -2387,6 +2444,13 @@ class StackDispatch(unittest.TestCase):
                      for kind, attrs in storage_fixture().items()]
         self.assertEqual(storage.state(dict(resources=resources), BACKEND),
                          dict(storage_only=True, managed_storage=True))
+        encryption = next(r for r in resources if r["type"].endswith("_encryption_configuration"))
+        rule = encryption["instances"][0]["attributes"]["rule"][0]
+        default = rule["apply_server_side_encryption_by_default"][0]
+        for key in ("explicit-key", False, 0, [], {}):
+            with (self.subTest(key=key), patch.dict(default, kms_master_key_id=key),
+                  self.assertRaisesRegex(provision.PlanError, "state encryption key")):
+                storage.state(dict(resources=resources), BACKEND)
         for kind, field, value in (("aws_s3_bucket", "force_destroy", True),
                                    ("aws_s3_bucket", "region", "us-east-1"),
                                    ("aws_s3_bucket_policy", "policy", '{"Statement":[]}'),
@@ -2583,6 +2647,11 @@ class StackDispatch(unittest.TestCase):
             if args[0] != "terraform" or args[2] != "show":
                 return response
             plan = json.loads(response.stdout)
+            encryption, planned = computed_encryption(plan)
+            if self.env["GITHUB_JOB"] == "apply":
+                field = "apply_server_side_encryption_by_default"
+                del encryption["after"]["rule"][0][field][0]["kms_master_key_id"]
+                planned["rule"][0][field][0]["kms_master_key_id"] = None
             rows = {r["address"]: r["change"] for r in plan["resource_changes"]}
             bucket = rows["aws_s3_bucket.release"]
             bucket["after"]["arn"] = None
@@ -2612,6 +2681,77 @@ class StackDispatch(unittest.TestCase):
             unsafe = False
             self.dispatch("execute")
             self.assertEqual(self.verbs.count("apply"), 1)
+
+    def test_storage_refusals_are_specific_and_private(self):
+        self.product_route(full=True)
+        self.missing_storage = True
+        canary = "PRIVATE-CANARY\n::warning::not-public"
+
+        def damaged(args, **kwargs):
+            response = self.tool(args, **kwargs)
+            if args[0] != "terraform" or args[2] != "show":
+                return response
+            plan = json.loads(response.stdout)
+            encryption, planned = computed_encryption(plan)
+            rows = {r["type"]: r["change"]["after"] for r in plan["resource_changes"]
+                    if r["address"].endswith(".release")}
+            field = "apply_server_side_encryption_by_default"
+            if reason == "encryption key":
+                encryption["after"]["rule"][0][field][0]["kms_master_key_id"] = canary
+            elif reason == "mask projection":
+                planned["rule"][0][field][0]["kms_master_key_id"] = canary
+            elif reason == "template":
+                (self.scratch / "envs/stack/release.tf").write_text(canary)
+            else:
+                rows["aws_s3_bucket" + suffix][key] = canary
+            response.stdout = json.dumps(plan).encode()
+            return response
+
+        for saved in (False, True):
+            if saved:
+                self.plan()
+                (self.work / "output").unlink()
+            before = self.objects.copy()
+            for reason, suffix, key in (
+                ("bucket identity", "", "bucket"), ("policy", "_policy", "policy"),
+                ("versioning shape", "_versioning", "versioning_configuration"),
+                ("ownership", "_ownership_controls", "rule"),
+                ("public access", "_public_access_block", "block_public_acls"),
+                ("encryption key", "", ""), ("mask projection", "", ""), ("template", "", ""),
+            ):
+                with self.subTest(saved=saved, reason=reason), patch.object(provision.subprocess, "run", damaged):
+                    text = self.dispatch("execute", 1, OPERATION="APPLY")
+                    expected = ("changed TEST root" if reason == "template" else
+                                f"TEST release storage: plan create {reason}; reconcile privately")
+                    self.assertEqual(text, f"::error::{expected}\n")
+                    self.assertFalse((self.work / "output").exists())
+                    self.assertNotIn("apply", self.verbs)
+                    self.assertEqual(self.objects, before)
+
+    def test_release_encryption_readback_before_use(self):
+        self.product_route(full=True)
+        bucket = provision.release_bucket(BACKEND)
+
+        def wrong_default(env, stage, service, action, *args, **kwargs):
+            result = self.aws(env, stage, service, action, *args, **kwargs)
+            if action == "get-bucket-encryption" and bucket in args:
+                result["ServerSideEncryptionConfiguration"]["Rules"][0][
+                    "ApplyServerSideEncryptionByDefault"]["KMSMasterKeyID"] = "PRIVATE-CANARY"
+            return result
+
+        with patch.object(provision, "aws_json", wrong_default):
+            # External storage must pass the effective check even before planning.
+            self.assertNotIn("PRIVATE-CANARY", self.dispatch("execute", 1))
+            self.assertFalse(self.verbs or self.objects)
+            self.missing_storage = True
+            self.plan()
+            (self.work / "output").unlink()
+            logs = self.dispatch("execute", 1)
+            self.assertIn("apply", self.verbs)
+            self.assertIn("single valid SSE-S3", logs)
+            self.assertNotIn("PRIVATE-CANARY", logs)
+            self.assertFalse((self.work / "output").exists())
+            self.assertFalse(any(b == bucket or key.endswith("/success") for b, key in self.objects))
 
     def test_legacy_storage_proof_and_full_stack(self):
         self.prior_stack()
