@@ -1,4 +1,4 @@
-"""Observe immutable delivery intent. Only the reserved release writer may publish."""
+"""Observe immutable delivery intent. Only the authorized release writer may publish."""
 import base64
 import hashlib
 from installation import prerequisite

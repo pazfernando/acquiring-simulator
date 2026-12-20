@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from stage_test_release import put, read_stage_policy
 from verify_test_release import (
-    RUNTIME_CREATES, check_lambda_release_plan, check_saved_plan, parse, sha256, verify_target,
+    check_lambda_release_plan, check_saved_plan, parse, sha256, verify_target,
 )
 
 
@@ -43,7 +43,7 @@ class TestReleasePreflight(unittest.TestCase):
             path.write_text(json.dumps(inventory))
             digest = sha256(path)
             verify_target(path, digest, account, approved_role)
-            for size, character, allowed in ((1011, "a", True), (1012, "a", False), (510, "é", False)):
+            for size, character, allowed in ((1017, "a", True), (1018, "a", False), (510, "é", False)):
                 with self.subTest(size=size, character=character):
                     inventory["backend"]["key"] = "test/" + character * (size - 13) + ".tfstate"
                     path.write_text(json.dumps(inventory))
@@ -140,21 +140,18 @@ class TestReleasePreflight(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unapproved resource"):
                     check_lambda_release_plan({**plan, "resource_changes": [*changes, console, iam_change]},
                                               inputs, digest)
-        addition = {"address": sorted(RUNTIME_CREATES)[0], "mode": "managed",
+        addition = {"address": "module.ws.aws_sfn_state_machine.idle[0]", "mode": "managed",
                     "change": {"actions": ["create"], "before": None, "after": {"fixture": True}}}
         environment = [{"variables": {"TEST_ACL_FQDN": "acl.test.invalid"}}]
         changes[0]["change"]["after"]["environment"] = environment
-        runtime = {"creates": [addition], "console_api": {"environment": [None, environment]}}
-        runtime_sha = hashlib.sha256(json.dumps(runtime, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         code_phase = {**plan, "resource_changes": [*changes, addition]}
-        check_lambda_release_plan(code_phase, inputs, runtime_plan_sha256=runtime_sha)
-        with self.assertRaisesRegex(ValueError, "approved plan changes"):
-            check_lambda_release_plan(code_phase, inputs, runtime_plan_sha256="0" * 64)
+        with self.assertRaisesRegex(ValueError, "restricted"):
+            check_lambda_release_plan(plan, inputs, digest)
         with self.assertRaisesRegex(ValueError, "unapproved resource"):
             check_lambda_release_plan(code_phase, inputs)
         changes[0]["change"]["after"]["layers"] = ["retired-layer"]
         with self.assertRaisesRegex(ValueError, "restricted"):
-            check_lambda_release_plan(code_phase, inputs, runtime_plan_sha256=runtime_sha)
+            check_lambda_release_plan(plan, inputs, digest)
         del changes[0]["change"]["after"]["layers"]
         del changes[0]["change"]["after"]["environment"]
         changes[0]["change"]["after"]["handler"] = "DifferentHandler::handleRequest"

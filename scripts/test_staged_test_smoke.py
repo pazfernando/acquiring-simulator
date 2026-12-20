@@ -172,7 +172,7 @@ class StagedSmokeTest(unittest.TestCase):
                   "lambda_inputs": dict.fromkeys(LAMBDA_INPUTS, location("lambda.zip", "fixture Lambda")),
                   "staged_console": {name: location(name, body) for name, body in assets.items()}}
         receipt = encoded(staged)
-        request = RunnerSmokeRequest("example/acquiring", "42", "reservation", "123456789012", "us-east-2",
+        request = RunnerSmokeRequest("example/acquiring", "42", "123456789012", "us-east-2",
                                      "test", "state/test.tfstate", "lineage", 7, "a" * 40, candidate,
                                      sha256(receipt).hexdigest(), time_ns() // SECOND)
         if fault == "expired":

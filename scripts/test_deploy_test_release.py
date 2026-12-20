@@ -4,26 +4,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import subprocess
 import sys
-from dataclasses import replace
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
 
 import deploy_test_release as release
 import package_candidate as candidate
 import prepare_test_release_inputs as prepare
 from terraform_test_plan import DOMAINS
 from test_aws_binding import scope_digest
-from cutover_test_release import RunnerSmokeEvidence, SMOKE_CHECKS, SMOKE_WINDOW_SECONDS
-from verify_test_release import (
-    CONSOLE_SWITCH, CONSOLE_FILES, DEPENDENCIES, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, sha256,
-)
+from verify_test_release import DEPENDENCIES, ReleaseRefused, sha256
 
 
 ACCOUNT = "123456789012"
@@ -55,7 +49,6 @@ class FakeAdapters:
         self.calls = []
         self.plan = None
         self.saved = None
-        self.locked = fault == "occupied lock"
         self.fault = fault
         self.checksum = None
 
@@ -100,34 +93,9 @@ class FakeAdapters:
             return json.dumps({"ServerSideEncryptionConfiguration": {"Rules": [
                 {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": algorithm}}
             ]}})
-        if action == "put-object" and arg("--key").endswith(".test-release"):
-            assert arg("--if-none-match") == "*" and arg("--server-side-encryption") == "AES256"
-            assert "--ssekms-key-id" not in args and arg("--expected-bucket-owner") == ACCOUNT
-            if self.locked:
-                raise subprocess.CalledProcessError(1, "fake lock")
-            self.locked = True
-            return '{"ETag":"fixture-token","ServerSideEncryption":"AES256"}'
-        if action == "delete-object":
-            assert self.locked and arg("--if-match") == "fixture-token"
-            self.locked = False
-            return "{}"
-        if action == "head-object" and arg("--key").endswith(".test-release"):
-            assert self.locked
-            return json.dumps({"ETag": "other" if self.fault == "marker ETag" else "fixture-token",
-                               "ServerSideEncryption": "aws:kms" if self.fault == "marker KMS" else "AES256"})
-        if action == "head-object" and arg("--key") == BACKEND["key"]:
-            assert arg("--expected-bucket-owner") == ACCOUNT
-            obj = {"VersionId": "state-v1", "ContentLength": 200, "ServerSideEncryption": "AES256"}
-            if self.fault == "state KMS":
-                obj["ServerSideEncryption"] = "aws:kms"
-            if self.fault == "state missing encryption":
-                del obj["ServerSideEncryption"]
-            if self.fault == "state encryption conflict":
-                obj["SSEKMSKeyId"] = ACL_KEY
-            return json.dumps(obj)
         location = (arg("--bucket"), arg("--key"))
         if action == "put-object":
-            assert self.locked and arg("--if-none-match") == "*" and location not in self.objects
+            assert arg("--if-none-match") == "*" and location not in self.objects
             body = Path(arg("--body")).read_bytes()
             digest = base64.b64encode(hashlib.sha256(body).digest()).decode()
             assert digest == arg("--checksum-sha256")
@@ -143,105 +111,6 @@ class FakeAdapters:
                 obj = obj | {"VersionId": "another-version"}
             return json.dumps(obj)
         raise AssertionError((service, action))
-
-    def command(self, executable, *args, **kwargs):
-        assert executable == "terraform"
-        operation, *options = args[1:]
-        self.calls.append(("tf", operation))
-        if operation == "init":
-            assert "-backend-config=use_lockfile=true" in options and "-lockfile=readonly" in options
-            assert "-backend-config=encrypt=true" in options
-            assert f'-backend-config=allowed_account_ids=["{ACCOUNT}"]' in options
-            assert not any("kms_key_id" in option for option in options)
-            assert "AWS_SSE_CUSTOMER_KEY" not in kwargs["env"]
-            return b""
-        if operation == "state":
-            assert options == ["pull"]
-            return json.dumps({"lineage": BACKEND["lineage"], "serial": self.serial, "resources": [{
-                "module": "module.data", "mode": "managed", "type": "aws_dynamodb_table", "name": "this",
-                "instances": [{"index_key": "journal", "attributes": {
-                    "arn": f"arn:aws:dynamodb:us-east-2:{ACCOUNT}:table/acq-sim-test-journal"}}],
-            }, {
-                "module": "module.console", "mode": "managed", "type": "aws_cloudfront_function",
-                "name": "spa_fallback", "instances": [{"attributes": {
-                    "name": "acq-sim-test-spa-fallback", "publish": True, "code": self.code}}],
-            }]}).encode()
-        if operation == "plan":
-            config = json.loads(Path(next(arg[10:] for arg in options if arg.startswith("-var-file="))).read_text())
-            activation = config["test_console_release_sha256"] == DIGEST
-            updates = []
-            for address, key in RELEASE_FUNCTIONS.items():
-                deployed = config[key]
-                after = {"function_name": RELEASE_FUNCTION_NAMES[address], "s3_bucket": deployed["bucket"],
-                         "s3_key": deployed["key"], "s3_object_version": deployed["version"],
-                         "source_code_hash": deployed["sha256_b64"]}
-                if self.fault == "wrong target":
-                    after["function_name"] = "acq-sim-production-console-api"
-                updates.append(self.change(address, "aws_lambda_function",
-                                           after if activation else after | {"s3_key": "old"}, after))
-            before = {"name": "acq-sim-test-spa-fallback", "publish": True, "code": OLD_CODE}
-            updates.append(self.change(CONSOLE_SWITCH, "aws_cloudfront_function", before,
-                                       before | ({"code": NEW_CODE} if activation else {})))
-            self.plan = {"format_version": "1.2", "errored": False, "complete": True, "applyable": True,
-                         "resource_changes": updates}
-            if self.fault == "drift":
-                self.plan["resource_drift"] = updates[:1]
-            if self.fault == "unapproved create":
-                updates[0]["change"]["actions"] = ["create"]
-            self.saved = Path(next(arg[5:] for arg in options if arg.startswith("-out=")))
-            self.saved.write_text(json.dumps(self.plan))
-            assert self.saved.parent.stat().st_mode & 0o077 == 0
-            return b""
-        if operation == "show":
-            assert options == ["-json", str(self.saved)]
-            raw = self.saved.read_bytes()
-            if self.fault == "plan bytes":
-                self.saved.write_bytes(raw + b" ")
-            if self.fault == "stale state":
-                self.serial += 1
-            return raw
-        if operation == "apply":
-            assert options[-1] == str(self.saved) and "-lock-timeout=1m" in options and self.locked
-            if self.fault == "apply failure":
-                raise subprocess.CalledProcessError(1, "fake apply")
-            self.serial += 1
-            self.code = self.plan["resource_changes"][-1]["change"]["after"]["code"]
-            return b""
-        raise AssertionError(operation)
-
-    @staticmethod
-    def change(address, resource_type, before, after):
-        return {"address": address, "mode": "managed", "type": resource_type, "change": {
-            "actions": ["no-op" if before == after else "update"],
-            "before": before, "after": after, "after_unknown": {},
-        }}
-
-    def main(self):
-        if self.fault == "stale main" and ("tf", "show") in self.calls:
-            raise ValueError("stale main")
-
-    def smoke(self, request, stage_receipt):
-        self.calls.append(("runner", "smoke"))
-        assert self.locked and self.code == NEW_CODE
-        assert self.calls.count(("tf", "apply")) == 2
-        assert ("lambda", "wait") in self.calls
-        assert request.stage_receipt_sha256 == hashlib.sha256(stage_receipt).hexdigest()
-        if self.fault == "missing smoke":
-            return None
-        evidence = RunnerSmokeEvidence(request, hashlib.sha256(b"synthetic smoke report").hexdigest(),
-                                       dict.fromkeys(SMOKE_CHECKS, True), 1000, 1000)
-        if self.fault == "failed smoke":
-            return replace(evidence, checks=evidence.checks | {"purchase_outcome": False})
-        if self.fault == "wrong smoke candidate":
-            return replace(evidence, request=replace(request, candidate_sha256="f" * 64))
-        if self.fault == "wrong smoke target":
-            return replace(evidence, request=replace(request, account="000000000000"))
-        if self.fault == "wrong smoke reservation":
-            return replace(evidence, request=replace(request, reservation="other-writer"))
-        if self.fault == "predates runtime apply":
-            return replace(evidence, started_at=999)
-        return evidence
-
 
 class TestReleaseInputs(unittest.TestCase):
     def setUp(self):
@@ -512,7 +381,7 @@ class TestReleaseInputs(unittest.TestCase):
         argv = ["deploy_test_release.py", *map(str, self.args), "--preflight"]
         with patch.dict(os.environ, self.env | {"GITHUB_OUTPUT": str(output)}, clear=True), \
                 patch.object(release, "download_run_bundle"), \
-                patch.object(sys, "argv", argv), patch.object(release, "deploy") as deploy, \
+                patch.object(sys, "argv", argv), patch.object(release, "aws") as deploy, \
                 patch("sys.stderr") as stderr, self.assertRaises(SystemExit) as error:
             release.main()
         self.assertEqual(error.exception.code, 1)
@@ -729,107 +598,6 @@ class TestReleaseInputs(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "no longer current protected main"):
                         release.load_approved_release(*self.args)
 
-
-class TestDeployRelease(unittest.TestCase):
-    def run_release(self, adapter, *, through_cli=False):
-        with TemporaryDirectory() as directory:
-            bundle = Path(directory)
-            (bundle / "lambda").mkdir()
-            (bundle / "lambda/lambda.zip").write_bytes(b"synthetic Lambda package")
-            (bundle / "console").mkdir()
-            with ZipFile(bundle / "console/console.zip", "w") as archive:
-                for name in CONSOLE_FILES:
-                    archive.writestr(name, f"synthetic {name}")
-            inventory = {"account_id": ACCOUNT, "region": "us-east-2", "apply_role_arn": ROLE,
-                         "backend": BACKEND, "dependencies": {}}
-            inputs = {}
-            cutover_time = 1000 + SMOKE_WINDOW_SECONDS if adapter.fault == "expired smoke" else 1001
-            with patch.dict(os.environ, {"GITHUB_SHA": COMMIT, "GITHUB_RUN_ID": "1",
-                                         "GITHUB_REPOSITORY": "synthetic/repository", **IDENTITY}, clear=True), \
-                    patch.object(release, "aws", adapter.aws), \
-                    patch.object(release, "product_release", return_value=inventory["dependencies"]), \
-                    patch.object(release, "release_network", return_value=inputs), \
-                    patch("stage_test_release.aws", adapter.aws), \
-                    patch.object(release, "command", adapter.command), \
-                    patch.object(release, "require_current_main", adapter.main), \
-                    patch.object(release, "time", side_effect=[1000, cutover_time]):
-                if through_cli:
-                    with patch.object(release, "load_request", return_value=(DIGEST, inventory, POLICY, inputs)), \
-                            patch.object(release, "resolve_smoke_runner", return_value=adapter.smoke), \
-                            patch.object(sys, "argv", ["deploy_test_release.py", str(bundle), "inventory", "policy"]):
-                        release.main()
-                else:
-                    release.deploy(bundle, DIGEST, inventory, POLICY, inputs, smoke_runner=adapter.smoke)
-
-    def test_saved_code_plan_and_then_static_plan_are_applied(self):
-        adapter = FakeAdapters()
-        self.run_release(adapter, through_cli=True)
-        self.assertEqual(adapter.code, NEW_CODE)
-        self.assertFalse(adapter.locked)
-        self.assertEqual([op for service, op in adapter.calls if service == "tf"],
-                         ["init", "state", "state", "plan", "show", "state", "apply",
-                          "state", "state", "plan", "show", "state", "apply", "state"])
-        self.assertEqual(adapter.calls.count(("lambda", "wait")), len(RELEASE_FUNCTIONS))
-        self.assertEqual(adapter.calls.count(("runner", "smoke")), 1)
-        self.assertFalse(adapter.saved.exists())
-
-    def test_workflow_entrypoint_rejects_missing_failed_mismatched_or_stale_smoke(self):
-        for fault in ("missing smoke", "failed smoke", "wrong smoke candidate", "wrong smoke target",
-                      "wrong smoke reservation", "predates runtime apply", "expired smoke"):
-            with self.subTest(fault=fault):
-                adapter = FakeAdapters(fault)
-                with patch("sys.stderr"), self.assertRaises(SystemExit) as refused:
-                    self.run_release(adapter, through_cli=True)
-                self.assertEqual(refused.exception.code, 1)
-                self.assertEqual(adapter.calls.count(("runner", "smoke")), 1)
-                self.assertEqual(adapter.calls.count(("tf", "apply")), 2)
-                self.assertEqual(adapter.code, NEW_CODE)
-                self.assertTrue(adapter.locked)
-                self.assertFalse(adapter.saved.exists())
-
-    def test_real_unconfigured_runner_refuses_preflight_without_cloud(self):
-        with patch.object(sys, "argv", ["deploy_test_release.py", "bundle", "inventory", "policy", "--preflight"]), \
-                patch.object(release, "download_run_bundle"), \
-                patch.object(release, "load_request", return_value=(DIGEST, {}, {}, {})), \
-                patch.object(release, "aws") as aws, patch("sys.stderr") as stderr, \
-                self.assertRaises(SystemExit) as refused:
-            release.main()
-        self.assertEqual(refused.exception.code, 1)
-        self.assertIn("missing TEST serving domain",
-                      stderr.write.call_args.args[0])
-        aws.assert_not_called()
-
-    def test_preapply_rejections_never_write_state_or_activate(self):
-        for fault in ("occupied lock", "wrong target", "static bytes", "plan bytes",
-                      "drift", "stale state", "stale main", "unapproved create", "marker ETag", "marker KMS"):
-            with self.subTest(fault=fault):
-                adapter = FakeAdapters(fault)
-                with self.assertRaises((ValueError, subprocess.CalledProcessError)):
-                    self.run_release(adapter)
-                self.assertNotIn(("tf", "apply"), adapter.calls)
-                self.assertEqual(adapter.code, OLD_CODE)
-                self.assertTrue(adapter.locked)
-
-    def test_non_sse_s3_or_wrong_target_is_refused_before_init(self):
-        for fault in ("backend region", "bucket KMS", "state KMS", "state missing encryption",
-                      "state encryption conflict"):
-            with self.subTest(fault=fault):
-                adapter = FakeAdapters(fault)
-                with self.assertRaises(ValueError):
-                    self.run_release(adapter)
-                self.assertNotIn(("tf", "init"), adapter.calls)
-                self.assertNotIn(("s3api", "put-object"), adapter.calls)
-
-    def test_partial_failure_blocks_activation_and_leaves_durable_marker(self):
-        for fault in ("apply failure", "Lambda readback"):
-            with self.subTest(fault=fault):
-                adapter = FakeAdapters(fault)
-                with self.assertRaises((ValueError, subprocess.CalledProcessError)):
-                    self.run_release(adapter)
-                self.assertEqual(adapter.calls.count(("tf", "apply")), 1)
-                self.assertEqual(adapter.code, OLD_CODE)
-                self.assertTrue(adapter.locked)
-                self.assertFalse(adapter.saved.exists())
 
     def test_pr_and_rerun_refuse_before_cloud(self):
         for event, attempt in (("pull_request", "1"), ("push", "2")):

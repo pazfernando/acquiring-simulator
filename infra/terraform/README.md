@@ -1,6 +1,6 @@
 # Infrastructure as code — acquiring simulator
 
-Status: **authored; test is pending first provisioning.** See
+Status: **authored; hosted TEST verification pending.** See
 [PROJECT.md](../../docs/ai-sdlc/PROJECT.md) and
 [PRODUCT_CONTEXT.md](../../docs/ai-sdlc/PRODUCT_CONTEXT.md) for execution facts
 and the approved source routing. Remote execution and deployment require
@@ -80,45 +80,18 @@ Standalone PLAN takes the native lock, reads CI and object history and ends at
 The TEST root uses one wildcard name. It discovers or requests the CloudFront
 certificate in `us-east-1` and the regional certificate in `us-east-2`. Identical
 challenges share one CNAME; DNS overwrite is forbidden.
-Full provisioning and APPLY remain blocked. Job ordering alone does not prove
-that GitHub requests a separate decision after PLAN in the same run.
-The test state bucket and its settings are externally
-managed. Both initial and subsequent `PLAN` runs check ownership, region,
-privacy, [SSE-S3](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/state-encryption-sse-s3.md)
-and exact key history. A new stack requires absent state or verified
-storage-only state with its completed creation attempt.
-Versioning is optional on the external TEST backend. Read existing state by
-version or by conditional ETag with size and SHA-256 checks, binding lineage
-and serial. Unversioned loss can be undetectable and unrecoverable. Under the
-[test demo ADR](../../docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-demo-saved-plans-20261213.md),
-new and existing stacks use native locking and require verified private custody
-and current expiry for saved plans. Noncurrent expiry is required unless
-a successful empty versioning-status check shows no configuration
-and no observed real versions or delete markers contradict it.
-Complete history listing remains mandatory even without versioning. Standalone
-PLAN and dual-expiry custody need no backend versioning-status check. Only the existing
-backend bucket and exclusive `plans/test/` prefix are eligible. State, locks,
-audit, attempts and recovery stay outside that prefix; release storage stays
-separate. Remove only the approved temporary object by version or conditional
-ETag and verify empty history before mutation. No environment input
-can attest historical safety or effective permissions. Neither TEST nor production
-uses an SSM custody record. Standalone PLAN independently checks the owner-bound location,
-private storage, current state, writer and incident metadata, and compatible
-TEST identity before init and after planning. Both paths reject known collisions.
-See the [owner decision](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-no-custody-record-20261217.md)
-for unverified history, access, recovery and runner protections.
-Standalone PLAN discards its local copy without remote custody. Expiry never
-authorizes deleting a replacement version. See the [manual procedure](../../docs/aws-operation-a.md#manual-test-terraform).
-A missing state bucket, ambiguous history,
-active lock or changed state stops the run. `APPLY` consumes only a privately
-saved plan approved separately after PLAN. Both jobs use the selected
-`test` Environment directly. Even with no infrastructure changes, only
-independent APPLY approval covers those steps, after successful exact APPLY.
-The terminal job must complete Terraform validation and cleanup first.
-Enablement requires verified provider enforcement.
+Hosted execution remains blocked pending provider verification. Authorize the exact
+candidate and TEST target once before APPLY planning. One protected runner validates
+and applies its own private plan exactly once, even on no change. Remove scratch,
+verify state, outputs and storage, then clear Terraform credentials before release.
+See [authorization, timing and recovery](../../docs/aws-operation-a.md#private-test-plan-and-apply).
 
-State is environment-separated by key and locked with S3-native `use_lockfile`.
-State, `.tflock` and `.test-release` writes must explicitly request `AES256`.
+The external TEST backend is the sole deployment control record. Check owner,
+region, privacy, SSE-S3 and complete history. Require confirmed absence or full
+state. Reject storage-only state, active locks, drift and suspected loss. Bind
+version or conditional ETag, size and SHA-256 plus lineage and serial. Unversioned
+loss can be undetectable. Never infer historical safety from discovery.
+Use S3-native `use_lockfile` and encrypted state and `.tflock` writes.
 S3 authorization controls reads without a separate customer-managed key permission.
 The production base deploy policy only permits ordinary deletes for locks and markers in
 the state bucket; it grants object access only to the reviewed `state_key` and
@@ -159,7 +132,7 @@ These are shared root inputs, not a list of GitHub variables. The isolated TEST 
 | Operations | optional `alarm_topic_arn`; sizing/proposal defaults are variables and are confirmed in the cost statement |
 
 Manual `TF_STATE_KEY` must fully match `(?:[A-Za-z0-9_-]+/)*test/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.tfstate`
-and fit in 1024 bytes including the `.test-release` suffix.
+and fit in 1024 bytes including the `.tflock` suffix.
 The table describes stack fields, not additional GitHub settings. No private stack JSON is accepted by deploy-product.
 
 The protected TEST workflow derives the realm import from the domain and
@@ -198,7 +171,7 @@ inputs and credentials, and this slice is forbidden from contacting AWS.
   Access, TLS-only policy, principal allowlist, `prevent_destroy` in historical source; verify external controls separately.
 - No authored secret value, private key or account literal in Terraform or logs.
   The test demo ADR permits prior-state origin material only in temporary
-  state-protected saved plans. Never publish or log them.
+  state-protected ephemeral TEST plans. Never publish or log them.
   Keycloak's DB password is generated by Secrets Manager and referenced by ARN.
 - Every request-based authorizer has `authorizer_result_ttl_in_seconds = 0`.
 - Outside TEST, mTLS domains pin an exact truststore version; REST APIs disable the default
@@ -229,7 +202,7 @@ inputs and credentials, and this slice is forbidden from contacting AWS.
 - Internet ingress is HTTPS/443 only; Keycloak admin is reachable only through
   an audited ECS Exec/SSM session, never a public `/admin` path.
 - GitHub OIDC trust is `StringEquals` on one exact `sub`; `id-token: write`
-  appears only in the gated plan/apply jobs.
+  appears only in the protected TEST writer.
 - CI pins Actions by 40-hex commit SHA and scans dependencies, secrets, IaC and
   Java with Trivy, gitleaks and CodeQL.
 

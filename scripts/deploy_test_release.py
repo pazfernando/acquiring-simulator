@@ -1,28 +1,18 @@
 #!/usr/bin/env python3
-"""Reconcile the protected-main test release and activate its staged console."""
+"""Shared TEST provenance and payload checks. Legacy CLI is disabled."""
 import argparse
-import json
 import os
 from hashlib import sha256 as hash_bytes
 from pathlib import Path
 import re
 import subprocess
-from tempfile import TemporaryDirectory
-from time import time
 from zipfile import BadZipFile
 
-from cutover_test_release import RunnerSmokeRequest, check_runner_cutover, check_staged_payloads
-from stage_test_release import aws, MIME, read_stage_policy, stage, verify_dependencies
+from stage_test_release import aws, MIME, read_stage_policy
 from test_aws_binding import BindingError, test_identity
-from test_terraform_root import guard_plan, guard_state, materialize
-from test_preview import discover, existing
-from terraform_test_plan import (
-    MAX_STATE_BYTES, RELEASE_MARKER_SUFFIX, is_sse_s3, object_version, strict_json, valid_bucket_separation,
-    bucket_region, verify_bucket,
-)
+from terraform_test_plan import strict_json, valid_bucket_separation
 from verify_test_release import (
-    CONSOLE_SWITCH, RELEASE_FUNCTIONS, RELEASE_FUNCTION_NAMES, ReleaseRefused, check_lambda_release_plan, parse,
-    product_release, require, require_live_trace_inputs, sha256, state_version, verify_run_bundle, verify_target,
+    RELEASE_FUNCTIONS, ReleaseRefused, parse, require, require_live_trace_inputs, verify_run_bundle, verify_target,
 )
 
 APPROVAL_VARIABLES = ("APPROVED_TEST_INVENTORY_SHA256", "APPROVED_TEST_STAGE_SHA256")
@@ -154,32 +144,6 @@ def load_request(bundle, inventory_path, policy_path):
     return digest, inventory, policy, inputs
 
 
-def read_state(tf, backend):
-    raw = tf("state", "pull")
-    state = parse(raw)
-    require(state["lineage"] == backend["lineage"] and type(state["serial"]) is int
-            and state["serial"] >= 0, "unexpected lineage or unprovisioned test stack")
-    return raw, state
-
-
-def serving_code(state):
-    resources = [item for item in state["resources"]
-                 if item.get("module") == "module.console" and item["mode"] == "managed"
-                 and item["type"] == "aws_cloudfront_function" and item["name"] == "spa_fallback"]
-    (resource,) = resources
-    (instance,) = resource["instances"]
-    attributes = instance["attributes"]
-    require(attributes["name"] == "acq-sim-test-spa-fallback" and attributes["publish"] is True,
-            "unexpected test serving function")
-    return attributes["code"]
-
-
-def check_live_code(path, expected):
-    aws("cloudfront", "get-function", "--name", "acq-sim-test-spa-fallback", "--stage", "LIVE", str(path))
-    require(path.read_bytes() == expected.encode(), "live serving code differs from Terraform")
-    path.unlink()
-
-
 def check_payloads(receipt, account):
     observed_console = {}
     for name, entry in receipt["staged_console"].items():
@@ -202,176 +166,9 @@ def check_payloads(receipt, account):
                 "version": obj["VersionId"], "sha256_b64": obj["ChecksumSHA256"]})}
 
 
-def check_lambda_readback(plan, receipt, account):
-    for item in plan["resource_changes"]:
-        artifact = RELEASE_FUNCTIONS.get(item["address"])
-        if artifact is None:
-            continue
-        name = RELEASE_FUNCTION_NAMES[item["address"]]
-        arn = f"arn:aws:lambda:us-east-2:{account}:function:{name}"
-        aws("lambda", "wait", "function-updated-v2", "--function-name", arn)
-        actual = parse(aws("lambda", "get-function-configuration", "--function-name", arn))
-        require(actual["FunctionArn"] == arn and actual["State"] == "Active"
-                and actual["LastUpdateStatus"] == "Successful"
-                and actual["CodeSha256"] == receipt["lambda_inputs"][artifact]["sha256_b64"],
-                "test Lambda readback mismatch")
-
-
 def resolve_smoke_runner(domain=None):
     from technical_smoke import technical_runner
     return technical_runner(domain or os.environ.get("BASE_DOMAIN"))
-
-
-def release_network(inputs, state):
-    require(not any(k.endswith("_certificate_arn") or k in ("existing_certificate", "viewer_certificate", "external_validation", "availability_zones")
-                    for k in inputs), "manual test network bindings forbidden")
-    return discover(lambda *args: parse(aws(*args)), inputs, existing(state, inputs))
-
-
-def deploy(bundle, digest, inventory, policy, inputs, *, smoke_runner):
-    require(callable(smoke_runner), "missing staged test smoke runner")
-    require(product_release(inputs) == inventory["dependencies"], "unverified product dependencies")
-    account, backend = inventory["account_id"], inventory["backend"]
-    bound_account, bound_role = test_identity(os.environ)
-    require((account, inventory["apply_role_arn"]) == (bound_account, bound_role),
-            "release evidence does not match the bound test role")
-    role = bound_role.rsplit("/", 1)[1]
-    identity = parse(aws("sts", "get-caller-identity"))
-    require(identity["Account"] == account
-            and identity["Arn"] == f"arn:aws:sts::{account}:assumed-role/{role}/test-release",
-            "unexpected AWS test pipeline session")
-    verify_dependencies(inventory)
-    backend_bucket = ("--bucket", backend["bucket"], "--expected-bucket-owner", account)
-    region = bucket_region(lambda *args: parse(aws(*args)), backend_bucket, ReleaseRefused)
-    backend_bucket = (*backend_bucket, "--region", region)
-    verify_bucket(lambda *args: parse(aws(*args)), backend_bucket, region, ReleaseRefused)
-
-    def current_state_version():
-        require(bucket_region(lambda *args: parse(aws(*args)), backend_bucket, ReleaseRefused) == region,
-                "backend region changed")
-        obj = parse(aws("s3api", "head-object", *backend_bucket, "--key", backend["key"]))
-        version = obj.get("VersionId")
-        require(is_sse_s3(obj) and not obj.get("DeleteMarker") and object_version(version)
-                and type(obj.get("ContentLength")) is int and 0 < obj["ContentLength"] <= MAX_STATE_BYTES,
-                "current test state is not a versioned SSE-S3 object")
-        return version
-
-    version = current_state_version()
-    require(state_version(lambda *args: parse(aws(*args)), backend_bucket, backend["key"]) == version,
-            "ambiguous test state history")
-    with TemporaryDirectory(prefix="test-release-") as directory:
-        work = Path(directory)
-        root = materialize(work)
-        env = {key: value for key, value in os.environ.items()
-               if not key.startswith(("TF_", "TEST_STACK_INPUTS", "AWS_ENDPOINT_URL", "AWS_SSE_CUSTOMER_KEY"))}
-        env.update(TF_DATA_DIR=str(work / "terraform"), TF_IN_AUTOMATION="true",
-                   TF_INPUT="false", TF_WORKSPACE="default", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true")
-
-        def tf(*args):
-            return command("terraform", f"-chdir={root}", *args, env=env, timeout=900)
-
-        tf("init", "-input=false", "-lockfile=readonly", f"-backend-config=bucket={backend['bucket']}",
-           f"-backend-config=key={backend['key']}", f"-backend-config=region={region}",
-           f'-backend-config=allowed_account_ids=["{account}"]',
-           "-backend-config=encrypt=true", "-backend-config=use_lockfile=true")
-        original, state = read_state(tf, backend)
-        guard_state(state, bound_role, ReleaseRefused, backend["bucket"])
-        network = release_network(inputs, state)
-        require(current_state_version() == version, "test state changed during initialization")
-        code = serving_code(state)
-        check_live_code(work / "live.js", code)
-        active = set(re.findall(r"/releases/test/([a-f0-9]{64})", code))
-        require(len(active) <= 1 and digest not in active, "release is active or serving prefixes conflict")
-        require_current_main()
-
-        # An interrupted release leaves the marker in place for state reconciliation.
-        # This lock spans both Terraform backend lock acquisitions and provider readback.
-        marker = work / "release.json"
-        marker.write_text(json.dumps({"commit": os.environ["GITHUB_SHA"], "manifest_sha256": digest,
-                                      "run": os.environ["GITHUB_RUN_ID"], "serial": state["serial"]}))
-        lock = (*backend_bucket, "--key", backend["key"] + RELEASE_MARKER_SUFFIX)
-        held = parse(aws("s3api", "put-object", *lock, "--if-none-match", "*", "--body", str(marker),
-                         "--server-side-encryption", "AES256"))
-        require(is_sse_s3(held) and isinstance(held.get("ETag"), str) and held["ETag"],
-                "writer reservation has invalid encryption or no ETag")
-
-        def require_reservation():
-            obj = parse(aws("s3api", "head-object", *lock))
-            require(is_sse_s3(obj) and not obj.get("DeleteMarker") and obj.get("ETag") == held["ETag"],
-                    "test writer reservation changed")
-
-        require_reservation()
-        receipt = stage(bundle, inventory, policy, digest)
-        config = network | {k: receipt["lambda_inputs"][k] for k in RELEASE_FUNCTIONS.values()}
-        varfile = work / "inputs.tfvars.json"
-
-        def apply_phase(phase, expected_state, prefix, *, authorize_cutover=None):
-            activation_only = phase == "static"
-            require(not activation_only or callable(authorize_cutover), "missing static cutover guard")
-            require(read_state(tf, backend)[0] == expected_state, "test state changed before planning")
-            varfile.write_text(json.dumps(config | {"test_console_release_sha256": prefix}, allow_nan=False))
-            saved = work / f"{phase}.plan"
-            tf("plan", "-input=false", "-no-color", "-lock-timeout=1m",
-               f"-var-file={varfile}", f"-out={saved}")
-            plan_hash = sha256(saved)
-            plan = parse(tf("show", "-json", str(saved)))
-            guard_plan(plan, bound_role, ReleaseRefused, backend["bucket"])
-            check_lambda_release_plan(plan, receipt["lambda_inputs"], prefix if activation_only else None,
-                                      activation_only=activation_only,
-                                      runtime_plan_sha256=policy.get("runtime_plan_sha256"))
-            for item in plan["resource_changes"]:
-                address = item["address"]
-                if address in RELEASE_FUNCTION_NAMES:
-                    require(item["change"]["after"]["function_name"] == RELEASE_FUNCTION_NAMES[address],
-                            "saved plan contains a non-test Lambda target")
-                elif address == CONSOLE_SWITCH:
-                    require(item["change"]["after"]["name"] == "acq-sim-test-spa-fallback",
-                            "saved plan contains a non-test serving target")
-            require(plan.get("applyable") is True, "test plan has no authorized changes")
-            observed_payloads = check_payloads(receipt, account)
-            verify_dependencies(inventory)
-            require(release_network(inputs, state) == network, "test network changed")
-            check_live_code(work / "live.js", code)
-            require(read_state(tf, backend)[0] == expected_state, "test state changed after planning")
-            require_reservation()
-            require_current_main()
-            require(sha256(saved) == plan_hash, "saved test plan changed")
-            if activation_only:
-                authorize_cutover(observed_payloads)
-            print(f"Applying guarded test {phase} plan SHA-256: {plan_hash}", flush=True)
-            tf("apply", "-input=false", "-no-color", "-lock-timeout=1m", str(saved))
-            return plan
-
-        installed = apply_phase("lambda", original, next(iter(active), None))
-        check_lambda_readback(installed, receipt, account)
-        post_code, post_state = read_state(tf, backend)
-        stage_receipt = json.dumps(receipt, sort_keys=True).encode()
-        request = RunnerSmokeRequest(
-            repository=os.environ["GITHUB_REPOSITORY"], run_id=os.environ["GITHUB_RUN_ID"],
-            reservation=held["ETag"], account=account, region=inventory["region"], environment="test",
-            backend=backend["bucket"] + "/" + backend["key"], lineage=backend["lineage"],
-            serial=post_state["serial"], source_commit=os.environ["GITHUB_SHA"],
-            candidate_sha256=digest, stage_receipt_sha256=hash_bytes(stage_receipt).hexdigest(),
-            started_at=int(time()),
-        )
-        check_staged_payloads(request, stage_receipt, check_payloads(receipt, account))
-        check_live_code(work / "live.js", code)
-        require_reservation()
-        require_current_main()
-        activation = apply_phase("static", post_code, digest, authorize_cutover=lambda observed:
-                                 check_staged_payloads(request, stage_receipt, observed))
-        expected = next(item["change"]["after"]["code"] for item in activation["resource_changes"]
-                        if item["address"] == CONSOLE_SWITCH)
-        _, final_state = read_state(tf, backend)
-        require(serving_code(final_state) == expected, "test state did not record the activation")
-        check_live_code(work / "live.js", expected)
-        smoke = smoke_runner(request, stage_receipt)
-        check_runner_cutover(request, stage_receipt=stage_receipt, observed_payloads=check_payloads(receipt, account),
-                             smoke=smoke, now=int(time()))
-        require_current_main()
-        require_reservation()
-        aws("s3api", "delete-object", *lock, "--if-match", held["ETag"])
-        print(f"Test release applied and static bytes activated: {digest}; browser acceptance pending.")
 
 
 def main():
@@ -399,11 +196,11 @@ def main():
                 output.write(f"role_arn={role}\n")
                 output.write(f"region={inventory['region']}\n")
         else:
-            deploy(args.bundle, digest, inventory, policy, inputs, smoke_runner=smoke_runner)
+            raise ReleaseRefused("use the protected deploy-product workflow")
     except ReleaseRefused as exc:
-        parser.exit(1, f"Test release refused: {exc}. Reconcile any retained writer marker before retry.\n")
+        parser.exit(1, f"Test release refused: {exc}.\n")
     except ValueError:
-        parser.exit(1, "Test release refused; check protected inputs or reconcile any retained writer marker.\n")
+        parser.exit(1, "Test release refused; check protected inputs.\n")
     except (OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError, BadZipFile, StopIteration):
         parser.exit(1, "Test release failed; inspect target state before any retry. Private plans are not published.\n")
 

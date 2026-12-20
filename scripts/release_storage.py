@@ -1,6 +1,5 @@
 """TEST ZIP storage: one set of addresses from first creation through stack refresh."""
 import hashlib
-import json
 from pathlib import Path
 
 from terraform_test_plan import PlanError, REGION, release_bucket, strict_json, reconcile, same_value
@@ -114,9 +113,8 @@ def state(snapshot, binding):
         if row["type"] == "aws_s3_bucket":
             check(values.get("arn") == "arn:aws:s3:::" + release_bucket(binding), "state bucket ARN")
         attributes(row["type"], values, binding, "state")
-    only = len(resources) == len(storage)
-    check(not only or not snapshot.get("outputs"), "storage-only state outputs")
-    return dict(managed_storage=True, storage_only=only)
+    check(len(resources) > len(storage), "incomplete stack state")
+    return dict(managed_storage=True)
 
 
 def changes(plan, binding, create):

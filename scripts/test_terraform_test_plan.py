@@ -204,18 +204,16 @@ class InputTests(unittest.TestCase):
             with self.subTest(override=override), self.assertRaisesRegex(plan.PlanError, "AWS_ROLE_ARN"):
                 plan.backend_binding(enrolled() | override)
 
-    def test_backend_rejects_keys_that_cannot_be_reserved(self):
+    def test_backend_rejects_keys_that_cannot_be_locked(self):
         for overrides in (
-            {"TF_STATE_KEY": "test/" + "a" * 999 + ".tfstate"},
+            {"TF_STATE_KEY": "test/" + "a" * 1005 + ".tfstate"},
             {"TF_STATE_KEY": "é" * 511},
-            {"TF_STATE_KEY": "plans/test/live.tfstate"},
-            {"TF_STATE_KEY": "first-test/test/live.tfstate"},
             {"TF_STATE_KEY": "plans/test"},
             {"TF_STATE_KEY": "first-test/fixture-test-state/product/attempts/202/start"},
         ):
             with self.subTest(fields=list(overrides)), self.assertRaises(plan.PlanError):
                 plan.backend_binding(enrolled() | overrides)
-        key = "test/" + "a" * 998 + ".tfstate"
+        key = "test/" + "a" * 1004 + ".tfstate"
         self.assertEqual(plan.backend_binding(enrolled() | {"TF_STATE_KEY": key})["state_key"], key)
 
     def test_historical_buckets_cannot_overlap_state_or_application_buckets(self):
@@ -318,54 +316,50 @@ class WorkflowTests(unittest.TestCase):
                          ('kill -INT "$child"', "true"), ('kill -KILL -- "-$child"', "true"),
                          ('"$work/review.tfplan" 7', "-auto-approve 7")):
             altered = copy.deepcopy(self.doc)
-            stack = job(altered, "plan")["steps"][6]
+            stack = job(altered, "writer")["steps"][6]
             self.assertIn(old, stack["run"])
             stack["run"] = stack["run"].replace(old, new)
             self.assertFalse(valid(altered), old)
         for mutate in (
-            lambda doc: job(doc, "plan").update({"timeout-minutes": 25}),
-            lambda doc: job(doc, "apply").update({"timeout-minutes": 59}),
+            lambda doc: job(doc, "writer").update({"timeout-minutes": 25}),
+            lambda doc: job(doc, "writer").update({"timeout-minutes": 59}),
             lambda doc: delivery.on_block(doc).update(workflow_dispatch=None),
             lambda doc: job(doc, "route")["steps"][-1]["env"].update(ACL_FQDN="${{ vars.ACL_FQDN }}"),
-            lambda doc: job(doc, "plan")["steps"][3]["env"].update(HISTORY_CURSOR="${{ secrets.HISTORY_CURSOR }}"),
+            lambda doc: job(doc, "writer")["steps"][3]["env"].update(HISTORY_CURSOR="${{ secrets.HISTORY_CURSOR }}"),
             lambda doc: doc["jobs"].update(approval={"environment": "test"}),
-            lambda doc: job(doc, "apply").update(environment="production"),
-            lambda doc: doc["jobs"].update(storage_apply=job(doc, "apply")),
-            lambda doc: job(doc, "apply")["env"].update(REVIEW_DIGEST="${{ inputs.candidate }}"),
-            lambda doc: next(s for s in job(doc, "apply")["steps"] if s.get("run") == "sleep 905").update(run="sleep 1"),
-            lambda doc: next(s for s in job(doc, "plan")["steps"] if s.get("id") == "terminal").update({"if": "always()"}),
-            lambda doc: job(doc, "apply")["env"].update(REVIEW_DIGEST="${{ needs.continued_plan.outputs.review_digest }}"),
-            lambda doc: job(doc, "apply").update(needs=["route"]),
-            lambda doc: job(doc, "apply").update({"if": "always()"}),
-            lambda doc: job(doc, "apply")["env"].update(REVIEW_DIGEST="${{ inputs.approval }}"),
-            lambda doc: job(doc, "apply")["env"].pop("REVIEW_DIGEST"),
-            lambda doc: job(doc, "plan")["outputs"].pop("review_digest"),
-            lambda doc: job(doc, "apply").pop("concurrency"),
-            lambda doc: job(doc, "plan")["outputs"].update(apply_ready="true"),
-            lambda doc: job(doc, "plan").update(environment="production"),
-            lambda doc: job(doc, "plan").pop("environment"),
-            lambda doc: job(doc, "plan")["steps"][3]["env"].update(OPERATION="PLAN"),
-            lambda doc: job(doc, "plan")["steps"][8].update({"if": "always()"}),
-            lambda doc: job(doc, "plan").update(needs=["static"]),
-            lambda doc: job(doc, "plan").update({"if": "${{ always() }}"}),
-            lambda doc: job(doc, "plan")["steps"].pop(0),
-            lambda doc: job(doc, "plan")["steps"][3]["env"].update(DNS_ZONE_ID="${{ vars.TF_TEST_DNS_ZONE_ID }}"),
-            lambda doc: job(doc, "plan")["steps"][3]["env"].update(
+            lambda doc: job(doc, "writer").update(environment="production"),
+            lambda doc: doc["jobs"].update(storage_apply=job(doc, "writer")),
+            lambda doc: next(s for s in job(doc, "writer")["steps"] if s.get("run") == "sleep 905").update(run="sleep 1"),
+            lambda doc: next(s for s in job(doc, "writer")["steps"] if s.get("id") == "terminal").update({"if": "always()"}),
+            lambda doc: job(doc, "writer").update(needs=["route"]),
+            lambda doc: job(doc, "writer").update({"if": "always()"}),
+            lambda doc: job(doc, "writer")["outputs"].pop("outcome"),
+            lambda doc: job(doc, "writer").pop("concurrency"),
+            lambda doc: job(doc, "writer")["outputs"].update(apply_ready="true"),
+            lambda doc: job(doc, "writer").update(environment="production"),
+            lambda doc: job(doc, "writer").pop("environment"),
+            lambda doc: job(doc, "writer")["steps"][3]["env"].update(OPERATION="PLAN"),
+            lambda doc: job(doc, "writer")["steps"][8].update({"if": "always()"}),
+            lambda doc: job(doc, "writer").update(needs=["static"]),
+            lambda doc: job(doc, "writer").update({"if": "${{ always() }}"}),
+            lambda doc: job(doc, "writer")["steps"].pop(0),
+            lambda doc: job(doc, "writer")["steps"][3]["env"].update(DNS_ZONE_ID="${{ vars.TF_TEST_DNS_ZONE_ID }}"),
+            lambda doc: job(doc, "writer")["steps"][3]["env"].update(
                 AWS_ROLE_ARN="${{ vars.AWS_ROLE_ARN || vars.PRODUCTION_ROLE }}"),
-            lambda doc: job(doc, "plan")["steps"][5]["with"].update(
+            lambda doc: job(doc, "writer")["steps"][5]["with"].update(
                 {"role-to-assume": "${{ vars.AWS_ROLE_ARN }}"}),
-            lambda doc: job(doc, "plan")["steps"][5]["with"].update(
+            lambda doc: job(doc, "writer")["steps"][5]["with"].update(
                 {"aws-region": "${{ vars.AWS_REGION }}"}),
-            lambda doc: job(doc, "plan")["steps"][5]["with"].pop("allowed-account-ids"),
-            lambda doc: job(doc, "plan")["steps"][5]["with"].update(
+            lambda doc: job(doc, "writer")["steps"][5]["with"].pop("allowed-account-ids"),
+            lambda doc: job(doc, "writer")["steps"][5]["with"].update(
                 {"managed-session-policies": "${{ vars.MUTABLE_POLICY }}"}),
-            lambda doc: job(doc, "plan")["steps"][5]["with"].update(
+            lambda doc: job(doc, "writer")["steps"][5]["with"].update(
                 {"inline-session-policy": "${{ vars.UNREVIEWED_POLICY }}"}),
-            lambda doc: job(doc, "plan")["steps"][6].update(run="terraform plan"),
-            lambda doc: job(doc, "plan")["steps"][3].update({"if": "false"}),
+            lambda doc: job(doc, "writer")["steps"][6].update(run="terraform plan"),
+            lambda doc: job(doc, "writer")["steps"][3].update({"if": "false"}),
             lambda doc: job(doc, "route")["steps"][3].update(run="true"),
-            lambda doc: job(doc, "plan")["steps"].append({"run": "terraform apply"}),
-            lambda doc: job(doc, "plan")["steps"].reverse(),
+            lambda doc: job(doc, "writer")["steps"].append({"run": "terraform apply"}),
+            lambda doc: job(doc, "writer")["steps"].reverse(),
         ):
             altered = copy.deepcopy(self.doc)
             mutate(altered)
@@ -461,17 +455,6 @@ class ReadbackTests(unittest.TestCase):
             result.returncode = 254
             with self.assertRaisesRegex(plan.PlanError, "request failed"):
                 plan.aws_json(*args)
-
-    def test_empty_delete_only_for_successful_conditional_cleanup(self):
-        args = ({}, "Test provisioning readback", "s3api", "delete-object", "--key", "plans/test/1.tfplan")
-        result = subprocess.CompletedProcess([], 0, stdout=b"")
-        with patch.object(plan.subprocess, "run", return_value=result):
-            self.assertEqual(plan.aws_json(*args, "--if-match", '"plan"'), {})
-            with self.assertRaisesRegex(plan.PlanError, "blank output"):
-                plan.aws_json(*args, "--version-id", "v1")
-            result.returncode = 254
-            with self.assertRaisesRegex(plan.PlanError, "request failed"):
-                plan.aws_json(*args, "--if-match", '"plan"')
 
     def test_other_stages_keep_generic_errors(self):
         for stage in ("Test state recovery", "Existing test state", "Test state read"):

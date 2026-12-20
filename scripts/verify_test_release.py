@@ -13,7 +13,7 @@ from zipfile import ZipFile
 from package_candidate import CONSOLE_FILES, LAMBDA_INPUTS, PROVENANCE, ROOT, files, handlers
 from package_candidate import TEST_BACKEND_HANDLERS, PRIVATE_HANDLERS
 from terraform_test_plan import (
-    BACKENDS, IDENTITY, REGION, UUID, derived_hosts, input_name, live_trace_validators, object_version, valid_state_key,
+    BACKENDS, IDENTITY, REGION, UUID, derived_hosts, live_trace_validators, object_version, valid_state_key,
 )
 from test_aws_binding import test_identity, valid_role
 import test_terraform_root
@@ -31,20 +31,9 @@ RELEASE_FUNCTION_NAMES = dict(zip(RELEASE_FUNCTIONS, (
     "acq-sim-test-console-api", "acq-sim-test-ws-authorizer", "acq-sim-test-ws-notifier",
 ), strict=True))
 CONSOLE_SWITCH = "module.console.aws_cloudfront_function.spa_fallback"
-RUNTIME_CREATES = {
-    'module.ws.aws_sfn_state_machine.idle[0]',
-    'module.ws.aws_cloudwatch_event_rule.idle[0]',
-    'module.ws.aws_cloudwatch_event_target.idle[0]',
-    *(f'module.ws.aws_iam_{kind}.idle["{caller}"]'
-      for kind in ("role", "policy", "role_policy_attachment") for caller in ("events", "states")),
-    *(f'module.ws.aws_cloudwatch_metric_alarm.idle["{alarm}"]'
-      for alarm in ("schedule-failed", "sweep-failed", "sweep-timed-out")),
-}
-CONSOLE_API = "module.api.aws_lambda_function.console"
 CODE_FIELDS = {"s3_bucket": "bucket", "s3_key": "key",
                "s3_object_version": "version", "source_code_hash": "sha256_b64"}
 CODE_COMPUTED = {"code_sha256", "last_modified", "source_code_size"}
-ACL_CONFIGURATION_FIELDS = {"environment"}
 
 
 class ReleaseRefused(ValueError):
@@ -74,18 +63,15 @@ def history(read, bucket, prefix, *, backend=False):
 
 def state_version(read, bucket, key):
     versions, deletes = history(read, bucket, key, backend=True)
-    require(all(item["Key"] in {key, key + ".tflock", key + ".test-release"} for item in versions + deletes)
+    require(all(item["Key"] in {key, key + ".tflock"} for item in versions + deletes)
             and not any(item["Key"] == key for item in deletes), "incompatible state history")
     states = [item for item in versions if item["Key"] == key]
-    for suffix in (".tflock", ".test-release"):
-        entries = [item for item in versions + deletes if item["Key"] == key + suffix]
-        if entries:
-            latest = [item for item in entries if item["IsLatest"]]
-            require(len(latest) == 1 and latest[0] not in versions, "active or ambiguous test writer lock")
-            require(len({item["VersionId"] for item in entries}) == len(entries), "ambiguous lock metadata")
+    entries = [item for item in versions + deletes if item["Key"] == key + ".tflock"]
+    if entries:
+        latest = [item for item in entries if item["IsLatest"]]
+        require(len(latest) == 1 and latest[0] not in versions, "active or ambiguous test writer lock")
+        require(len({item["VersionId"] for item in entries}) == len(entries), "ambiguous lock metadata")
     if not states:
-        require(not any(item["Key"] == key + ".test-release" for item in versions + deletes),
-                "release history without test state; reconcile privately")
         return None
     require(len({item["VersionId"] for item in states}) == len(states), "duplicate state version")
     current = [item for item in states if item["IsLatest"]]
@@ -339,7 +325,7 @@ def validate_builds(builds, account):
             "synthetic integrations must have distinct versions")
 
 
-def check_saved_plan(plan, approved_addresses, reviewed_additions=frozenset()):
+def check_saved_plan(plan, approved_addresses):
     """A test reconcile may update provisioned, explicitly reviewed resources only."""
     require(plan.get("format_version") == "1.2"
             and plan.get("errored") is False and plan.get("complete") is True
@@ -357,40 +343,16 @@ def check_saved_plan(plan, approved_addresses, reviewed_additions=frozenset()):
         seen.add(address)
         if actions == ["no-op"] or (change["mode"] == "data" and actions == ["read"]):
             continue
-        require(change["mode"] == "managed" and (
-            (actions == ["update"] and address in approved_addresses)
-            or (actions == ["create"] and address in reviewed_additions)
-        ), "unapproved resource change in saved test plan")
+        require(change["mode"] == "managed" and actions == ["update"] and address in approved_addresses,
+                "unapproved resource change in saved test plan")
 
 
-def check_lambda_release_plan(plan, artifact_inputs, console_digest=None, *, activation_only=False,
-                              runtime_plan_sha256=None):
-    """Restrict the plan to candidate code and the exact staged console prefix."""
+def check_lambda_release_plan(plan, artifact_inputs, console_digest=None):
+    """Offline shape check only; no runtime wiring or staged activation authorization."""
     functions = RELEASE_FUNCTIONS
     console = CONSOLE_SWITCH
-    allowed = (set() if activation_only else set(functions)) | ({console} if console_digest else set())
-    changes = plan.get("resource_changes") or []
-    runtime = [item for item in changes
-               if item["address"] in RUNTIME_CREATES and item["change"]["actions"] != ["no-op"]]
-    console_config = {}
-    for item in changes:
-        if item["address"] == CONSOLE_API:
-            change = item["change"]
-            before, after = change.get("before") or {}, change.get("after") or {}
-            console_config = {key: [before.get(key), after.get(key)]
-                              for key in ACL_CONFIGURATION_FIELDS if before.get(key) != after.get(key)}
-    # The optional protected pin authorizes just the new wiring. Code changes
-    # are independently bound to the staged ZIP, so their versions are excluded.
-    additions = set()
-    reviewed_runtime = False
-    if (runtime or console_config) and not activation_only and runtime_plan_sha256:
-        raw = json.dumps({"creates": sorted(runtime, key=lambda item: item["address"]),
-                          "console_api": console_config}, sort_keys=True, separators=(",", ":")).encode()
-        require(hashlib.sha256(raw).hexdigest() == runtime_plan_sha256,
-                "test runtime wiring differs from the approved plan changes")
-        additions = {item["address"] for item in runtime}
-        reviewed_runtime = True
-    check_saved_plan(plan, allowed, additions)
+    allowed = set(functions) | ({console} if console_digest else set())
+    check_saved_plan(plan, allowed)
     seen = set()
     for item in plan["resource_changes"]:
         address = item["address"]
@@ -435,8 +397,6 @@ def check_lambda_release_plan(plan, artifact_inputs, console_digest=None, *, act
                 "plan does not install the verified S3 object")
         # Computed digest is read back after applying; other unknowns must be individually reviewed.
         allowed = CODE_FIELDS.keys() | CODE_COMPUTED
-        if address == CONSOLE_API and reviewed_runtime:
-            allowed |= ACL_CONFIGURATION_FIELDS
         require(all(key in allowed or before.get(key) == after.get(key)
                     for key in before.keys() | after.keys())
                 and all(key in CODE_COMPUTED for key, value in change["after_unknown"].items() if value),
