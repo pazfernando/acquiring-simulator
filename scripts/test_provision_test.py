@@ -2725,14 +2725,12 @@ class StackDispatch(unittest.TestCase):
                 self.assertEqual(set(self.scratch.rglob("*")), {state, state.parent, state.parent.parent})
                 self.assertFalse(self.objects)
 
-    def test_tamper_drift_partial_and_session_exhaustion_block_apply(self):
+    def test_tamper_drift_and_partial_block_apply(self):
         self.product_route(full=True)
-        for fault in ("review.tfplan", "envs/stack/inactive.zip", "state", "budget", "partial"):
+        for fault in ("review.tfplan", "envs/stack/inactive.zip", "state", "partial"):
             def race(*args):
                 if fault == "state":
                     self.state = "foreign"
-                elif fault == "budget":
-                    os.environ["TEST_BUDGET_START"] = "0"
                 elif fault == "partial":
                     raise ReleaseRefused("partial install")
                 else:
@@ -2742,6 +2740,25 @@ class StackDispatch(unittest.TestCase):
             self.dispatch("execute", 1)
             self.assertNotIn("apply", self.verbs)
             self.assertFalse(list(self.work.glob("test-stack-*")) or self.objects)
+
+    def test_preapply_session_budget_boundary(self):
+        self.product_route(full=True)
+        start = int(self.env["TEST_BUDGET_START"])
+        for elapsed, expected_status in ((1711, 1), (1710, 0)):
+            with self.subTest(elapsed=elapsed), patch.object(provision.time, "clock_gettime", return_value=start) as clock:
+                def advance_clock(*args):
+                    clock.return_value = start + elapsed
+                    return self.prior.return_value
+
+                self.prior.side_effect = advance_clock
+                output = self.dispatch("execute", expected_status)
+                self.assertIn(f"TEST before apply: elapsed {elapsed:.3f}s", output)
+                if expected_status == 1:
+                    self.assertIn("insufficient test session or recovery budget", output)
+                    self.assertNotIn("apply", self.verbs)
+                else:
+                    self.assertIn("apply", self.verbs)
+                self.assertFalse(list(self.work.glob("test-stack-*")) or self.objects)
 
     def test_state_and_native_lock_expiry(self):
         self.product_route(full=True)
