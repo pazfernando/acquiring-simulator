@@ -28,7 +28,8 @@ from terraform_test_plan import (
     aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, read_state, stack_inputs, strict_json,
     TEST_VARIABLES, backend_args, verify_bucket, current_matches, SESSION_SECONDS, AWS_TIMEOUT,
 )
-from test_terraform_root import guard_plan, materialize, check_issuer_plan, topology_identity, inactive_archive, INACTIVE_B64
+from test_terraform_root import (guard_plan, materialize, check_issuer_plan, topology_identity, inactive_archive,
+                                 INACTIVE_B64, ISSUER, SOURCE_DENY)
 from verify_test_release import RELEASE_FUNCTION_NAMES
 from package_candidate import handlers, ROOT
 from verify_test_release import (
@@ -926,7 +927,18 @@ def check_plan(plan, binding, inputs, fresh, read, env):
                 and {"console_bucket_name", "console_distribution_id", "acl_api_id", "processor_api_id"}
                 <= plan["output_changes"].keys(), "missing full Test outputs")
     guard_plan(plan, binding["role"], PlanError, binding["state_bucket"])
-    check_issuer_plan(plan, binding["account"], fresh, PlanError)
+    check_issuer_plan(plan, binding["account"], fresh, PlanError, state.get("issuer"))
+    if "issuer" in state and SOURCE_DENY not in state["issuer"]:
+        digest = plan["output_changes"]["issuer_key_sha256"]
+        arn = state["issuer"].get(ISSUER)
+        if arn:
+            expected = hashlib.sha256(arn.encode()).hexdigest()
+            require(digest.get("before") in (None, expected) and digest.get("after") == expected
+                    and digest["after_unknown"] is False, "changed TEST issuer digest")
+        else:
+            require(digest["actions"] == ["create"] and digest.get("before") is None
+                    and digest.get("after") is None and digest["after_unknown"] is True,
+                    "unexpected prior TEST issuer digest")
     changes, dns, installs = {}, set(), []
     for item in plan["resource_changes"]:
         address, change = item["address"], item["change"]
@@ -1505,7 +1517,9 @@ def run_stack(environ, binding, inputs, plan_run):
             from deploy_product import prior_installation
             prior = None
             if observed:
-                prior = observe_backend(read, env, work, binding | {"release_outputs": True}, bucket_args)
+                partial = "issuer" in observed and SOURCE_DENY not in observed["issuer"]
+                mode = "prior_outputs" if partial else "release_outputs"
+                prior = observe_backend(read, env, work, binding | {mode: True}, bucket_args)
                 require(prior and all(prior[k] == observed[k] for k in ("lineage", "version", "serial")),
                         "prior state changed")
             ownership = prior_installation(read, environ, binding, prior, work / "bundle")

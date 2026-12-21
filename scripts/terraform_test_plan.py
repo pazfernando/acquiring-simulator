@@ -11,7 +11,7 @@ import subprocess
 from tempfile import TemporaryFile
 
 from test_aws_binding import BindingError, scope_digest, target_identity, test_identity
-from test_terraform_root import guard_state, check_issuer_state, keycloak_image
+from test_terraform_root import guard_state, check_issuer_state, keycloak_image, ISSUER, SOURCE_DENY
 
 REGION = "us-east-2"
 SESSION = "terraform-test-plan"
@@ -423,6 +423,12 @@ READBACK_LABELS = {
 
 
 POLICY_STATUS = ("s3api", "get-bucket-policy-status")
+ISSUER_SOURCE_READ = ("iam", "get-role-policy", "--role-name", "acq-sim-test-issuer",
+                      "--policy-name", "test-issuer-source")
+
+
+class MissingIssuerSource(PlanError):
+    """A service-confirmed missing inline policy, never an authorization failure."""
 
 
 class MissingBucket(PlanError):
@@ -470,6 +476,7 @@ def check_policy_result(result, stage, operation=None):
 
 
 def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
+    issuer_source = args == ISSUER_SOURCE_READ
     lambda_lookup = args[:2] in (("lambda", "get-policy"), ("lambda", "get-function-configuration"))
     policy = args[:2] == POLICY_STATUS
     versioning = args[:2] == ("s3api", "get-bucket-versioning")
@@ -483,13 +490,18 @@ def aws_json(env, stage, *args, pass_fds=(), timeout=AWS_TIMEOUT):
         result = subprocess.run(
             ["aws", *([] if "--region" in args else ["--region", REGION]), "--output", "json", *args],
             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE if lambda_lookup or policy or versioning or lifecycle or location else subprocess.DEVNULL,
+            stderr=subprocess.PIPE if (lambda_lookup or policy or versioning or lifecycle or location
+                                       or issuer_source) else subprocess.DEVNULL,
             timeout=timeout, check=False, pass_fds=pass_fds,
         )
     except subprocess.TimeoutExpired:
         if not readback:
             raise
         raise PlanError(f"{stage} timed out", operation=operation) from None
+    if issuer_source and result.returncode == 254 and result.stdout == b"" and re.fullmatch(
+                rb"(?:\r?\n)?(?:aws: \[ERROR\]: )?An error occurred \(NoSuchEntity\) when calling "
+                rb"the GetRolePolicy operation: [!-~][ -~]{0,1023}(?:\r?\n)?", result.stderr or b""):
+        raise MissingIssuerSource("missing TEST issuer restriction")
     if lambda_lookup and result.returncode:
         result.check_returncode()  # Only exact service absence responses qualify.
     if policy:
@@ -639,19 +651,25 @@ def read_state(env, binding, work):
         from release_storage import state as storage_state
         storage = storage_state(snapshot, binding) if binding.get("product") or binding.get("release_outputs") else {}
         guard_state(snapshot, binding["role"], PlanError, binding["state_bucket"])
-        if binding.get("product") or binding.get("release_outputs"):
-            check_issuer_state(snapshot, binding["account"], PlanError)
         if isinstance(identity, dict):
             identity = identity | {"sha256": hashlib.sha256(raw).hexdigest()}
         result = {"version": identity, "lineage": snapshot["lineage"], "serial": snapshot["serial"]} | storage
-        if binding.get("release_outputs"):
-            resources = release_outputs(snapshot, binding, writer_base=env.get("BASE_DOMAIN"))
+        prior = binding.get("prior_outputs", False) and not binding.get("release_outputs")
+        if binding.get("product") or binding.get("release_outputs") or prior:
+            issuer = check_issuer_state(snapshot, binding["account"], PlanError)
+            if not binding.get("release_outputs"):
+                result["issuer"] = issuer
+        if prior or binding.get("release_outputs"):
+            if prior != (SOURCE_DENY not in issuer):
+                raise PlanError("unexpected TEST issuer source restriction inventory")
+            resources = release_outputs(snapshot, binding, writer_base=env.get("BASE_DOMAIN"), prior=prior)
             result["functions"] = stack_functions(snapshot, binding["account"])
-            from installation import verify_issuer_key
-            issuer = next(r for r in snapshot["resources"] if r["mode"] == "managed" and r["type"] == "aws_kms_key")
-            arn = issuer["instances"][0]["attributes"]["arn"]
-            public = verify_issuer_key(lambda *args: aws_json(env, "TEST issuer readback", *args),
-                                       binding["account"], arn)
+            from installation import verify_issuer_key, verify_prior_issuer
+            verify = verify_prior_issuer if prior else verify_issuer_key
+            arn = issuer.get(ISSUER)
+            public = verify(lambda *args: aws_json(env, "TEST issuer readback", *args), binding["account"], arn)
+            if prior and arn is None:
+                return result | {"resources": resources}
             return result | {"resources": resources, "issuer_public_sha256": public, "issuer_key_arn": arn}
         if binding.get("discover_network"):
             from test_preview import existing
@@ -688,7 +706,7 @@ def stack_functions(snapshot, account):
     return result
 
 
-def release_outputs(snapshot, binding, *, writer_base=None):
+def release_outputs(snapshot, binding, *, writer_base=None, prior=False):
     """Validate non-sensitive outputs against the same version's managed instances."""
     # Provisioning binds the base before sanitizing env; the writer retains the protected setting.
     base = binding.get("base_domain", writer_base)
@@ -807,6 +825,12 @@ def release_outputs(snapshot, binding, *, writer_base=None):
         if key != "console_bucket_name":
             result[key] = value
     keys = [r for r in snapshot["resources"] if r["mode"] == "managed" and r["type"] == "aws_kms_key"]
+    if result["acl_api_id"] == result["processor_api_id"]:
+        raise PlanError("ambiguous TEST API outputs")
+    if prior and "issuer_key_sha256" not in snapshot["outputs"]:
+        # A partial apply can persist the key before writing its derived output.
+        # guard_state and check_issuer_state already verified any managed key.
+        return result
     if len(keys) != 1 or keys[0].get("module") or keys[0]["name"] != "issuer":
         raise PlanError("unexpected TEST signing inventory")
     instance, = keys[0]["instances"]
@@ -818,8 +842,6 @@ def release_outputs(snapshot, binding, *, writer_base=None):
             or public_string("issuer_key_sha256") != hashlib.sha256(arn.encode()).hexdigest()):
         raise PlanError("unverified TEST signing resource")
     result["issuer_key_sha256"] = public_string("issuer_key_sha256")
-    if result["acl_api_id"] == result["processor_api_id"]:
-        raise PlanError("ambiguous TEST API outputs")
     return result
 
 

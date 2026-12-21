@@ -777,8 +777,8 @@ class ProductGate(unittest.TestCase):
                 with self.assertRaises(ReleaseRefused):
                     product.validate(case, json.dumps(json.loads(raw) | delta))
 
-    def test_actual_outputs_only(self):
-        binding = BACKEND | {"base_domain": "test.example"}
+    @staticmethod
+    def output_snapshot():
         snapshot = {"outputs": {}, "resources": []}
         for field, value in (IDS | {"console_bucket_name": tf.console_bucket(BACKEND)}).items():
             snapshot["outputs"][field] = dict(value=value, type="string", sensitive=False)
@@ -835,6 +835,12 @@ class ProductGate(unittest.TestCase):
             snapshot["resources"].append(dict(module="module.mtls_acl", mode="managed",
                 type="aws_api_gateway_"+kind, name="version",
                 instances=[dict(index_key=0,attributes=dict(rest_api_id=api,**attrs))]))
+        return snapshot
+
+    def test_actual_outputs_only(self):
+        binding = BACKEND | {"base_domain": "test.example"}
+        snapshot = self.output_snapshot()
+        api = IDS["acl_api_id"]
         self.assertEqual(tf.release_outputs(snapshot, binding), IDS)
         self.assertEqual(tf.release_outputs(snapshot, BACKEND, writer_base="test.example"), IDS)
         with self.assertRaises(tf.PlanError):
