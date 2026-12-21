@@ -101,7 +101,7 @@ def certificate_summaries(read, region):
         continuation = ("--starting-token", token)
 
 
-def discover(read, inputs, state):
+def discover(read, inputs, state, restrictions=None):
     base, zone = inputs["base_domain"], inputs["dns_zone_id"]
     hosted = read("route53", "get-hosted-zone", "--id", zone)["HostedZone"]
     check(hosted["Id"].split("/")[-1] == zone and hosted["Name"].rstrip(".") == base
@@ -145,7 +145,8 @@ def discover(read, inputs, state):
     for region, key in ((REGION, "existing_certificate"), ("us-east-1", "viewer_certificate")):
         managed = [arn for arn in owned if arn.split(":")[3] == region]
         try:
-            selected[key], evidence[key] = select_certificate(read, inputs, region, managed, challenges, shared)
+            selected[key], evidence[key] = select_certificate(read, inputs, region, managed, challenges, shared,
+                                                              restrictions)
         except PlanError as exc:
             raise PlanError(f"{role(region)} certificate: {exc}") from None
         except (KeyError, TypeError, AttributeError):
@@ -158,6 +159,8 @@ def discover(read, inputs, state):
         if challenge:
             name, value = challenge
             reused = [name, "CNAME", value]
+        elif restrictions is not None:
+            restrictions.append("missing external ACM challenge for mixed reuse")
     external = None
     if None in selected.values() and not challenges:
         for challenge in shared:
@@ -207,7 +210,7 @@ def wildcard_challenge(cert, wildcard):
     return [name, value], options[0].get("ValidationStatus") == "SUCCESS"
 
 
-def select_certificate(read, inputs, region, owned, challenges, shared):
+def select_certificate(read, inputs, region, owned, challenges, shared, restrictions=None):
     base = inputs["base_domain"]
     candidates = []
     challenge = None
@@ -228,18 +231,44 @@ def select_certificate(read, inputs, region, owned, challenges, shared):
         if wildcard not in sans:
             check(not advertised, "advertised wildcard missing from full SAN list")
             continue
-        compatible(cert)
-        candidates.append(arn)
+        candidates.append(cert)
+    check(len(candidates) <= 1, "ambiguous wildcard ownership")
+    check(not owned or owned == [c["CertificateArn"] for c in candidates],
+          "managed wildcard ownership mismatch or missing certificate")
+    if candidates:
+        cert, = candidates
+        arn = cert["CertificateArn"]
+        check(cert.get("Type") == "AMAZON_ISSUED", "unsupported certificate type")
         if arn in owned:
-            check(primary == wildcard, "unexpected managed wildcard identity")
-        challenge, _ = wildcard_challenge(cert, wildcard)
+            check(cert["DomainName"].lower() == wildcard, "unexpected managed wildcard identity")
+        challenge, successful = wildcard_challenge(cert, wildcard)
         if challenge:
             check((not challenges or challenges == [challenge]) and (not shared or challenge == shared[0]),
                   "conflicting ACM challenge")
             shared.append(challenge)
-    check(len(candidates) <= 1, "ambiguous wildcard ownership")
-    check(not owned or owned == candidates, "managed wildcard ownership mismatch or missing certificate")
-    return (candidates[0] if candidates and not owned else None), challenge
+        if restrictions is not None:
+            try:
+                compatible(cert)
+                if not owned:
+                    issued(cert)
+                    check(not challenge or successful, "unsuccessful external ACM challenge")
+            except PlanError as exc:
+                restrictions.append(f"{role(region)} certificate: {exc}")
+        return (None if owned else arn), challenge
+    return None, None
+
+
+def issued(cert):
+    check(cert["Status"] != "EXPIRED", "expired")
+    check(cert["Status"] == "ISSUED", "not issued")
+    try:
+        start, end = (datetime.fromisoformat(cert[k]) for k in ("NotBefore", "NotAfter"))
+        check(start.tzinfo and end.tzinfo, "invalid validity timestamps")
+        now = time.time()
+        check(start.timestamp() <= now, "not yet valid")
+        check(now < end.timestamp(), "expired")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise PlanError("malformed ACM evidence or validity") from None
 
 
 def ready_certificates(read, inputs, outputs=None, owned=(), *, bound_arns=None):
@@ -247,11 +276,14 @@ def ready_certificates(read, inputs, outputs=None, owned=(), *, bound_arns=None)
     wildcard = "*." + inputs["base_domain"]
     for region, key, output in ((REGION, "existing_certificate", "test_certificate_arn"),
                                 ("us-east-1", "viewer_certificate", "viewer_certificate_arn")):
-        if bound_arns is None and outputs is None and not inputs[key]:
-            continue
         try:
             if bound_arns is not None:
                 arn = bound_arns[output]
+            elif outputs is None and not inputs[key]:
+                managed = [arn for arn in owned if arn.split(":")[3] == region]
+                if not managed:
+                    continue
+                arn, = managed
             else:
                 arn = inputs[key] if outputs is None else outputs[output]["value"]
                 check(arn == inputs[key] if inputs[key] else arn in owned, "unexpected certificate ARN")
@@ -262,13 +294,9 @@ def ready_certificates(read, inputs, outputs=None, owned=(), *, bound_arns=None)
             check(bound_arns is not None or inputs[key] or cert["DomainName"].lower() == wildcard,
                   "unexpected managed wildcard identity")
             compatible(cert)
-            check(cert["Status"] != "EXPIRED", "expired")
-            check(cert["Status"] == "ISSUED", "not issued")
-            start, end = (datetime.fromisoformat(cert[k]) for k in ("NotBefore", "NotAfter"))
-            check(start.tzinfo and end.tzinfo, "invalid validity timestamps")
-            now = time.time()
-            check(start.timestamp() <= now, "not yet valid")
-            check(now < end.timestamp(), "expired")
+            if bound_arns is None and outputs is None and not inputs[key]:
+                continue  # Terraform owns managed issuance, not key compatibility.
+            issued(cert)
             if bound_arns is None and inputs[key]:
                 mixed = bool(inputs["existing_certificate"]) != bool(inputs["viewer_certificate"])
                 challenge, successful = wildcard_challenge(cert, wildcard)
