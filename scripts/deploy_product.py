@@ -22,10 +22,10 @@ from verify_test_release import ReleaseRefused, require
 
 
 def context(env):
-    require(matches(stack.CANDIDATE, env["CANDIDATE"]) and env["GITHUB_RUN_ATTEMPT"] == "1"
+    require(matches(stack.CANDIDATE, env["CANDIDATE"])
             and env["GITHUB_WORKFLOW_REF"] == f"{stack.TEST_REPOSITORY}/.github/workflows/deploy-product.yml@refs/heads/main",
             "invalid product invocation")
-    return stack.fingerprint(["test", env["GITHUB_RUN_ID"], env["GITHUB_SHA"], env["CANDIDATE"],
+    return stack.fingerprint(["test", env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"], env["GITHUB_SHA"], env["CANDIDATE"],
                               backend_binding(env), env["BASE_DOMAIN"], env["DNS_ZONE_ID"], env["OUTSIDE_SCOPE"]])
 
 

@@ -108,7 +108,7 @@ def state(snapshot, binding):
         values = instance.get("attributes")
         check(row.get("mode") == "managed" and row.get("name") == "release"
               and row.get("provider") == 'provider["registry.terraform.io/hashicorp/aws"]'
-              and not {"status", "deposed", "index_key"} & instance.keys()
+              and "index_key" not in instance
               and isinstance(values, dict) and values.get("id") == release_bucket(binding), "state identity")
         if row["type"] == "aws_s3_bucket":
             check(values.get("arn") == "arn:aws:s3:::" + release_bucket(binding), "state bucket ARN")
@@ -126,7 +126,7 @@ def changes(plan, binding, create):
         change = row.get("change")
         check(isinstance(change, dict) and {"before", "after", "actions"} <= change.keys(), phase + " change shape")
         check(row.get("address") == row["type"]+".release" and row.get("name") == "release"
-              and row.get("mode") == "managed" and not row.get("previous_address") and not row.get("deposed")
+              and row.get("mode") == "managed" and not row.get("previous_address")
               and row.get("index") is None and change.get("importing") is None, phase + " resource identity")
         check(change["actions"] == (["create"] if create else ["no-op"])
               and (change["before"] is None if create else same_value(change["before"], change["after"])),

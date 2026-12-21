@@ -444,7 +444,7 @@ class ProvisioningChecks(unittest.TestCase):
         rows, views = [], []
         for kind, values in storage_fixture().items():
             address = kind + ".release"
-            rows.append(change(address, values, kind) | {"name": "release"})
+            rows.append(change(address, values, kind) | {"name": "release", "deposed": "old"})
             views.append(dict(address=address, mode="managed", type=kind, values=deepcopy(values)))
         plan = saved_plan(rows)
         plan["planned_values"] = dict(root_module=dict(resources=views))
@@ -603,7 +603,8 @@ class ProvisioningChecks(unittest.TestCase):
         signing_fixture(plan, True)
         self.assertEqual(check(plan), [ARTIFACT])
         resources = [dict(mode="managed", type=row["type"], name=row["address"].split(".")[1],
-                          instances=[dict(attributes=row["change"]["after"])]) for row in changes[-2:]]
+                          instances=[dict(attributes=row["change"]["after"], status="tainted", deposed="old")])
+                     for row in changes[-2:]]
         check_issuer_state(dict(resources=resources), BACKEND["account"], provision.PlanError)
         for subset in ([],resources[:1],resources[1:],resources*2):
             with self.assertRaises(provision.PlanError):
@@ -623,17 +624,17 @@ class ProvisioningChecks(unittest.TestCase):
             with self.assertRaises(provision.PlanError):
                 check(unsafe)
         changes[0]["change"]["before"] = code | {"timeout": 1}
+        changes[0]["deposed"] = "old"
         self.assertEqual(check(plan), [])
         for actions in (["delete"], ["delete", "create"], ["forget"]):
             unsafe = deepcopy(plan)
             unsafe["resource_changes"][0]["change"]["actions"] = actions
             with self.assertRaises(ReleaseRefused):
                 check(unsafe)
-        for field, value in (("previous_address", "old"), ("deposed", "old")):
-            unsafe = deepcopy(plan)
-            unsafe["resource_changes"][0][field] = value
-            with self.assertRaises(ReleaseRefused):
-                check(unsafe)
+        unsafe = deepcopy(plan)
+        unsafe["resource_changes"][0]["previous_address"] = "old"
+        with self.assertRaises(ReleaseRefused):
+            check(unsafe)
         with self.assertRaises(ReleaseRefused):
             check(plan | {"resource_drift": [{}]})
         changes[3]["change"].update(actions=["update"], after={"code": "/releases/test/new"})
@@ -973,7 +974,8 @@ class StackDispatch(unittest.TestCase):
             repo = {"id": 1464183820}
             return result(dict(id=run, event="push" if run == 101 else "workflow_dispatch",
                                path=".github/workflows/" + ("ci.yml" if run == 101 else "deploy-product.yml"),
-                               head_sha=self.env["GITHUB_SHA"], head_branch="main", run_attempt=1,
+                               head_sha=self.env["GITHUB_SHA"], head_branch="main",
+                               run_attempt=int(self.env["GITHUB_RUN_ATTEMPT"]),
                                status="completed" if run == 101 else "in_progress",
                                conclusion="success" if run == 101 else None, repository=repo,
                                head_repository=repo, actor=self.actor))
@@ -1370,7 +1372,7 @@ class StackDispatch(unittest.TestCase):
         self.dispatch("bind", OPERATION="APPLY")
         for invalid in ({"OPERATION": "invalid"}, {"CANDIDATE": "unexpected"}, {"GITHUB_WORKFLOW_REF": "terraform.yml"},
                         {"DNS_ZONE_ID": ""}, {"BASE_DOMAIN": ""}, {"AWS_REGION": "us-east-1"}, {"AWS_REGION": ""},
-                        {"GITHUB_REF_PROTECTED": "false"}, {"GITHUB_RUN_ATTEMPT": "2"}, {"GITHUB_JOB": "apply"}):
+                        {"GITHUB_REF_PROTECTED": "false"}, {"GITHUB_JOB": "apply"}):
             self.dispatch("bind", expected=1, **invalid)
 
     def check_backend_refusals(self, lookup):
@@ -1584,11 +1586,14 @@ class StackDispatch(unittest.TestCase):
 
     def test_product_noop_requires_real_apply(self):
         self.product_route(full=True)
+        self.env["GITHUB_RUN_ATTEMPT"] = "3"
         self.state, self.noop = "v2", True
         self.dispatch("bind")
         (self.work / "output").unlink()
         self.inspect()
         self.assertNotIn("release=", (self.work / "output").read_text())
+        (self.work / "output").unlink()
+        self.dispatch("bind")
         (self.work / "output").unlink()
         self.dispatch("execute")
         output = dict(line.split("=", 1) for line in (self.work / "output").read_text().splitlines())
@@ -2236,7 +2241,8 @@ class StackDispatch(unittest.TestCase):
         bucket = provision.release_bucket(BACKEND)
         resources = [dict(type=kind, name="release", mode="managed",
                           provider='provider["registry.terraform.io/hashicorp/aws"]',
-                          instances=[dict(attributes=attrs | dict(id=bucket, arn="arn:aws:s3:::" + bucket))])
+                          instances=[dict(status="tainted", deposed="old",
+                                          attributes=attrs | dict(id=bucket, arn="arn:aws:s3:::" + bucket))])
                      for kind, attrs in storage_fixture().items()]
         with self.assertRaisesRegex(provision.PlanError, "incomplete stack"):
             storage.state(dict(resources=resources), BACKEND)
@@ -2292,6 +2298,7 @@ class StackDispatch(unittest.TestCase):
     def test_first_storage_and_stack_one_review(self):
         prior_installation = deploy_product.prior_installation
         self.product_route(full=True)
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
         self.prior.side_effect = prior_installation
         self.missing_storage = True
         output = self.work / "output"
@@ -2660,9 +2667,9 @@ class StackDispatch(unittest.TestCase):
                     self.assertIn("invalid current run", self.dispatch(mode, 1))
         self.assertFalse(self.verbs or self.objects)
 
-    def test_apply_rejects_retry_or_unavailable_run(self):
+    def test_apply_rejects_mismatched_attempt_or_unavailable_run(self):
         self.inspect()
-        self.dispatch("bind", 1, GITHUB_RUN_ATTEMPT="2")
+        self.assertIn("invalid current run", self.dispatch("bind", 1, GITHUB_RUN_ATTEMPT="2"))
         with patch.object(provision, "github", side_effect=subprocess.TimeoutExpired("gh", 90)):
             self.dispatch("bind", 1)
         with patch.object(provision, "github", side_effect=PermissionError):

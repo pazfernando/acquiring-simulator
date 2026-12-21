@@ -66,8 +66,7 @@ def verify_source(environ, event="workflow_dispatch"):
     require(environ.get("GITHUB_ACTIONS") == "true" and environ.get("GITHUB_EVENT_NAME") == event
             and environ.get("GITHUB_REPOSITORY") == TEST_REPOSITORY
             and environ.get("GITHUB_REF") == "refs/heads/main"
-            and environ.get("GITHUB_REF_PROTECTED") == "true"
-            and environ.get("GITHUB_RUN_ATTEMPT") == "1",
+            and environ.get("GITHUB_REF_PROTECTED") == "true",
             "unexpected trigger or unprotected test revision")
     require(command("git", "rev-parse", "HEAD").decode().strip() == environ["GITHUB_SHA"],
             "checked-out source differs from the dispatch")
@@ -933,7 +932,7 @@ def check_plan(plan, binding, inputs, fresh, read, env):
         address, change = item["address"], item["change"]
         actions = change["actions"]
         require(not item.get("previous_address") and change.get("importing") is None
-                and not item.get("deposed") and address not in changes, "move, import or deposed resource")
+                and address not in changes, "move, import or duplicate resource")
         if item["mode"] == "data":
             require(actions in (["read"], ["no-op"]), "unexpected data action")
             continue
@@ -1052,15 +1051,16 @@ def operation(environ):
     """Verify the active dispatch; GitHub gates each job through its Environment."""
     run, job = environ["GITHUB_RUN_ID"], environ["GITHUB_JOB"]
     action = environ["OPERATION"]
+    attempt = environ["GITHUB_RUN_ATTEMPT"]
     require(action in ("PLAN", "APPLY") and re.fullmatch("[1-9][0-9]*", run)
-            and environ["GITHUB_RUN_ATTEMPT"] == "1", "invalid dispatch")
+            and re.fullmatch("[1-9][0-9]*", attempt), "invalid dispatch")
     record = github(f"actions/runs/{run}")
     require(matches_id(record["id"], int(run)) and all(record[k] == v for k, v in {
         "event": "workflow_dispatch", "head_branch": "main",
         "head_sha": environ["GITHUB_SHA"], "path": ".github/workflows/deploy-product.yml",
-        "run_attempt": 1, "status": "in_progress", "conclusion": None,
+        "status": "in_progress", "conclusion": None,
     }.items()) and all(matches_id(record[key]["id"], 1464183820) for key in ("repository", "head_repository"))
-            and type(record["run_attempt"]) is int, "invalid current run")
+            and matches_id(record["run_attempt"], int(attempt)), "invalid current run")
     require(job == "writer", "outside protected TEST writer")
     return run
 

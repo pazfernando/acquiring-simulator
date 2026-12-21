@@ -670,7 +670,7 @@ def stack_functions(snapshot, account):
         address = f'{row["module"]}.aws_lambda_function.{row["name"]}'
         instance, = row["instances"]
         require(address in RELEASE_FUNCTION_NAMES and
-                not {"index_key", "deposed", "status"} & instance.keys(), "foreign TEST function")
+                "index_key" not in instance, "foreign TEST function")
         name = RELEASE_FUNCTION_NAMES[address]
         require(name not in result, "duplicate TEST function")
         v = instance["attributes"]
@@ -711,9 +711,8 @@ def release_outputs(snapshot, binding, *, writer_base=None):
         if len(resources) != 1 or len(resources[0]["instances"]) != 1:
             raise PlanError("missing or ambiguous TEST resource")
         instance = resources[0]["instances"][0]
-        if ({"deposed", "status"} & instance.keys() or
-                (type(instance.get("index_key")) is not int or instance["index_key"] != 0
-                 if indexed else "index_key" in instance)):
+        if (type(instance.get("index_key")) is not int or instance["index_key"] != 0
+                if indexed else "index_key" in instance):
             raise PlanError("unexpected TEST instance")
         return instance["attributes"]
 
@@ -813,7 +812,7 @@ def release_outputs(snapshot, binding, *, writer_base=None):
     instance, = keys[0]["instances"]
     key = instance["attributes"]
     arn = key["arn"]
-    if ({"deposed", "status", "index_key"} & instance.keys() or key["key_usage"] != "SIGN_VERIFY"
+    if ("index_key" in instance or key["key_usage"] != "SIGN_VERIFY"
             or key["customer_master_key_spec"] != "ECC_NIST_EDWARDS25519" or key["is_enabled"] is not True
             or key["multi_region"] is not False or not matches(f"arn:aws:kms:{REGION}:{binding['account']}:key/{UUID}", arn)
             or public_string("issuer_key_sha256") != hashlib.sha256(arn.encode()).hexdigest()):
