@@ -70,22 +70,38 @@ ISSUER = "aws_kms_key.issuer"
 SOURCE_DENY = "aws_iam_role_policy.issuer_source"
 
 
-def check_issuer_plan(plan, account, fresh, error):
+def issuer_arn(account, arn):
+    return isinstance(arn, str) and re.fullmatch(
+        rf"arn:aws:kms:us-east-2:{account}:key/[0-9a-f]{{8}}-(?:[0-9a-f]{{4}}-){{3}}[0-9a-f]{{12}}", arn)
+
+
+def check_issuer_plan(plan, account, fresh, error, inventory=None):
     rows = {r["address"]: r for r in plan["resource_changes"] if r["mode"] == "managed"}
     prior = (plan.get("prior_state") or {}).get("values", {}).get("root_module", {}).get("resources", [])
     for address, kind in ((ISSUER, "aws_kms_key"), (SOURCE_DENY, "aws_iam_role_policy")):
         row = rows.get(address)
-        if not row or row["type"] != kind or row["change"]["actions"] != (["create"] if fresh else ["no-op"]):
+        exists = address in inventory if inventory is not None else not fresh
+        if not row or row["type"] != kind or row["change"]["actions"] != (["no-op"] if exists else ["create"]):
             raise error("missing or changed TEST issuer identity")
         old = [r for r in prior if r.get("address") == address]
-        if fresh and old or not fresh and (len(old) != 1 or old[0].get("mode") != "managed"
+        if not exists:
+            if old or row["change"]["before"] is not None:
+                raise error("unexpected prior TEST issuer identity")
+            continue
+        if (fresh or len(old) != 1 or old[0].get("mode") != "managed"
                 or old[0]["type"] != kind or old[0]["values"] != row["change"]["before"]
                 or row["change"]["before"] != row["change"]["after"]):
             raise error("unverified prior TEST issuer identity")
     key = rows[ISSUER]["change"]["after"]
     arn = key.get("arn")
-    if not fresh and (not re.fullmatch(rf"arn:aws:kms:us-east-2:{account}:key/[0-9a-f]{{8}}-(?:[0-9a-f]{{4}}-){{3}}[0-9a-f]{{12}}", arn or "")
-                      or key.get("key_id") != arn.split("/")[-1]):
+    creating = rows[ISSUER]["change"]["actions"] == ["create"]
+    if creating:
+        if (arn is not None or key.get("key_id") is not None or key.get("id") is not None
+                or rows[SOURCE_DENY]["change"]["actions"] != ["create"]):
+            raise error("unexpected TEST issuer adoption or retarget")
+    elif (not issuer_arn(account, arn) or key.get("key_id") != arn.split("/")[-1]
+          or key.get("id", key["key_id"]) != key["key_id"]
+          or inventory is not None and arn != inventory[ISSUER]):
         raise error("missing prior TEST issuer ARN")
     key_policy, source_policy = issuer_policies(account, arn)
     source = rows[SOURCE_DENY]["change"]
@@ -95,32 +111,47 @@ def check_issuer_plan(plan, account, fresh, error):
             or rows[ISSUER]["change"].get("after_unknown", {}).get("policy")
             or after.get("name") != "test-issuer-source"
             or not (after.get("role") == "acq-sim-test-issuer"
-                    or fresh and after.get("role") is None and unknown.get("role") is True)
-            or not (fresh and not arn and after.get("policy") is None and unknown.get("policy") is True
+                    or source["actions"] == ["create"] and after.get("role") is None and unknown.get("role") is True)
+            or not (creating and after.get("policy") is None and unknown.get("policy") is True
                     or arn and not unknown.get("policy") and policy_matches(after.get("policy"), source_policy))):
         raise error("unverified TEST signing or source restriction")
     verify_iam_template(SOURCE / "test-diagnostic/iam.tftpl")
 
 
 def check_issuer_state(snapshot, account, error):
-    prior, rows = [], []
+    rows = {}
     for resource in snapshot["resources"]:
         if resource["mode"] != "managed":
             continue
         address = resource["type"] + "." + resource["name"]
         if address not in (ISSUER, SOURCE_DENY):
             continue
-        if resource.get("module") or len(resource["instances"]) != 1 or any(r["address"] == address for r in rows):
+        if resource.get("module") or len(resource["instances"]) != 1 or address in rows:
             raise error("ambiguous TEST signing state")
         instance = resource["instances"][0]
         if "index_key" in instance:
             raise error("unusable TEST signing state")
-        values = instance["attributes"]
-        row = dict(address=address, mode="managed", type=resource["type"])
-        prior.append(row | dict(values=values))
-        rows.append(row | dict(change=dict(before=values, after=values, actions=["no-op"])))
-    check_issuer_plan(dict(resource_changes=rows, prior_state={"values":{"root_module":{"resources":prior}}}),
-                      account, False, error)
+        rows[address] = instance["attributes"]
+    # Keep only the identity needed to bind the refreshed plan to the backend.
+    key = rows.get(ISSUER, {})
+    arn = key.get("arn")
+    if ISSUER in rows and (not issuer_arn(account, arn) or key.get("key_id") != arn.split("/")[-1]
+                           or key.get("id", key["key_id"]) != key["key_id"]
+                           or not policy_matches(key.get("policy"), issuer_policies(account, arn)[0])):
+        raise error("unverified TEST signing key")
+    if SOURCE_DENY in rows:
+        source = rows[SOURCE_DENY]
+        if ISSUER not in rows:
+            from terraform_test_plan import strict_json
+            try:
+                arn = strict_json(source["policy"])["Statement"][0]["Resource"]
+            except (ValueError, KeyError, IndexError, TypeError):
+                raise error("invalid TEST issuer target") from None
+        if (not issuer_arn(account, arn) or source.get("name") != "test-issuer-source"
+                or source.get("role") != "acq-sim-test-issuer"
+                or not policy_matches(source.get("policy"), issuer_policies(account, arn)[1])):
+            raise error("unverified TEST issuer source restriction")
+    return dict.fromkeys(rows, arn)
 
 
 def supply():

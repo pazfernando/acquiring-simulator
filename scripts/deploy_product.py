@@ -180,7 +180,8 @@ def ownership(call, binding, data, specs, functions):
     if generation is None:
         require(all(v["previous_sha256_b64"] == stack.INACTIVE_B64 for v in functions.values()),
                 "unproven initial TEST code")
-        return {name: spec | {"new": True} for name, spec in specs.items()}, assets, stack.fingerprint(None)
+        return {name: spec | {"new": True} for name, spec in (specs or {}).items()}, assets, stack.fingerprint(None)
+    require(specs is not None, "cannot verify serving TEST installation without issuer key")
     # The exclusive, conditional-write ZIP bucket is the software source. Resolve
     # the serving manifest, never a latest timestamp or a Terraform creation hash.
     stack.release_storage.verify(call, binding)
@@ -206,6 +207,9 @@ def prior_installation(call, env, binding, state, bundle):
     if state is None:
         return stack.fingerprint(None)
     data = state["resources"]
+    if state.get("issuer") == {}:
+        # Without a key we cannot authenticate a serving backend configuration.
+        return ownership(call, binding, data, None, live_functions(call, state))[2]
     stack.bootstrap_evidence("services")["issuer_key_arn"] = state["issuer_key_arn"]
     inputs = stack.test_preview.basic_inputs(env, binding) | {n + "_api_id": data[n + "_api_id"] for n in BACKENDS}
     runtime = stack.product_release(inputs | dict(candidate=env["CANDIDATE"], release_role=binding["role"]), bundle)

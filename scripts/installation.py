@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from functools import cache
 
 from terraform_test_plan import (IDENTITY, REGION, SESSION, PlanError, backend_args, UUID, READBACK_LABELS,
-                                 matches)
+                                 matches, MissingIssuerSource, ISSUER_SOURCE_READ)
 from test_terraform_root import supply, keycloak_image, issuer_policies, policy_matches
 from verify_test_release import ReleaseRefused, require
 
@@ -16,7 +16,7 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def verify_issuer_key(read, account, arn):
+def verify_signing_key(read, account, arn):
     require(matches(f"arn:aws:kms:{REGION}:{account}:key/{UUID}", arn), "foreign TEST issuer key")
     meta = read("kms", "describe-key", "--key-id", arn)["KeyMetadata"]
     public = read("kms", "get-public-key", "--key-id", arn)
@@ -29,17 +29,33 @@ def verify_issuer_key(read, account, arn):
     der = base64.b64decode(public["PublicKey"], validate=True)
     require(len(der) == 44 and der.startswith(bytes.fromhex("302a300506032b6570032100")),
             "invalid issuer public key")
-    key, deny = issuer_policies(account, arn)
+    key, _ = issuer_policies(account, arn)
     policy = read("kms", "get-key-policy", "--key-id", arn, "--policy-name", "default")
     grants = read("kms", "list-grants", "--key-id", arn)
-    role = read("iam", "get-role-policy", "--role-name", "acq-sim-test-issuer",
-                "--policy-name", "test-issuer-source")
     require(policy_matches(policy.get("Policy"), key) and grants.get("Grants") == []
-            and not grants.get("NextToken") and not grants.get("Truncated")
-            and role.get("RoleName") == "acq-sim-test-issuer" and role.get("PolicyName") == "test-issuer-source"
+            and not grants.get("NextToken") and not grants.get("Truncated"),
+            "unverified TEST key policy or grants")
+    return hashlib.sha256(der).hexdigest()
+
+
+def verify_prior_issuer(read, account, arn):
+    """The plan creates the restriction. Keep the live drift check before mutation."""
+    public = verify_signing_key(read, account, arn) if arn is not None else None
+    try:
+        read(*ISSUER_SOURCE_READ)
+    except MissingIssuerSource:
+        return public
+    raise PlanError("unowned TEST issuer policy")
+
+
+def verify_issuer_key(read, account, arn):
+    public = verify_signing_key(read, account, arn)
+    _, deny = issuer_policies(account, arn)
+    role = read(*ISSUER_SOURCE_READ)
+    require(role.get("RoleName") == "acq-sim-test-issuer" and role.get("PolicyName") == "test-issuer-source"
             and policy_matches(json.dumps(role.get("PolicyDocument")), deny),
             "unverified TEST key policy, grants or issuer role restriction")
-    return hashlib.sha256(der).hexdigest()
+    return public
 
 
 def scope(binding, domain, zone):

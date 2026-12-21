@@ -439,6 +439,18 @@ sys.exit({code})
 
 
 class ProvisioningChecks(unittest.TestCase):
+    def test_only_service_confirmed_missing_issuer_policy_is_distinct(self):
+        from terraform_test_plan import MissingIssuerSource
+        args = ("iam", "get-role-policy", "--role-name", "acq-sim-test-issuer",
+                "--policy-name", "test-issuer-source")
+        absent = b"An error occurred (NoSuchEntity) when calling the GetRolePolicy operation: Not found"
+        for code, out, err in ((254, b"", absent), (254, b"", absent.replace(b"NoSuchEntity", b"AccessDenied")),
+                               (254, b"", absent+b"\nextra"), (1, b"", absent), (254, b"{}", absent)):
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], code, out, err)):
+                with self.assertRaises(provision.PlanError) as exc:
+                    provision.aws_json({}, "TEST issuer readback", *args)
+                self.assertEqual(isinstance(exc.exception, MissingIssuerSource), (code, out, err) == (254, b"", absent))
+
     def test_storage_key_unknown_is_only_for_absent_create_values(self):
         storage = provision.release_storage
         rows, views = [], []
@@ -605,8 +617,25 @@ class ProvisioningChecks(unittest.TestCase):
         resources = [dict(mode="managed", type=row["type"], name=row["address"].split(".")[1],
                           instances=[dict(attributes=row["change"]["after"], status="tainted", deposed="old")])
                      for row in changes[-2:]]
-        check_issuer_state(dict(resources=resources), BACKEND["account"], provision.PlanError)
-        for subset in ([],resources[:1],resources[1:],resources*2):
+        inventory = check_issuer_state(dict(resources=resources), BACKEND["account"], provision.PlanError)
+        # Even internally consistent refreshed views cannot silently lose or replace the key.
+        for replacement in (False, True):
+            unsafe = deepcopy(plan)
+            if replacement:
+                unsafe = json.loads(json.dumps(unsafe).replace("000000000001", "000000000002"))
+            else:
+                unsafe["prior_state"]["values"]["root_module"]["resources"].clear()
+                for row in unsafe["resource_changes"][-2:]:
+                    row["change"].update(before=None, actions=["create"])
+                key, source = [r["change"] for r in unsafe["resource_changes"][-2:]]
+                del key["after"]["arn"], key["after"]["key_id"], source["after"]["policy"]
+                source["after_unknown"] = {"policy": True}
+            with self.assertRaises(provision.PlanError):
+                provision.check_plan(unsafe, BACKEND | {"state": {"issuer": inventory}}, inputs, False, None, {})
+        for subset in ([], resources[:1], resources[1:]):
+            self.assertEqual(len(check_issuer_state(dict(resources=subset), BACKEND["account"], provision.PlanError)),
+                             len(subset))
+        for subset in (resources*2, [resources[0] | {"instances": []}], [resources[1] | {"module": "module.other"}]):
             with self.assertRaises(provision.PlanError):
                 check_issuer_state(dict(resources=subset), BACKEND["account"], provision.PlanError)
         for index, delta in [(-2,dict(actions=["create"],before=None)),(-1,dict(actions=["update"])),
@@ -1097,6 +1126,33 @@ class StackDispatch(unittest.TestCase):
                                                            "address": "random_password.origin_verify",
                                                            "values": {"result": "private diagnostic"}}]}}}}
             signing_fixture(plan, bool(self.state and self.state != "storage"))
+            if getattr(self, "missing_issuer", None):
+                missing = self.missing_issuer
+                prior = plan["prior_state"]["values"]["root_module"]
+                prior["resources"] = [r for r in prior["resources"] if r["address"] not in missing]
+                for row in changes:
+                    address = row["address"]
+                    change_set = row["change"]
+                    if address in missing:
+                        change_set.update(actions=["create"], before=None)
+                    if ISSUER in missing and address == ISSUER:
+                        for field in ("arn", "key_id"):
+                            del change_set["after"][field]
+                        change_set["after_unknown"] = dict(arn=True, key_id=True)
+                    if ISSUER in missing and address == SOURCE_DENY:
+                        if SOURCE_DENY not in missing:
+                            change_set.update(actions=["update"])
+                        del change_set["after"]["policy"]
+                        change_set["after_unknown"] = dict(policy=True)
+                if ISSUER in missing:
+                    plan["output_changes"]["issuer_key_sha256"].update(
+                        actions=["create"], before=None, after=None, after_unknown=True)
+                    del plan["planned_values"]["outputs"]["issuer_key_sha256"]["value"]
+                else:
+                    from test_deploy_product import IDS
+                    digest = IDS["issuer_key_sha256"]
+                    plan["output_changes"]["issuer_key_sha256"].update(before=digest, after=digest)
+                    plan["planned_values"]["outputs"]["issuer_key_sha256"]["value"] = digest
             if getattr(self, "missing_storage", False):
                 plan.pop("prior_state")
             if self.state == "storage" or self.state and hasattr(self, "missing_storage"):
@@ -1411,7 +1467,7 @@ class StackDispatch(unittest.TestCase):
                 self.assertFalse(self.verbs)
 
     def check_cursor_admission(self, config):
-        from test_deploy_product import IDS
+        from test_deploy_product import ProductGate, KEY
         account = BACKEND["account"]
         name = "/acq-sim/test/history-cursor"
         arn = f"arn:aws:secretsmanager:us-east-2:{account}:secret:{name}-ABC123"
@@ -1451,14 +1507,28 @@ class StackDispatch(unittest.TestCase):
         duplicate["instances"][0]["attributes"]["timeout"] = 60
         with self.assertRaisesRegex(ReleaseRefused, "duplicate TEST function"):
             config.stack_functions(dict(resources=[duplicate, *functions]), account)
-        # This reduced snapshot exercises cursor and Lambda ownership, not REST or KMS discovery.
-        self.enterContext(patch.object(config, "release_outputs", return_value=IDS))
-        self.enterContext(patch.object(provision.installation, "verify_issuer_key", return_value="a"*64))
+        key_policy, deny = issuer_policies(account, KEY)
+        common = dict(KeyUsage="SIGN_VERIFY", KeySpec=ISSUER_CURVE, SigningAlgorithms=["ED25519_SHA_512"])
+        der = bytes.fromhex("302a300506032b6570032100") + bytes(range(32))
+        kms = {
+            "describe-key": {"KeyMetadata": dict(common, Arn=KEY, KeyState="Enabled", KeyManager="CUSTOMER",
+                                                  Origin="AWS_KMS", MultiRegion=False)},
+            "get-public-key": dict(common, KeyId=KEY, PublicKey=base64.b64encode(der).decode()),
+            "get-key-policy": {"Policy": json.dumps(key_policy)},
+            "list-grants": {"Grants": []},
+        }
         lookup = provision.aws_json
 
-        def attempt(pair, valid=False, *, drift=False):
+        def attempt(pair, valid=False, *, drift=False, missing=(), refusal=None, foreign=False, collision=False):
+            self.missing_issuer = missing
+            snapshot = ProductGate.output_snapshot()
+            rest = [r for r in snapshot["resources"] if r["type"] != "aws_kms_key"]
+            signing = [r for r in signing_state if r["type"]+"."+r["name"] not in missing]
+            if ISSUER in missing:
+                del snapshot["outputs"]["issuer_key_sha256"]
             body = json.dumps(dict(version=4, serial=7, lineage="12345678-1234-1234-1234-123456789012",
-                                   resources=[journal, *subnets, *signing_state, *functions, *pair])).encode()
+                                   outputs=snapshot["outputs"],
+                                   resources=[journal, *subnets, *signing, *functions, *rest, *pair])).encode()
             head = dict(ContentLength=len(body), VersionId=self.state, ServerSideEncryption="AES256")
 
             self.state_size = len(body)
@@ -1467,13 +1537,24 @@ class StackDispatch(unittest.TestCase):
                 head["ETag"] = '"state"'
 
             def state_read(env, stage, service, action, *args, **kwargs):
+                if service == "kms":
+                    self.assertNotIn(ISSUER, missing)
+                    self.assertEqual(args[:2], ("--key-id", KEY))
+                    return kms[action]
+                if service == "iam":
+                    self.assertEqual(action, "get-role-policy")
+                    if SOURCE_DENY not in missing:
+                        return dict(RoleName="acq-sim-test-issuer", PolicyName="test-issuer-source", PolicyDocument=deny)
+                    if collision:
+                        return {"PolicyDocument": {}}
+                    raise config.MissingIssuerSource("absent")
                 if service == "lambda":
                     if action == "list-aliases":
                         return {"Aliases": []}
                     self.assertEqual(action, "get-function-configuration")
                     self.assertIn(args[-1].split(":")[-1], configs)
                     return configs[args[-1].split(":")[-1]] | dict(State="Active", LastUpdateStatus="Successful",
-                        CodeSha256=provision.INACTIVE_B64, RevisionId="fixture", Version="$LATEST")
+                        CodeSha256="A"*43+"=" if foreign else provision.INACTIVE_B64, RevisionId="fixture", Version="$LATEST")
                 if action in ("get-bucket-location", "list-object-versions"):
                     return self.aws(env, stage, service, action, *args)
                 for flag, field in (("--expected-bucket-owner", account), ("--region", "us-east-1"),
@@ -1496,10 +1577,16 @@ class StackDispatch(unittest.TestCase):
                 return (state_read if service == "lambda" else lookup)(env, stage, service, *args, **kwargs)
 
             with patch.object(config, "aws_json", state_read), patch.object(provision, "aws_json", read):
-                result = self.dispatch("execute", expected=0 if valid and not drift else 1)
+                result = self.dispatch("execute", expected=0 if valid and not drift and not refusal else 1)
+                if missing:
+                    with self.assertRaisesRegex(provision.PlanError, "issuer source restriction|signing inventory"):
+                        config.read_state({}, BACKEND | dict(state_version=self.state, base_domain="test.example",
+                                                            backend_region="us-east-1", release_outputs=True), self.work)
             self.assertEqual(self.verbs, ["init", "validate", "plan", "show"] if valid else [])
             success = "No changes." if self.noop else "Changes detected"
-            self.assertIn("backend changed" if drift else success if valid else "cursor state", result)
+            self.assertIn(refusal or ("backend changed" if drift else success if valid else "cursor state"), result)
+            if valid and not drift and not refusal:
+                self.assertEqual((self.work / "output").read_text().splitlines()[-1], "outcome=inspected")
             self.assertNotIn(arn, result)
             self.assertNotIn(key, result)
 
@@ -1511,6 +1598,15 @@ class StackDispatch(unittest.TestCase):
         attempt([], True)
         self.state = "v1"
         attempt([], True)
+        attempt([], True, missing={SOURCE_DENY})
+        attempt([], True, missing={ISSUER, SOURCE_DENY})
+        attempt([], True, missing={ISSUER}, refusal="changed TEST issuer identity")
+        attempt([], True, missing={SOURCE_DENY}, collision=True, refusal="unowned TEST issuer policy")
+        with patch.dict(kms, {"list-grants": {"Grants": [{}]}}):
+            attempt([], True, missing={SOURCE_DENY}, refusal="unverified TEST key policy")
+        attempt([], True, missing={ISSUER, SOURCE_DENY}, foreign=True, refusal="unproven initial TEST code")
+        with patch.object(deploy_product, "serving_generation", return_value=("a"*64, {})):
+            attempt([], True, missing={ISSUER, SOURCE_DENY}, refusal="without issuer key")
         self.noop = True
         attempt([], True)
         self.noop = False
