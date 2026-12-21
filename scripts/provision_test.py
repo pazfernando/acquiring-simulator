@@ -306,6 +306,21 @@ def inventory_summary(environ, plan, binding):
         add(row["address"], row["change"], row.get("module_address", "stack").removeprefix("module."), row["type"])
     for name, change in sorted(plan.get("output_changes", {}).items()):
         add("output." + name, change, "stack", "output")
+    if plan.get("resource_drift"):
+        lines.extend(["", "### Resource drift", "", "| Address | Changed fields |", "|---|---|"])
+        for row in plan["resource_drift"]:
+            address = row["address"]
+            base, marker, index = address.partition("[")
+            if not matches(r"(?:module\.[A-Za-z_][A-Za-z0-9_-]*\.)*(?:data\.)?"
+                           r"[a-z_][a-z_0-9]*\.[A-Za-z_][A-Za-z0-9_-]*", base):
+                address = "[redacted]"
+            elif marker and not matches(r"[0-9]+\]", index):
+                address = base + "[redacted]"
+            change = row["change"]
+            before, after = change["before"] or {}, change["after"] or {}
+            changed = {k for k in before.keys() | after.keys()
+                       if k not in before or k not in after or not same_value(before[k], after[k])}
+            lines.append(f"| `{address}` | {labels(changed)} |")
     with open(environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
         print(*lines, "", sep="\n", file=summary)
     return totals

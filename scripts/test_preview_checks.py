@@ -203,12 +203,19 @@ class PreviewChecks(unittest.TestCase):
                              ["us-east-2", "us-east-1"])
             return result
 
+        for key in ("RSA-2048", "RSA_2048", "EC_prime256v1"):
+            pair = [cert | dict(KeyAlgorithm=key) for cert in (ohio, viewer)]
+            selected = run(pair[:1], pair[1:])
+            self.assertEqual(selected["existing_certificate"], ohio["CertificateArn"])
+            self.assertEqual(selected["viewer_certificate"], viewer["CertificateArn"])
+            preview.ready_certificates(MagicMock(side_effect=[{"Certificate": c} for c in pair]), selected)
+
         for cert, role in ((ohio, "regional"), (viewer, "viewer")):
             def inventory(group):
                 return run(group, []) if role == "regional" else run([], group)
 
             for key in ("RSA_1024", "RSA_3072", "RSA_4096", "EC_secp384r1", "EC_secp521r1",
-                        "unknown", None, [], "omitted", "status"):
+                        "RSA-4096", "rsa-2048", "RSA-2048 ", "unknown", None, [], "omitted", "status"):
                 bad = cert | dict(KeyAlgorithm=key, CertificateArn=cert["CertificateArn"][:-1] + "0")
                 if key == "omitted":
                     del bad["KeyAlgorithm"]
