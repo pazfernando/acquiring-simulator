@@ -59,11 +59,12 @@ def existing(snapshot, binding):
                       and subnets.setdefault(index, attrs["availability_zone"]) == attrs["availability_zone"],
                       "ambiguous test subnet placement")
             if kind == "aws_acm_certificate":
-                check(not module and resource["name"] in ("test", "viewer") and instance["index_key"] == 0
-                      and attrs["domain_name"] == "*." + binding["base_domain"], "foreign certificate")
+                check(resource["name"] in ("test", "viewer"), "foreign certificate address")
                 region = REGION if resource["name"] == "test" else "us-east-1"
+                check(not module and instance["index_key"] == 0 and attrs["domain_name"] == "*." + binding["base_domain"],
+                      f"{role(region)} certificate: foreign managed address or primary name")
                 check(matches(rf"arn:aws:acm:{region}:{binding['account']}:certificate/{UUID}", attrs["arn"]),
-                      "foreign managed certificate")
+                      f"{role(region)} certificate: foreign managed ARN")
                 certs.append(attrs["arn"])
     check(len(certs) <= 2 and len(set(subnets.values())) == len(subnets), "ambiguous test foundation")
     check(len(challenges) <= min(1, len(certs)), "incomplete wildcard validation ownership")
@@ -71,13 +72,22 @@ def existing(snapshot, binding):
             "challenges": challenges}
 
 
+def acm_read(read, action, region, *args):
+    try:
+        return read("acm", action, "--region", region, *args)
+    except PlanError:
+        raise PlanError(f"ACM {action} read failed") from None
+
+
 def certificate_summaries(read, region):
     # Use CLI continuation tokens with the same page boundary on every read.
     continuation = ()
     tokens = set()
     while True:
-        page = read("acm", "list-certificates", "--region", region,
-                    "--includes", "keyTypes=RSA_2048,EC_prime256v1", "--max-items", "100", *continuation)
+        # Inventory must include incompatible wildcards; filter only after SAN matching.
+        page = acm_read(read, "list-certificates", region, "--includes",
+                        "keyTypes=RSA_1024,RSA_2048,RSA_3072,RSA_4096,EC_prime256v1,EC_secp384r1,EC_secp521r1",
+                        "--max-items", "100", *continuation)
         summaries = page["CertificateSummaryList"]
         check(isinstance(summaries, list), "invalid certificate listing")
         yield from summaries
@@ -134,15 +144,20 @@ def discover(read, inputs, state):
     selected, evidence = {}, {}
     for region, key in ((REGION, "existing_certificate"), ("us-east-1", "viewer_certificate")):
         managed = [arn for arn in owned if arn.split(":")[3] == region]
-        selected[key], evidence[key] = select_certificate(read, inputs, region, managed, challenges, shared)
+        try:
+            selected[key], evidence[key] = select_certificate(read, inputs, region, managed, challenges, shared)
+        except PlanError as exc:
+            raise PlanError(f"{role(region)} certificate: {exc}") from None
+        except (KeyError, TypeError, AttributeError):
+            raise PlanError(f"{role(region)} certificate: malformed ACM response") from None
     # A reused certificate's challenge is evidence even when DNS is missing.
     reused = None
     reused_keys = [key for key, arn in selected.items() if arn is not None]
     if len(reused_keys) == 1:
         challenge = evidence[reused_keys[0]]
-        check(challenge, "missing reused ACM challenge")
-        name, value = challenge
-        reused = [name, "CNAME", value]
+        if challenge:
+            name, value = challenge
+            reused = [name, "CNAME", value]
     external = None
     if None in selected.values() and not challenges:
         for challenge in shared:
@@ -158,6 +173,40 @@ def discover(read, inputs, state):
                                 "reused_challenge": reused}
 
 
+def role(region):
+    return "regional" if region == REGION else "viewer"
+
+
+def describe(read, region, arn):
+    cert = acm_read(read, "describe-certificate", region, "--certificate-arn", arn)["Certificate"]
+    sans = cert["SubjectAlternativeNames"]
+    check(cert["CertificateArn"] == arn and isinstance(cert["DomainName"], str) and cert["DomainName"],
+          "ACM identity mismatch")
+    check(isinstance(sans, list) and sans and all(isinstance(n, str) and n for n in sans), "invalid SAN list")
+    return cert, {name.lower() for name in sans}
+
+
+def compatible(cert):
+    check(cert.get("Type") == "AMAZON_ISSUED", "unsupported certificate type")
+    check(cert.get("KeyAlgorithm") in ("RSA_2048", "EC_prime256v1"), "unsupported key algorithm")
+    check(isinstance(cert.get("Status"), str) and cert["Status"].strip(), "invalid ACM status")
+
+
+def wildcard_challenge(cert, wildcard):
+    options = cert.get("DomainValidationOptions", [])
+    check(isinstance(options, list), "invalid ACM challenge list")
+    options = [v for v in options if v["DomainName"].lower() == wildcard]
+    check(len(options) <= 1, "ambiguous ACM challenge")
+    if not options or "ResourceRecord" not in options[0]:
+        return None, False
+    record = options[0]["ResourceRecord"]
+    check(record.get("Type") == "CNAME", "incompatible ACM challenge type")
+    name, value = record["Name"].lower().removesuffix("."), record["Value"].removesuffix(".")
+    check(name.startswith("_") and name.partition(".")[2] == wildcard[2:] and value.strip(),
+          "invalid ACM challenge record")
+    return [name, value], options[0].get("ValidationStatus") == "SUCCESS"
+
+
 def select_certificate(read, inputs, region, owned, challenges, shared):
     base = inputs["base_domain"]
     candidates = []
@@ -166,56 +215,69 @@ def select_certificate(read, inputs, region, owned, challenges, shared):
     for summary in certificate_summaries(read, region):
         primary = summary["DomainName"].lower()
         names = summary.get("SubjectAlternativeNameSummaries")
-        check(names is None or isinstance(names, list), "invalid certificate SAN summary")
+        check(primary and (names is None or isinstance(names, list) and all(isinstance(n, str) and n for n in names)),
+              "invalid certificate SAN summary")
         advertised = primary == wildcard or any(n.lower() == wildcard for n in names or [])
         if not advertised and names and summary.get("HasAdditionalSubjectAlternativeNames") is False:
             continue
         arn = summary["CertificateArn"]
         check(matches(rf"arn:aws:acm:{region}:{inputs['aws_account_id']}:certificate/{UUID}", arn),
-              "foreign certificate")
-        cert = read("acm", "describe-certificate", "--region", region, "--certificate-arn", arn)["Certificate"]
-        sans = cert["SubjectAlternativeNames"]
-        check(cert["CertificateArn"] == arn and cert["DomainName"].lower() == primary
-              and isinstance(sans, list) and sans, "unverified certificate identity")
-        if wildcard not in {name.lower() for name in sans}:
-            check(not advertised, "unverified wildcard certificate")
+              "foreign certificate ARN")
+        cert, sans = describe(read, region, arn)
+        check(cert["DomainName"].lower() == primary, "primary name mismatch")
+        if wildcard not in sans:
+            check(not advertised, "advertised wildcard missing from full SAN list")
             continue
-        now = time.time()
-        pending = arn in owned and cert["Status"] == "PENDING_VALIDATION"
-        check(cert["Type"] == "AMAZON_ISSUED"
-              and cert["KeyAlgorithm"] in ("RSA_2048", "EC_prime256v1")
-              and (pending or issued(cert, now)),
-              "unverified wildcard certificate")
+        compatible(cert)
         candidates.append(arn)
         if arn in owned:
             check(primary == wildcard, "unexpected managed wildcard identity")
-        options = [v for v in cert.get("DomainValidationOptions", []) if v["DomainName"].lower() == wildcard]
-        if pending and not any("ResourceRecord" in v for v in options):
-            continue
-        if any("ResourceRecord" in option for option in options) or arn in owned:
-            check(len(options) == 1 and (pending or options[0]["ValidationStatus"] == "SUCCESS")
-                  and options[0].get("ResourceRecord", {}).get("Type") == "CNAME", "unverified ACM challenge")
-            record = options[0]["ResourceRecord"]
-            challenge = [record["Name"].lower().removesuffix("."), record["Value"].removesuffix(".")]
-            check(challenge[0].startswith("_") and challenge[0].partition(".")[2] == base
-                  and (not challenges or challenges == [challenge]) and (not shared or challenge == shared[0]),
-                  "unverified ACM challenge")
+        challenge, _ = wildcard_challenge(cert, wildcard)
+        if challenge:
+            check((not challenges or challenges == [challenge]) and (not shared or challenge == shared[0]),
+                  "conflicting ACM challenge")
             shared.append(challenge)
-    check(len(candidates) <= 1 and (not owned or owned == candidates), "ambiguous wildcard ownership")
+    check(len(candidates) <= 1, "ambiguous wildcard ownership")
+    check(not owned or owned == candidates, "managed wildcard ownership mismatch or missing certificate")
     return (candidates[0] if candidates and not owned else None), challenge
 
 
-def issued(cert, now):
-    return (cert["Status"] == "ISSUED" and datetime.fromisoformat(cert["NotBefore"]).timestamp() <= now
-            and datetime.fromisoformat(cert["NotAfter"]).timestamp() > now + 86400)
-
-
-def ready_certificates(read, inputs, outputs, owned):
+def ready_certificates(read, inputs, outputs=None, owned=(), *, bound_arns=None):
+    """Check external reuse, applied outputs, or the same ARNs after handoff digest verification."""
+    wildcard = "*." + inputs["base_domain"]
     for region, key, output in ((REGION, "existing_certificate", "test_certificate_arn"),
                                 ("us-east-1", "viewer_certificate", "viewer_certificate_arn")):
-        arn = outputs[output]["value"]
-        check(matches(rf"arn:aws:acm:{region}:{inputs['aws_account_id']}:certificate/{UUID}", arn)
-              and (arn == inputs[key] if inputs[key] else arn in owned), "unexpected TEST certificate output")
-        cert = read("acm", "describe-certificate", "--region", region, "--certificate-arn", arn)["Certificate"]
-        check(cert["CertificateArn"] == arn and issued(cert, time.time())
-              and "*." + inputs["base_domain"] in cert["SubjectAlternativeNames"], "TEST certificate not ready")
+        if bound_arns is None and outputs is None and not inputs[key]:
+            continue
+        try:
+            if bound_arns is not None:
+                arn = bound_arns[output]
+            else:
+                arn = inputs[key] if outputs is None else outputs[output]["value"]
+                check(arn == inputs[key] if inputs[key] else arn in owned, "unexpected certificate ARN")
+            check(matches(rf"arn:aws:acm:{region}:{inputs['aws_account_id']}:certificate/{UUID}", arn),
+                  "unexpected certificate ARN")
+            cert, sans = describe(read, region, arn)
+            check(wildcard in sans, "wildcard missing from full SAN list")
+            check(bound_arns is not None or inputs[key] or cert["DomainName"].lower() == wildcard,
+                  "unexpected managed wildcard identity")
+            compatible(cert)
+            check(cert["Status"] != "EXPIRED", "expired")
+            check(cert["Status"] == "ISSUED", "not issued")
+            start, end = (datetime.fromisoformat(cert[k]) for k in ("NotBefore", "NotAfter"))
+            check(start.tzinfo and end.tzinfo, "invalid validity timestamps")
+            now = time.time()
+            check(start.timestamp() <= now, "not yet valid")
+            check(now < end.timestamp(), "expired")
+            if bound_arns is None and inputs[key]:
+                mixed = bool(inputs["existing_certificate"]) != bool(inputs["viewer_certificate"])
+                challenge, successful = wildcard_challenge(cert, wildcard)
+                if mixed or challenge:
+                    check(successful, "missing or unsuccessful external ACM challenge")
+                if mixed:
+                    check(inputs["reused_challenge"] == [challenge[0], "CNAME", challenge[1]],
+                          "external ACM challenge changed")
+        except PlanError as exc:
+            raise PlanError(f"{role(region)} certificate not ready: {exc}") from None
+        except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
+            raise PlanError(f"{role(region)} certificate not ready: malformed ACM evidence or validity") from None

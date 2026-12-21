@@ -629,6 +629,11 @@ def read_state(env, binding, work):
             if not binding.get("release_outputs"):
                 result["issuer"] = issuer
         if prior or binding.get("release_outputs"):
+            if binding.get("release_outputs"):
+                # Keep the exact checked identities in the private state digest across sessions.
+                result["certificates"] = {key: snapshot["outputs"][key]["value"]
+                                          for key in ("test_certificate_arn", "viewer_certificate_arn")
+                                          if key in snapshot["outputs"]}
             if binding.get("certificate_inputs"):
                 from test_preview import existing, ready_certificates
                 ready_certificates(lambda *args: aws_json(env, "TEST certificate readback", *args),

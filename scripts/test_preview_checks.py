@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import test_preview as preview
 from test_terraform_test_plan import BACKEND, KEY_ID, enrolled
@@ -103,8 +103,18 @@ class PreviewChecks(unittest.TestCase):
                 self.assertEqual(read.call_args_list[4].args[-2:], ("--starting-token", replies[0]["NextToken"]))
             return selected
 
-        with self.assertRaisesRegex(preview.PlanError, "missing reused ACM challenge"):
-            select()
+        self.assertEqual(select(), arn)
+        for bad, reason in ((dict(SubjectAlternativeNames=["other.example"]), "SAN"),
+                            (dict(Type="IMPORTED"), "type"), (dict(KeyAlgorithm="unknown"), "algorithm"),
+                            (dict(CertificateArn="private"), "identity"), (dict(Status=None), "status"),
+                            (dict(DomainValidationOptions=None), "challenge")):
+            with self.assertRaisesRegex(preview.PlanError, "regional certificate: .*" + reason) as error:
+                select(replies=[{"CertificateSummaryList": [cert]}, {"Certificate": cert | bad}])
+            self.assertNotIn(arn, str(error.exception))
+        for replies in ([preview.PlanError("read denied")], [{"CertificateSummaryList": [cert]}, {}],
+                        [{"CertificateSummaryList": []}]):
+            with self.assertRaisesRegex(preview.PlanError, "regional certificate:"):
+                select({"zones": ["us-east-2a", "us-east-2b"], "certs": [arn]}, replies)
         cert["DomainValidationOptions"] = [dict(DomainName="*.test.example", ValidationStatus="SUCCESS",
             ResourceRecord=dict(Name="_proof.test.example.", Type="CNAME", Value="_value.example."))]
         apex = cert | dict(DomainName="test.example", SubjectAlternativeNames=["test.example", "*.test.example"])
@@ -135,9 +145,8 @@ class PreviewChecks(unittest.TestCase):
             with self.assertRaisesRegex(preview.PlanError, "incomplete DNS"):
                 select()
             del records[key]
-        with self.assertRaisesRegex(preview.PlanError, "challenge"):
-            select({"zones": ["us-east-2a", "us-east-2b"], "certs": [arn]},
-                   [{"CertificateSummaryList": [cert]}, {"Certificate": cert | dict(DomainValidationOptions=[])}])
+        self.assertIsNone(select({"zones": ["us-east-2a", "us-east-2b"], "certs": [arn]},
+                          [{"CertificateSummaryList": [cert]}, {"Certificate": cert | dict(DomainValidationOptions=[])}]))
         with self.assertRaisesRegex(preview.PlanError, "managed wildcard"):
             select({"zones": ["us-east-2a", "us-east-2b"], "certs": [arn]},
                    [{"CertificateSummaryList": [summary]}, {"Certificate": apex}])
@@ -151,8 +160,7 @@ class PreviewChecks(unittest.TestCase):
             select(state)
         records["ResourceRecordSets"].clear()
         cert["NotAfter"] = "2021-01-01T00:00:00Z"
-        with self.assertRaisesRegex(preview.PlanError, "wildcard"):
-            select()
+        self.assertEqual(select(), arn)
         records["ResourceRecordSets"].append({"Name": "api.test.example.", "Type": "CNAME"})
         with self.assertRaisesRegex(preview.PlanError, "collision"):
             select()
@@ -177,15 +185,34 @@ class PreviewChecks(unittest.TestCase):
         def run(regional, edge, state=None, missing=False):
             replies = [{"HostedZone": dict(Id="ZTEST", Name="test.example.", Config={"PrivateZone": False})},
                        dict(IsTruncated=False, ResourceRecordSets=[] if missing else [record]), {"AvailabilityZones": zones}]
-            for group in (regional, edge):
-                replies.append({"CertificateSummaryList": group})
-                replies.extend({"Certificate": cert} for cert in group)
-            read = MagicMock(side_effect=replies)
+            def respond(service, action, *args):
+                if service != "acm":
+                    return replies.pop(0)
+                group = regional if args[1] == "us-east-2" else edge
+                if action == "list-certificates":
+                    keys = args[args.index("--includes")+1].removeprefix("keyTypes=").split(",")
+                    return {"CertificateSummaryList": [c for c in group if c["KeyAlgorithm"] in keys]}
+                return {"Certificate": next(c for c in group if c["CertificateArn"] == args[-1])}
+
+            read = MagicMock(side_effect=respond)
             result = preview.discover(read, inputs, state)
             self.assertEqual([call.args[3] for call in read.call_args_list if call.args[1] == "list-certificates"],
                              ["us-east-2", "us-east-1"])
             return result
 
+        for cert, role in ((ohio, "regional"), (viewer, "viewer")):
+            def inventory(group):
+                return run(group, []) if role == "regional" else run([], group)
+
+            for key in ("RSA_1024", "RSA_3072", "RSA_4096", "EC_secp384r1", "EC_secp521r1"):
+                bad = cert | dict(KeyAlgorithm=key, CertificateArn=cert["CertificateArn"][:-1] + "0")
+                for group in ([bad], [cert, bad], [bad | dict(Type="IMPORTED")]):
+                    with self.subTest(role=role, key=key, count=len(group)), self.assertRaisesRegex(
+                            preview.PlanError, role + " certificate: unsupported"):
+                        inventory(group)
+                unrelated = bad | dict(DomainName="other.example", SubjectAlternativeNames=["other.example"])
+                selected = inventory([unrelated, cert])
+                self.assertIn(cert["CertificateArn"], selected.values())
         for regional, edge in (([ohio], [viewer]), ([ohio], []), ([], [viewer])):
             selected = run(regional, edge)
             self.assertEqual(selected["existing_certificate"], ohio["CertificateArn"] if regional else None)
@@ -197,7 +224,7 @@ class PreviewChecks(unittest.TestCase):
             self.assertIsNone(selected["external_validation"])
             self.assertEqual(selected["reused_challenge"], ["_proof.test.example", "CNAME", "_expected.example"])
         option = ohio["DomainValidationOptions"][0]
-        for options in ([], [option, option], [option | dict(ValidationStatus="FAILED")],
+        for options in ([option, option],
                         [option | dict(ResourceRecord=challenge | dict(Type="TXT"))]):
             with self.assertRaisesRegex(preview.PlanError, "challenge"):
                 run([ohio | dict(DomainValidationOptions=options)], [], missing=True)
@@ -229,8 +256,35 @@ class PreviewChecks(unittest.TestCase):
                                            result, outputs, partial["certs"])
         preview.ready_certificates(MagicMock(side_effect=[{"Certificate": ohio}, {"Certificate": viewer}]),
                                    result, outputs, partial["certs"])
-        for regional, edge in (([viewer], []), ([], [ohio]), ([], [viewer, viewer]),
-                               ([], [viewer | dict(Status="PENDING_VALIDATION")])):
+        for options in ([], [option | dict(ValidationStatus="PENDING_VALIDATION")]):
+            external = viewer | dict(DomainValidationOptions=options)
+            mixed = run([pending[0]], [external], partial | dict(certs=[ohio["CertificateArn"]]), missing=True)
+            self.assertIsNone(mixed["existing_certificate"])
+            self.assertEqual(mixed["viewer_certificate"], viewer["CertificateArn"])
+            self.assertEqual(mixed["reused_challenge"] is None, not options)
+            with self.assertRaisesRegex(preview.PlanError, "viewer .*challenge"):
+                preview.ready_certificates(MagicMock(return_value={"Certificate": external}), mixed)
+        for i, role in enumerate(("regional", "viewer")):
+            for fields, reason in ((dict(Status="PENDING_VALIDATION"), "not issued"),
+                                   (dict(Status="EXPIRED"), "expired"),
+                                   (dict(NotAfter="2024-01-01T00:00:00Z"), "expired"),
+                                   (dict(NotBefore="2024-01-01T00:00:01Z"), "not yet valid"),
+                                   (dict(NotAfter="invalid"), "malformed"),
+                                   (dict(SubjectAlternativeNames=[wildcard.upper()],
+                                         NotAfter="2024-01-01T00:00:01Z"), None)):
+                pair = [ohio, viewer]
+                pair[i] = pair[i] | fields
+                with self.subTest(role=role, fields=fields), patch.object(preview.time, "time", return_value=1704067200):
+                    for ownership in (state, None):
+                        selected = run(pair[:1], pair[1:], ownership)
+                        for args in ([(outputs, partial["certs"])] if ownership else [(), (outputs, [])]):
+                            read = MagicMock(side_effect=[{"Certificate": c} for c in pair])
+                            if reason:
+                                with self.assertRaisesRegex(preview.PlanError, role + " .*" + reason):
+                                    preview.ready_certificates(read, selected, *args)
+                            else:
+                                preview.ready_certificates(read, selected, *args)
+        for regional, edge in (([viewer], []), ([], [ohio]), ([], [viewer, viewer])):
             with self.assertRaises(preview.PlanError):
                 run(regional, edge)
         viewer["DomainValidationOptions"][0]["ResourceRecord"]["Value"] = "_foreign.example."

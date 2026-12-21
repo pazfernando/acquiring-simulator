@@ -321,6 +321,7 @@ def summarize(environ, run, counts, changed, pending=False):
         result += " Pending Terraform checks resolve during APPLY."
     lines = ["### Terraform test / stack", f"Commit: `{environ['GITHUB_SHA']}` · Run: `{run}`",
              result, "",
+             "APPLY requires valid issued external certificates and matching challenge evidence for mixed reuse.",
              "Release requires verified installed code, issued certificates, storage and complete outputs.", "",
              "| Component | Resource type | Action | Count |", "|---|---|---|---:|"]
     for (component, kind, action), number in sorted(counts.items()):
@@ -1155,6 +1156,7 @@ def run_stack(environ, binding, inputs, plan_run):
         require(observe_backend(read, env, work, binding, bucket_args) == observed, "state changed before execution")
         require(sha256(work / "realm.json") == realm and root_identity(root) == expected_root(binding),
                 "changed TEST apply material")
+        test_preview.ready_certificates(read, inputs)
         require_budget(environ, APPLY_TIMEOUT + APPLY_GRACE + RECOVERY_TIMEOUT, "before apply")
         require(not plan.is_symlink() and sha256(plan) == reviewed, "local plan changed before apply")
         try:

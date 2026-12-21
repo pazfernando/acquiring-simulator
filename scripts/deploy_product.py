@@ -380,7 +380,9 @@ def deploy(env, binding, data, runtime, smoke, work):
     functions = live_functions(call, state)
     specs, assets, identity = ownership(call, binding, data, runtime["backends"], functions)
     require(identity == data["ownership"], "installation changed since apply")
-    refresh()
+    current = refresh()
+    stack.test_preview.ready_certificates(call, {"aws_account_id": account, "base_domain": env["BASE_DOMAIN"]},
+                                          bound_arns=current["certificates"])
     with TemporaryDirectory(dir=work) as scratch:
         published = stage(call, Path(scratch), account, env["GITHUB_SHA"], coordinates,
                           role=binding["role"], authorized=intent)
