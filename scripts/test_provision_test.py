@@ -871,8 +871,16 @@ def respond_cli():
             fixture.pending = True
             def drift(plan, root):
                 del plan["output_changes"]
-                plan["resource_drift"] = [next(r for r in plan["resource_changes"]
-                                               if r["change"]["actions"] == ["update"])]
+                for row in plan["resource_changes"]:
+                    if row["type"] == "aws_apigatewayv2_stage":
+                        row["change"].update(actions=["delete", "create"], before={"name": "previous"})
+                unsafe = "CANARY` |\n::warning::"
+                plan["resource_drift"] = [dict(
+                    address=address, type="aws_lambda_function", mode="managed",
+                    change=dict(actions=["update"], before={"tags": {unsafe: "old"}, "runtime": None},
+                                after={"tags": {unsafe: unsafe}, unsafe: True, "timeout": None}))
+                    for address in ('aws_lambda_function.drifted["journal"]', "aws_lambda_function.counted[0]",
+                                    f'aws_lambda_function.instance["{unsafe}"]', unsafe)]
             fixture.damage = drift
             sys.stdout.buffer.write(fixture.tool(["terraform", f"-chdir={Path.cwd()}", phase], env={}).stdout)
         else:
@@ -1484,7 +1492,18 @@ class StackDispatch(unittest.TestCase):
                       "missing external ACM challenge", "managed release storage protections unverified",
                       "missing journal", "resource drift"):
             self.assertIn(label, summary)
-        self.assertNotRegex(summary, "private diagnostic|arn:aws:|RSA_4096")
+        actions, drift = summary.split("### Resource drift")
+        drift = drift.split("### Terraform test / stack")[0]
+        for module in ("api", "ws"):
+            self.assertIn(f"module.{module}.aws_apigatewayv2_stage.", actions)
+            self.assertIn(f"| {module} | aws_apigatewayv2_stage | delete → create | 1 |", logs)
+        self.assertNotIn("aws_apigatewayv2_stage.", drift)
+        for address in ("aws_lambda_function.drifted[redacted]", "aws_lambda_function.counted[0]",
+                        "aws_lambda_function.instance[redacted]", "[redacted]"):
+            self.assertIn(f"| `{address}` | runtime, tags, timeout, other |", drift)
+        self.assertNotRegex(drift, "journal|old")
+        self.assertNotRegex(logs, "drifted|counted|### Resource drift")
+        self.assertNotRegex(summary + logs, "private diagnostic|arn:aws:|RSA_4096|CANARY")
 
     def test_console_absence_at_inspection_save_and_consumption(self):
         lookup = self.federated_fixture()
@@ -2279,6 +2298,26 @@ class StackDispatch(unittest.TestCase):
         self.assertIn("| stack | output | no-op | 22 |", logs)
         self.assertIn("| network | aws_vpc_endpoint | no-op | 6 |", logs)
         self.assertNotIn("aws_acm_", logs)
+
+    def test_drift_only_blocks_apply_without_changing_action_counts(self):
+        self.pending_route("both")
+        self.state, self.noop = "v2", True
+        def drift(plan, root):
+            plan["resource_drift"] = [dict(
+                address="aws_s3_bucket.missing", type="aws_s3_bucket", mode="managed",
+                change=dict(actions=["delete"], before={"bucket": "CANARY"}, after=None))]
+        self.damage = drift
+        logs = self.dispatch("execute", OPERATION="PLAN")
+        self.assertIn("No changes.", logs)
+        self.assertIn("APPLY blocked:** Terraform detected resource drift", logs)
+        summary = (self.work / "summary").read_text()
+        self.assertIn("| `aws_s3_bucket.missing` | bucket |", summary)
+        self.assertNotIn("aws_s3_bucket.missing", logs)
+        self.assertNotIn("| delete |", summary)
+        self.assertNotIn("CANARY", summary + logs)
+        self.assertIn("resource drift", self.dispatch("execute", 1, OPERATION="APPLY"))
+        self.assertNotIn("apply", self.verbs)
+        self.assertFalse(list(self.work.glob("test-stack-*")))
 
     def test_inspection_rejects_corruption_even_with_drift(self):
         self.pending_route()

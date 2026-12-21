@@ -191,7 +191,7 @@ def describe(read, region, arn):
 
 def compatible(cert):
     check(cert.get("Type") == "AMAZON_ISSUED", "unsupported certificate type")
-    check(cert.get("KeyAlgorithm") in ("RSA_2048", "EC_prime256v1"), "unsupported key algorithm")
+    check(cert.get("KeyAlgorithm") in ("RSA_2048", "RSA-2048", "EC_prime256v1"), "unsupported key algorithm")
     check(isinstance(cert.get("Status"), str) and cert["Status"].strip(), "invalid ACM status")
 
 

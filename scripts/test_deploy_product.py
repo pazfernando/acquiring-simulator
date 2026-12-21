@@ -33,7 +33,7 @@ CERTIFICATES = {name + "_certificate_arn": f"arn:aws:acm:{region}:{ACCOUNT}:cert
 
 def certificate(arn):
     return dict(CertificateArn=arn, DomainName="*.test.example", SubjectAlternativeNames=["*.test.example"],
-                Type="AMAZON_ISSUED", KeyAlgorithm="RSA_2048", Status="ISSUED",
+                Type="AMAZON_ISSUED", KeyAlgorithm="RSA-2048", Status="ISSUED",
                 NotBefore="2020-01-01T00:00:00Z", NotAfter="2099-01-01T00:00:00Z")
 
 
