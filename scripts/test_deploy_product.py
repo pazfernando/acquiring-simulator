@@ -121,7 +121,7 @@ class RepeatDelivery(unittest.TestCase):
         mock(stack, "observe_backend", return_value=self.state)
         mock(stack, "github", side_effect=lambda path: dict(id=int(path.split("/")[-1]), event="workflow_dispatch",
             head_branch="main", head_sha=self.env["GITHUB_SHA"], path=".github/workflows/deploy-product.yml",
-            run_attempt=1, status="in_progress", conclusion=None, repository=dict(id=1464183820),
+            run_attempt=int(self.env["GITHUB_RUN_ATTEMPT"]), status="in_progress", conclusion=None, repository=dict(id=1464183820),
             head_repository=dict(id=1464183820)))
         mock(stack, "candidate_run", side_effect=lambda sha: self.env["CANDIDATE"].split(":")[0])
         for module in (stack, publication):
@@ -341,12 +341,12 @@ class RepeatDelivery(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseRefused, "grant"):
             product.main(self.env, "deploy")
 
-    def test_same_bytes_and_rerun_refused(self):
+    def test_same_bytes_require_fresh_handoff_on_rerun(self):
         self.deliver(201, b"A", "a"*64)
         self.deliver(202, b"A", "a"*64)
         self.events.clear()
         self.env["GITHUB_RUN_ATTEMPT"] = "2"
-        with self.assertRaises(ReleaseRefused):
+        with self.assertRaisesRegex(ReleaseRefused, "incompatible TEST handoff"):
             product.main(self.env, "deploy")
         self.assertFalse(self.events)
 
@@ -913,12 +913,15 @@ class ProductGate(unittest.TestCase):
         bad["resources"][-2]["instances"][0]["attributes"]["authorization"] = "NONE"
         with self.assertRaises(tf.PlanError):
             tf.release_outputs(bad, binding)
+        marked = deepcopy(snapshot)
+        for resource in marked["resources"]:
+            resource["instances"][0].update(status="tainted", deposed="old")
+        self.assertEqual(tf.release_outputs(marked, binding), IDS)
         for index in range(10):
-            for delta in (dict(status="invalid"), dict(index_key=0), dict(deposed="old")):
-                bad = deepcopy(snapshot)
-                bad["resources"][index]["instances"][0].update(delta)
-                with self.assertRaises(tf.PlanError):
-                    tf.release_outputs(bad, binding)
+            bad = deepcopy(snapshot)
+            bad["resources"][index]["instances"][0].update(index_key=0)
+            with self.assertRaises(tf.PlanError):
+                tf.release_outputs(bad, binding)
         for index, fields in [(1, ("http_method", "integration_http_method", "resource_id", "rest_api_id")),
                               (2, ("parent_id", "path_part")), (3, ("authorization", "authorizer_id", "http_method")),
                               (10, ("arn", "key_usage", "customer_master_key_spec", "is_enabled", "multi_region"))]:

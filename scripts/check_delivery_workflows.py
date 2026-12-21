@@ -943,7 +943,7 @@ def check_terraform(doc: dict, report: Report) -> None:
             '"$GITHUB_REPOSITORY" != pazfernando/acquiring-simulator || '
             '"$GITHUB_REPOSITORY_ID" != 1464183820 || "$REPOSITORY_OWNER_ID" != 819418 || '
             '"$GITHUB_REF" != refs/heads/main || "$REF_PROTECTED" != true || '
-            f'"$TARGET" != test || {operation_guard} || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then '
+            f'"$TARGET" != test || {operation_guard} ]]; then '
             f'echo "::error::Terraform requires manual test dispatch on protected main in the canonical repository." '
             'exit 1 fi '
             'if [[ ! "$CANDIDATE" =~ ^[1-9][0-9]*:[1-9][0-9]*:[a-f0-9]{64}$ ]]; then '
@@ -1081,7 +1081,7 @@ def check_product(doc, terraform, report):
                          {"name": "Validate TEST dispatch",
                           "env": {"TARGET": "${{ inputs.target }}", "OPERATION": "${{ inputs.operation }}",
                                   "TRUSTED": "${{ github.repository_id == '1464183820' && github.repository_owner_id == '819418' && "
-                                             "github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' }}"},
+                                             "github.ref == 'refs/heads/main' && github.ref_protected }}"},
                           "run": 'if [[ "$TRUSTED" != true || "$TARGET" != test || ( "$OPERATION" != PLAN && "$OPERATION" != APPLY ) ]]; then\n'
                                  '  echo "::error::Expected target test and operation PLAN or APPLY."\n  exit 1\nfi\n'},
                          writer["steps"][1],

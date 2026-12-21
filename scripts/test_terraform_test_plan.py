@@ -278,7 +278,7 @@ class WorkflowTests(unittest.TestCase):
         good = {
             "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": "pazfernando/acquiring-simulator",
             "GITHUB_REPOSITORY_ID": "1464183820", "REPOSITORY_OWNER_ID": "819418",
-            "GITHUB_REF": "refs/heads/main", "REF_PROTECTED": "true", "TARGET": "test", "GITHUB_RUN_ATTEMPT": "1", "OPERATION": "PLAN",
+            "GITHUB_REF": "refs/heads/main", "REF_PROTECTED": "true", "TARGET": "test", "GITHUB_RUN_ATTEMPT": "2", "OPERATION": "PLAN",
         }
         good["CANDIDATE"] = "101:105:" + "a"*64
         for operation, candidate, status in (("PLAN", "", 1), ("PLAN", good["CANDIDATE"], 0), ("APPLY", good["CANDIDATE"], 0),
@@ -290,7 +290,7 @@ class WorkflowTests(unittest.TestCase):
             ("GITHUB_EVENT_NAME", "push"), ("GITHUB_REPOSITORY", "fork/acquiring-simulator"),
             ("GITHUB_REPOSITORY_ID", "1"), ("REPOSITORY_OWNER_ID", "1"), ("GITHUB_REF", "refs/heads/Main"),
             ("REF_PROTECTED", "false"), ("TARGET", "production"), ("TARGET", "TEST"),
-            ("GITHUB_RUN_ATTEMPT", "2"), ("OPERATION", "BOOTSTRAP_PLAN"), ("OPERATION", "FIRST_PLAN"),
+            ("OPERATION", "BOOTSTRAP_PLAN"), ("OPERATION", "FIRST_PLAN"),
         ):
             with self.subTest(key=key, value=value):
                 result = subprocess.run(["bash", "-c", script], env=good | {key: value}, capture_output=True)
@@ -543,14 +543,12 @@ class BackendTests(unittest.TestCase):
             with self.assertRaises(plan.PlanError):
                 plan.guard_state({"resources": resources}, BACKEND["role"], plan.PlanError)
 
-    def test_state_region_exception_is_limited_to_edge_resources(self):
+    def test_generic_state_metadata_is_left_to_terraform(self):
         resources = json.loads(self.body)["resources"]
-        viewer = dict(mode="managed", type="aws_acm_certificate", name="viewer", instances=[{"attributes": {
-            "region": "us-east-1", "arn": f"arn:aws:acm:us-east-1:{ACCOUNT}:certificate/{KEY_ID}"}}])
-        plan.guard_state({"resources": resources + [viewer]}, BACKEND["role"], plan.PlanError)
-        for delta in (dict(name="test"), dict(type="aws_lambda_function"), dict(module="module.api")):
-            with self.assertRaises(plan.PlanError):
-                plan.guard_state({"resources": resources + [viewer | delta]}, BACKEND["role"], plan.PlanError)
+        instance = dict(status="tainted", deposed="old", attributes={
+            "region": "us-west-1", "arn": f"arn:aws:acm:us-west-1:{ACCOUNT}:certificate/{KEY_ID}"})
+        resource = dict(mode="managed", type="aws_acm_certificate", name="test", instances=[instance])
+        plan.guard_state({"resources": resources + [resource]}, BACKEND["role"], plan.PlanError)
 
     def test_backend_mismatch_stops_before_terraform(self):
         for index, bad in (

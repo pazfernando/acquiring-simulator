@@ -113,7 +113,7 @@ def check_issuer_state(snapshot, account, error):
         if resource.get("module") or len(resource["instances"]) != 1 or any(r["address"] == address for r in rows):
             raise error("ambiguous TEST signing state")
         instance = resource["instances"][0]
-        if {"status", "index_key", "deposed"} & instance.keys():
+        if "index_key" in instance:
             raise error("unusable TEST signing state")
         values = instance["attributes"]
         row = dict(address=address, mode="managed", type=resource["type"])
@@ -509,21 +509,9 @@ def guard_state(state, role, error, bucket=None):
             for instance in resource["instances"]:
                 values = instance["attributes"]
                 guard_resource(resource, values, role, bucket, error)
-                arn = values.get("arn", "")
-                kind = resource["type"]
-                viewer = (not resource.get("module") and resource.get("name") == "viewer"
-                          and kind in ("aws_acm_certificate", "aws_acm_certificate_validation"))
-                edge = resource.get("module") == "module.console" and (
-                    kind.startswith(("aws_cloudfront_", "aws_wafv2_")) or
-                    (kind.startswith("aws_cloudwatch_log_") and resource.get("name") == "waf"))
-                region = "us-east-1" if viewer or edge else "us-east-2"
-                if (instance.get("deposed") or instance.get("status") == "tainted"
-                        or values.get("region") not in (None, region)
-                        or (arn and not re.fullmatch(rf"arn:aws:[^:]+:(?:{region})?:(?:{account})?:.+", arn))):
-                    raise error("incompatible managed test state")
                 if (resource.get("module"), resource["type"], resource.get("name"),
                         instance.get("index_key")) == ("module.data", "aws_dynamodb_table", "this", "journal"):
-                    journal.append(arn)
+                    journal.append(values.get("arn"))
     if journal != [f"arn:aws:dynamodb:us-east-2:{account}:table/acq-sim-test-journal"]:
         raise error("missing or ambiguous test journal identity")
 

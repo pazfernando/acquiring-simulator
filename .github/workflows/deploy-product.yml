@@ -35,7 +35,7 @@ jobs:
         env:
           TARGET: ${{ inputs.target }}
           OPERATION: ${{ inputs.operation }}
-          TRUSTED: ${{ github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' }}
+          TRUSTED: ${{ github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected }}
         run: |
           if [[ "$TRUSTED" != true || "$TARGET" != test || ( "$OPERATION" != PLAN && "$OPERATION" != APPLY ) ]]; then
             echo "::error::Expected target test and operation PLAN or APPLY."

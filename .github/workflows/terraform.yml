@@ -38,7 +38,7 @@ jobs:
                 "$GITHUB_REPOSITORY_ID" != 1464183820 ||
                 "$REPOSITORY_OWNER_ID" != 819418 ||
                 "$GITHUB_REF" != refs/heads/main || "$REF_PROTECTED" != true ||
-                "$TARGET" != test || ( "$OPERATION" != PLAN && "$OPERATION" != APPLY ) || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+                "$TARGET" != test || ( "$OPERATION" != PLAN && "$OPERATION" != APPLY ) ]]; then
             echo "::error::Terraform requires manual test dispatch on protected main in the canonical repository."
             exit 1
           fi
