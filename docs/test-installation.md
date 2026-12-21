@@ -4,7 +4,9 @@
 
 ## Foundation and first PLAN
 
-PLAN is optional and inspection-only. The versioned TEST root can plan with pending managed certificates, incomplete DNS, unresolved subnets, missing functions or incomplete outputs. Review sanitized changes and restrictions. Neither state nor a successful plan proves readiness. No prior PLAN or second review is required for APPLY.
+PLAN is optional and inspection-only. The versioned TEST root can inspect uniquely identified managed or external certificates regardless of issuance or remaining lifetime, incomplete DNS, unresolved subnets, missing functions or incomplete outputs. Terraform may reject missing or conflicting validation evidence. Review sanitized changes and restrictions. Neither state nor a successful plan proves readiness. No prior PLAN or second review is required for APPLY.
+
+APPLY requires issued, currently valid external certificates and a successful matching wildcard challenge for mixed reuse. Terraform manages issuance and DNS for managed certificates without overwriting existing records. Release requires both live certificates to be issued and currently valid. See [TEST delivery](aws-operation-a.md#test-delivery-decision).
 
 Use only [Deploy Product](aws-operation-a.md#manual-test-terraform) on protected main. The workflow derives the target from the account, workflow role, backend bucket/key, Ohio, base domain and zone. The route captures fingerprints outside the Environment; the protected writer compares them against effective settings before federation and execution. Fingerprints are internal, never operator inputs. Only Ohio may be shared. The legacy foundation commands are retired. No local AWS login, second role, private input, manual setup or additional setting applies.
 

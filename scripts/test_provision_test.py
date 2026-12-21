@@ -1559,7 +1559,8 @@ class StackDispatch(unittest.TestCase):
                     cert = f"arn:aws:acm:{region}:{account}:certificate/12345678-0000-0000-0000-000000000002"
                     rows.append(resource("aws_acm_certificate", dict(domain_name=wildcard, arn=cert), name=name))
                     certs[region] = dict(CertificateArn=cert, DomainName=wildcard, SubjectAlternativeNames=[wildcard],
-                                         Status="PENDING_VALIDATION", Type="AMAZON_ISSUED", KeyAlgorithm="RSA_2048")
+                                         Status="EXPIRED" if name == "test" else "PENDING_VALIDATION",
+                                         Type="AMAZON_ISSUED", KeyAlgorithm="RSA_2048")
             body = json.dumps(dict(version=4, serial=7, lineage="12345678-1234-1234-1234-123456789012",
                                    outputs=snapshot["outputs"], resources=rows)).encode()
             head = dict(ContentLength=len(body), VersionId=self.state, ServerSideEncryption="AES256")
@@ -2160,6 +2161,7 @@ class StackDispatch(unittest.TestCase):
             region = "us-east-2" if reused == "existing_certificate" else "us-east-1"
             arn = f"arn:aws:acm:{region}:{BACKEND['account']}:certificate/12345678-1234-1234-1234-123456789abc"
             self.challenge = list(external) if external else ["_" + "a"*32 + ".test.example", "_" + "b"*32 + ".abc.acm-validations.aws"]
+            self.external_fields = {}
 
             def lookup(env, stage, service, action, *args, **kwargs):
                 name, value = self.challenge
@@ -2172,7 +2174,7 @@ class StackDispatch(unittest.TestCase):
                         Status="ISSUED", SubjectAlternativeNames=[wildcard], Type="AMAZON_ISSUED",
                         NotBefore="2020-01-01T00:00:00Z", NotAfter="2099-01-01T00:00:00Z", KeyAlgorithm="RSA_2048",
                         DomainValidationOptions=[dict(DomainName=wildcard, ValidationStatus="SUCCESS",
-                            ResourceRecord=dict(Name=name.upper()+".", Type="CNAME", Value=value+"."))]))
+                            ResourceRecord=dict(Name=name.upper()+".", Type="CNAME", Value=value+"."))]) | self.external_fields)
                 if action == "list-resource-record-sets" and external:
                     return dict(ResourceRecordSets=[dict(Name=external[0], Type="CNAME", ResourceRecords=[dict(Value=external[1])])])
                 return self.aws(env, stage, service, action, *args, **kwargs)
@@ -2337,6 +2339,37 @@ class StackDispatch(unittest.TestCase):
         self.assertFalse(any(key.startswith("plans/") for _, key in self.objects))
         self.challenge[1] = "_wrong.invalid"
         self.dispatch("execute", 1, OPERATION="PLAN")
+
+    def test_external_readiness_at_writer_boundary(self):
+        self.pending_route("viewer_certificate")
+        for fields, reason in ((dict(Status="PENDING_VALIDATION", DomainValidationOptions=[]), "not issued"),
+                               (dict(NotAfter="2021-01-01T00:00:00Z"), "expired"),
+                               (dict(DomainValidationOptions=[]), "challenge")):
+            self.external_fields = fields
+            self.verbs.clear()
+            self.inspect()
+            self.assertEqual(self.verbs, ["init", "validate", "plan", "show"])
+            self.assertIsNotNone(self.planning_inputs["viewer_certificate"])
+            self.assertIsNone(self.planning_inputs["existing_certificate"])
+            self.verbs.clear()
+            logs = self.dispatch("execute", 1, OPERATION="APPLY")
+            self.assertIn("viewer certificate not ready:", logs)
+            self.assertIn(reason, logs)
+            self.assertNotIn("arn:aws:acm", logs)
+            self.assertEqual(self.verbs, ["init", "validate", "plan", "show"])
+            self.assertNotIn("release=", (self.work / "output").read_text())
+
+    def test_external_challenge_changed_after_plan_stops_apply(self):
+        self.pending_route("existing_certificate")
+
+        def changed_after_discovery(plan, root):
+            self.challenge[1] = "_" + "c"*32 + ".abc.acm-validations.aws"
+
+        self.damage = changed_after_discovery
+        logs = self.dispatch("execute", 1, OPERATION="APPLY")
+        self.assertIn("regional certificate not ready: external ACM challenge changed", logs)
+        self.assertNotIn(self.challenge[1], logs)
+        self.assertEqual(self.verbs, ["init", "validate", "plan", "show"])
 
     def test_pending_single_region_timeout_blocks_release(self):
         self.pending_route("viewer_certificate")
@@ -2664,14 +2697,15 @@ class StackDispatch(unittest.TestCase):
         import stage_test_release
         import deploy_test_release
         from cutover_test_release import RunnerSmokeEvidence, SMOKE_CHECKS
-        from test_deploy_product import IDS, KEY
+        from test_deploy_product import CERTIFICATES, IDS, KEY, certificate
         from terraform_test_plan import console_bucket
         self.product_route(full=True)
         self.missing_storage = True
         configs = {name: dict(FunctionName=name, FunctionArn=f"arn:aws:lambda:us-east-2:{BACKEND['account']}:function:{name}",
                               Runtime="java25", Handler=provision.handlers(provision.ROOT)[provision.RELEASE_FUNCTIONS[address]])
                    for address, name in provision.RELEASE_FUNCTION_NAMES.items()}
-        self.release_state = dict(issuer_key_arn=KEY, issuer_public_sha256="b"*64, functions=configs)
+        self.release_state = dict(issuer_key_arn=KEY, issuer_public_sha256="b"*64, functions=configs,
+                                  certificates=CERTIFICATES)
         live = {cfg["FunctionArn"]: cfg | dict(CodeSha256=provision.INACTIVE_B64, State="Active",
                 LastUpdateStatus="Successful", RevisionId="before", Version="$LATEST") for cfg in configs.values()}
         self.inspect()
@@ -2696,6 +2730,8 @@ class StackDispatch(unittest.TestCase):
         def transport(service, action, *args):
             def arg(flag):
                 return args[args.index(flag)+1]
+            if service == "acm":
+                return json.dumps({"Certificate": certificate(arg("--certificate-arn"))})
             if service == "sts":
                 return json.dumps(dict(Account=BACKEND["account"],
                     Arn=f"arn:aws:sts::{BACKEND['account']}:assumed-role/FixtureWriter/test-release"))

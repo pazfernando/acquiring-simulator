@@ -27,6 +27,14 @@ from test_terraform_test_plan import KEY_ID
 KEY = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}"
 ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
 IDS = dict(issuer_key_sha256=stack.hashlib.sha256(KEY.encode()).hexdigest(), acl_api_id="a123456789", processor_api_id="b123456789", console_distribution_id="E123456789")
+CERTIFICATES = {name + "_certificate_arn": f"arn:aws:acm:{region}:{ACCOUNT}:certificate/{KEY_ID}"
+                for name, region in (("test", tf.REGION), ("viewer", "us-east-1"))}
+
+
+def certificate(arn):
+    return dict(CertificateArn=arn, DomainName="*.test.example", SubjectAlternativeNames=["*.test.example"],
+                Type="AMAZON_ISSUED", KeyAlgorithm="RSA_2048", Status="ISSUED",
+                NotBefore="2020-01-01T00:00:00Z", NotAfter="2099-01-01T00:00:00Z")
 
 
 def checksum(body):
@@ -97,9 +105,10 @@ class RepeatDelivery(unittest.TestCase):
         self.failure = None
         self.candidates = {}
         self.generation = None
+        self.certificates = {arn: certificate(arn) for arn in CERTIFICATES.values()}
         self.backends = ("issuer", "network", "processor", "acl")
         self.functions = ("ws-notifier", "ws-authorizer", "console-api")
-        self.state = dict(resources=IDS, serial=2, lineage="fixture", version="one",
+        self.state = dict(resources=IDS, serial=2, lineage="fixture", version="one", certificates=CERTIFICATES,
                           issuer_key_arn=KEY, issuer_public_sha256="b"*64, functions={})
         for name in self.functions:
             arn = self.arn(name)
@@ -166,6 +175,10 @@ class RepeatDelivery(unittest.TestCase):
         def arg(flag):
             return args[args.index(flag)+1]
 
+        if service == "acm":
+            arn = arg("--certificate-arn")
+            self.assertEqual((action, arg("--region")), ("describe-certificate", arn.split(":")[3]))
+            return {"Certificate": self.certificates[arn]}
         if service == "sts":
             return dict(Account=ACCOUNT, Arn=f"arn:aws:sts::{ACCOUNT}:assumed-role/FixtureWriter/test-release")
         if service == "cloudfront":
@@ -279,6 +292,26 @@ class RepeatDelivery(unittest.TestCase):
         self.assertEqual(self.latest, before)
         self.assertEqual(self.events, ["lambda.zip"])
         self.assertIsNone(self.generation)
+
+    def test_expiry_during_propagation_prevents_publication(self):
+        preview = stack.test_preview
+        inputs = dict(aws_account_id=ACCOUNT, base_domain="test.example", existing_certificate=None,
+                      viewer_certificate=None)
+        outputs = {key: {"value": arn} for key, arn in CERTIFICATES.items()}
+        for role, expiring in zip(("regional", "viewer"), CERTIFICATES.values()):
+            with (self.subTest(role=role), patch.object(product, "time", return_value=1704067200) as clock,
+                  patch.object(preview.time, "time", clock),
+                  patch.dict(self.certificates[expiring], NotAfter="2024-01-01T00:05:00Z")):
+                preview.ready_certificates(self.aws, inputs, outputs, CERTIFICATES.values())
+                self.prepare(201, b"A", "a"*64)
+                data = json.loads(self.env["RELEASE"])
+                self.env["RELEASE"] = json.dumps(data | {"propagation": True})
+                clock.return_value += 905
+                with self.assertRaisesRegex(tf.PlanError, role + " certificate not ready: expired"):
+                    product.main(self.env, "deploy")
+                self.assertFalse(self.events)
+                self.assertFalse(self.objects)
+                self.assertIsNone(self.generation)
 
     def test_successive_releases(self):
         self.deliver(201, b"A", "a"*64)
@@ -1094,7 +1127,7 @@ class ProductGate(unittest.TestCase):
 
     def test_product_sequence_stops_on_state_lambda_console_or_smoke_failure(self):
         env = environment()
-        state = dict(resources=IDS, serial=2, lineage="fixture", version="one")
+        state = dict(resources=IDS, serial=2, lineage="fixture", version="one", certificates=CERTIFICATES)
         package = dict(version="zip-version", bucket="fixture", key="key", sha256_b64="checksum")
         intent = package | dict(run="101", artifact_id="105")
         env["RELEASE"] = product.handoff(env, state, intent, "c"*64)
@@ -1104,6 +1137,8 @@ class ProductGate(unittest.TestCase):
 
 
         def aws(service, action, *args):
+            if service == "acm":
+                return json.dumps({"Certificate": certificate(args[-1])})
             if action == "put-object":
                 return json.dumps(dict(VersionId="unexpected", ServerSideEncryption="AES256",
                                        ChecksumSHA256=args[-1]))
@@ -1176,7 +1211,7 @@ class ProductGate(unittest.TestCase):
                     self.assertEqual(events, sequence)
     def test_expiry_at_effect_boundaries(self):
         self.enterContext(patch.object(product, "private_grants"))
-        state = dict(resources=IDS, serial=2, lineage="fixture", version="one")
+        state = dict(resources=IDS, serial=2, lineage="fixture", version="one", certificates=CERTIFICATES)
         config = dict(Role=f"arn:aws:iam::{ACCOUNT}:role/test", Handler="fixture", Runtime="java25")
         package = dict(version="zip", bucket="fixture", key="key", sha256_b64="checksum")
         spec = dict(configuration=config, new=True, sha256_b64="checksum")
@@ -1205,6 +1240,8 @@ class ProductGate(unittest.TestCase):
 
 
         def aws(service, action, *args):
+            if service == "acm":
+                return json.dumps({"Certificate": certificate(args[-1])})
             if action == "get-bucket-location":
                 return json.dumps({"LocationConstraint": None})
             if service == "sts":
