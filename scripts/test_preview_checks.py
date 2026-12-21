@@ -105,8 +105,8 @@ class PreviewChecks(unittest.TestCase):
 
         self.assertEqual(select(), arn)
         for bad, reason in ((dict(SubjectAlternativeNames=["other.example"]), "SAN"),
-                            (dict(Type="IMPORTED"), "type"), (dict(KeyAlgorithm="unknown"), "algorithm"),
-                            (dict(CertificateArn="private"), "identity"), (dict(Status=None), "status"),
+                            (dict(Type="IMPORTED"), "type"),
+                            (dict(CertificateArn="private"), "identity"),
                             (dict(DomainValidationOptions=None), "challenge")):
             with self.assertRaisesRegex(preview.PlanError, "regional certificate: .*" + reason) as error:
                 select(replies=[{"CertificateSummaryList": [cert]}, {"Certificate": cert | bad}])
@@ -191,7 +191,10 @@ class PreviewChecks(unittest.TestCase):
                 group = regional if args[1] == "us-east-2" else edge
                 if action == "list-certificates":
                     keys = args[args.index("--includes")+1].removeprefix("keyTypes=").split(",")
-                    return {"CertificateSummaryList": [c for c in group if c["KeyAlgorithm"] in keys]}
+                    self.assertEqual(set(keys), {"RSA_1024", "RSA_2048", "RSA_3072", "RSA_4096",
+                                                "EC_prime256v1", "EC_secp384r1", "EC_secp521r1"})
+                    return {"CertificateSummaryList": [{k: c[k] for k in ("CertificateArn", "DomainName")}
+                                                       for c in group]}
                 return {"Certificate": next(c for c in group if c["CertificateArn"] == args[-1])}
 
             read = MagicMock(side_effect=respond)
@@ -204,12 +207,26 @@ class PreviewChecks(unittest.TestCase):
             def inventory(group):
                 return run(group, []) if role == "regional" else run([], group)
 
-            for key in ("RSA_1024", "RSA_3072", "RSA_4096", "EC_secp384r1", "EC_secp521r1"):
+            for key in ("RSA_1024", "RSA_3072", "RSA_4096", "EC_secp384r1", "EC_secp521r1",
+                        "unknown", None, [], "omitted", "status"):
                 bad = cert | dict(KeyAlgorithm=key, CertificateArn=cert["CertificateArn"][:-1] + "0")
-                for group in ([bad], [cert, bad], [bad | dict(Type="IMPORTED")]):
-                    with self.subTest(role=role, key=key, count=len(group)), self.assertRaisesRegex(
-                            preview.PlanError, role + " certificate: unsupported"):
-                        inventory(group)
+                if key == "omitted":
+                    del bad["KeyAlgorithm"]
+                if key == "status":
+                    bad.update(KeyAlgorithm="RSA_2048", Status=None)
+                arn = bad["CertificateArn"]
+                selected = inventory([bad])
+                self.assertIn(arn, selected.values())
+                owned = dict(zones=["us-east-2a", "us-east-2b"], certs=[arn])
+                managed = run([bad], [], owned) if role == "regional" else run([], [bad], owned)
+                self.assertNotIn(arn, managed.values())
+                for choice in (selected, managed):
+                    with self.assertRaisesRegex(preview.PlanError, role + " .*" + ("status" if key == "status" else "algorithm")):
+                        preview.ready_certificates(MagicMock(return_value={"Certificate": bad}), choice, owned=[arn])
+                with self.assertRaisesRegex(preview.PlanError, role + " certificate: ambiguous"):
+                    inventory([cert, bad])
+                with self.assertRaisesRegex(preview.PlanError, role + " certificate: unsupported"):
+                    inventory([bad | dict(Type="IMPORTED")])
                 unrelated = bad | dict(DomainName="other.example", SubjectAlternativeNames=["other.example"])
                 selected = inventory([unrelated, cert])
                 self.assertIn(cert["CertificateArn"], selected.values())

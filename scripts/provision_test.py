@@ -238,8 +238,8 @@ def verify_artifact(read, path, artifact, account):
 
 # Includes the certificate predicates, provider aliases/account restrictions,
 # attachment references and overrides. Re-review before changing the pin.
-ACM_ROOT = "5f6323e869289f60c053b7291d43a181a8f13aa04a221d27e9c35c08ab52ad88"
-MANAGED_ROOT = "902e1e322e06ed3229d76580b9c29957097f3803f7b0443c989589c29a7844cf"
+ACM_ROOT = "a67805bd296a47d2506cc3d82cd6c4d759888bc50dd57c055f2e5c11ac915dc1"
+MANAGED_ROOT = "475b30fa68fd9e6ee60012505edd595d1489e023d42ffb4b1ab46ff3bdae7d3b"
 
 
 def expected_root(binding):
@@ -257,10 +257,9 @@ def root_identity(root):
 def inventory_summary(environ, plan, binding):
     # Never render producer-controlled values, nested map keys or diagnostics.
     def unknown(mask):
-        if isinstance(mask, dict):
-            return any(map(unknown, mask.values()))
-        if isinstance(mask, list):
-            return any(map(unknown, mask))
+        if isinstance(mask, (dict, list)):
+            values = mask.values() if isinstance(mask, dict) else mask
+            return any([unknown(value) for value in values])
         require(type(mask) is bool, "invalid unknown mask")
         return mask
 
@@ -289,8 +288,7 @@ def inventory_summary(environ, plan, binding):
         }:
             address = base + "[redacted]"
         require(matches(r"[a-zA-Z0-9_.-]+", base)
-                and matches(r"[a-z_0-9]+", component) and matches(r"[a-z_0-9]+", kind)
-                and all(a in {"no-op", "create", "read", "update", "delete", "forget"} for a in change["actions"]),
+                and matches(r"[a-z_0-9]+", component) and matches(r"[a-z_0-9]+", kind),
                 "unsupported Terraform summary label")
         action = " → ".join(change["actions"])
         totals[component, kind, action] += 1
@@ -306,14 +304,14 @@ def inventory_summary(environ, plan, binding):
 
     for row in sorted(plan["resource_changes"], key=lambda r: r["address"]):
         add(row["address"], row["change"], row.get("module_address", "stack").removeprefix("module."), row["type"])
-    for name, change in sorted(plan["output_changes"].items()):
+    for name, change in sorted(plan.get("output_changes", {}).items()):
         add("output." + name, change, "stack", "output")
     with open(environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
         print(*lines, "", sep="\n", file=summary)
     return totals
 
 
-def summarize(environ, run, counts, changed, pending=False):
+def summarize(environ, run, counts, changed, pending=False, restrictions=()):
     require(matches("[a-f0-9]{40}", environ["GITHUB_SHA"]) and matches("[1-9][0-9]*", run),
             "invalid summary identity")
     result = "Changes detected." if changed else "No changes."
@@ -326,6 +324,8 @@ def summarize(environ, run, counts, changed, pending=False):
              "| Component | Resource type | Action | Count |", "|---|---|---|---:|"]
     for (component, kind, action), number in sorted(counts.items()):
         lines.append(f"| {component} | {kind} | {action} | {number} |")
+    for reason in dict.fromkeys(restrictions):
+        lines.extend(["", f"**APPLY blocked:** {reason}"])
     with open(environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
         print(*lines, sep="\n", file=summary)
     print(*lines, sep="\n")
@@ -453,29 +453,71 @@ def check_console_creates(changes, read, bucket, account):
             read("s3api", "get-bucket-policy-status", *target)
         except NoBucketPolicy:
             pass
-        except PlanError as exc:
-            raise PlanError(f"cannot verify TEST console policy absence: {exc}") from None
+        except PlanError:
+            raise PlanError("cannot verify TEST console policy absence") from None
         else:
             raise PlanError("TEST console policy absence not proven")
     if changes.get("module.console.aws_s3_object.config") == ["create"]:
         try:
             versions, deletes = history(read, target, "config.json")
-        except (PlanError, ReleaseRefused) as exc:
-            raise PlanError(f"cannot verify TEST console config.json absence: {exc}") from None
-        except (KeyError, TypeError, AttributeError):
+        except (PlanError, ReleaseRefused, KeyError, TypeError, AttributeError):
             raise PlanError("cannot verify TEST console config.json absence") from None
         require(not versions and not deletes, "TEST console config.json history exists")
 
 
-def check_plan(plan, binding, inputs, fresh, read, env):
+def check_plan(plan, binding, inputs, fresh, read, env, *, restrictions=None):
+    """Require a consistent document on both routes. Only effects can be advisory."""
     state = binding.get("state") or {}
     require(fresh == (binding.get("state") is None), "inconsistent stack observation")
     require(matches(r"1\.[0-9]+", plan["format_version"]) and plan["terraform_version"] == "1.17.2"
             and plan.get("complete") is True and plan.get("errored") is False
-            and not any(plan.get(key) for key in ("resource_drift", "deferred_changes", "action_invocations")),
-            "incomplete plan, drift or unsupported actions")
+            and plan.get("deferred_changes", []) == [] and plan.get("action_invocations", []) == []
+            and isinstance(plan["resource_changes"], list) and isinstance(plan.get("resource_drift", []), list)
+            and isinstance(plan.get("output_changes", {}), dict)
+            and isinstance(plan.get("checks", []), list)
+            and all(c["status"] in ("pass", "unknown") for c in plan.get("checks", [])),
+            "incomplete plan or unsupported actions")
+    require(not binding.get("create_storage") or fresh and not state, "unexpected storage transition")
+    require(plan["resource_changes"] or plan.get("output_changes"), "empty Terraform change document")
+    for rows in (plan["resource_changes"], plan.get("resource_drift", [])):
+        seen = set()
+        for row in rows:
+            require(isinstance(row, dict) and isinstance(row.get("change"), dict)
+                    and all(isinstance(row.get(k), str) and row[k] for k in ("address", "type", "mode")),
+                    "invalid Terraform resource")
+            change = row["change"]
+            identity = (row["address"], row.get("deposed"))
+            actions = change["actions"]
+            require(identity not in seen and row["mode"] in ("managed", "data")
+                    and actions in (["no-op"], ["read"], ["create"], ["update"], ["delete"],
+                                    ["delete", "create"], ["create", "delete"], ["forget"], ["create", "forget"])
+                    and (change["before"] is None if actions == ["create"] else
+                         isinstance(change["before"], dict) or actions == ["read"] and change["before"] is None)
+                    and (change["after"] is None if actions in (["delete"], ["forget"]) else
+                         isinstance(change["after"], dict))
+                    and isinstance(change.get("after_unknown", {}), dict), "invalid Terraform change")
+            if actions == ["no-op"]:
+                require(same_value(change["before"], change["after"]), "inconsistent TEST no-op")
+            seen.add(identity)
+    if binding.get("product"):
+        require(isinstance(plan["variables"], dict), "invalid TEST variables")
+        for key in ("aws_account_id", "aws_region", "base_domain", "dns_zone_id", "existing_certificate",
+                    "viewer_certificate", "external_validation", "reused_challenge", "keycloak_image_digest",
+                    "keycloak_task_cpu_architecture"):
+            expected = "X86_64" if key == "keycloak_task_cpu_architecture" else inputs[key]
+            require(plan["variables"][key]["value"] == expected, "unexpected TEST target input")
+    try:
+        return check_effects(plan, binding, inputs, fresh, read, env)
+    except (ReleaseRefused, PlanError) as exc:
+        if restrictions is None:
+            raise
+        restrictions.append(str(exc))
+
+
+def check_effects(plan, binding, inputs, fresh, read, env):
+    state = binding.get("state") or {}
+    require(not plan.get("resource_drift"), "Terraform detected resource drift")
     creating = binding.get("create_storage", False)
-    require(not creating or fresh and not state, "unexpected storage transition")
     if creating or state.get("managed_storage"):
         release_storage.changes(plan, binding, creating)
     if binding.get("product"):
@@ -484,16 +526,11 @@ def check_plan(plan, binding, inputs, fresh, read, env):
         targets = {r["address"]: r["change"].get("after") or {} for r in plan["resource_changes"]}
         creating_ingress = any(r["address"] == "module.network.aws_vpc_security_group_ingress_rule.app_from_alb"
                                and r["change"]["actions"] == ["create"] for r in plan["resource_changes"])
-        for key in ("aws_account_id", "aws_region", "base_domain", "dns_zone_id", "existing_certificate",
-                    "viewer_certificate", "external_validation", "reused_challenge", "keycloak_image_digest",
-                    "keycloak_task_cpu_architecture"):
-            if key in plan["variables"]:
-                expected = "X86_64" if key == "keycloak_task_cpu_architecture" else inputs[key]
-                require(plan["variables"][key]["value"] == expected, "unexpected TEST target input")
     guard_plan(plan, binding["role"], PlanError, binding["state_bucket"])
     check_issuer_plan(plan, binding["account"], fresh, PlanError, state.get("issuer"))
     if "issuer" in state and SOURCE_DENY not in state["issuer"]:
-        digest = plan["output_changes"]["issuer_key_sha256"]
+        digest = plan.get("output_changes", {}).get("issuer_key_sha256")
+        require(digest is not None, "missing TEST issuer digest")
         arn = state["issuer"].get(ISSUER)
         if arn:
             expected = hashlib.sha256(arn.encode()).hexdigest()
@@ -528,8 +565,6 @@ def check_plan(plan, binding, inputs, fresh, read, env):
                     if before.get(key):
                         require(before[key] == after.get(key) and not change.get("after_unknown", {}).get(key),
                                 "TEST resource retarget")
-            if actions == ["no-op"]:
-                require(same_value(before, after), "inconsistent TEST no-op")
             if item["type"] == "aws_dynamodb_table":
                 require(not change.get("after_unknown", {}).get("name")
                         and (create or before["name"] == after["name"]), "TEST table retarget")
@@ -1014,8 +1049,10 @@ def run_stack(environ, binding, inputs, plan_run):
                                              or inputs.get("test_console_release_sha256")),
                 "initial stack must leave LIVE and console release inactive")
         initial_stack = observed is None
-        inputs = test_preview.discover(read, inputs, None if initial_stack else observed)
         product = binding.get("product")
+        inspection = bool(product and standalone)
+        restrictions = [] if inspection else None
+        inputs = test_preview.discover(read, inputs, observed, restrictions)
         storage = False
         if product:
             from stage_initial_zip import stage
@@ -1040,7 +1077,8 @@ def run_stack(environ, binding, inputs, plan_run):
             if storage:
                 verify_absent_bucket(env, args)
             package = stage(read, work, account, environ["GITHUB_SHA"], (args[1], run, artifact_id, manifest),
-                            role=role, absent=storage, incomplete=incomplete)
+                            role=role, absent=storage, incomplete=incomplete, inspection=restrictions,
+                            managed=(observed or {}).get("managed_storage", False))
             require(package["run"] == run and package["artifact_id"] == artifact_id, "CI identity changed")
             binding = binding | {"candidate": [run, artifact_id], "state": observed,
                                  "create_storage": storage}
@@ -1086,28 +1124,18 @@ def run_stack(environ, binding, inputs, plan_run):
                 bootstrap_scope.get().cache_clear()
             require(backend_snapshot(binding) == binding["discovery"], "backend protections changed")
         require(operation(environ) == plan_run, "inactive plan run")
-        if product and standalone:
+        if product and (incomplete or (observed or {}).get("journal") is False):
+            message = "incomplete protected storage or missing journal; reconcile privately"
+            require(inspection, message)
+            restrictions.append(message)
+        installs = check_plan(rendered, binding, inputs, initial_stack, read, env, restrictions=restrictions)
+        validate_exit(status, rendered, installs, restrictions=restrictions)
+        require(inspection or not initial_stack or installs is not None, "first stack requires creation")
+        if product:
             counts = inventory_summary(environ, rendered, binding)
             pending = any(c["status"] == "unknown" for c in rendered.get("checks", []))
-            summarize(environ, plan_run, counts, status == 2, pending)
-        restricted = product and (incomplete or (observed or {}).get("journal") is False)
-        try:
-            require(not restricted, "incomplete protected storage or missing journal; reconcile privately")
-            installs = check_plan(rendered, binding, inputs, initial_stack, read, env)
-            validate_exit(status, rendered, installs)
-            require(not initial_stack or installs is not None, "first stack requires creation")
-        except (ReleaseRefused, PlanError) as exc:
-            if not (product and standalone):
-                raise
-            with open(environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-                print(f"**APPLY blocked:** {exc}", file=summary)
-            print(f"APPLY blocked: {exc}")
-            if not restricted:
-                raise
-        if product and not standalone:
-            counts = inventory_summary(environ, rendered, binding)
-            summarize(environ, plan_run, counts, status == 2)
-        if not product:
+            summarize(environ, plan_run, counts, status == 2, pending, restrictions or ())
+        else:
             summarize(environ, plan_run, Counter(), installs is not None)
             if installs:
                 require(all(binding["candidate"]) and binding["candidate"][0] != plan_run,
@@ -1156,7 +1184,7 @@ def run_stack(environ, binding, inputs, plan_run):
         require(observe_backend(read, env, work, binding, bucket_args) == observed, "state changed before execution")
         require(sha256(work / "realm.json") == realm and root_identity(root) == expected_root(binding),
                 "changed TEST apply material")
-        test_preview.ready_certificates(read, inputs)
+        test_preview.ready_certificates(read, inputs, owned=(observed or {}).get("certs", ()))
         require_budget(environ, APPLY_TIMEOUT + APPLY_GRACE + RECOVERY_TIMEOUT, "before apply")
         require(not plan.is_symlink() and sha256(plan) == reviewed, "local plan changed before apply")
         try:
@@ -1182,17 +1210,26 @@ def run_stack(environ, binding, inputs, plan_run):
         print(f"propagation={str(propagation).lower()}", file=output)
 
 
-def validate_exit(status, rendered, installs):
-    changed = installs is not None
+def validate_exit(status, rendered, installs, *, restrictions=None):
+    inspection = restrictions is not None
+    changed = status == 2 if inspection else installs is not None
     require(type(status) is int and status == (2 if changed else 0)
             and rendered["applyable"] is changed, "inconsistent detailed plan exit")
     outputs = rendered.get("output_changes", {})
-    require(isinstance(outputs, dict) and all(
-        item["actions"] in (["no-op"], ["create"], ["update"]) for item in outputs.values()),
-        "unexpected output action")
     actions = [item["change"]["actions"] for item in rendered["resource_changes"]]
-    actions.extend(item["actions"] for item in outputs.values())
-    require(changed == any(action in (["create"], ["update"]) for action in actions),
+    for item in outputs.values():
+        action = item["actions"]
+        if inspection and action == ["delete"]:
+            restrictions.append("Terraform output removal")
+        else:
+            require(action in (["no-op"], ["create"], ["update"]), "unexpected output action")
+        if (inspection and action == ["no-op"] and item.get("after_unknown") is False
+                and "before" in item and "after" in item):
+            require(same_value(item["before"], item["after"]), "inconsistent TEST output no-op")
+        actions.append(action)
+    relocation = inspection and any(item.get("previous_address") or item["change"].get("importing") is not None
+                                    for item in rendered["resource_changes"])
+    require(changed == (relocation or any(action not in (["no-op"], ["read"]) for action in actions)),
             "ambiguous plan actions")
     require(changed or all(action == ["no-op"] for action in actions), "pending reads on unchanged plan")
 

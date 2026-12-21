@@ -21,37 +21,58 @@ resource "aws_acm_certificate" "viewer" {
 }
 
 locals {
-  options = [for cert in concat(aws_acm_certificate.test, aws_acm_certificate.viewer) : one(cert.domain_validation_options)]
+  options = [for cert in concat(aws_acm_certificate.test, aws_acm_certificate.viewer) : cert.domain_validation_options == null ? null : one(cert.domain_validation_options)]
   challenges = [for option in local.options : [
-    lower(trimsuffix(option.resource_record_name, ".")),
-    trimsuffix(option.resource_record_value, ".")
+    try(lower(trimsuffix(option.resource_record_name, ".")), null),
+    try(trimsuffix(option.resource_record_value, "."), null)
   ]]
+  # Compare every available field. Missing evidence is not a DNS destination.
+  names  = [for c in local.challenges : c[0] if c[0] != null]
+  values = [for c in local.challenges : c[1] if c[1] != null]
   valid_challenges = alltrue([for i, option in local.options :
-    option.domain_name == "*.${var.base_domain}" &&
-    option.resource_record_type == "CNAME" &&
-    can(regex("^_[a-f0-9]{32}\\.", local.challenges[i][0])) &&
-    substr(local.challenges[i][0], 34, -1) == var.base_domain &&
-    can(regex("^_[a-f0-9]{32}(\\.[a-z0-9-]+)*\\.acm-validations\\.aws$", local.challenges[i][1]))
+    (try(option.domain_name, null) == null || option.domain_name == "*.${var.base_domain}") &&
+    (try(option.resource_record_type, null) == null || option.resource_record_type == "CNAME") &&
+    (local.challenges[i][0] == null || (
+      can(regex("^_[a-f0-9]{32}\\.", local.challenges[i][0])) &&
+      substr(local.challenges[i][0], 34, -1) == var.base_domain
+    )) &&
+    (local.challenges[i][1] == null || can(regex("^_[a-f0-9]{32}(\\.[a-z0-9-]+)*\\.acm-validations\\.aws$", local.challenges[i][1])))
   ])
-  reused_match = length(local.challenges) == 1 ? (
-    var.reused_challenge == [local.challenges[0][0], local.options[0].resource_record_type, local.challenges[0][1]]
-  ) : var.reused_challenge == null
-  external_match   = var.external_validation == null ? true : local.valid_challenges && local.reused_match && alltrue([for challenge in local.challenges : challenge == var.external_validation])
+  reused_match = var.reused_challenge == null ? true : (
+    length(local.challenges) == 1 && var.reused_challenge[1] == "CNAME" &&
+    alltrue([for name in local.names : name == var.reused_challenge[0]]) &&
+    alltrue([for value in local.values : value == var.reused_challenge[2]])
+  )
+  # ACM plans an option with computed fields for a new certificate. An
+  # existing certificate with no option cannot supply a shared record yet.
+  manage_record = var.external_validation == null && length(local.options) > 0 && alltrue([
+    for option in local.options : option != null
+  ])
+  external_match = var.external_validation == null ? (local.manage_record || local.valid_challenges && local.reused_match) : (
+    local.valid_challenges && local.reused_match &&
+    alltrue([for name in local.names : name == var.external_validation[0]]) &&
+    alltrue([for value in local.values : value == var.external_validation[1]]) &&
+    (var.reused_challenge == null || var.external_validation == [var.reused_challenge[0], var.reused_challenge[2]])
+  )
+  complete_challenges = alltrue([for i, option in local.options :
+    try(option.domain_name != null && option.resource_record_type != null, false) &&
+    local.challenges[i][0] != null && local.challenges[i][1] != null
+  ])
   validation_names = var.external_validation == null ? aws_route53_record.validation[*].fqdn : [var.external_validation[0]]
 }
 
 resource "aws_route53_record" "validation" {
-  count           = var.external_validation == null && length(local.challenges) > 0 ? 1 : 0
+  count           = local.manage_record ? 1 : 0
   zone_id         = var.dns_zone_id
-  name            = local.challenges[0][0]
+  name            = local.complete_challenges ? local.challenges[0][0] : null
   type            = "CNAME"
-  records         = [local.challenges[0][1]]
+  records         = local.complete_challenges ? [local.challenges[0][1]] : null
   ttl             = 60
   allow_overwrite = false
   lifecycle {
     prevent_destroy = true
     precondition {
-      condition     = local.valid_challenges && length(distinct(local.challenges)) == 1 && local.reused_match
+      condition     = local.valid_challenges && length(distinct(local.names)) <= 1 && length(distinct(local.values)) <= 1 && local.reused_match
       error_message = "Regional wildcard challenges disagree."
     }
   }

@@ -75,10 +75,13 @@ def render(root):
         stream.write(raw)
 
 
-def attributes(kind, values, binding, phase):
+def identity(kind, values, binding, phase):
     check(kind in KINDS and isinstance(values, dict) and values.get("bucket") == release_bucket(binding),
           phase + " bucket identity")
     check(values.get("region", REGION) == REGION, phase + " region")
+
+
+def protections(kind, values, binding, phase):
     if kind == "aws_s3_bucket":
         check(values.get("force_destroy") is False and not values.get("lifecycle_rule"), phase + " bucket controls")
     elif kind.endswith("_policy"):
@@ -104,6 +107,7 @@ def state(snapshot, binding, *, partial=False):
         return {}
     kinds = {r["type"] for r in storage}
     check(len(storage) == len(kinds) and kinds <= KINDS, "state inventory")
+    incomplete = kinds != KINDS or len(resources) == len(storage)
     for row in storage:
         instance = single(row.get("instances"), "state instance shape")
         values = instance.get("attributes")
@@ -113,8 +117,14 @@ def state(snapshot, binding, *, partial=False):
               and isinstance(values, dict) and values.get("id") == release_bucket(binding), "state identity")
         if row["type"] == "aws_s3_bucket":
             check(values.get("arn") == "arn:aws:s3:::" + release_bucket(binding), "state bucket ARN")
-        attributes(row["type"], values, binding, "state")
-    if partial and (kinds != KINDS or len(resources) == len(storage)):
+        identity(row["type"], values, binding, "state")
+        try:
+            protections(row["type"], values, binding, "state")
+        except PlanError:
+            if not partial:
+                raise
+            incomplete = True
+    if partial and incomplete:
         return dict(managed_storage=True, incomplete_storage=True)
     check(kinds == KINDS and len(resources) > len(storage), "incomplete stack state")
     return dict(managed_storage=True)
@@ -142,7 +152,8 @@ def changes(plan, binding, create):
         check(change["actions"] == (["create"] if create else ["no-op"])
               and (change["before"] is None if create else same_value(change["before"], change["after"])),
               phase + " transition")
-        attributes(row["type"], change["after"], binding, phase)
+        identity(row["type"], change["after"], binding, phase)
+        protections(row["type"], change["after"], binding, phase)
         mask = change.get("after_unknown", {})
         check(mask.get("region", False) is False and mask.get("bucket", False) is False, phase + " region mask")
         protected = {"aws_s3_bucket": ("force_destroy",), "aws_s3_bucket_policy": ("policy",),

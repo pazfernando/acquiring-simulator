@@ -237,9 +237,6 @@ def full_render(changes, existing):
 def pending_render(plan, inputs):
     """Synthetic first request: only ACM's DNS tuple is not yet available."""
     external = inputs["external_validation"]
-    keys = ("aws_account_id", "aws_region", "dns_zone_id", "base_domain",
-            "existing_certificate", "viewer_certificate", "external_validation", "reused_challenge")
-    plan["variables"].update({k: {"value": inputs[k]} for k in keys})
     config = []
     plan["configuration"] = {"root_module": {"resources": config}}
     resources = plan["planned_values"]["root_module"]["resources"]
@@ -252,7 +249,8 @@ def pending_render(plan, inputs):
         view = next(r for r in resources if r["address"] == address)
         group = address[:-3]
         dns = kind == "aws_route53_record"
-        if (external if dns else inputs["existing_certificate" if name == "test" else "viewer_certificate"]):
+        no_record = external or (inputs["existing_certificate"] and inputs["viewer_certificate"])
+        if (no_record if dns else inputs["existing_certificate" if name == "test" else "viewer_certificate"]):
             resources.remove(view)
             plan["resource_changes"].remove(item)
             if group in checks:
@@ -260,6 +258,8 @@ def pending_render(plan, inputs):
             continue
         config.append(dict(address=group, provider_config_key="aws.us_east_1" if name == "viewer" else "aws"))
         item["provider_name"] = view["provider_name"] = "registry.terraform.io/hashicorp/aws"
+        if item["change"]["actions"] == ["no-op"]:
+            continue
         if dns:
             refs = dict(name="local.challenges[0][0]", records="local.challenges[0][1]", zone_id="var.dns_zone_id")
             item["change"]["after_unknown"].update(records=[True])
@@ -288,33 +288,55 @@ class ChallengePredicates(unittest.TestCase):
         # Evaluate the shipped locals and conditions with literal ACM responses.
         # No provider, backend, initialization or product plan.
         source = (Path(__file__).resolve().parents[1] / "infra/terraform/test-diagnostic/certificate.tftpl").read_text()
-        body = source[source.index("  challenges ="):source.index("  validation_names")]
+        body = source[source.index("  options ="):source.index("  validation_names")]
+        body = body.replace("concat(aws_acm_certificate.test, aws_acm_certificate.viewer)", "local.certificates")
         conditions = re.findall(r"^      condition\s+= (.+)$", source, re.M)
+        destination = re.findall(r"^  (?:name|records)\s+= (.+)$", source, re.M)
+        count, = re.findall(r"^  count\s+= (.+)$", source[source.index('resource "aws_route53_record"'):].split("  zone_id")[0], re.M)
         self.assertEqual(len(conditions), 3)
+        self.assertEqual(len(destination), 2)
         option = dict(domain_name="*.test.example", resource_record_type="CNAME",
                       resource_record_name="_" + "a"*32 + ".test.example.",
                       resource_record_value="_" + "b"*32 + ".xyz.acm-validations.aws.")
         external = [option[k][:-1] for k in ("resource_record_name", "resource_record_value")]
         with TemporaryDirectory() as directory:
-            def evaluate(options, evidence=None, reused=None):
+            def evaluate(options, evidence=None, reused=None, expressions=conditions):
+                certs = [dict(domain_validation_options=[] if option is None else [option]) for option in options]
                 text = ('variable "base_domain" { default = "test.example" }\n'
                         'variable "external_validation" {\n  type = tuple([string,string])\n'
                         f'  default = {json.dumps(evidence)}\n}}\n'
                         'variable "reused_challenge" {\n  type = tuple([string,string,string])\n'
                         f'  default = {json.dumps(reused)}\n}}\n'
-                        f'locals {{\n  options = {json.dumps(options)}\n{body}}}\n')
+                        f'locals {{\n  certificates = {json.dumps(certs)}\n{body}}}\n')
                 (Path(directory) / "main.tf").write_text(text)
                 response = subprocess.run(["terraform", "console"], cwd=directory, check=True,
                                           env=dict(HOME=directory, CHECKPOINT_DISABLE="1", PATH=os.environ["PATH"]),
-                                          input="jsonencode([" + ",".join(conditions) + "])\n",
+                                          input="jsonencode([" + ",".join(expressions) + "])\n",
                                           text=True, capture_output=True)
                 return json.loads(json.loads(response.stdout))
 
             self.assertEqual(evaluate([option, option]), [True, True, True])
+            self.assertEqual(evaluate([option, option], expressions=destination), [external[0], [external[1]]])
+            # Null required arguments still fail provider PLAN if count is one.
+            for options in ([option, None], [None, option], [None, None], [None], []):
+                self.assertEqual(evaluate(options, expressions=[count]), [0])
+            for options in ([option], [option, option]):
+                self.assertEqual(evaluate(options, expressions=[count]), [1])
+                self.assertEqual(evaluate(options, external, expressions=[count]), [0])
+            self.assertEqual(evaluate([None, option | dict(resource_record_type="TXT")])[1:], [False, False])
             reused = [external[0], "CNAME", external[1]]
             self.assertEqual(evaluate([option], external, reused), [True, True, True])
             self.assertEqual(evaluate([option], reused=reused), [True, True, True])
-            self.assertFalse(evaluate([option])[0])
+            self.assertEqual(evaluate([option]), [True, True, True])
+            self.assertEqual(evaluate([option], external), [True, True, True])
+            for missing in (None, option | {"resource_record_name": None}, option | {"resource_record_value": None}):
+                self.assertEqual(evaluate([missing], external), [True, True, True])
+                self.assertEqual(evaluate([missing, option]), [True, True, True])
+                self.assertEqual(evaluate([option, missing], expressions=destination), [None, None])
+            partial = option | {"resource_record_value": None, "resource_record_name": "_" + "c"*32 + ".test.example"}
+            self.assertFalse(evaluate([partial, option])[0])
+            self.assertFalse(evaluate([partial], external)[1])
+            self.assertFalse(evaluate([None], external, [external[0], "CNAME", "other"])[1])
             self.assertFalse(evaluate([option], reused=[external[0], "TXT", external[1]])[0])
             for field, value in (("resource_record_type", "TXT"), ("domain_name", "*.other.example"),
                                  ("resource_record_name", "_" + "a"*32 + ".other.example."),
@@ -818,6 +840,85 @@ BUCKET_ABSENT = (b"An error occurred (NoSuchBucket) when calling the GetBucketLo
                  b"The specified bucket does not exist")
 
 
+def respond_cli():
+    """Offline executable used by the unmodified writer and Python entry point."""
+    path = Path(sys.argv[0])
+    base = path.parent
+    fixture = StackDispatch()
+    vars(fixture).update(json.loads((base / "fixture").read_text()))
+    fixture.bundle = base / "candidate"
+    fixture.state = fixture.version = "v1"
+    fixture.downloads, fixture.main_checks, fixture.extra_rules, fixture.verbs = [], [], [], []
+    fixture.unversioned = fixture.noop = fixture.code_update = fixture.missing_storage = False
+    fixture.dns, fixture.unknown = {"allow_overwrite": False}, {}
+    args = sys.argv[1:]
+    if path.name in ("git", "gh"):
+        env = {k: os.environ[k] for k in ("HOME", "PATH", "GH_TOKEN") if k in os.environ}
+        os.environ["GITHUB_RUN_ID"] = fixture.env["GITHUB_RUN_ID"]
+        sys.stdout.buffer.write(fixture.tool([path.name, *args], env=env).stdout)
+        return
+    if path.name == "terraform":
+        phase = args[0]
+        with (base / "calls").open("a") as log:
+            print(phase, file=log)
+        assert phase in ("init", "validate", "plan", "show")
+        if phase == "plan":
+            (Path.home() / "review.tfplan").write_bytes(b"private diagnostic")
+            sys.exit(2)
+        if phase == "show":
+            fixture.deployed_outputs = {}
+            fixture.planning_inputs = json.loads((Path.home() / "inputs.tfvars.json").read_text())
+            fixture.pending = True
+            def drift(plan, root):
+                del plan["output_changes"]
+                plan["resource_drift"] = [next(r for r in plan["resource_changes"]
+                                               if r["change"]["actions"] == ["update"])]
+            fixture.damage = drift
+            sys.stdout.buffer.write(fixture.tool(["terraform", f"-chdir={Path.cwd()}", phase], env={}).stdout)
+        else:
+            print("{}")
+        return
+    service, action, *params = args[args.index("--output")+2:]
+    assert action.startswith(("get-", "head-", "list-", "describe-"))
+    bucket = provision.release_bucket(BACKEND)
+    def certificate(region):
+        return dict(CertificateArn=f"arn:aws:acm:{region}:{BACKEND['account']}:certificate/12345678-1234-1234-1234-123456789abc",
+                    DomainName="*.test.example")
+    if action in ("get-object", "head-object"):
+        assert BACKEND["state_bucket"] in params
+        resources = [dict(type=kind, name="release", mode="managed",
+                          provider='provider["registry.terraform.io/hashicorp/aws"]',
+                          instances=[dict(attributes=attrs | dict(id=bucket, arn="arn:aws:s3:::" + bucket))])
+                     for kind, attrs in storage_fixture().items()]
+        resources.append(dict(type="aws_acm_certificate", name="test", mode="managed",
+                              instances=[dict(index_key=0, attributes=dict(domain_name="*.test.example",
+                                              arn=certificate("us-east-2")["CertificateArn"]))]))
+        raw = json.dumps(dict(version=4, serial=2, lineage="12345678-1234-1234-1234-123456789abc",
+                              resources=resources)).encode()
+        response = dict(VersionId="v1", ServerSideEncryption="AES256", ContentLength=len(raw))
+        if action == "get-object":
+            assert params[-1].startswith("/proc/self/fd/")
+            Path(params[-1]).write_bytes(raw)
+            response.update(ContentRange=f"bytes 0-{len(raw)-1}/{len(raw)}")
+    elif action == "list-certificates":
+        response = dict(CertificateSummaryList=[certificate(params[1])])
+    elif action == "describe-certificate":
+        response = dict(Certificate=certificate(params[1]) | dict(SubjectAlternativeNames=["*.test.example"],
+                        Type="AMAZON_ISSUED", Status="PENDING_VALIDATION", KeyAlgorithm="RSA_4096"))
+    elif action == "get-bucket-versioning" and bucket in params:
+        response = {"Status": "Suspended"}
+    elif action == "get-bucket-location" and bucket not in params and BACKEND["state_bucket"] not in params:
+        sys.stderr.buffer.write(BUCKET_ABSENT)
+        sys.exit(254)
+    else:
+        response = fixture.aws({}, "", service, action, *params)
+        if response is provision.release_storage.NO_LIFECYCLE:
+            print("An error occurred (NoSuchLifecycleConfiguration) when calling the "
+                  "GetBucketLifecycleConfiguration operation: The lifecycle configuration does not exist", file=sys.stderr)
+            sys.exit(254)
+    print(json.dumps(response))
+
+
 class StackDispatch(unittest.TestCase):
     """Exercise bind and execute with synthetic tool responses and private storage."""
 
@@ -872,7 +973,7 @@ class StackDispatch(unittest.TestCase):
         self.legacy_fixtures.enter_context(patch.object(provision, "configure", fixture_inputs))
         self.legacy_fixtures.enter_context(patch.object(provision, "bind_plan", fixture_inputs))
         discover = provision.test_preview.discover
-        self.legacy_fixtures.enter_context(patch.object(provision.test_preview, "discover", side_effect=lambda read, inputs, state:
+        self.legacy_fixtures.enter_context(patch.object(provision.test_preview, "discover", side_effect=lambda read, inputs, state, restrictions:
             discover(read, inputs, state) if "environment" not in inputs else inputs | {
                 "availability_zones": ["us-east-2a", "us-east-2b"], "existing_certificate": None,
                 "viewer_certificate": None, "external_validation": None}))
@@ -1122,6 +1223,9 @@ class StackDispatch(unittest.TestCase):
                     challenge["change"]["after_unknown"] = {"name": True}
                 changes.append(challenge)
                 extra = full_render(changes, self.state if self.state != "storage" else None)
+                for key in ("aws_account_id", "aws_region", "dns_zone_id", "base_domain",
+                            "existing_certificate", "viewer_certificate", "external_validation", "reused_challenge"):
+                    extra["variables"][key] = {"value": self.planning_inputs[key]}
             if self.state == "storage":
                 for item in changes:
                     if item["address"].endswith(".release"):
@@ -1328,6 +1432,60 @@ class StackDispatch(unittest.TestCase):
         self.assertNotIn("test_service_subjects", self.planning_inputs)
         self.assertNotIn("test_acl_identity", self.planning_inputs)
 
+    def test_real_writer_and_result_with_partial_state(self):
+        """Only the CLI responses are synthetic. Use the workflow's actual guard and pipes."""
+        self.federated_fixture()
+        workflow, _ = delivery.load(delivery.DEFAULT_TERRAFORM)
+        writer = workflow["jobs"]["writer"]["steps"]
+        steps = {s["id"]: s for s in writer if "id" in s}
+        result = workflow["jobs"]["result"]["steps"][-1]["run"]
+        scripts = Path(__file__).resolve().parent
+        env = self.env | dict(PATH=f"{self.work}:/usr/bin:/bin", OPERATION="PLAN")
+        (self.work / "fixture").write_text(json.dumps(dict(env=env, actor=self.actor, artifact=self.artifact)))
+        for tool in ("aws", "gh", "git", "terraform"):
+            path = self.work / tool
+            path.write_text(f"#!{sys.executable} -B\nimport sys\nsys.path.insert(0, {str(scripts)!r})\n"
+                            "from test_provision_test import respond_cli\nrespond_cli()\n")
+            path.chmod(0o700)
+
+        def shell(script, **extra):
+            with self.local_process(["bash", "-ec", script], cwd=scripts.parent, env=env | extra,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+                logs, _ = proc.communicate(timeout=60)
+                self.assertNotIn("private diagnostic", logs)
+                return proc.returncode, logs
+
+        status, logs = shell(steps["binding"]["run"])
+        self.assertEqual(status, 0, logs)
+        status, logs = shell(steps["stack"]["run"])
+        cleanup = next(s for s in writer if s.get("name") == "Clear Terraform session before product binding")
+        self.assertEqual(cleanup["if"], "always()")
+        exports = self.work / "exports"
+        cleared, message = shell(cleanup["run"], GITHUB_ENV=str(exports))
+        self.assertEqual(cleared, 0, message)
+        self.assertCountEqual(exports.read_text().splitlines(),
+                              ["AWS_ACCESS_KEY_ID=", "AWS_SECRET_ACCESS_KEY=", "AWS_SESSION_TOKEN="])
+        self.assertIn("Terraform plan: exit 2", logs)
+        self.assertEqual((self.work / "calls").read_text().splitlines(), ["init", "validate", "plan", "show"])
+        self.assertFalse(list(self.work.glob("test-stack-*")))
+        fields = dict(line.split("=", 1) for line in (self.work / "output").read_text().splitlines())
+        self.assertNotIn("release", fields)
+        self.assertEqual(steps["terminal"]["if"], "inputs.operation == 'APPLY'")
+        self.assertEqual(steps["product"]["if"], "steps.terminal.outputs.role != ''")
+        # PLAN skips terminal, so there is no role for the product step.
+        terminal_skipped = status != 0 or env["OPERATION"] != "APPLY"
+        product = "skipped" if terminal_skipped else self.fail("unexpected release path")
+        code, message = shell(result, WRITER="failure" if status or cleared else "success",
+                              OUTCOME=fields.get("outcome", ""), PRODUCT=product)
+        self.assertEqual(code, 0, logs + message)
+        self.assertIn("INSPECTED; no deployment", message)
+        summary = (self.work / "summary").read_text()
+        for label in ("Address | Action", "regional certificate: unsupported key algorithm",
+                      "missing external ACM challenge", "managed release storage protections unverified",
+                      "missing journal", "resource drift"):
+            self.assertIn(label, summary)
+        self.assertNotRegex(summary, "private diagnostic|arn:aws:|RSA_4096")
+
     def test_console_absence_at_inspection_save_and_consumption(self):
         lookup = self.federated_fixture()
         self.enterContext(patch.object(provision, "aws_json", lookup))
@@ -1357,8 +1515,12 @@ class StackDispatch(unittest.TestCase):
             for i, case in enumerate(cases):
                 with self.subTest(phase=phase, case=i), patch.object(subprocess, "run", conflict):
                     snapshots = []
-                    self.assertIn("bucket exists or its absence could not be established", self.dispatch("execute", 1))
-                    self.assertEqual(snapshots, [(self.objects, self.verbs, output.read_bytes())])
+                    previous = output.read_bytes()
+                    self.assertIn("bucket exists or its absence could not be established", self.dispatch("execute", int(phase == "APPLY")))
+                    self.assertEqual(snapshots, [(self.objects, self.verbs, previous)])
+                    if phase == "PLAN":
+                        self.assertEqual(output.read_bytes(), previous + b"outcome=inspected\n")
+                        output.write_bytes(previous)
                     self.assertNotRegex(output.read_text(), "outcome=|apply_ready=|review_digest=|release=")
                     self.assertNotIn("apply", self.verbs)
             if phase == "PLAN":
@@ -1610,6 +1772,8 @@ class StackDispatch(unittest.TestCase):
             def read(env, stage, service, *args, **kwargs):
                 if service == "acm" and recovery:
                     cert = certs[args[2]]
+                    if recovery == "algorithm" and self.verbs and args[2] == "us-east-1":
+                        cert = cert | dict(KeyAlgorithm="RSA_4096")
                     return {"CertificateSummaryList": [cert]} if args[0] == "list-certificates" else {"Certificate": cert}
                 return (state_read if service in ("kms", "iam", "lambda") else lookup)(env, stage, service, *args, **kwargs)
 
@@ -1656,6 +1820,7 @@ class StackDispatch(unittest.TestCase):
         self.state = "v1"
         attempt([], True, recovery="stack")
         attempt([], True, recovery="stack", foreign=True, refusal="unproven initial TEST code")
+        attempt([], True, recovery="algorithm", refusal="viewer certificate not ready: unsupported key algorithm")
         for incomplete in ("storage", "journal"):
             attempt([], True, recovery=incomplete)
             attempt([], True, recovery=incomplete, refusal="incomplete protected storage")
@@ -1762,6 +1927,31 @@ class StackDispatch(unittest.TestCase):
         self.deployed_outputs.pop("acl_api_id")
         self.dispatch("execute", 1)
 
+    def test_inspection_rejects_contradictory_known_output_noop(self):
+        self.product_route(full=True)
+        self.state = "v2"
+
+        def contradictory(args, **kwargs):
+            response = self.tool(args, **kwargs)
+            if args[0] == "terraform" and args[2] == "show":
+                plan = json.loads(response.stdout)
+                outputs = plan["output_changes"]
+                outputs["acl_api_id"].update(before="a123456789", after="b123456789")
+                if not self.noop:
+                    for row in plan["resource_changes"]:
+                        row["change"].update(actions=["no-op"], after=row["change"]["before"])
+                    outputs["console_bucket_name"].update(actions=["update"], before="previous")
+                response.stdout = json.dumps(plan).encode()
+            return response
+
+        with patch.object(provision.subprocess, "run", contradictory):
+            for self.noop in (True, False):
+                with self.subTest(noop=self.noop):
+                    logs = self.dispatch("execute", 1, OPERATION="PLAN")
+                    self.assertIn("inconsistent TEST output no-op", logs)
+                    self.assertFalse((self.work / "summary").exists())
+                    self.assertFalse((self.work / "output").exists())
+
     def test_same_full_inputs_and_output_only_change_requires_approval(self):
         self.product_route(full=True)
         self.state = "v1"
@@ -1827,7 +2017,7 @@ class StackDispatch(unittest.TestCase):
             for fault in ("changed", "pending", "masked", "unchanged"):
                 with self.subTest(address=address, fault=fault), patch.object(provision.subprocess, "run", proposed):
                     allowed = fault == "unchanged"
-                    self.dispatch("execute", 0 if allowed else 1, OPERATION="PLAN")
+                    self.dispatch("execute", OPERATION="PLAN")
                     summary = self.work / "summary"
                     if not allowed:
                         reason = "DNS alias destination" if block == "alias" else "TLS attachment"
@@ -1877,7 +2067,7 @@ class StackDispatch(unittest.TestCase):
                     self.verbs.clear()
                     self.state = "v1"
                     allowed = fault == "absent"
-                    self.dispatch("execute", 0 if allowed else 1, OPERATION="PLAN")
+                    self.dispatch("execute", OPERATION="PLAN")
                     summary = self.work / "summary"
                     if allowed:
                         (self.work / "output").unlink()
@@ -1988,9 +2178,12 @@ class StackDispatch(unittest.TestCase):
             elif fault == "import":
                 plan["resource_changes"][0]["change"]["importing"] = {"id": "private diagnostic"}
             elif fault in ("delete", "replace"):
-                plan["resource_changes"][0]["change"]["actions"] = ["delete"] if fault == "delete" else ["delete", "create"]
+                proposed = plan["resource_changes"][0]["change"]
+                proposed.update(before=proposed["after"], actions=["delete", "create"])
+                if fault == "delete":
+                    proposed.update(actions=["delete"], after=None)
             elif fault == "drift":
-                plan["resource_drift"] = [{}]
+                plan["resource_drift"] = [plan["resource_changes"][0]]
             elif fault == "deferred":
                 plan["deferred_changes"] = [{}]
             else:
@@ -2003,13 +2196,18 @@ class StackDispatch(unittest.TestCase):
             self.state = "v2" if self.noop else None
             for fault in faults:
                 with self.subTest(phase=phase, fault=fault), patch.object(provision.subprocess, "run", damaged):
-                    logs = self.dispatch("execute", 1, OPERATION="PLAN" if phase == "PLAN" else "APPLY")
+                    inspected = phase == "PLAN" and fault not in ("deferred", "wrong-image", "wrong-arch")
+                    logs = self.dispatch("execute", int(not inspected), OPERATION="PLAN" if phase == "PLAN" else "APPLY")
+                    if inspected:
+                        self.assertIn("APPLY blocked", logs)
+                        self.assertEqual((self.work / "output").read_text(), "outcome=inspected\n")
+                        (self.work / "output").unlink()
                     self.assertFalse((self.work / "output").exists())
                     self.assertNotIn("apply", self.verbs)
                     self.assertNotIn("output", self.verbs)
                     self.assertEqual(self.verbs[-1], "show")
                     summary = self.work / "summary"
-                    if phase == "PLAN":
+                    if inspected:
                         self.assertIn("Address | Action", summary.read_text())
                         if fault in ("missing-route", "extra-route", "extra-action", "missing-default", "extra-default"):
                             self.assertIn("APPLY blocked:** unsafe TEST Keycloak public boundary", summary.read_text())
@@ -2043,7 +2241,10 @@ class StackDispatch(unittest.TestCase):
         for phase in ("PLAN", "APPLY", "unchanged"):
             self.noop = phase == "unchanged"
             with self.subTest(phase=phase), patch.object(provision.subprocess, "run", extra_grant):
-                logs = self.dispatch("execute", 1, OPERATION="PLAN" if phase == "PLAN" else "APPLY")
+                logs = self.dispatch("execute", int(phase != "PLAN"), OPERATION="PLAN" if phase == "PLAN" else "APPLY")
+                if phase == "PLAN":
+                    self.assertEqual((self.work / "output").read_text(), "outcome=inspected\n")
+                    (self.work / "output").unlink()
                 self.assertIn("unsafe TEST Keycloak public boundary", logs)
                 self.assertEqual(self.verbs[-1], "show")
                 self.assertFalse({"apply", "output"} & set(self.verbs))
@@ -2070,31 +2271,50 @@ class StackDispatch(unittest.TestCase):
         self.assertNotIn("apply", self.verbs)
 
     def test_external_certificates_have_passing_configuration_without_instances(self):
-        self.product_route(full=True)
+        self.pending_route("both")
         self.state, self.noop = "v2", True
-        self.objects[self.artifact["bucket"], self.artifact["key"]] = (self.bundle / "lambda/lambda.zip").read_bytes()
-        discover = provision.test_preview.discover
-
-        def external(*args):
-            return discover(*args) | dict(existing_certificate="regional", viewer_certificate="viewer")
-
-        def rendered(args, **kwargs):
-            response = self.tool(args, **kwargs)
-            if args[0] == "terraform" and args[2] == "show":
-                plan = json.loads(response.stdout)
-                for rows in (plan["resource_changes"], plan["planned_values"]["root_module"]["resources"]):
-                    rows[:] = [r for r in rows if not r["address"].startswith(("aws_acm_", "aws_route53_record.validation"))]
-                for check in plan["checks"]:
-                    if check["address"]["to_display"].startswith(("aws_acm_", "aws_route53_record.validation")):
-                        del check["instances"]
-                response.stdout = json.dumps(plan).encode()
-            return response
-
-        with patch.object(provision.test_preview, "discover", external), patch.object(provision.subprocess, "run", rendered):
-            logs = self.dispatch("execute", OPERATION="PLAN")
+        logs = self.dispatch("execute", OPERATION="PLAN")
+        self.assertIn("No changes.", logs)
+        self.assertNotIn("APPLY blocked", logs)
         self.assertIn("| stack | output | no-op | 22 |", logs)
         self.assertIn("| network | aws_vpc_endpoint | no-op | 6 |", logs)
         self.assertNotIn("aws_acm_", logs)
+
+    def test_inspection_rejects_corruption_even_with_drift(self):
+        self.pending_route()
+        def damage(plan, root):
+            plan["resource_drift"] = [plan["resource_changes"][0]]
+            if fault == "target":
+                plan["variables"]["aws_account_id"]["value"] = "999999999999"
+            elif fault == "duplicate":
+                plan["resource_changes"].append(plan["resource_changes"][0])
+            elif fault == "action":
+                plan["resource_changes"][0]["change"]["actions"] = []
+            else:
+                plan[fault] = {"output_changes": None, "applyable": False, "complete": False,
+                               "errored": True, "resource_drift": [{}]}[fault]
+        self.damage = damage
+        for fault in ("target", "duplicate", "action", "output_changes", "applyable", "complete", "errored", "resource_drift"):
+            with self.subTest(fault=fault):
+                self.dispatch("execute", 1, OPERATION="PLAN")
+                self.assertFalse((self.work / "output").exists())
+                self.assertFalse(list(self.work.glob("test-stack-*")))
+
+    def test_data_loss_is_inspectable_but_blocks_apply(self):
+        self.product_route(full=True)
+        self.state = "v1"
+        def proposed(args, **kwargs):
+            result = self.tool(args, **kwargs)
+            if args[0] == "terraform" and args[2] == "show":
+                plan = json.loads(result.stdout)
+                table = next(r["change"] for r in plan["resource_changes"] if r["type"] == "aws_dynamodb_table")
+                table.update(before=None, actions=["create"])
+                result.stdout = json.dumps(plan).encode()
+            return result
+        with patch.object(provision.subprocess, "run", proposed):
+            for phase in ("PLAN", "APPLY"):
+                self.assertIn("possible TEST data loss", self.dispatch("execute", int(phase == "APPLY"), OPERATION=phase))
+                self.assertNotIn("apply", self.verbs)
 
     def test_owner_full_route_rejects_wrong_effective_region_before_identity(self):
         self.legacy_fixtures.close()
@@ -2159,16 +2379,18 @@ class StackDispatch(unittest.TestCase):
         self.damage = lambda plan, root: None
         if reused:
             region = "us-east-2" if reused == "existing_certificate" else "us-east-1"
-            arn = f"arn:aws:acm:{region}:{BACKEND['account']}:certificate/12345678-1234-1234-1234-123456789abc"
             self.challenge = list(external) if external else ["_" + "a"*32 + ".test.example", "_" + "b"*32 + ".abc.acm-validations.aws"]
             self.external_fields = {}
 
             def lookup(env, stage, service, action, *args, **kwargs):
+                if service != "acm" and action != "list-resource-record-sets":
+                    return self.aws(env, stage, service, action, *args, **kwargs)
+                arn = f"arn:aws:acm:{args[1]}:{BACKEND['account']}:certificate/12345678-1234-1234-1234-123456789abc"
                 name, value = self.challenge
                 wildcard = "*.test.example"
                 cert = dict(CertificateArn=arn, DomainName=wildcard)
                 if action == "list-certificates":
-                    return dict(CertificateSummaryList=[cert] if args[1] == region else [])
+                    return dict(CertificateSummaryList=[cert] if reused == "both" or args[1] == region else [])
                 if action == "describe-certificate":
                     return dict(Certificate=cert | dict(
                         Status="ISSUED", SubjectAlternativeNames=[wildcard], Type="AMAZON_ISSUED",
@@ -2196,7 +2418,7 @@ class StackDispatch(unittest.TestCase):
 
         self.damage = damage
         for mask in ([True], "wrong name"):
-            self.assertIn("unproven pending ACM", self.dispatch("execute", 1, OPERATION="PLAN"))
+            self.assertIn("unproven pending ACM", self.dispatch("execute", OPERATION="PLAN"))
         for mask in ("omitted", [False]):
             self.assertIn("Pending Terraform", self.dispatch("execute", OPERATION="PLAN"))
         self.inspect()
@@ -2343,6 +2565,9 @@ class StackDispatch(unittest.TestCase):
     def test_external_readiness_at_writer_boundary(self):
         self.pending_route("viewer_certificate")
         for fields, reason in ((dict(Status="PENDING_VALIDATION", DomainValidationOptions=[]), "not issued"),
+                               (dict(KeyAlgorithm="RSA_4096"), "unsupported key algorithm"),
+                               (dict(KeyAlgorithm=None), "unsupported key algorithm"),
+                               (dict(Status=None), "invalid ACM status"),
                                (dict(NotAfter="2021-01-01T00:00:00Z"), "expired"),
                                (dict(DomainValidationOptions=[]), "challenge")):
             self.external_fields = fields
@@ -2351,6 +2576,7 @@ class StackDispatch(unittest.TestCase):
             self.assertEqual(self.verbs, ["init", "validate", "plan", "show"])
             self.assertIsNotNone(self.planning_inputs["viewer_certificate"])
             self.assertIsNone(self.planning_inputs["existing_certificate"])
+            self.assertIn(reason, (self.work / "summary").read_text())
             self.verbs.clear()
             logs = self.dispatch("execute", 1, OPERATION="APPLY")
             self.assertIn("viewer certificate not ready:", logs)
@@ -2398,7 +2624,7 @@ class StackDispatch(unittest.TestCase):
         for field in ("allow_overwrite", "zone_id", "type"):
             for phase in ("PLAN", "APPLY"):
                 with self.subTest(field=field, phase=phase):
-                    self.assertIn("unsafe ACM challenge", self.dispatch("execute", 1, OPERATION=phase))
+                    self.assertIn("unsafe ACM challenge", self.dispatch("execute", int(phase == "APPLY"), OPERATION=phase))
                     self.assertNotIn("apply", self.verbs)
 
     def test_pending_readback_requires_exact_challenge_proof(self):
@@ -2459,6 +2685,13 @@ class StackDispatch(unittest.TestCase):
             row = next(r for r in resources if r["type"] == kind)
             with patch.dict(row["instances"][0]["attributes"], {field:value}), self.assertRaises(provision.PlanError):
                 storage.state(dict(resources=resources), BACKEND)
+            with patch.dict(row["instances"][0]["attributes"], {field:value}):
+                snapshot = dict(resources=resources + [{"type": "aws_vpc"}])
+                if field in ("region", "bucket"):
+                    with self.assertRaises(provision.PlanError):
+                        storage.state(snapshot, BACKEND, partial=True)
+                else:
+                    self.assertTrue(storage.state(snapshot, BACKEND, partial=True)["incomplete_storage"])
         for changes in (resources[:-1], resources + resources[:1], [resources[0] | {"name":"other"}, *resources[1:]]):
             with self.assertRaises(provision.PlanError):
                 storage.state(dict(resources=changes), BACKEND)
