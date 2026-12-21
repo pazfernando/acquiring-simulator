@@ -168,13 +168,30 @@ def keycloak_image():
     return pin["source"].rsplit(":", 1)[0] + "@" + pin["linux_amd64"]
 
 
-def specialize_services(root, modules):
-    """Specialize only the isolated TEST root; preserve deployed address labels."""
-    def replace(path, pattern, replacement, expected):
-        body, count = re.subn(pattern, replacement, path.read_text(), flags=re.M | re.S)
-        if count != expected:
-            raise ValueError(f"unexpected TEST service wiring: {path.name}")
-        path.write_text(body)
+def topology_identity(modules):
+    files = {str(p.relative_to(modules)): hashlib.sha256(p.read_bytes()).hexdigest()
+             for name in ("network", "keycloak") for p in (modules / name).iterdir()
+             if p.name.endswith((".tf", ".tf.json"))}
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+
+def materialize(destination):
+    from verify_test_release import bootstrap_evidence, bootstrap_scope
+    source = SOURCE.with_name("terraform-test")
+    for path in [*(source / "envs/stack").glob("*.tf"), source / "envs/stack/.terraform.lock.hcl",
+                 *(source / "modules").glob("*/*.tf")]:
+        target = destination / path.relative_to(source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+    root = destination / "envs/stack"
+    verify_iam_template(root / "iam.tf")
+    if topology_identity(destination / "modules") != "7dc8db3cdbed15cc52eab6c06db86b9ec05a8df9bf0a8983583ce41904be18a3":
+        raise ValueError("unreviewed TEST network or Keycloak module")
+    realm = bootstrap_evidence("realm") if bootstrap_scope.get() is not None else {}
+    data = json.dumps(realm, separators=(",", ":"), sort_keys=True)
+    if any(value in data for value in ("${", "%{", "credentials", "privateKey", "password")):
+        raise ValueError("unsafe TEST realm")
+    (destination / "realm.json").write_text(data)
 
     # No classes or handlers: invocation fails closed until authorized delivery.
     buffer = io.BytesIO()
@@ -187,270 +204,6 @@ def specialize_services(root, modules):
         os.fchmod(stream.fileno(), 0o600)
         stream.write(buffer.getvalue())
     inactive_archive(root)
-    replace(root / "main.tf", r"^  \w*artifact += var.(?:console_api|ws_authorizer|ws_notifier)_artifact\n", "", 3)
-    replace(root / "variables_inputs.tf", r'^variable "(?:console_api|ws_authorizer|ws_notifier)_artifact" \{.*?^\}\n', "", 3)
-    for module, count in (("api", 1), ("ws", 2)):
-        main = modules / module / "main.tf"
-        replace(main, r'^  s3_bucket += var\.\w*artifact.bucket\n.*?^  source_code_hash += var\.\w*artifact.sha256_b64$',
-                '  filename          = "./inactive.zip"\n  source_code_hash  = filebase64sha256("./inactive.zip")', count)
-        replace(main, r'^  function_name += "\$\{var.name_prefix\}-(?:console-api|ws-authorizer|ws-notifier)".*?^  source_code_hash += [^\n]+$',
-                lambda match: match[0].replace("  =", " ="), count)
-        replace(modules / module / "variables.tf", r'^variable "\w*artifact" \{.*?^\}\n', "", count)
-        ignore = "    ignore_changes = [filename, source_code_hash, s3_bucket, s3_key, s3_object_version]"
-        if module == "api":
-            replace(main, r"^  lifecycle \{$", "  lifecycle {\n" + ignore, 1)
-        else:
-            replace(main, r'^resource "aws_lambda_function" "\w+" \{$', r'\g<0>' + "\n  lifecycle {\n" + ignore + "\n  }", 2)
-    replace(root / "main.tf", r"^  truststore_\w+ + = [^\n]+\n", "", 5)
-    replace(root / "variables_inputs.tf", r'^variable "\w+_truststore_\w+" \{.*?^\}\n', "", 4)
-    identity = modules / "identity/variables.tf"
-    replace(identity, r'^variable "truststore_uris" \{.*?^\}\n', "", 1)
-    replace(identity, "lock and reservation keys", "native lock key", 1)
-    replace(identity, r' && !endswith\(var.state_key, "\.test-release"\)', "", 1)
-    replace(identity, r'\.test-release', ".tflock", 1)
-    replace(identity, "release reservation", "native lock key", 1)
-    service = modules / "mtls"
-    shutil.copyfile(SOURCE / "test-diagnostic/iam.tftpl", root / "iam.tf")
-    verify_iam_template(root / "iam.tf")
-    replace(root / "main.tf", r'^  test_acl_identity = .*?^  \}\) : null$', '  test_acl_fqdn       = var.acl_fqdn\n', 1)
-    replace(root / "main.tf", r'^  authorizer_artifact = var.mtls_authorizer_artifact.*?^  \} : null$',
-            '  test_authority       = { registry_arn = module.data.table_arns["registry"] }', 2)
-    replace(root / "main.tf", r'^    module.mtls_\w+.authorizer_function_name,\n', '', 2)
-    replace(root / "variables_inputs.tf", r'^variable "(test_service_subjects|test_acl_identity|mtls_authorizer_artifact|acl_audience|simulator_audience)" \{.*?^\}\n', '', 5)
-    replace(service / "variables.tf", r'^variable "(authorizer_artifact|authorizer_handler|expected_audience|required_scope)" \{.*?^\}\n', '', 4)
-    replace(service / "variables.tf", r'^variable "test_authority" \{.*?^\}',
-            'variable "test_authority" { type = object({ registry_arn = string }) }', 1)
-    replace(service / "outputs.tf", r'^output "authorizer_function_name" \{.*?^\}', '', 1)
-    main = service / "main.tf"
-    replace(main, r'^resource "aws_iam_role" "authorizer" .*?(?=^resource "aws_api_gateway_rest_api")', '', 1)
-    replace(main, r'^resource "aws_lambda_permission" "authorizer" .*?^\}', '', 1)
-    replace(main, r'^resource "aws_api_gateway_authorizer" "mtls" .*?^\}', '', 1)
-    replace(main, r'^  (rest_api_id|resource_id)        =', r'  \1   =', 2)
-    replace(main, r'^  http_method + = "ANY".*?^  request_parameters = [^\n]+',
-            '  http_method   = "POST"\n  authorization = "AWS_IAM"', 1)
-    replace(main, r'aws_api_gateway_authorizer.mtls.id,',
-            'aws_api_gateway_method.proxy_any.authorization,\n      aws_api_gateway_integration.proxy.uri,', 1)
-    replace(main, r'mTLS \+ OAuth boundary', 'IAM boundary', 1)
-    api = modules / "api/main.tf"
-    replace(api, r'^resource "aws_iam_policy" "test_acl_identity" .*?(?=^resource "aws_lambda_function")',
-            'output "console_role_name" { value = aws_iam_role.console.name }\n\n', 1)
-    replace(api, r'^  layers + = var.environment[^\n]+\n', '', 1)
-    replace(api, r'^      TEST_ACL_ENABLED .*?^      PARAMETERS_SECRETS_EXTENSION_LOG_LEVEL = "ERROR"',
-            '      TEST_ACL_ENABLED = "true"\n      TEST_ACL_FQDN    = var.test_acl_fqdn', 1)
-    replace(api, r'var.test_acl_identity != null', 'length(var.test_acl_fqdn) > 0', 2)
-    replace(api, r', aws_iam_role_policy_attachment.test_acl_identity', '', 1)
-    replace(modules / "api/variables.tf", r'^variable "test_acl_identity" \{.*?^\}',
-            'variable "test_acl_fqdn" { type = string }', 1)
-    replace(service / "main.tf", r'^  disable_execute_api_endpoint = true$',
-            '  binary_media_types           = local.test_processor ? ["application/octet-stream"] : []\n'
-            '  disable_execute_api_endpoint = true', 1)
-    replace(service / "main.tf", r'^      aws_api_gateway_integration.proxy.id,$',
-            '      aws_api_gateway_integration.proxy.id,\n      aws_api_gateway_integration.version[*].id,\n'
-            '      aws_api_gateway_rest_api.this.binary_media_types,', 1)
-    shutil.copyfile(SOURCE / "test-diagnostic/services.tftpl", service / "services.tf")
-    grants = {"network_grants": [], "issuer_policy": [], "network_policy": []}
-    from verify_test_release import bootstrap_evidence, bootstrap_scope
-    if bootstrap_scope.get() is not None:
-        profile = bootstrap_evidence("identity")
-        account = profile["account"]
-        def invoke(source, target):
-            prefix = f"arn:aws:lambda:us-east-2:{account}:function:acq-sim-test-"
-            return dict(Effect="Allow", Action="lambda:InvokeFunction", Resource=prefix+target+":test",
-                        Condition={"ArnEquals": {"lambda:SourceFunctionArn": prefix+source}})
-
-        def rows(table, actions, key):
-            return dict(Effect="Allow", Action=actions,
-                        Resource=f"arn:aws:dynamodb:us-east-2:{account}:table/acq-sim-test-{table}",
-                        Condition={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": [key]},
-                                   "Null": {"dynamodb:LeadingKeys": "false"}})
-
-        grants["network_grants"] = [invoke("processor", "network")]
-        grants["network_policy"] = [invoke("network", "issuer")]
-        grants["issuer_policy"] = [
-            rows("issuer-truth", ["dynamodb:GetItem", "dynamodb:PutItem"], "ISSUER#*")]
-    (service / "grants.tf").write_text("locals {\n" + "".join(
-        f"  {key:14} = {json.dumps(value, sort_keys=True)}\n" for key, value in grants.items()) + "}\n")
-    api = modules / "api/main.tf"
-    replace(api, r'^  statement \{\n    sid    = "JournalReadWrite".*?^  \}\n\n  # N-06.*?^  \}\n',
-            '''  statement {
-    sid       = "ReadTestEvents"
-    effect    = "Allow"
-    actions   = ["dynamodb:GetItem", "dynamodb:Query"]
-    resources = [var.event_table_arn]
-  }
-
-  statement {
-    sid       = "CreateTestMandate"
-    effect    = "Allow"
-    actions   = ["dynamodb:PutItem"]
-    resources = [var.registry_table_arn]
-    condition {
-      test     = "ForAllValues:StringLike"
-      variable = "dynamodb:LeadingKeys"
-      values   = ["ENV#test#MANDATE#*"]
-    }
-    condition {
-      test     = "Null"
-      variable = "dynamodb:LeadingKeys"
-      values   = ["false"]
-    }
-  }
-''', 1)
-    replace(api, r'\n  statement \{\n    sid       = "RegistryReadOnly".*?^  \}\n', "", 1)
-    replace(service / "variables.tf", r'^variable "truststore_\w+" \{.*?^\}\n', "", 2)
-    replace(service / "main.tf", r"^  mutual_tls_authentication \{.*?^  \}\n", "", 1)
-    body = main.read_text()
-    for control in ('authorization = "AWS_IAM"', 'http_method   = "POST"',
-                    'security_policy          = "TLS_1_2"', 'disable_execute_api_endpoint = true'):
-        if control not in body:
-            raise ValueError("missing TEST REST protection")
-    for path in (root / "main.tf", root / "variables_inputs.tf", *service.glob("*.tf")):
-        if re.search(r"truststore|mutual_tls|#TLS#", path.read_text(), re.I):
-            raise ValueError("retired TEST client identity dependency")
-    keycloak = modules / "keycloak/main.tf"
-    variables = modules / "keycloak/variables.tf"
-    replace(variables, r'^    condition     = can\(regex\("@sha256:.*?var.keycloak_image_digest\)\)$',
-            f'    condition     = var.keycloak_image_digest == "{keycloak_image()}"', 1)
-    replace(variables, r'^    condition     = contains\(\["X86_64", "ARM64"\], var.task_cpu_architecture\)$',
-            '    condition     = var.task_cpu_architecture == "X86_64"', 1)
-    replace(variables, 'must be X86_64 or ARM64', 'must be X86_64', 1)
-    replace(root / "main.tf", r'^  create_nat_gateways     = var.create_nat_gateways$',
-            '  create_nat_gateways     = false', 1)
-    replace(root / "main.tf", r'^  create_waf                 = var.create_keycloak_waf$',
-            '  create_waf                 = true', 1)
-    for name in ("create_nat_gateways", "create_keycloak_waf"):
-        replace(root / "variables_inputs.tf", rf'^variable "{name}" \{{[^}}]*^\}}\n\n', "", 1)
-    replace(modules / "network/variables.tf", r'^  description = "(?:Create )?NAT gateways [^\n]+"$',
-            '  description = "NAT gateways are disabled for TEST."', 1)
-    # The inline policy already grants scoped log writes and secret reads.
-    replace(keycloak, r'^resource "aws_iam_role_policy_attachment" "execution_managed" \{.*?^\}\n\n', '', 1)
-    replace(keycloak, r'^    subnets          = var.private_subnet_ids$', '    subnets          = var.public_subnet_ids', 1)
-    replace(keycloak, r'^    assign_public_ip = false$', '    assign_public_ip = true', 1)
-    replace(keycloak, r'^resource "aws_rds_cluster_instance" "keycloak" \{$',
-            r'\g<0>\n  publicly_accessible = false\n', 1)
-    startup = '      command = ["start"]'
-    if bootstrap_scope.get() is not None:
-        # Only a locally constructed public realm reaches the task definition.
-        # Pass as data, never interpolate the document in shell source.
-        realm = json.dumps(bootstrap_evidence("realm"), separators=(",", ":"), sort_keys=True)
-        if any(value in realm for value in ("${", "%{", "credentials", "privateKey", "password")):
-            raise ValueError("unsafe TEST realm")
-        command = """umask 077; mkdir -p /opt/keycloak/data/import; printf '%s' "$1" > /opt/keycloak/data/import/acq-test-realm.json; exec /opt/keycloak/bin/kc.sh start --import-realm"""
-        startup = ('      entryPoint = ["/bin/bash", "-ec"]\n      command    = '
-                   + json.dumps([command, "test-import", realm]))
-    replace(keycloak, r'"/realms/\*/', '"/realms/acq-test/', 3)
-    # The forwarding rules associate the target group with the HTTPS listener.
-    replace(keycloak, r'^resource "aws_ecs_service" "keycloak" \{$', r"""\g<0>
-  depends_on = [
-    aws_lb_listener_rule.allowlisted_paths,
-    aws_rds_cluster_instance.keycloak,
-    aws_iam_role_policy.execution_secrets,
-  ]
-""", 1)
-    network = modules / "network/main.tf"
-    replace(network, r'^    "ecr.api",\n    "ecr.dkr",\n', '', 1)
-    replace(modules / "network/outputs.tf", r'^  value = aws_security_group.app.id$', r'''\g<0>
-  depends_on = [
-    aws_route_table_association.public,
-    aws_vpc_security_group_egress_rule.app_to_https,
-    aws_vpc_security_group_egress_rule.app_to_db,
-    aws_vpc_security_group_ingress_rule.app_from_alb,
-    aws_vpc_security_group_ingress_rule.db_from_app,
-    aws_vpc_endpoint.interface,
-  ]''', 1)
-    network.write_text(network.read_text() + '''
-resource "aws_vpc_security_group_egress_rule" "app_to_https" {
-  security_group_id = aws_security_group.app.id
-  description       = "TEST Keycloak registry and layer HTTPS"
-  cidr_ipv4         = "0.0.0.0/0"
-  from_port         = 443
-  to_port           = 443
-  ip_protocol       = "tcp"
-}
-''')
-    # Pin the complete static boundary before inserting domain-specific realm data.
-    if topology_identity(modules) != "92fe691f729136602f017da6d61dd94076ff6ed053a4ba67409403d13666aed4":
-        raise ValueError("unreviewed TEST network or Keycloak module")
-    replace(keycloak, r"^      image     = var.keycloak_image_digest\n      essential = true$",
-            lambda match: match[0] + '\n\n' + startup, 1)
-
-
-def topology_identity(modules):
-    files = {str(p.relative_to(modules)): hashlib.sha256(p.read_bytes()).hexdigest()
-             for name in ("network", "keycloak") for p in (modules / name).iterdir()
-             if p.name.endswith((".tf", ".tf.json"))}
-    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
-
-
-def materialize(destination):
-    root = destination / "envs/stack"
-    root.mkdir(parents=True)
-    source = SOURCE / root.relative_to(destination)
-    for path in (*source.glob("*.tf"), source / ".terraform.lock.hcl"):
-        shutil.copyfile(path, root / path.name)
-    modules = destination / "modules"
-    for path in (SOURCE / "modules").glob("*/*.tf"):
-        if path.parent.name == "identity" and path.name not in {"runtime.tf", "variables.tf"}:
-            continue
-        target = modules / path.relative_to(SOURCE / "modules")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, target)
-    # TEST always includes the Keycloak ALB. Its ARN suffix is unknown
-    # until creation; keep both alarm addresses at [0] on the first plan.
-    alarms = modules / "observability/main.tf"
-    condition = "count = var.alb_arn_suffix == null ? 0 : 1"
-    if alarms.read_text().count(condition) != 2:
-        raise ValueError("unexpected test alarm wiring")
-    alarms.write_text(alarms.read_text().replace(condition, "count = 1"))
-    shutil.copyfile(SOURCE / "modules/identity/test/outputs.tftpl",
-                    modules / "identity/outputs.tf")
-    records = re.findall(r'^resource "aws_route53_record" "(\w+)" \{$', (root / "dns.tf").read_text(), re.M)
-    if len(set(records)) != 7:
-        raise ValueError("unexpected test DNS records")
-    shutil.copyfile(SOURCE / "test-diagnostic/certificate.tftpl", root / "certificate.tf")
-    main = root / "main.tf"
-    variables = root / "variables.tf"
-    text, names = main.read_text(), variables.read_text()
-    for label in ("api", "auth", "console", "ws", "acl", "processor"):
-        field = f"{label}_certificate_arn"
-        if text.count("var." + field) != 1:
-            raise ValueError("unexpected certificate wiring")
-        text = text.replace("var." + field, "local.viewer_certificate_arn" if label == "console" else "local.test_certificate_arn")
-        names, count = re.subn(rf'^variable "{field}" \{{.*?^\}}\n', "", names, flags=re.M | re.S)
-        if count != 1:
-            raise ValueError("unexpected certificate declaration")
-    text, count = re.subn(r'^  test_backend_version = .*?^  \) : null\n', "\n", text, flags=re.M | re.S)
-    if count != 2:
-        raise ValueError("unexpected numeric backend bindings")
-    text, count = re.subn(r'^  versioned_test_backends = .*?^  \} : null\n', "", text, flags=re.M | re.S)
-    if count != 1:
-        raise ValueError("unexpected versioned backend block")
-    main.write_text(text)
-    variables.write_text(names)
-    # Only the isolated TEST root points at product-managed aliases. The
-    # writer grants invocation after publishing an immutable version. An
-    # existing managed permission would plan a delete and must be refused.
-    mtls = modules / "mtls/main.tf"
-    body, count = re.subn(r'^resource "aws_lambda_permission" "backend" \{.*?^\}\n',
-                          "", mtls.read_text(), flags=re.M | re.S)
-    if count != 1:
-        raise ValueError("unexpected backend permission ownership")
-    mtls.write_text(body)
-    specialize_services(root, modules)
-    (root / "product.tf").write_text(
-        'output "acl_api_id" { value = module.mtls_acl.api_id }\n'
-        'output "processor_api_id" { value = module.mtls_processor.api_id }\n'
-        'output "acl_role_arn" { value = module.mtls_acl.backend_role }\n'
-        'output "processor_role_arn" { value = module.mtls_processor.backend_role }\n'
-        'output "version_read_arn" { value = "${module.mtls_acl.execution_arn}/v1/GET/version" }\n'
-    )
-    (root / "test_override.tf").write_text(
-        '# The private test module never constructs deployment trust.\n'
-        'variable "github_oidc_subject" {\n'
-        '  default = "unused-by-test"\n'
-        '}\n' + "".join(f'\nresource "aws_route53_record" "{name}" {{\n  allow_overwrite = false\n}}\n'
-                        for name in records)
-    )
     return root
 
 
@@ -524,7 +277,7 @@ def guard_resource(resource, values, role, bucket, error):
                 raise error("test cannot manage its state backend")
 
 
-def guard_state(state, role, error, bucket=None):
+def guard_state(state, role, error, bucket=None, *, partial=False):
     journal = []
     account = role.split(":")[4]
     for resource in state["resources"]:
@@ -543,8 +296,11 @@ def guard_state(state, role, error, bucket=None):
                 if (resource.get("module"), resource["type"], resource.get("name"),
                         instance.get("index_key")) == ("module.data", "aws_dynamodb_table", "this", "journal"):
                     journal.append(values.get("arn"))
+    if partial and not journal:
+        return False
     if journal != [f"arn:aws:dynamodb:us-east-2:{account}:table/acq-sim-test-journal"]:
         raise error("missing or ambiguous test journal identity")
+    return True
 
 
 def guard_plan(plan, role, error, bucket=None):

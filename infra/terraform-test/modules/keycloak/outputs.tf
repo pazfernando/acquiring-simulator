@@ -1,0 +1,1 @@
+../../../terraform/modules/keycloak/outputs.tf

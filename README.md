@@ -2,7 +2,7 @@
 
 [TEST event recording](docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-event-recording-20261218.md) needs no allocation input at plan, release or startup.
 
-For [hosted synthetic TEST](docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-iam-issuer-20261218.md), one presenter signs in with Keycloak and submits one POS purchase. IAM authenticates the service calls. Only the issuer signs the decision; the processor verifies and records it atomically. [Installation and independent browser acceptance](docs/test-installation.md) remain blocked.
+For hosted synthetic TEST, one presenter signs in with Keycloak and submits one POS purchase. [IAM and issuer signing](docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-iam-issuer-20261218.md) govern service identity and proof only. The processor verifies the issuer’s decision and records it atomically. [Installation and independent browser acceptance](docs/test-installation.md) remain blocked.
 
 The current AWS adapter path uses API Gateway, Processor Lambda, separate Mastercard/Issuer Lambdas and DynamoDB. Operation A only; no reversal, inquiry or 3DS. Start with [AWS usage and verification](docs/aws-operation-a.md) and [architecture delta](docs/ai-sdlc/work-items/WI-ACQ-AUTH-001/aws-architecture-update.md). Legacy local SQL harness instructions below remain for regression tests, not the current AWS target.
 
@@ -55,7 +55,7 @@ Defaults are local-development placeholders only; no credentials are committed.
 ## Delivery configuration
 
 CI tests and publishes one immutable protected-main candidate. **deploy-product**
-is the single TEST operator workflow. PLAN inspects the full stack, including
+is the single TEST operator workflow. Under the [TEST delivery decision](docs/aws-operation-a.md#test-delivery-decision), PLAN inspects the full stack even from partial state, including
 the release bucket and controls on confirmed fresh absence. It never stages
 software. Authorize the candidate and TEST target once before APPLY plans.
 The same runner applies that private plan once, even with zero changes. Only after successful application, state and storage

@@ -78,9 +78,6 @@ class PlanError(Exception):
         self.operation = operation
 
 
-_ABSENT = object()
-
-
 def same_value(left, right):
     """JSON equality without Python's True == 1 coercion."""
     if type(left) is not type(right):
@@ -90,40 +87,6 @@ def same_value(left, right):
     if isinstance(left, list):
         return len(left) == len(right) and all(map(same_value, left, right))
     return left == right
-
-
-def reconcile(after, planned, mask):
-    """Check both projections against the unknown tree; return whether anything is pending."""
-    def valid(ok):
-        if not ok:
-            raise PlanError("inconsistent Terraform values or unknown mask")
-
-    if mask is True:
-        valid(after in (None, _ABSENT) and planned in (None, _ABSENT))
-        return True
-    if mask is False:
-        valid(after is not _ABSENT and same_value(after, planned))
-        return False
-    valid(isinstance(mask, (list, dict)))
-
-    def collection(side):
-        if side in (None, _ABSENT):
-            # Missing descendants must all be masked; a known leaf will fail below.
-            valid(mask)
-            return [_ABSENT] * len(mask) if isinstance(mask, list) else {}
-        valid(type(side) is type(mask))
-        return side
-
-    after, planned = collection(after), collection(planned)
-    pending = False
-    if isinstance(mask, list):
-        valid(len(after) == len(planned) == len(mask))
-        for parts in zip(after, planned, mask):
-            pending |= reconcile(*parts)
-    else:
-        for key in after.keys() | planned.keys() | mask.keys():
-            pending |= reconcile(after.get(key, _ABSENT), planned.get(key, _ABSENT), mask.get(key, False))
-    return pending
 
 
 def input_name(field):
@@ -453,14 +416,14 @@ def absent_lifecycle(result, args):
 
 
 class NoBucketPolicy(PlanError):
-    """Only the external backend may tolerate this after checking all blocks."""
+    """Exact policy-status absence, distinct from a failed or denied read."""
 
 
 def check_policy_result(result, stage, operation=None):
     if not result.returncode and not result.stderr:
         return
     # CLI v2 service errors: one record, with or without the newer prefix.
-    # Only the complete known absence message can authorize the backend exception.
+    # Only the complete known absence message can establish a missing policy.
     if result.returncode == 254 and result.stdout == b"":
         record = re.fullmatch(
             rb"(?:\r?\n)?(?:aws: \[ERROR\]: )?An error occurred \((NoSuchBucketPolicy|AccessDenied)\) "
@@ -649,17 +612,27 @@ def read_state(env, binding, work):
                 or not isinstance(snapshot.get("resources"), list)):
             raise PlanError("invalid test state structure or lineage")
         from release_storage import state as storage_state
-        storage = storage_state(snapshot, binding) if binding.get("product") or binding.get("release_outputs") else {}
-        guard_state(snapshot, binding["role"], PlanError, binding["state_bucket"])
+        inspecting = bool(binding.get("product") and not binding.get("release_outputs"))
+        storage = storage_state(snapshot, binding, partial=inspecting) if inspecting or binding.get("release_outputs") else {}
+        journal = guard_state(snapshot, binding["role"], PlanError, binding["state_bucket"], partial=inspecting)
         if isinstance(identity, dict):
             identity = identity | {"sha256": hashlib.sha256(raw).hexdigest()}
         result = {"version": identity, "lineage": snapshot["lineage"], "serial": snapshot["serial"]} | storage
+        if inspecting:
+            result["journal"] = journal
+            result["functions"] = stack_functions(snapshot, binding["account"], partial=True)
+            result["console"] = any(r.get("module") == "module.console" and r["type"] == "aws_s3_bucket"
+                                    and r["instances"] for r in snapshot["resources"])
         prior = binding.get("prior_outputs", False) and not binding.get("release_outputs")
         if binding.get("product") or binding.get("release_outputs") or prior:
             issuer = check_issuer_state(snapshot, binding["account"], PlanError)
             if not binding.get("release_outputs"):
                 result["issuer"] = issuer
         if prior or binding.get("release_outputs"):
+            if binding.get("certificate_inputs"):
+                from test_preview import existing, ready_certificates
+                ready_certificates(lambda *args: aws_json(env, "TEST certificate readback", *args),
+                                   binding["certificate_inputs"], snapshot["outputs"], existing(snapshot, binding)["certs"])
             if prior != (SOURCE_DENY not in issuer):
                 raise PlanError("unexpected TEST issuer source restriction inventory")
             resources = release_outputs(snapshot, binding, writer_base=env.get("BASE_DOMAIN"), prior=prior)
@@ -677,13 +650,15 @@ def read_state(env, binding, work):
         return result
 
 
-def stack_functions(snapshot, account):
+def stack_functions(snapshot, account, *, partial=False):
     from verify_test_release import RELEASE_FUNCTION_NAMES, RELEASE_FUNCTIONS, require
     from package_candidate import handlers, ROOT
     from test_terraform_root import INACTIVE_B64
     result = {}
     for row in snapshot["resources"]:
         if row["mode"] != "managed" or row["type"] != "aws_lambda_function":
+            continue
+        if partial and row["instances"] == []:
             continue
         address = f'{row["module"]}.aws_lambda_function.{row["name"]}'
         instance, = row["instances"]
@@ -702,7 +677,7 @@ def stack_functions(snapshot, account):
         result[name] = dict(FunctionArn=arn, FunctionName=name, Handler=v["handler"], Runtime="java25",
                             Role=v["role"], Architectures=["arm64"], MemorySize=v["memory_size"],
                             Timeout=v["timeout"], Environment=dict(Variables=environment["variables"]))
-    require(result.keys() == set(RELEASE_FUNCTION_NAMES.values()), "missing TEST functions")
+    require(partial or result.keys() == set(RELEASE_FUNCTION_NAMES.values()), "missing TEST functions")
     return result
 
 

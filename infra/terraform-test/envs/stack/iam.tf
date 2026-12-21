@@ -1,0 +1,1 @@
+../../../terraform/test-diagnostic/iam.tftpl

@@ -58,9 +58,8 @@ class Installation(unittest.TestCase):
                 with patch.object(Path, "read_bytes", lambda p: json.dumps(altered).encode()
                                   if p.name == "supply.json" else original(p)), self.assertRaises(ReleaseRefused):
                     config.keycloak_image()
-            read = Path.read_text
-            with patch.object(Path, "read_text", lambda p: read(p).replace(
-                    "referenced_security_group_id = aws_security_group.alb.id", 'cidr_ipv4 = "0.0.0.0/0"')), \
+            with patch.object(Path, "read_bytes", lambda p: original(p).replace(
+                    b"referenced_security_group_id = aws_security_group.alb.id", b'cidr_ipv4 = "0.0.0.0/0"')), \
                     self.assertRaisesRegex(ValueError, "unreviewed TEST network"):
                 config.materialize(Path(tmp))
 

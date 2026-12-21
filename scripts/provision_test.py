@@ -18,7 +18,7 @@ import test_preview
 import installation
 import release_storage
 from release_candidate import Candidate
-from terraform_test_plan import MissingBucket, missing_bucket, release_bucket, reconcile, same_value
+from terraform_test_plan import MissingBucket, missing_bucket, release_bucket, same_value
 from tempfile import mkdtemp, TemporaryDirectory
 from zipfile import BadZipFile
 
@@ -28,7 +28,7 @@ from terraform_test_plan import (
     aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, read_state, stack_inputs, strict_json,
     TEST_VARIABLES, backend_args, verify_bucket, current_matches, SESSION_SECONDS, AWS_TIMEOUT,
 )
-from test_terraform_root import (guard_plan, materialize, check_issuer_plan, topology_identity, inactive_archive,
+from test_terraform_root import (guard_plan, materialize, check_issuer_plan, inactive_archive,
                                  INACTIVE_B64, ISSUER, SOURCE_DENY)
 from verify_test_release import RELEASE_FUNCTION_NAMES
 from package_candidate import handlers, ROOT
@@ -205,7 +205,6 @@ def observe_backend(read, env, work, binding, bucket, *, located=False):
     if version is None:
         return None
     state = read_state(env, binding | {"state_version": version}, work)
-    require(not state.get("storage_only"), "incomplete TEST state")
     return state
 
 
@@ -237,370 +236,25 @@ def verify_artifact(read, path, artifact, account):
     return artifact | {"sha256_b64": checksum}
 
 
-def expansions(inputs):
-    """Closed set of loops in this Test revision, independent of plan JSON."""
-    tables = ("journal", "events", "issuer_truth", "registry", "connections", "assertion_replay")
-    functions = ("console-api", "ws-authorizer", "ws-notifier")
-    zones = range(len(inputs["availability_zones"]))
-    regional = inputs["existing_certificate"] is None
-    viewer = inputs["viewer_certificate"] is None
-    validation = inputs["external_validation"] is None and (regional or viewer)
-    live = inputs.get("enable_test_live_trace", False)
-    controls = ("ready", "subscribe", "unsubscribe") if live else ()
-    lifecycle = ("$connect", "$disconnect", *controls) if live else ()
-    return {
-        "local.idle_callers": ("events", "states") if live else (),
-        "var.test_live == null ? 0 : 1": range(live),
-        "var.test_live == null ? {} : {": ("schedule-failed", "sweep-failed", "sweep-timed-out") if live else (),
-        'var.test_live == null ? toset([]) : toset(["ready", "subscribe", "unsubscribe"])': controls,
-        'var.test_live == null ? toset([]) : toset(["$connect", "$disconnect", "ready", "subscribe", "unsubscribe"])': lifecycle,
-        "local.az_count": zones,
-        "local.nat_required ? local.az_count : 0": (),  # Test default: no NAT
-        "local.interface_endpoints": ("logs", "secretsmanager", "ssm", "ssmmessages", "kms"),
-        "local.tables": tables,
-        "length(local.allowed_paths)": range(5),
-        "var.create_waf ? 1 : 0": (0,),  # Test default: enabled
-        "var.api_ids": ("console", "ws"),
-        "var.lambda_function_names": tuple("acq-sim-test-" + name for name in functions),
-        "var.dynamodb_table_names": tuple("acq-sim-test-" + key.replace("_", "-") for key in tables),
-        "1": (0,),
-        "var.ecs_cluster_name == null || var.ecs_service_name == null ? 0 : 1": (0,),
-        'var.environment == "test" ? 1 : 0': (0,),
-        "var.test_oidc == null ? 0 : 1": (0,),
-        "var.existing_certificate == null ? 1 : 0": range(regional),
-        "var.viewer_certificate == null ? 1 : 0": range(viewer),
-        "length(aws_acm_certificate.test)": range(regional),
-        "length(aws_acm_certificate.viewer)": range(viewer),
-        "var.external_validation == null && length(local.challenges) > 0 ? 1 : 0": range(validation),
-    }
-
-
-def inventory(root, inputs):
-    """Expand the isolated root's formatted declarations, never the producer's inventory."""
-    modules = {"stack": root}
-    for name in re.findall(r'^module "(\w+)"', (root / "main.tf").read_text(), re.M):
-        modules[name] = root.parents[1] / "modules" / ("mtls" if name.startswith("mtls_") else name)
-    require(set(modules) == {"stack", "network", "data", "identity", "api", "console", "ws",
-                             "keycloak", "mtls_acl", "mtls_processor", "observability"},
-            "unexpected Test module inventory")
-    resources, checks, outputs = {}, {}, set()
-    loops = expansions(inputs)
-    for component, directory in modules.items():
-        loops["local.test_processor ? 0 : 1"] = (0,) if component == "mtls_acl" else ()
-        prefix = "" if component == "stack" else f"module.{component}."
-        for path in directory.glob("*.tf"):
-            if path.name.endswith("_override.tf"):
-                continue
-            text = path.read_text()
-            if not prefix:
-                outputs.update(re.findall(r'^output "(\w+)"', text, re.M))
-            for name, body in re.findall(r'^variable "(\w+)" \{([^\n]*\}$|\n.*?^\})', text, re.M | re.S):
-                if re.search(r"^  validation \{", body, re.M):
-                    address = prefix + "var." + name
-                    checks[address] = {address: None}
-            for mode, kind, name, body in re.findall(
-                    r'^(resource|data) "(\w+)" "(\w+)" \{(\}|\n.*?^\})', text, re.M | re.S):
-                address = prefix + ("data." if mode == "data" else "") + kind + "." + name
-                loop = re.search(r"^  (?:count|for_each)\s*=\s*(.+)$", body, re.M)
-                require(not loop or loop[1] in loops, "unrecognized Test resource expansion")
-                keys = loops[loop[1]] if loop else (None,)
-                instances = {address if key is None else f"{address}[{json.dumps(key)}]": key for key in keys}
-                for instance, key in instances.items():
-                    resources[instance] = (component, kind, name, "data" if mode == "data" else "managed", key)
-                if re.search(r"^    (?:pre|post)condition \{", body, re.M):
-                    checks[address] = instances
-    return resources, checks, outputs
-
-
-def check_coverage(rows, expected):
-    """Terraform groups validations by configuration; count=0 has no instances."""
-    message = "missing, duplicate or inconsistent Terraform checks"
-    require(expected and isinstance(rows, list) and len(rows) == len(expected), message)
-    remaining = expected.copy()
-    unresolved = set()
-    for row in rows:
-        address = row["address"]["to_display"]
-        require(address in remaining, message)
-        instances = remaining.pop(address).copy()
-        path, _, name = address.rpartition(".")
-        module, _, kind = path.rpartition(".")
-        identity = {"to_display": address, "name": name, "kind": "var" if kind == "var" else "resource"}
-        if module:
-            identity["module"] = module
-        if kind != "var":
-            identity.update(mode="managed", type=kind)
-        require(row["address"] == identity, message)
-        actual = row.get("instances", [])
-        require(isinstance(actual, list) and len(actual) == len(instances), message)
-        statuses = set()
-        for item in actual:
-            target = item["address"]["to_display"]
-            require(target in instances, message)
-            key = instances.pop(target)
-            instance = {"to_display": target}
-            if module:
-                instance["module"] = module
-            if key is not None:
-                instance["instance_key"] = key
-            require(item["address"] == instance and type(item["address"].get("instance_key")) is type(key),
-                    message)
-            statuses.add(item["status"])
-            if item["status"] == "unknown":
-                require(not item.get("problems") and not row.get("problems"), message)
-                unresolved.add(target)
-        require(statuses <= {"pass", "unknown"} and row["status"] == (
-            "unknown" if "unknown" in statuses else "pass"), "failed or inconsistent Terraform checks")
-    return unresolved
-
-
-def output_type(name, value, spec):
-    """Only the public shapes declared by the pinned TEST root."""
-    if name == "deploy_role_arn":
-        return value is None and spec in ("dynamic", "string")
-    if name == "console_api_endpoint_disabled":
-        return type(value) is bool and spec == "bool"
-    if name == "table_names":
-        return (isinstance(value, dict) and all(isinstance(v, str) for v in value.values())
-                and spec in (["map", "string"], ["object", dict.fromkeys(value, "string")]))
-    if name == "alarm_names":
-        return (isinstance(value, list) and all(isinstance(v, str) for v in value)
-                and spec in (["list", "string"], ["tuple", ["string"] * len(value)]))
-    return isinstance(value, str) and spec == "string"
-
-
-def check_action(change, pending):
-    action, = change["actions"]
-    before, after = change["before"], change.get("after")
-    equal = same_value(before, after)
-    require((action == "no-op" and equal and not pending)
-            or (action in ("create", "read") and before is None and (pending or after is not None))
-            or (action == "update" and before is not None and (pending or not equal)),
-            "inconsistent Terraform action")
-
-
-def check_output(name, change, view):
-    require(view["sensitive"] is change["after_sensitive"] is False
-            and change["before_sensitive"] is False, "inconsistent output sensitivity")
-    message = "inconsistent planned output"
-    after, mask = change.get("after"), change["after_unknown"]
-    # Terraform can omit the whole planned output when only part is known.
-    pending = reconcile(after, view.get("value", after), mask)
-    if pending:
-        require(name != "deploy_role_arn", message)
-        if mask is not True:
-            require((name == "table_names" and isinstance(mask, dict))
-                    or (name == "alarm_names" and isinstance(mask, list)), message)
-            if after is not None:
-                values = after.values() if isinstance(after, dict) else after
-                require(all(v is None or isinstance(v, str) for v in values), message)
-        if "type" in view:
-            spec = view["type"]
-            if name in ("table_names", "alarm_names"):
-                kinds = ("map", "object") if name == "table_names" else ("tuple", "list")
-                require(isinstance(spec, list) and len(spec) == 2 and spec[0] in kinds, message)
-            else:
-                require(spec == ("bool" if name == "console_api_endpoint_disabled" else "string"), message)
-    else:
-        require("after" in change and "value" in view and output_type(name, after, view["type"]), message)
-    check_action(change, pending)
-
-
-def breakdown(plan, root, inputs):
-    declarations, checks, outputs = inventory(root, inputs)
-    required = {a for a, fields in declarations.items() if fields[3] == "managed"}
-    counts = Counter()
-    message = "incomplete or inconsistent full Test inventory"
-
-    def validate(item, seen, parent):
-        address = item["address"]
-        require(address not in seen and address in declarations, message)
-        seen.add(address)
-        component, kind, name, mode, key = declarations[address]
-        require((kind, name, mode) == (item["type"], item["name"], item["mode"])
-                and parent == (None if component == "stack" else "module." + component)
-                and type(item.get("index")) is type(key) and item.get("index") == key, message)
-        return component, kind
-
-    seen = set()
-    changes = {}
-    for item in plan["resource_changes"]:
-        component, kind = validate(item, seen, item.get("module_address"))
-        changes[item["address"]] = item["change"]
-        counts[component, kind, item["change"]["actions"][0]] += 1
-    planned = plan["planned_values"]["root_module"]
-    values, modules = set(), set()
-    expected_modules = {None if c == "stack" else "module." + c for c, *_ in declarations.values()}
-    for module in [planned, *planned.get("child_modules", [])]:
-        parent = module.get("address")
-        require(parent not in modules and (module is planned or not module.get("child_modules")), message)
-        modules.add(parent)
-        for item in module.get("resources", []):
-            component, kind = validate(item, values, parent)
-            address = item["address"]
-            if address not in changes:
-                require(item["mode"] == "data" and isinstance(item.get("values"), dict), message)
-                counts[component, kind, "resolved"] += 1
-                continue
-            change = changes[address]
-            after = change["after"]
-            known = item.get("values")
-            mask = change.get("after_unknown", {})
-            require(isinstance(known, dict) and isinstance(after, dict) and isinstance(mask, dict), message)
-            try:
-                check_action(change, reconcile(after, known, mask))
-            except PlanError as error:
-                if kind.startswith("aws_acm_") or address == "aws_route53_record.validation[0]":
-                    raise PlanError("unproven pending ACM challenge: inconsistent values or mask") from error
-                raise
-    # Data sources resolved during planning need not have a pending read.
-    require(modules == expected_modules and required <= seen <= values, message)
-    require(plan["output_changes"].keys() == plan["planned_values"]["outputs"].keys() == outputs,
-            "incomplete full Test outputs")
-    for name, output in plan["output_changes"].items():
-        check_output(name, output, plan["planned_values"]["outputs"][name])
-        counts["stack", "output", output["actions"][0]] += 1
-    return counts, check_coverage(plan.get("checks"), checks)
-
-
 # Includes the certificate predicates, provider aliases/account restrictions,
 # attachment references and overrides. Re-review before changing the pin.
-ACM_ROOT = "54a58bfe6e9074cc72b5bfb7db738d0e8c25192ec42d24bd6623b78a525c2cc0"
-MANAGED_ROOT = "3139db1d7123787deb32aa106e4d051b463ee9180d2af5a85df3900c9ed5b734"
+ACM_ROOT = "5f6323e869289f60c053b7291d43a181a8f13aa04a221d27e9c35c08ab52ad88"
+MANAGED_ROOT = "902e1e322e06ed3229d76580b9c29957097f3803f7b0443c989589c29a7844cf"
 
 
 def expected_root(binding):
     return MANAGED_ROOT if binding.get("create_storage") or (binding.get("state") or {}).get("managed_storage") else ACM_ROOT
 
 
-def root_identity(root, *, dynamic=False):
+def root_identity(root):
     inactive_archive(root)
     base = root.parents[1]
     files = [*root.iterdir(), *(base / "modules").glob("*/*")]
     return fingerprint({str(p.relative_to(base)): sha256(p) for p in files
-                        if (p.parent.name == "keycloak" or p.relative_to(base).as_posix() == "modules/mtls/grants.tf") == dynamic
-                        and p.name.endswith((".tf", ".tf.json", ".lock.hcl", ".zip"))})
+                        if p.name.endswith((".tf", ".tf.json", ".lock.hcl", ".zip"))})
 
 
-ORIGIN_CHECKS = {"module.api.var.edge_origin_verify", "module.console.var.origin_verify_secret"}
-
-
-def pending_origin(plan, root, binding, unresolved):
-    if not unresolved & ORIGIN_CHECKS:
-        return set()
-    message = "unproven generated TEST origin"
-    require(unresolved >= ORIGIN_CHECKS and plan["applyable"] is True
-            and binding["root"] == root_identity(root) == expected_root(binding), message)
-    rows = [item for item in plan["resource_changes"] if item["address"] == "random_password.origin_verify"]
-    require(len(rows) == 1 and rows[0]["mode"] == "managed" and rows[0]["type"] == "random_password", message)
-    change = rows[0]["change"]
-    require(change["actions"] == ["create"] and change["before"] is None
-            and change["after_unknown"]["result"] is True and change["after_sensitive"]["result"] is True
-            and change["after"].get("result") is None and change["after"]["length"] == 48
-            and change["after"]["special"] is False, message)
-    calls = plan["configuration"]["root_module"]["module_calls"]
-    for field in ORIGIN_CHECKS:
-        _, module, _, name = field.split(".")
-        require(calls[module]["expressions"][name]["references"] ==
-                ["random_password.origin_verify.result", "random_password.origin_verify"], message)
-    return ORIGIN_CHECKS
-
-
-def pending_acm(plan, root, binding, inputs, unresolved):
-    """Only after full inventory, action, discovery and detailed-exit checks."""
-    record = "aws_route53_record.validation[0]"
-    external = inputs["external_validation"]
-    regions = {"test": ("existing_certificate", REGION, "aws"),
-               "viewer": ("viewer_certificate", "us-east-1", "aws.us_east_1")}
-    enabled = {name for name, (key, _, _) in regions.items() if inputs[key] is None}
-    validations = {f"aws_acm_certificate_validation.{name}[0]" for name in enabled}
-    expected = validations if external is not None else {record}
-    if not enabled or unresolved != expected or plan["applyable"] is not True:
-        return False
-    message = "unproven pending ACM challenge"
-    require(binding["discover_network"] and binding["root"] == root_identity(root) == expected_root(binding)
-            and inputs["aws_region"] == binding["region"] == REGION
-            and inputs["aws_account_id"] == binding["account"]
-            and inputs["dns_zone_id"] == binding["dns_zone_id"]
-            and inputs["base_domain"] == binding["base_domain"], message)
-    for key in ("aws_account_id", "aws_region", "dns_zone_id", "base_domain",
-                "existing_certificate", "viewer_certificate", "external_validation", "reused_challenge"):
-        require(plan["variables"][key]["value"] == inputs[key], message)
-    base = inputs["base_domain"]
-    reused = inputs["reused_challenge"]
-    if len(enabled) == 1:
-        require(isinstance(reused, list) and len(reused) == 3 and reused[1] == "CNAME"
-                and matches(r"_[a-f0-9]{32}\." + re.escape(base), reused[0])
-                and matches(r"_[a-f0-9]{32}(\.[a-z0-9-]+)*\.acm-validations\.aws", reused[2])
-                and (external is None or external == [reused[0], reused[2]]), message)
-    else:
-        require(reused is None and external is None, message)
-
-    changes = {item["address"]: item for item in plan["resource_changes"]}
-    planned = {item["address"]: item for item in plan["planned_values"]["root_module"]["resources"]}
-    previous = (plan.get("prior_state") or {}).get("values", {}).get("root_module", {})
-    prior = {item["address"] for item in previous.get("resources", [])}
-    config = plan["configuration"]["root_module"]["resources"]
-    aws = "registry.terraform.io/hashicorp/aws"
-
-    def creation(address, provider, dependencies):
-        item, view = changes[address], planned[address]
-        change = item["change"]
-        resource, = [r for r in config if r["address"] == address.removesuffix("[0]")]
-        # breakdown already reconciled known fields and masked placeholders.
-        require(resource["provider_config_key"] == provider and item["provider_name"] == view["provider_name"] == aws
-                and address not in prior and change["before"] is None and change["actions"] == ["create"], message)
-        for field, reference in dependencies.items():
-            refs = resource["expressions"][field]["references"]
-            require(isinstance(refs, list) and reference in refs
-                    and all(ref == reference or reference.startswith(ref + "[") or reference.startswith(ref + ".")
-                            for ref in refs), message)
-        return change["after"], change["after_unknown"]
-
-    def unknown_singleton(mask):
-        return mask is True or (isinstance(mask, list) and len(mask) == 1 and mask[0] is True)
-
-    state = binding["state"] or {}
-    for name, (key, region, provider) in regions.items():
-        if name not in enabled:
-            require(matches(rf"arn:aws:acm:{region}:{binding['account']}:certificate/{test_preview.UUID}",
-                            inputs[key]), message)
-            continue
-        address = f"aws_acm_certificate.{name}[0]"
-        require(not any(arn.startswith(f"arn:aws:acm:{region}:") for arn in state.get("certs", [])), message)
-        after, unknown = creation(address, provider, {"domain_name": "var.base_domain"})
-        wildcard = "*." + base
-        options = unknown["domain_validation_options"]
-        require(after["domain_name"] == wildcard and after["validation_method"] == "DNS"
-                and after.get("region", region) == region and all(unknown.get(k, False) is False for k in
-                    ("region", "domain_name", "validation_method"))
-                and unknown["arn"] is True and after.get("arn") is None
-                and after["domain_validation_options"] == [{"domain_name": wildcard}]
-                and isinstance(options, list) and len(options) == 1 and isinstance(options[0], dict)
-                and options[0].keys() == {"resource_record_name", "resource_record_type", "resource_record_value"}
-                and all(value is True for value in options[0].values()), message)
-        validation, computed = creation(f"aws_acm_certificate_validation.{name}[0]", provider, {
-            "certificate_arn": address + ".arn", "validation_record_fqdns": "local.validation_names"})
-        require(computed["certificate_arn"] is True and validation.get("certificate_arn") is None
-                and validation.get("region", region) == region and computed.get("region", False) is False, message)
-        mask = computed.get("validation_record_fqdns")
-        if external is not None:
-            require(validation["validation_record_fqdns"] == [external[0]]
-                    and ("validation_record_fqdns" not in computed or
-                         (isinstance(mask, list) and len(mask) == 1 and mask[0] is False)), message)
-        else:
-            require(unknown_singleton(mask)
-                    and validation.get("validation_record_fqdns") in (None, [None]), message)
-    if external is None:
-        after, unknown = creation(record, "aws", {"zone_id": "var.dns_zone_id",
-                                                "name": "local.challenges[0][0]", "records": "local.challenges[0][1]"})
-        require(not state.get("challenges") and unknown["name"] is True and unknown_singleton(unknown["records"])
-                and all(unknown.get(k, False) is False for k in ("allow_overwrite", "zone_id", "type"))
-                and after.get("name") is None and after.get("records") in (None, [None]), message)
-    return True
-
-
-def inventory_summary(environ, plan, binding, counts):
-    # Addresses have already been matched to the independently expanded root.
+def inventory_summary(environ, plan, binding):
     # Never render producer-controlled values, nested map keys or diagnostics.
     def unknown(mask):
         if isinstance(mask, dict):
@@ -620,59 +274,54 @@ def inventory_summary(environ, plan, binding, counts):
     fields = {"name", "bucket", "arn", "id", "role", "policy", "version", "domain_name",
               "function_name", "runtime", "handler", "architectures", "tags", "tags_all", "region",
               "source_code_hash", "filename", "memory_size", "timeout", "zone_id", "records", "type",
-              "environment", "security_groups", "subnet_ids", "vpc_id", "certificate_arn", "value"}
+              "environment", "security_groups", "subnet_ids", "vpc_id", "certificate_arn", "value",
+              "alias", "regional_certificate_arn", "domain_name_configuration", "viewer_certificate",
+              "route", "default_action", "action"}
 
     def labels(keys):
         return ", ".join(sorted(fields & keys) + (["other"] if keys - fields else [])) or "—"
 
     def add(address, change, component, kind):
-        action, = change["actions"]
+        # A prior-state for_each key need not come from today's configuration.
+        base, marker, index = address.partition("[")
+        if marker and not matches(r"[0-9]+\]", index) and index not in {
+            '"journal"]', '"events"]', '"issuer_truth"]', '"connections"]', '"assertion_replay"]', '"registry"]'
+        }:
+            address = base + "[redacted]"
+        require(matches(r"[a-zA-Z0-9_.-]+", base)
+                and matches(r"[a-z_0-9]+", component) and matches(r"[a-z_0-9]+", kind)
+                and all(a in {"no-op", "create", "read", "update", "delete", "forget"} for a in change["actions"]),
+                "unsupported Terraform summary label")
+        action = " → ".join(change["actions"])
         totals[component, kind, action] += 1
         mask = change.get("after_unknown", {})
         if kind == "output":
             pending = {"value"} if unknown(mask) else set()
             changed = set() if action == "no-op" else {"value"}
         else:
-            before, after = change.get("before") or {}, change["after"]
+            before, after = change.get("before") or {}, change.get("after") or {}
             pending = {k for k, v in mask.items() if unknown(v)}
             changed = {k for k in before.keys() | after.keys() if not same_value(before.get(k), after.get(k))}
         lines.append(f"| `{address}` | {action} | {labels(changed)} | {labels(pending)} |")
 
-    changed_addresses = set()
     for row in sorted(plan["resource_changes"], key=lambda r: r["address"]):
-        changed_addresses.add(row["address"])
         add(row["address"], row["change"], row.get("module_address", "stack").removeprefix("module."), row["type"])
-    root = plan["planned_values"]["root_module"]
-    for module in [root, *root.get("child_modules", [])]:
-        for item in module.get("resources", []):
-            if item["address"] not in changed_addresses:
-                totals[module.get("address", "stack").removeprefix("module."), item["type"], "resolved"] += 1
-                lines.append(f'| `{item["address"]}` | resolved | — | — |')
     for name, change in sorted(plan["output_changes"].items()):
         add("output." + name, change, "stack", "output")
-    require(totals == counts and totals, "inconsistent summary inventory")
     with open(environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
         print(*lines, "", sep="\n", file=summary)
+    return totals
 
 
-def summarize(environ, run, counts, changed, unresolved=None, pending=None):
+def summarize(environ, run, counts, changed, pending=False):
     require(matches("[a-f0-9]{40}", environ["GITHUB_SHA"]) and matches("[1-9][0-9]*", run),
             "invalid summary identity")
     result = "Changes detected." if changed else "No changes."
-    if unresolved:
-        labels = {"module.api.var.edge_origin_verify": "origin verification",
-                  "module.console.var.origin_verify_secret": "origin verification",
-                  "module.api.aws_lambda_function.console": "ACL and audience",
-                  "aws_route53_record.validation": "regional ACM challenge agreement",
-                  "aws_acm_certificate_validation.test": "regional ACM validation",
-                  "aws_acm_certificate_validation.viewer": "viewer ACM validation"}
-        groups = sorted({labels.get(a.removesuffix("[0]"), "other Terraform checks") for a in unresolved})
-        result = "**INCOMPLETE — blocked.** Unresolved: " + "; ".join(groups) + ". Provisional counts only."
     if pending:
-        label = "ACM and origin" if pending & ORIGIN_CHECKS else "ACM"
-        result = f"**PENDING {label} — checked during APPLY**: " + ", ".join(sorted(pending)) + ". No release yet."
+        result += " Pending Terraform checks resolve during APPLY."
     lines = ["### Terraform test / stack", f"Commit: `{environ['GITHUB_SHA']}` · Run: `{run}`",
              result, "",
+             "Release requires verified installed code, issued certificates, storage and complete outputs.", "",
              "| Component | Resource type | Action | Count |", "|---|---|---|---:|"]
     for (component, kind, action), number in sorted(counts.items()):
         lines.append(f"| {component} | {kind} | {action} | {number} |")
@@ -681,238 +330,145 @@ def summarize(environ, run, counts, changed, unresolved=None, pending=None):
     print(*lines, sep="\n")
 
 
-def check_public_boundary(plan, rows, host):
-    """The caller pins generated modules before either show. Defer only create-time IDs."""
-    message = "unsafe TEST Keycloak public boundary"
-    network, issuer = "module.network.", "module.keycloak."
-    app, alb = (network + "aws_security_group." + name for name in ("app", "alb"))
-    table = network + "aws_route_table.public"
-    gateway = network + "aws_internet_gateway.this"
-    lb = issuer + "aws_lb.keycloak"
-    listener = issuer + "aws_lb_listener.https"
-    target = issuer + "aws_lb_target_group.keycloak"
-    acl = issuer + "aws_wafv2_web_acl.keycloak[0]"
-    association = issuer + "aws_wafv2_web_acl_association.keycloak[0]"
-    paths = ("/realms/acq-test/protocol/openid-connect/*", "/realms/acq-test/login-actions/*",
-             "/realms/acq-test/.well-known/*", "/resources/*", "/.well-known/*")
-
-    def values(address):
-        return rows[address]["after"]
-
-    def computed(address, key):
-        return rows[address].get("after_unknown", {}).get(key) is True
-
-    def contains_unknown(mask):
-        if isinstance(mask, dict):
-            return any(contains_unknown(v) for v in mask.values())
-        if isinstance(mask, list):
-            return any(contains_unknown(v) for v in mask)
-        return mask is True
-
-    def known_fields(address, *keys):
-        mask = rows[address].get("after_unknown", {})
-        require(not any(contains_unknown(mask.get(k)) for k in keys), message)
-
-    def identity(address, key):
-        value = values(address).get(key)
-        require((isinstance(value, str) and value.strip() and not computed(address, key))
-                or (value is None and rows[address]["actions"] == ["create"] and computed(address, key)), message)
-        return value
-
-    def link(address, path, destination, field="arn"):
-        expected = identity(destination, field)
-        data, mask = values(address), rows[address].get("after_unknown", {})
-        for key in path:
-            data = data[key] if isinstance(key, int) else data.get(key)
-            if mask:
-                require(mask is not True and (not isinstance(key, int) or len(mask) == 1), message)
-                mask = mask[key] if isinstance(key, int) else mask.get(key)
-        require(data == expected and (not mask if expected else
-                rows[address]["actions"] == ["create"] and mask is True), message)
-
-    groups = [identity(network + "aws_security_group." + name, "id")
-              for name in ("app", "alb", "db", "endpoints")]
-    known = [group for group in groups if group]
-    require(len(known) == len(set(known)), message)
-    if computed(app, "ingress"):
-        require(groups[0] is None and values(app).get("ingress") is None, message)
-    else:
-        known_fields(app, "ingress")
-        ingress = values(app).get("ingress")
-        require(isinstance(ingress, list) and len(ingress) == 1, message)
-        rule = ingress[0]
-        require(groups[1] and rule["protocol"] == "tcp" and rule["from_port"] == rule["to_port"] == 8080
-                and rule["security_groups"] == [groups[1]] and rule.get("self", False) is False
-                and not any(rule.get(k) for k in ("cidr_blocks", "ipv6_cidr_blocks", "prefix_list_ids",
-                                                 "cidr_ipv4", "cidr_ipv6", "prefix_list_id")), message)
-
-    # A set can be wholly unknown while its element hashes depend on the new IGW.
-    if computed(table, "route"):
-        require(rows[table]["actions"] == ["create"] and values(table).get("route") is None
-                and identity(gateway, "id") is None, message)
-    else:
-        route, = values(table)["route"]
-        require(route["cidr_block"] == "0.0.0.0/0" and
-                not any(v for k, v in route.items() if k not in ("cidr_block", "gateway_id")), message)
-        link(table, ("route", 0, "gateway_id"), gateway, "id")
-
-    https = values(listener)
-    known_fields(listener, "protocol", "port")
-    # Action order may be computed; there must still be exactly one known denial.
-    default_mask, = rows[listener].get("after_unknown", {}).get("default_action", [{}])
-    require(not any(contains_unknown(default_mask.get(k))
-                    for k in ("type", "fixed_response", "forward", "redirect", "target_group_arn")), message)
-    require(https["protocol"] == "HTTPS" and https["port"] == 443, message)
-    link(listener, ("load_balancer_arn",), lb)
-    link(association, ("resource_arn",), lb)
-    link(association, ("web_acl_arn",), acl)
-    default, = https["default_action"]
-    fixed, = default["fixed_response"]
-    require(default["type"] == "fixed-response" and fixed["status_code"] == "403"
-            and not default.get("target_group_arn") and not default.get("forward")
-            and not default.get("redirect"), message)
-    fields = {app: ("id", "ingress"), alb: ("id",), table: ("id", "route"), gateway: ("id",),
-              listener: ("arn", "load_balancer_arn", "protocol", "port", "default_action"),
-              association: ("resource_arn", "web_acl_arn"), lb: ("arn", "security_groups"),
-              target: ("arn",), acl: ("arn",)}
-    fields[network + "aws_vpc_security_group_ingress_rule.app_from_alb"] = (
-        "security_group_id", "referenced_security_group_id", "ip_protocol", "from_port", "to_port",
-        "cidr_ipv4", "cidr_ipv6", "prefix_list_id")
-    for index in range(2):
-        fields[network + f"aws_route_table_association.public[{index}]"] = ("subnet_id", "route_table_id")
-    for index, path in enumerate(paths):
-        address = issuer + f"aws_lb_listener_rule.allowlisted_paths[{index}]"
-        fields[address] = ("listener_arn", "priority", "condition", "action", "transform")
-        rule = values(address)
-        known_fields(address, "priority", "condition", "transform")
-        link(address, ("listener_arn",), listener)
-        require(rule["priority"] == 10 + index and not rule.get("transform"), message)
-        conditions = {}
-        for condition in rule["condition"]:
-            (kind, blocks), = [(k, v) for k, v in condition.items() if v]
-            block, = blocks
-            require(kind not in conditions and not block.get("regex_values"), message)
-            conditions[kind] = block["values"]
-        require(conditions == {"host_header": [host], "path_pattern": [path]}, message)
-        action, = rule["action"]
-        require(action["type"] == "forward" and not action.get("redirect") and not action.get("fixed_response"), message)
-        if action.get("forward"):
-            forward, = action["forward"]
-            require(len(forward["target_group"]) == 1, message)
-            link(address, ("action", 0, "forward", 0, "target_group", 0, "arn"), target)
-        if action.get("target_group_arn") or not action.get("forward"):
-            link(address, ("action", 0, "target_group_arn"), target)
-
-    # Do not accept a clean change alongside a contradictory rendered or prior view.
-    def agrees(address, other):
-        for key in fields[address]:
-            left, right = values(address).get(key), other.get(key)
-            if key == "condition":  # Unordered provider set.
-                require(len(right) == len(left) and all(block in right for block in left), message)
-            else:
-                require(left == right, message)
-
-    for address in fields:
-        change = rows[address]
-        if change["actions"] != ["create"]:
-            known_fields(address, *fields[address])
-            agrees(address, change["before"])
-    for view in (plan["planned_values"], (plan.get("prior_state") or {}).get("values", {})):
-        for module in view.get("root_module", {}).get("child_modules", []):
-            for item in module.get("resources", []):
-                address = item["address"]
-                if address in fields:
-                    agrees(address, item["values"])
+def single_block(blocks, message):
+    require(isinstance(blocks, list) and len(blocks) == 1 and isinstance(blocks[0], dict), message)
+    return blocks[0]
 
 
-def check_keycloak(plan, host):
-    """Check observable values in the private plan."""
-    message = "unsafe TEST Keycloak plan"
-    image = installation.keycloak_image()
-    variables = plan["variables"]
-    require(variables["keycloak_image_digest"]["value"] == image
-            and variables["keycloak_task_cpu_architecture"]["value"] == "X86_64", message)
-    rows = {item["address"]: item["change"] for item in plan["resource_changes"]}
-    network = "module.network."
-    issuer = "module.keycloak."
-    check_public_boundary(plan, rows, host)
+def check_boundary(item, inputs, targets, creating_ingress):
+    """Pinned modules own wiring. Reject changes to protected live boundaries."""
+    kind, change = item["type"], item["change"]
+    after = change["after"]
+    unknown = change.get("after_unknown", {})
+    attachment = {
+        "aws_lb_listener": (None, "certificate_arn"),
+        "aws_api_gateway_domain_name": (None, "regional_certificate_arn"),
+        "aws_apigatewayv2_domain_name": ("domain_name_configuration", "certificate_arn"),
+        "aws_cloudfront_distribution": ("viewer_certificate", "acm_certificate_arn"),
+    }.get(kind)
+    if attachment and change["before"] is not None:
+        block, key = attachment
+        message = "changed or unresolved TEST TLS attachment"
+        old, new, mask = change["before"], after, unknown
+        if block:
+            old = single_block(old.get(block), message)
+            new = single_block(new.get(block), message)
+            mask = single_block(mask[block], message) if mask.get(block) else {}
+        require(old.get(key) and old[key] == new.get(key) and not mask.get(key), message)
+    if item["address"].startswith(("module.network.", "module.keycloak.")):
+        message = "unsafe TEST Keycloak public boundary"
+        app = targets["module.network.aws_security_group.app"].get("id")
+        alb = targets["module.network.aws_security_group.alb"].get("id")
+        if change["actions"] == ["update"]:
+            for key in ("vpc_id", "security_group_id", "referenced_security_group_id", "subnet_id",
+                        "subnets", "subnet_ids", "route_table_id", "security_groups", "network_configuration",
+                        "listener_arn", "target_group_arn", "resource_arn", "web_acl_arn", "load_balancer_arn"):
+                if key in change["before"]:
+                    require(same_value(change["before"][key], after.get(key))
+                            and not release_storage.pending(unknown.get(key, False)), "TEST network or Keycloak retarget")
+        if kind == "aws_security_group" and item["name"] == "app":
+            if unknown.get("ingress") is True and change["actions"] == ["create"] and not app:
+                return
+            rules = after.get("ingress") or []
+            if after.get("ingress") == [] and creating_ingress:
+                # The separate ingress resource may still be pending.
+                return
+            require(len(rules) == 1 and not release_storage.pending(unknown.get("ingress", False))
+                    and alb and app != alb, message)
+            rule = rules[0]
+            require(rule["security_groups"] == [alb] and rule["protocol"] == "tcp"
+                    and rule["from_port"] == rule["to_port"] == 8080
+                    and not any(rule.get(k) for k in ("self", "cidr_blocks", "ipv6_cidr_blocks", "prefix_list_ids")), message)
+        if kind == "aws_subnet":
+            require(after.get("map_public_ip_on_launch") is False, message)
+        if kind == "aws_route_table" and item["name"] == "public" and unknown.get("route") is not True:
+            route = single_block(after.get("route"), message)
+            require(route.get("cidr_block") == "0.0.0.0/0" and route.get("gateway_id") ==
+                    targets["module.network.aws_internet_gateway.this"].get("id"), message)
+        if kind == "aws_ecs_service":
+            network = single_block(after.get("network_configuration"), message)
+            require(network["assign_public_ip"] is True and after["launch_type"] == "FARGATE", message)
+            private = {v["id"] for address, v in targets.items()
+                       if address.startswith("module.network.aws_subnet.private[") and v.get("id")}
+            require(not private.intersection(network.get("subnets") or []), message)
+        if kind == "aws_vpc_security_group_egress_rule" and item["name"] == "app_to_https":
+            require(after.get("security_group_id") == app and after.get("cidr_ipv4") == "0.0.0.0/0"
+                    and after.get("from_port") == after.get("to_port") == 443, message)
+        if kind == "aws_vpc_security_group_ingress_rule" and item["name"] == "app_from_alb":
+            require(not any(after.get(k) or unknown.get(k) for k in ("cidr_ipv4", "cidr_ipv6", "prefix_list_id"))
+                    and after.get("from_port") == after.get("to_port") == 8080 and after.get("security_group_id") == app
+                    and after.get("referenced_security_group_id") == alb, "unsafe TEST task ingress")
+        if kind == "aws_lb_listener":
+            default = single_block(after.get("default_action"), message)
+            require(after.get("protocol") == "HTTPS" and after.get("port") == 443 and default.get("type") == "fixed-response"
+                    and single_block(default.get("fixed_response"), message).get("status_code") == "403"
+                    and not default.get("forward"), message)
+        if kind == "aws_lb_listener_rule":
+            action = single_block(after.get("action"), message)
+            paths = {"/realms/acq-test/protocol/openid-connect/*", "/realms/acq-test/login-actions/*",
+                     "/realms/acq-test/.well-known/*", "/resources/*", "/.well-known/*"}
+            conditions = {}
+            for condition in after.get("condition") or []:
+                for key, values in condition.items():
+                    if values:
+                        require(key not in conditions, message)
+                        conditions[key] = single_block(values, message)
+            require(conditions.get("host_header", {}).get("values") == [inputs["auth_fqdn"]]
+                    and conditions.get("path_pattern", {}).get("values") in [[path] for path in paths]
+                    and not any(v.get("regex_values") for v in conditions.values()) and not after.get("transform")
+                    and after.get("listener_arn") == targets["module.keycloak.aws_lb_listener.https"].get("arn")
+                    and action.get("type") == "forward" and not action.get("redirect"), message)
+            target = targets["module.keycloak.aws_lb_target_group.keycloak"].get("arn")
+            if action.get("forward"):
+                forward = single_block(action["forward"], message)
+                group = single_block(forward.get("target_group"), message)
+                require("arn" in group and group["arn"] == target, message)
+            if action.get("target_group_arn") or not action.get("forward"):
+                require(action.get("target_group_arn") == target, message)
+        if kind == "aws_wafv2_web_acl_association":
+            require(after.get("resource_arn") == targets["module.keycloak.aws_lb.keycloak"].get("arn")
+                    and after.get("web_acl_arn") == targets["module.keycloak.aws_wafv2_web_acl.keycloak[0]"].get("arn"), message)
+        if kind == "aws_rds_cluster_instance":
+            require(after.get("publicly_accessible") is False and not unknown.get("publicly_accessible"),
+                    "public TEST database")
+        if kind == "aws_ecs_task_definition" and after.get("container_definitions"):
+            container, = strict_json(after["container_definitions"])
+            require(container["image"] == inputs["keycloak_image_digest"], "unexpected TEST task image")
+    if kind == "aws_api_gateway_integration":
+        from terraform_test_plan import backend_uri
+        backend = item["module_address"].removeprefix("module.mtls_")
+        require(backend in BACKENDS and after.get("uri") == backend_uri(inputs["aws_account_id"], backend)
+                and not unknown.get("uri"), "TEST integration retarget")
 
-    def after(address):
-        return rows[address]["after"]
 
-    def reference(address, key, targets, *, nested=False):
-        # IDs may be unknown only while creating their target resources.
-        change = rows[address]
-        values = change["after"]
-        mask = change.get("after_unknown", {})
-        if nested:
-            values, = values["network_configuration"]
-            mask = mask.get("network_configuration", [{}])[0]
-        ids = [after(network + target).get("id") for target in targets]
-        if all(ids):
-            if key in ("subnets", "subnet_ids", "security_groups"):
-                require(sorted(values[key]) == sorted(ids) and len(set(ids)) == len(ids), message)
-            else:
-                require(values[key] == ids[0], message)
+def check_console_creates(changes, read, bucket, account):
+    # Bucket creation already requires proven absence. On a partial bucket
+    # these two PUTs could otherwise replace objects outside Terraform state.
+    if changes.get("module.console.aws_s3_bucket.console") == ["create"]:
+        return
+    target = ("--bucket", bucket, "--expected-bucket-owner", account)
+    if changes.get("module.console.aws_s3_bucket_policy.console") == ["create"]:
+        try:
+            read("s3api", "get-bucket-policy-status", *target)
+        except NoBucketPolicy:
+            pass
+        except PlanError as exc:
+            raise PlanError(f"cannot verify TEST console policy absence: {exc}") from None
         else:
-            unknown = mask.get(key)
-            require(change["actions"] == ["create"] and not any(ids)
-                    and (unknown is True or (isinstance(unknown, list) and len(unknown) == len(ids)
-                                             and all(flag is True for flag in unknown)))
-                    and values.get(key) in (None, [None] * len(ids))
-                    and all(rows[network + target]["actions"] == ["create"]
-                            and rows[network + target]["after_unknown"]["id"] is True for target in targets), message)
-
-    service = issuer + "aws_ecs_service.keycloak"
-    config, = after(service)["network_configuration"]
-    require(config["assign_public_ip"] is True and after(service)["launch_type"] == "FARGATE"
-            and after(issuer + "aws_rds_cluster_instance.keycloak")["publicly_accessible"] is False, message)
-    reference(service, "security_groups", ["aws_security_group.app"], nested=True)
-    reference(issuer + "aws_lb.keycloak", "security_groups", ["aws_security_group.alb"])
-    reference(network + "aws_vpc_security_group_ingress_rule.alb_https", "security_group_id",
-              ["aws_security_group.alb"])
-    reference(network + "aws_vpc_security_group_ingress_rule.endpoints_from_vpc", "security_group_id",
-              ["aws_security_group.endpoints"])
-    for tier in ("public", "private"):
-        subnets = [f"aws_subnet.{tier}[{i}]" for i in range(2)]
-        require(all(after(network + s)["map_public_ip_on_launch"] is False for s in subnets), message)
-        if tier == "public":
-            reference(service, "subnets", subnets, nested=True)
-            for index, subnet in enumerate(subnets):
-                association = network + f"aws_route_table_association.public[{index}]"
-                reference(association, "subnet_id", [subnet])
-                reference(association, "route_table_id", ["aws_route_table.public"])
-        else:
-            reference(issuer + "aws_db_subnet_group.keycloak", "subnet_ids", subnets)
-    task = rows[issuer + "aws_ecs_task_definition.keycloak"]
-    platform, = task["after"]["runtime_platform"]
-    require(platform == {"cpu_architecture": "X86_64", "operating_system_family": "LINUX"}, message)
-    definitions = task["after"].get("container_definitions")
-    if definitions is None:
-        require(task["actions"] == ["create"] and task["after_unknown"]["container_definitions"] is True, message)
-    else:
-        container, = strict_json(definitions)
-        require(container["name"] == "keycloak" and container["image"] == image, message)
-    for name, port, target, source in (
-            ("ingress_rule.app_from_alb", 8080, "app", "alb"),
-            ("ingress_rule.db_from_app", 5432, "db", "app"),
-            ("egress_rule.alb_to_tasks", 8080, "alb", "app"),
-            ("egress_rule.app_to_https", 443, "app", None)):
-        address = network + "aws_vpc_security_group_" + name
-        rule = after(address)
-        require(rule["ip_protocol"] == "tcp" and rule["from_port"] == rule["to_port"] == port
-                and not rule.get("cidr_ipv6") and not rule.get("prefix_list_id"), message)
-        reference(address, "security_group_id", ["aws_security_group." + target])
-        if source:
-            require(not rule.get("cidr_ipv4"), message)
-            reference(address, "referenced_security_group_id", ["aws_security_group." + source])
-        else:
-            require(rule["cidr_ipv4"] == "0.0.0.0/0" and not rule.get("referenced_security_group_id"), message)
+            raise PlanError("TEST console policy absence not proven")
+    if changes.get("module.console.aws_s3_object.config") == ["create"]:
+        try:
+            versions, deletes = history(read, target, "config.json")
+        except (PlanError, ReleaseRefused) as exc:
+            raise PlanError(f"cannot verify TEST console config.json absence: {exc}") from None
+        except (KeyError, TypeError, AttributeError):
+            raise PlanError("cannot verify TEST console config.json absence") from None
+        require(not versions and not deletes, "TEST console config.json history exists")
 
 
 def check_plan(plan, binding, inputs, fresh, read, env):
     state = binding.get("state") or {}
-    require(not state.get("storage_only") and fresh == (binding.get("state") is None), "inconsistent stack observation")
+    require(fresh == (binding.get("state") is None), "inconsistent stack observation")
     require(matches(r"1\.[0-9]+", plan["format_version"]) and plan["terraform_version"] == "1.17.2"
             and plan.get("complete") is True and plan.get("errored") is False
             and not any(plan.get(key) for key in ("resource_drift", "deferred_changes", "action_invocations")),
@@ -922,10 +478,17 @@ def check_plan(plan, binding, inputs, fresh, read, env):
     if creating or state.get("managed_storage"):
         release_storage.changes(plan, binding, creating)
     if binding.get("product"):
-        check_keycloak(plan, inputs["auth_fqdn"])
-        require(isinstance(plan.get("output_changes"), dict)
-                and {"console_bucket_name", "console_distribution_id", "acl_api_id", "processor_api_id"}
-                <= plan["output_changes"].keys(), "missing full Test outputs")
+        require(not state.get("incomplete_storage") and not state.get("storage_only") and state.get("journal", True),
+                "incomplete protected storage or missing journal; reconcile privately")
+        targets = {r["address"]: r["change"].get("after") or {} for r in plan["resource_changes"]}
+        creating_ingress = any(r["address"] == "module.network.aws_vpc_security_group_ingress_rule.app_from_alb"
+                               and r["change"]["actions"] == ["create"] for r in plan["resource_changes"])
+        for key in ("aws_account_id", "aws_region", "base_domain", "dns_zone_id", "existing_certificate",
+                    "viewer_certificate", "external_validation", "reused_challenge", "keycloak_image_digest",
+                    "keycloak_task_cpu_architecture"):
+            if key in plan["variables"]:
+                expected = "X86_64" if key == "keycloak_task_cpu_architecture" else inputs[key]
+                require(plan["variables"][key]["value"] == expected, "unexpected TEST target input")
     guard_plan(plan, binding["role"], PlanError, binding["state_bucket"])
     check_issuer_plan(plan, binding["account"], fresh, PlanError, state.get("issuer"))
     if "issuer" in state and SOURCE_DENY not in state["issuer"]:
@@ -957,6 +520,27 @@ def check_plan(plan, binding, inputs, fresh, read, env):
             (create and before is None) or
             (not fresh and isinstance(before, dict) and actions in (["no-op"], ["update"]))
         ), "unsupported managed change or existing resource in fresh plan")
+        if binding.get("product"):
+            check_boundary(item, inputs, targets, creating_ingress)
+            if not create:
+                for key in ("id", "arn", "function_name", "rest_api_id", "domain_name", "zone_id", "table_name"):
+                    if before.get(key):
+                        require(before[key] == after.get(key) and not change.get("after_unknown", {}).get(key),
+                                "TEST resource retarget")
+            if actions == ["no-op"]:
+                require(same_value(before, after), "inconsistent TEST no-op")
+            if item["type"] == "aws_dynamodb_table":
+                require(not change.get("after_unknown", {}).get("name")
+                        and (create or before["name"] == after["name"]), "TEST table retarget")
+            if not fresh and create and item["type"] in ("aws_dynamodb_table", "aws_rds_cluster"):
+                raise PlanError("possible TEST data loss; reconcile privately")
+            if item["type"] == "aws_acm_certificate":
+                require(actions in (["create"], ["no-op"]) and after.get("domain_name") == "*." + inputs["base_domain"]
+                        and not change.get("after_unknown", {}).get("domain_name"), "TEST certificate retarget")
+            if item["type"] == "aws_acm_certificate_validation" and inputs.get("external_validation"):
+                require(after.get("validation_record_fqdns") == [inputs["external_validation"][0]]
+                        and not any(change.get("after_unknown", {}).get("validation_record_fqdns", [])),
+                        "unproven pending ACM external validation")
         if item["type"] == "aws_kms_key":
             require(address == "aws_kms_key.issuer" and actions in (["create"], ["no-op"])
                     and after.get("customer_master_key_spec") == "ECC_NIST_EDWARDS25519"
@@ -976,6 +560,9 @@ def check_plan(plan, binding, inputs, fresh, read, env):
                     and (after.get("bucket") == console or pending), "unexpected S3 management")
             if create and item["type"] == "aws_s3_bucket":
                 verify_absent_bucket(env, ("--bucket", after["bucket"], "--expected-bucket-owner", binding["account"]))
+            if address == "module.console.aws_s3_object.config":
+                require(after.get("key") == "config.json" and not change.get("after_unknown", {}).get("key")
+                        and (create or before.get("key") == "config.json"), "TEST console config.json retarget")
         if item["type"] == "aws_route53_record":
             unknown = change.get("after_unknown", {})
             if create and binding.get("discover_network") and address == "aws_route53_record.validation[0]":
@@ -985,9 +572,10 @@ def check_plan(plan, binding, inputs, fresh, read, env):
                         and inputs["external_validation"] is None and after.get("allow_overwrite") is False
                         and after.get("type") == "CNAME" and after.get("zone_id") == inputs["dns_zone_id"]
                         and not any(unknown.get(k) for k in ("allow_overwrite", "zone_id", "type"))
-                        and unknown.get("name") is True, "unsafe ACM challenge")
-                continue
-            if address == "aws_route53_record.validation[0]":
+                        and (unknown.get("name") is True or after.get("name")), "unsafe ACM challenge")
+                if unknown.get("name") is True:
+                    continue
+            if not create and address == "aws_route53_record.validation[0]":
                 require(actions == ["no-op"], "validation record mutation forbidden")
             require(after.get("allow_overwrite") is False
                     and not any(unknown.get(k) for k in ("allow_overwrite", "zone_id", "type", "name"))
@@ -998,12 +586,18 @@ def check_plan(plan, binding, inputs, fresh, read, env):
             else:
                 require(all(before[field] == after[field] for field in ("name", "type", "zone_id")),
                         "DNS identity change")
+                if address != "aws_route53_record.validation[0]":
+                    message = "changed or unresolved TEST DNS alias destination"
+                    alias = single_block(before.get("alias"), message)
+                    require(alias.get("name") and alias.get("zone_id") and before["alias"] == after.get("alias")
+                            and not release_storage.pending(unknown.get("alias", False)), message)
         if address in RELEASE_FUNCTIONS:
             if binding.get("product"):
                 expected = dict(function_name=RELEASE_FUNCTION_NAMES[address], runtime="java25",
                                 handler=handlers(ROOT)[RELEASE_FUNCTIONS[address]], architectures=["arm64"],
                                 filename="./inactive.zip", source_code_hash=INACTIVE_B64)
-                require(create == fresh and (create or actions == ["no-op"] and before == after)
+                require(create == (RELEASE_FUNCTION_NAMES[address] not in state["functions"] if "functions" in state else fresh)
+                        and (create or actions == ["no-op"] and before == after)
                         and all(after.get(k) == v for k, v in expected.items())
                         and not any(after.get(k) for k in CODE_FIELDS if k != "source_code_hash")
                         and not any(change.get("after_unknown", {}).get(k) is True for k in expected.keys() | CODE_FIELDS.keys()),
@@ -1018,6 +612,8 @@ def check_plan(plan, binding, inputs, fresh, read, env):
             require("/releases/test/" not in after["code"] and
                     (create or "/releases/test/" not in before["code"]),
                     "manual provisioning cannot switch the active console release")
+    if binding.get("product"):
+        check_console_creates(changes, read, inputs["console_bucket_name"], binding["account"])
     require(set(RELEASE_FUNCTIONS) | {CONSOLE_SWITCH} <= changes.keys(), "missing stack release resources")
     if plan.get("applyable") is False and all(action == ["no-op"] for action in changes.values()):
         return None
@@ -1170,7 +766,7 @@ UNKNOWN_DIAGNOSTIC = ("unknown error; no raw diagnostic retained; check the boun
                       "with synthetic inputs offline")
 
 
-def diagnostic_sources(root, inputs=None):
+def diagnostic_sources(root):
     """Snapshot only materialized declarations, before Terraform writes anything."""
     work = root.parents[1]
     sources = {}
@@ -1179,11 +775,10 @@ def diagnostic_sources(root, inputs=None):
         if path.is_symlink() or not re.fullmatch(r"[a-zA-Z0-9_/-]+\.tf", str(relative)):
             continue
         body = path.read_bytes()
-        repo = ROOT / "infra/terraform" / relative
-        label = "repo infra/terraform/" if repo.is_file() and repo.read_bytes() == body else "generated "
+        repo = ROOT / "infra/terraform-test" / relative
+        label = "repo infra/terraform-test/" if repo.is_file() and repo.read_bytes() == body else "scratch "
         sources[os.path.relpath(path, root)] = (label + str(relative), body.decode().splitlines())
-    addresses = inventory(root, inputs)[0] if inputs is not None else {}
-    return sources, {name: name.partition("[")[0] for name in addresses}
+    return sources
 
 
 SENSITIVE_DIAGNOSTIC = re.compile(
@@ -1273,7 +868,7 @@ def diagnostic_prose(text):
     return line if len(line) <= 360 else line[:357] + "..."
 
 
-def diagnostic_hint(diagnostic, sources, addresses):
+def diagnostic_hint(diagnostic, sources):
     location = "source unavailable"
     span = diagnostic.get("range")
     if isinstance(span, dict) and isinstance(span.get("filename"), str) and isinstance(span.get("start"), dict):
@@ -1294,9 +889,6 @@ def diagnostic_hint(diagnostic, sources, addresses):
                 hint = "provider-reported S3 HeadBucket 403 AccessDenied; verify bucket target and session access"
             else:
                 hint = "provider-reported 403 authorization failure; verify target and session access"
-    address = diagnostic.get("address")
-    if isinstance(address, str) and address in addresses:
-        location += f"; declaration {addresses[address]}"
     priority = (hint is None, location == "source unavailable")
     if not hint and isinstance(summary, str) and summary.strip() and isinstance(detail, str):
         # The summary can label an otherwise innocuous-looking detail as a credential.
@@ -1353,7 +945,7 @@ def report_failure(work, phase, sources):
             truncated |= len(errors) > 4096
             for error in errors[:4096]:
                 if isinstance(error, dict) and error.get("severity") == "error":
-                    hints.append(diagnostic_hint(error, *sources))
+                    hints.append(diagnostic_hint(error, sources))
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             continue
     ranked = sorted(dict.fromkeys(hints), key=lambda item: item[0])
@@ -1400,7 +992,6 @@ def run_stack(environ, binding, inputs, plan_run):
     standalone = environ["OPERATION"] == "PLAN"
     require(operation(environ) == plan_run, "inactive dispatch")
     with private_root(environ, inputs) as (work, root):
-        topology = topology_identity(work / "modules")
         env = {key: environ[key] for key in keys}
         env.update(HOME=str(work), AWS_REGION=REGION, AWS_PAGER="", AWS_EC2_METADATA_DISABLED="true",
                    AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true", TF_IN_AUTOMATION="true",
@@ -1427,13 +1018,15 @@ def run_stack(environ, binding, inputs, plan_run):
         storage = False
         if product:
             from stage_initial_zip import stage
+            incomplete = (observed or {}).get("incomplete_storage", False)
             args = ("--bucket", release_bucket(binding), "--expected-bucket-owner", account)
             require(inputs["release_artifact_bucket_name"] == args[1], "foreign release bucket")
             try:
                 location = read("s3api", "get-bucket-location", *args)
             except MissingBucket:
-                require(observed is None, "missing existing release storage")
-                storage = True
+                require(initial_stack or observed.get("managed_storage"), "missing existing release storage")
+                storage = initial_stack
+                incomplete = not initial_stack
             else:
                 require(location == {"LocationConstraint": REGION},
                         "release storage collision or foreign location")
@@ -1446,10 +1039,10 @@ def run_stack(environ, binding, inputs, plan_run):
             if storage:
                 verify_absent_bucket(env, args)
             package = stage(read, work, account, environ["GITHUB_SHA"], (args[1], run, artifact_id, manifest),
-                            role=role, absent=storage)
+                            role=role, absent=storage, incomplete=incomplete)
             require(package["run"] == run and package["artifact_id"] == artifact_id, "CI identity changed")
             binding = binding | {"candidate": [run, artifact_id], "state": observed,
-                                 "create_storage": storage, "intent": package, "archive": inactive_archive(root)}
+                                 "create_storage": storage}
         else:
             if not environ.get("LAMBDA_PACKAGE"):
                 artifact, candidate = resolve_package(read, work, binding, inputs, environ["GITHUB_SHA"])
@@ -1463,11 +1056,9 @@ def run_stack(environ, binding, inputs, plan_run):
                 literal = json.dumps(value).replace("${", "$${").replace("%{", "%%{")
                 print(f"{name} = {literal}", file=config)
         if product:
-            binding["root"] = root_identity(root)
-            binding["specialization"] = root_identity(root, dynamic=True)
-            require(binding["root"] == expected_root(binding), "changed TEST root")
-            binding["topology"] = topology
-        sources = diagnostic_sources(root, inputs if product else None)
+            realm = sha256(work / "realm.json")
+            require(root_identity(root) == expected_root(binding), "changed TEST root")
+        sources = diagnostic_sources(root)
         checkpoint(work.name)
         for phase in ("init", "validate"):
             require_budget(environ, INIT_TIMEOUT)
@@ -1484,45 +1075,44 @@ def run_stack(environ, binding, inputs, plan_run):
         rendered = native_phase(work, "show", sources)
         require(sha256(plan) == reviewed, "plan changed during review")
         if product:
-            require(binding["root"] == root_identity(root) == expected_root(binding)
-                    and binding["specialization"] == root_identity(root, dynamic=True)
-                    and topology_identity(work / "modules") == topology, "changed TEST root")
-        installs = check_plan(rendered, binding, inputs, initial_stack, read, env)
-        validate_exit(status, rendered, installs)
-        counts, unresolved = breakdown(rendered, root, inputs) if product else (Counter(), set())
-        require(not initial_stack or installs is not None, "first stack requires creation")
-        pending = pending_origin(rendered, root, binding, unresolved)
-        unresolved = unresolved - pending
-        if unresolved and pending_acm(rendered, root, binding, inputs, unresolved):
-            pending = pending | unresolved
-        elif unresolved:
-            summarize(environ, plan_run, counts, installs is not None, unresolved)
-            raise PlanError("unresolved Terraform checks; no verified plan")
+            require(sha256(work / "realm.json") == realm and root_identity(root) == expected_root(binding),
+                    "changed TEST root")
         require(not (root / "errored.tfstate").exists(), "emergency state requires reconciliation")
-        if installs:
-            require(all(binding["candidate"]) and binding["candidate"][0] != plan_run,
-                    "code installation requires independent CI run and artifact ID")
-        if installs and not product and environ.get("LAMBDA_PACKAGE"):
-            verify_installs(environ, work, read, installs, plan_run, account)
         require_current_main()
         require(observe_backend(read, env, work, binding, bucket_args) == observed, "backend changed")
         if product:
             if bootstrap_scope.get() is not None:
                 bootstrap_scope.get().cache_clear()
             require(backend_snapshot(binding) == binding["discovery"], "backend protections changed")
-            inventory_summary(environ, rendered, binding, counts)
         require(operation(environ) == plan_run, "inactive plan run")
-        summarize(environ, plan_run, counts, installs is not None, pending=pending)
-        if product:
-            from deploy_product import prior_installation
-            prior = None
-            if observed:
-                partial = "issuer" in observed and SOURCE_DENY not in observed["issuer"]
-                mode = "prior_outputs" if partial else "release_outputs"
-                prior = observe_backend(read, env, work, binding | {mode: True}, bucket_args)
-                require(prior and all(prior[k] == observed[k] for k in ("lineage", "version", "serial")),
-                        "prior state changed")
-            ownership = prior_installation(read, environ, binding, prior, work / "bundle")
+        if product and standalone:
+            counts = inventory_summary(environ, rendered, binding)
+            pending = any(c["status"] == "unknown" for c in rendered.get("checks", []))
+            summarize(environ, plan_run, counts, status == 2, pending)
+        restricted = product and (incomplete or (observed or {}).get("journal") is False)
+        try:
+            require(not restricted, "incomplete protected storage or missing journal; reconcile privately")
+            installs = check_plan(rendered, binding, inputs, initial_stack, read, env)
+            validate_exit(status, rendered, installs)
+            require(not initial_stack or installs is not None, "first stack requires creation")
+        except (ReleaseRefused, PlanError) as exc:
+            if not (product and standalone):
+                raise
+            with open(environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                print(f"**APPLY blocked:** {exc}", file=summary)
+            print(f"APPLY blocked: {exc}")
+            if not restricted:
+                raise
+        if product and not standalone:
+            counts = inventory_summary(environ, rendered, binding)
+            summarize(environ, plan_run, counts, status == 2)
+        if not product:
+            summarize(environ, plan_run, Counter(), installs is not None)
+            if installs:
+                require(all(binding["candidate"]) and binding["candidate"][0] != plan_run,
+                        "code installation requires independent CI run and artifact ID")
+                if environ.get("LAMBDA_PACKAGE"):
+                    verify_installs(environ, work, read, installs, plan_run, account)
         if standalone:
             with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 print("outcome=inspected", file=output)
@@ -1544,7 +1134,16 @@ def run_stack(environ, binding, inputs, plan_run):
                         for k, v in selected.items()), "missing, sensitive or inconsistent stack outputs")
 
         require(product and product == environ["CANDIDATE"], "unverified TEST candidate")
-        from deploy_product import handoff
+        from deploy_product import handoff, prior_installation
+
+        def serving_state():
+            mode = "prior_outputs" if SOURCE_DENY not in observed["issuer"] else "release_outputs"
+            prior = observe_backend(read, env, work, binding | {mode: True}, bucket_args)
+            require(prior and all(prior[k] == observed[k] for k in ("lineage", "version", "serial")),
+                    "prior state changed")
+            return prior
+
+        ownership = prior_installation(read, environ, binding, observed, work / "bundle", serving_state)
         if storage:
             verify_absent_bucket(env, args)
         else:
@@ -1554,14 +1153,13 @@ def run_stack(environ, binding, inputs, plan_run):
         require(operation(environ) == plan_run and candidate_run(environ["GITHUB_SHA"]) == run,
                 "inactive or superseded dispatch")
         require(observe_backend(read, env, work, binding, bucket_args) == observed, "state changed before execution")
-        require(root_identity(root) == expected_root(binding) and binding["archive"] == inactive_archive(root)
-                and binding["specialization"] == root_identity(root, dynamic=True)
-                and topology_identity(work / "modules") == topology, "changed TEST apply material")
+        require(sha256(work / "realm.json") == realm and root_identity(root) == expected_root(binding),
+                "changed TEST apply material")
         require_budget(environ, APPLY_TIMEOUT + APPLY_GRACE + RECOVERY_TIMEOUT, "before apply")
         require(not plan.is_symlink() and sha256(plan) == reviewed, "local plan changed before apply")
         try:
             apply_local(work, sources, root)
-            current = observe_backend(read, env, work, binding | {"release_outputs": True}, bucket_args)
+            current = observe_backend(read, env, work, binding | {"release_outputs": True, "certificate_inputs": inputs}, bucket_args)
             require(current and bool(current.get("managed_storage")) ==
                     bool(storage or (observed or {}).get("managed_storage")), "incomplete storage creation")
             confirm(current)

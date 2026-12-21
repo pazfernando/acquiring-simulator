@@ -168,10 +168,10 @@ class NativeWriter(unittest.TestCase):
         path.write_bytes(b"\n".join([event("example.tf", severity="warning"), b"PRIVATE",
                                      event("../PRIVATE"), event("example.tf")]))
         self.writer(code="plan 1", ok=False)
-        self.assertIn("generated envs/stack/example.tf:1:2; unknown error", self.logs)
+        self.assertIn("scratch envs/stack/example.tf:1:2; unknown error", self.logs)
         path.write_bytes(b"PRIVATE\n"*600000 + event("example.tf"))
         self.writer(operation="APPLY", code="plan 1", ok=False)
-        self.assertIn("generated envs/stack/example.tf:1:2", self.logs)
+        self.assertIn("scratch envs/stack/example.tf:1:2", self.logs)
         self.assertIn("additional records omitted", self.logs)
         for data in (event("example.tf", True), event("example.tf", 2), event("example.tf", 1, 1000),
                      event("PRIVATE"), b"PRIVATE"*700000, b"", b"\xff"):
@@ -353,7 +353,7 @@ class NativeWriter(unittest.TestCase):
             dict(error, summary="Graph failed\r\n::warning::injected", detail="password: hidden")
         ])))
         self.writer(code="validate 1", ok=False)
-        self.assertIn("generated envs/stack/example.tf:1:3; " + summary, self.logs)
+        self.assertIn("scratch envs/stack/example.tf:1:3; " + summary, self.logs)
         self.assertEqual(self.logs.count(summary), 1)
         self.assertIn("Another unexpected constraint; retry later", self.logs)
         self.assertLess(self.logs.count("retry later"), 31)
@@ -413,7 +413,7 @@ class NativeWriter(unittest.TestCase):
             self.writer(operation="APPLY", code="plan 1", ok=False)
             self.assertIn("provider-reported S3 HeadBucket 403 AccessDenied", self.logs)
             self.assertNotIn("unknown error", self.logs)
-        self.assertIn("generated envs/stack/example.tf:1:1", self.logs)
+        self.assertIn("scratch envs/stack/example.tf:1:1", self.logs)
         other = denial.replace("HeadBucket", "ListObjectsV2")
         forbidden = denial.replace("AccessDenied: Access Denied", "Forbidden: Forbidden")
         for record in (event(other), event(forbidden)):
@@ -513,7 +513,7 @@ class NativeWriter(unittest.TestCase):
         source.write_text('variable "PRIVATE" {}\n')
         self.writer(ok=False)
         self.assertIn("Terraform plan: exit 1", self.logs)
-        self.assertIn("generated envs/stack/example.tf:1:1; missing required input", self.logs)
+        self.assertIn("scratch envs/stack/example.tf:1:1; missing required input", self.logs)
 
     @unittest.skipUnless(shutil.which("terraform"), "offline Terraform unavailable")
     def test_real_offline_json_and_saved_bytes(self):
@@ -524,13 +524,13 @@ class NativeWriter(unittest.TestCase):
                           '    error_message = "::error::PRIVATE"\n  }\n}\n')
         self.writer(ok=False)
         self.assertIn("Terraform validate: exit 1", self.logs)
-        self.assertIn("generated envs/stack/example.tf:4:", self.logs)
+        self.assertIn("scratch envs/stack/example.tf:4:", self.logs)
         source.write_text('variable "enabled" { default = false }\noutput "example" {\n'
                           '  value = "PRIVATE"\n  precondition {\n    condition = var.enabled\n'
                           '    error_message = "::error::PRIVATE"\n  }\n}\n')
         self.writer(ok=False)
         self.assertIn("Terraform plan: exit 1", self.logs)
-        self.assertIn("Terraform plan: generated envs/stack/example.tf:5:17; Module output value "
+        self.assertIn("Terraform plan: scratch envs/stack/example.tf:5:17; Module output value "
                       "precondition failed", self.logs)
         source.write_text('output "example" { value = "PRIVATE" }\n')
         self.writer(operation="APPLY")

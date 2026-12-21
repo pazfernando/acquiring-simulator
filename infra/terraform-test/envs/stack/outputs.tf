@@ -1,0 +1,1 @@
+../../../terraform/envs/stack/outputs.tf
