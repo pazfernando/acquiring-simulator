@@ -63,7 +63,8 @@ assert os.environ["AWS_SESSION_TOKEN"] == "temporary"
 assert "-json" in sys.argv
 with (base / "calls").open("a") as log:
     print(phase, file=log)
-print("::error::PRIVATE", file=sys.stderr)
+if not (base / "use-stderr").exists():
+    print("::error::PRIVATE", file=sys.stderr)
 if phase in ("plan", "apply"):
     assert {"-input=false", "-lock=true", "-lock-timeout=60s"} <= set(sys.argv)
     plan = Path.home() / "review.tfplan"
@@ -99,7 +100,8 @@ if phase == failure:
         signal.signal(signal.SIGINT, stop)
         (base / "waiting").touch()
         time.sleep(10)
-    sys.stdout.buffer.write((base / "diagnostic").read_bytes())
+    stream = sys.stderr if (base / "use-stderr").exists() else sys.stdout
+    stream.buffer.write((base / "diagnostic").read_bytes())
     sys.exit(int(status))
 print("{}")
 '''
@@ -178,12 +180,207 @@ class NativeWriter(unittest.TestCase):
             self.assertIn("source unavailable", self.logs)
             self.assertNotIn("example.tf", self.logs)
 
+    def test_unclassified_apply_keeps_provider_reason_without_identifiers(self):
+        error = dict(severity="error", summary="creating IAM Role (PRIVATE)",
+                     detail="operation error IAM: CreateRole, https response error StatusCode: 400, "
+                            "RequestID: PRIVATE, api error LimitExceeded: Cannot exceed quota for Roles",
+                     snippet={"code": "PRIVATE"}, address="PRIVATE")
+        event = json.dumps(dict(type="diagnostic", diagnostic=error, **{"@message": "PRIVATE"}))
+        (self.base / "diagnostic").write_text(event + "\n" + event)
+        self.writer("APPLY", "apply 1", False)
+        self.assertEqual(self.writer_status, 1)
+        self.assertEqual(self.logs.count("::error::Terraform apply:"), 1)
+        self.assertIn("Terraform apply: source unavailable; creating IAM Role [redacted]; "
+                      "operation error IAM: CreateRole, https response error StatusCode: 400, "
+                      "api error LimitExceeded: Cannot exceed quota for Roles", self.logs)
+        error["summary"] = ("putting IAM Role Policy (PRIVATE): operation error IAM: PutRolePolicy, "
+                            "https response error StatusCode: 403, RequestID: hidden-id, "
+                            "api error AccessDenied: User: arn:aws:sts::123456789012:assumed-role/hidden "
+                            "is not authorized to perform: iam:PutRolePolicy on resource: "
+                            "arn:aws:iam::123456789012:role/hidden because of an explicit deny")
+        error["detail"] = ""
+        (self.base / "diagnostic").write_text(json.dumps(dict(type="diagnostic", diagnostic=error)))
+        self.writer("APPLY", "apply 1", False)
+        self.assertIn("operation error IAM: PutRolePolicy", self.logs)
+        self.assertIn("AccessDenied: User: [redacted] is not authorized to perform: iam:PutRolePolicy", self.logs)
+        self.assertIn("because of an explicit deny", self.logs)
+        self.assertNotRegex(self.logs, "hidden|123456789012|provider-reported")
+
+    def test_unclassified_reasons_in_summary_and_detail(self):
+        quota = "api error LimitExceeded: Cannot exceed quota for RolesPerAccount: 1000"
+        role = ("api error InvalidParameterValueException: The role defined for the function "
+                "cannot be assumed by Lambda.")
+        install = "Failed to install provider: no space left on device"
+        unpack = "Failed to unpack provider: no space left on device"
+        required = "A number is required."
+        cases = [
+            ("creating IAM Role (demo)", "operation error IAM: CreateRole, RequestID: sample, " + quota, quota),
+            ("creating Lambda Function (demo)", "operation error Lambda: CreateFunction, https response "
+             "error StatusCode: 400, RequestID: sample, " + role, role),
+            ("Installation failed", install, install),
+            ("Failed to install provider", unpack, unpack),
+            ("Invalid value for input variable", required, required),
+        ]
+        for stream in ("out", "err"):
+            if stream == "err":
+                (self.base / "use-stderr").touch()
+            for phase in ("apply", "validate"):
+                for label, text, expected in cases:
+                    for summary, detail in ((text, ""), (label, text)):
+                        with self.subTest(phase=phase, stream=stream, summary=summary, detail=detail):
+                            error = dict(severity="error", summary=summary, detail=detail)
+                            record = (dict(diagnostics=[error]) if phase == "validate" else
+                                      dict(type="diagnostic", diagnostic=error))
+                            (self.base / "diagnostic").write_text(json.dumps(record))
+                            self.writer("APPLY", phase + " 1", False)
+                            self.assertEqual(self.writer_status, 1)
+                            self.assertIn(expected, self.logs)
+                            if detail:
+                                self.assertIn(label.partition(" (")[0], self.logs)
+                            self.assertNotRegex(self.logs, "RequestID|sample|demo")
+
+    def test_unclassified_sensitive_context_and_unquoted_values(self):
+        cases = [
+            ("Invalid value for input variable", "A number is required. Got mint-canary-demo"),
+            ("Failed to unpack provider: mint canary demo", ""),
+            ("operation error IAM: CreateRole, api error LimitExceeded: "
+             "Cannot exceed quota for RolesPerAccount: mint-canary-demo", ""),
+            ("operation error Lambda: CreateFunction, api error InvalidParameterValueException: "
+             "The role cannot be assumed by mint.", ""),
+            ("Invalid client secret", "Expected a valid string, got CanaryMint7"),
+            ("Invalid credentials", "Basic c3ludGhldGlj"),
+            ("Invalid credentials", "CanaryMint7"),
+            ("Invalid client secret", "mint"),
+            ("Error writing state: CanaryMint7", "CanaryMint7"),
+            ("Authorization : Basic c3ludGhldGlj", ""),
+            ("Error configuring provider", "Basic c3ludGhldGlj"),
+            ("Invalid passphrase: synthetic-canary", ""),
+            ("Invalid MFA passcode", "mint-canary"),
+            ("Invalid pre-shared key", "mint-canary-demo"),
+            ("Invalid encryption key", "mint-canary-demo"),
+            ("Error configuring provider", "Invalid passcode: mint-canary-demo"),
+            ("Error configuring provider", "Error writing state: mint canary demo"),
+            ("Invalid value for input variable", "Expected a valid identifier, but was mint-canary-demo"),
+            ("Invalid value for input variable", "The supplied value mint-canary-demo is not valid."),
+            ("reading S3 Bucket mint-canary-demo", "operation error S3: GetBucketPolicy"),
+            ("creating IAM Role mint canary demo", "operation error IAM: CreateRole"),
+            ("Error configuring provider", "mint-canary-demo"),
+            ("Error configuring provider", "Invalid PEM passphrase provided: qa-fake-canary"),
+            ("Expected a valid identifier, got mint-canary-demo", ""),
+            ("reading Route 53 Hosted Zone Z123FAKECANARY: operation error Route53: GetHostedZone", ""),
+        ]
+        for stream in ("out", "err"):
+            if stream == "err":
+                (self.base / "use-stderr").touch()
+            for phase in ("apply", "validate"):
+                for summary, detail in cases:
+                    with self.subTest(phase=phase, stream=stream, summary=summary, detail=detail):
+                        error = dict(severity="error", summary=summary, detail=detail)
+                        record = (dict(diagnostics=[error]) if phase == "validate" else
+                                  dict(type="diagnostic", diagnostic=error))
+                        (self.base / "diagnostic").write_text(json.dumps(record))
+                        self.writer("APPLY", phase + " 1", False)
+                        self.assertEqual(self.writer_status, 1)
+                        self.assertIn(f"::error::Terraform {phase}: source unavailable;", self.logs)
+                        self.assertNotRegex(self.logs, "(?i)canary|mint|c3ludGhldGlj|Z123FAKE")
+                        if "Route 53" in summary:
+                            self.assertIn("operation error Route53: GetHostedZone", self.logs)
+                        if detail.startswith("operation error "):
+                            self.assertIn(detail, self.logs)
+
+    def test_unclassified_iam_policy_reason_in_summary_or_detail(self):
+        for action, resource in (("ListRoles", "*"), ("CreateRole", "role hidden")):
+            denial = (f"operation error IAM: {action}, https response error StatusCode: 403, "
+                      "RequestID: sample, api error AccessDenied: User: "
+                      "arn:aws:sts::111122223333:assumed-role/demo/fixture is not authorized to perform: "
+                      f"iam:{action} on resource: {resource} because no identity-based policy allows "
+                      f"the iam:{action} action")
+            summary, detail = (("listing IAM Roles: " + denial, "") if resource == "*" else
+                               ("creating IAM Role (demo)", denial))
+            error = dict(severity="error", summary=summary, detail=detail)
+            (self.base / "diagnostic").write_text(json.dumps(dict(type="diagnostic", diagnostic=error)))
+            self.writer("APPLY", "apply 1", False)
+            self.assertIn(f"operation error IAM: {action}", self.logs)
+            self.assertIn("AccessDenied: User: [redacted] is not authorized", self.logs)
+            self.assertIn(f"because no identity-based policy allows the iam:{action} action", self.logs)
+            self.assertNotRegex(self.logs, "sample|hidden|111122223333|demo|fixture")
+
+    def test_unclassified_explicit_deny_and_state_errors(self):
+        reason = "with an explicit deny in a service control policy"
+        denial = ("operation error IAM: CreateRole, https response error StatusCode: 403, "
+                  "RequestID: sample, api error AccessDenied: User: "
+                  "arn:aws:sts::111122223333:assumed-role/demo/fixture is not authorized to perform: "
+                  "iam:CreateRole on resource: role demo " + reason)
+        for stream in ("out", "err"):
+            if stream == "err":
+                (self.base / "use-stderr").touch()
+            for phase in ("apply", "validate"):
+                for summary, detail in (("creating IAM Role (demo)", denial), (denial, "")):
+                    errors = [dict(severity="error", summary=summary, detail=detail),
+                              dict(severity="error", summary="Error writing state: read-only file system"),
+                              dict(severity="error", summary="Failed to persist state",
+                                   detail="Error writing state: input/output error")]
+                    data = (json.dumps(dict(diagnostics=errors)) if phase == "validate" else
+                            "\n".join(json.dumps(dict(type="diagnostic", diagnostic=e)) for e in errors))
+                    (self.base / "diagnostic").write_text(data)
+                    self.writer("APPLY", phase + " 1", False)
+                    self.assertEqual(self.writer_status, 1)
+                    self.assertIn("operation error IAM: CreateRole", self.logs)
+                    self.assertIn("AccessDenied: User: [redacted]", self.logs)
+                    self.assertIn("on resource: [redacted] " + reason, self.logs)
+                    self.assertNotRegex(self.logs, "sample|111122223333|demo|fixture")
+                    self.assertIn("Error writing state: read-only file system", self.logs)
+                    self.assertIn("Failed to persist state; Error writing state: input/output error", self.logs)
+
+    def test_unclassified_safe_contractions_and_filesystem_reason(self):
+        errors = [dict(severity="error", summary=summary, detail=detail) for summary, detail in (
+            ("Role can't be assumed by Lambda.", ""),
+            ("Invalid policy document", "The policy can't include a principal."),
+            ("Persistence failed", "Error writing state: no space left on device"))]
+        (self.base / "diagnostic").write_text(json.dumps(dict(diagnostics=errors)))
+        self.writer(code="validate 1", ok=False)
+        for error in errors:
+            self.assertIn(error["summary"], self.logs)
+            self.assertIn(error["detail"], self.logs)
+
+    def test_unclassified_validate_bounds_original_prose_and_ignores_values(self):
+        summary = "Module output changed unexpectedly"
+        error = dict(severity="error", summary=summary, detail=summary,
+                     range=dict(filename="example.tf", start=dict(line=1, column=3)))
+        path = self.base / "diagnostic"
+        path.write_text(json.dumps(dict(diagnostics=[
+            error, dict(error, summary="Another unexpected constraint", detail="retry later " * 100),
+            dict(error, summary="Graph failed\r\n::warning::injected", detail="password: hidden")
+        ])))
+        self.writer(code="validate 1", ok=False)
+        self.assertIn("generated envs/stack/example.tf:1:3; " + summary, self.logs)
+        self.assertEqual(self.logs.count(summary), 1)
+        self.assertIn("Another unexpected constraint; retry later", self.logs)
+        self.assertLess(self.logs.count("retry later"), 31)
+        self.assertIn("Graph failed", self.logs)
+        self.assertNotRegex(self.logs, "injected|hidden")
+
+    def test_unsafe_or_invalid_diagnostics_fall_back(self):
+        for summary, detail in (
+                ("::warning::hidden", "##[error]hidden"),
+                ("bad%0Ahidden", "\x1b[31mhidden"),
+                ("token hidden", "input = hidden"),
+                ("Bearer hidden", '{"state":"hidden"}'),
+                ("arn:aws:iam::123456789012:role/hidden", "https://hidden"),
+                (None, "hidden"), ("hidden", {})):
+            with self.subTest(summary=summary):
+                error = dict(severity="error", summary=summary, detail=detail)
+                (self.base / "diagnostic").write_text(json.dumps(dict(type="diagnostic", diagnostic=error)))
+                self.writer(code="plan 1", ok=False)
+                self.assertIn("no raw diagnostic retained", self.logs)
+                self.assertNotIn("hidden", self.logs)
+
     def test_recognized_cause_precedes_located_unknowns_before_cap(self):
         def event(summary, **extra):
             return json.dumps(dict(type="diagnostic", diagnostic=dict(
                 severity="error", summary=summary, detail="", **extra)))
 
-        unknowns = [event("PRIVATE\n::error::injected", range=dict(
+        unknowns = [event("Unexpected graph cycle\n::error::injected", range=dict(
             filename="example.tf", start=dict(line=1, column=column))) for column in (1, 5, 9)]
         denial = ("operation error S3: HeadBucket, https response error StatusCode: 403, "
                   "RequestID: PRIVATE, HostID: PRIVATE, api error AccessDenied: Access Denied")
@@ -195,8 +392,8 @@ class NativeWriter(unittest.TestCase):
                 errors = [line for line in self.logs.splitlines() if line.startswith("::error::Terraform plan:")]
                 self.assertEqual(len(errors), 3)
                 self.assertIn(label, errors[0])
-                self.assertIn("example.tf:1:1; unknown error", errors[1])
-                self.assertIn("example.tf:1:5; unknown error", errors[2])
+                self.assertIn("example.tf:1:1; Unexpected graph cycle", errors[1])
+                self.assertIn("example.tf:1:5; Unexpected graph cycle", errors[2])
                 self.assertNotIn("::error::injected", self.logs)
                 self.assertIn("additional records omitted", self.logs)
 
@@ -230,7 +427,11 @@ class NativeWriter(unittest.TestCase):
                        event(other + "\n::error::PRIVATE"),
                        event(summary.replace("HeadBucket", "HeadObject")), event(summary.split(", api")[0]),
                        event("AccessDenied", denial), event(denial + "\n::error::PRIVATE"),
-                       event(denial, {"PRIVATE": "value"}), event("unknown", snippet=denial),
+                       event("unknown", snippet=denial)):
+            path.write_text(record)
+            self.writer(code="plan 1", ok=False)
+            self.assertNotRegex(self.logs, "provider-reported|RequestID|HostID|verify target|verify bucket")
+        for record in (event(denial, {"PRIVATE": "value"}),
                        event(denial).replace('"diagnostic",', '"progress",'),
                        event(denial).replace('"severity":', '"severity":"warning","severity":'),
                        event(denial)[:-1] + ', "@level":"warn"}'):
@@ -329,8 +530,8 @@ class NativeWriter(unittest.TestCase):
                           '    error_message = "::error::PRIVATE"\n  }\n}\n')
         self.writer(ok=False)
         self.assertIn("Terraform plan: exit 1", self.logs)
-        self.assertIn("Terraform plan: generated envs/stack/example.tf:5:17; unknown error; "
-                      "inspect the declaration and inputs privately", self.logs)
+        self.assertIn("Terraform plan: generated envs/stack/example.tf:5:17; Module output value "
+                      "precondition failed", self.logs)
         source.write_text('output "example" { value = "PRIVATE" }\n')
         self.writer(operation="APPLY")
         self.assertIn("Terraform plan: exit 2", self.logs)

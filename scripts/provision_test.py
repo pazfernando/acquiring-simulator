@@ -3,6 +3,7 @@
 import base64
 from collections import Counter
 from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import os
@@ -1144,7 +1145,7 @@ DIAGNOSTIC_HINTS = {
 }
 
 # A single complete SDK error in an error diagnostic is reported context,
-# not a verified call. Never combine fragments or emit the captured text.
+# not a verified call. Never combine fragments to infer a category.
 BUCKET_CONTEXT = r"reading S3 Bucket(?: \([a-zA-Z0-9._-]{1,255}\))?"
 PROVIDER_DENIAL = re.compile(
     rf"(?:(?:{BUCKET_CONTEXT}: )?operation error (?P<bucket>S3: HeadBucket)"
@@ -1173,6 +1174,93 @@ def diagnostic_sources(root, inputs=None):
     return sources, {name: name.partition("[")[0] for name in addresses}
 
 
+SENSITIVE_DIAGNOSTIC = re.compile(
+    r"secret|pass[ _-]?(?:word|wd|phrase|code)|credential|token|bearer|\bbasic\b|"
+    r"\b(?:mfa|otp|authentication|encryption|key|keys)\b|"
+    r"authorization\s*:|access.?key|api.?key|private.?key|signature|sensitive|cookie|"
+    r"payload|header|origin.?verify|client.?id|\b(?:AKIA|ASIA|ghp|eyJ)[A-Za-z0-9]+", re.I)
+VALUE_CONTEXT = re.compile(r"\b(?:inputs?|values?|variables?|arguments?|parameters?|identifiers?)\b", re.I)
+OS_ERRORS = {os.strerror(code).lower() for code in errno.errorcode}
+TYPE_REQUIREMENT = re.compile(
+    r"(?:A|An) (?:string|number|bool|boolean|list|set|map|tuple|object) is required\.?", re.I)
+API_FAILURE = re.compile(
+    r"\b(operation error ([A-Za-z][A-Za-z0-9]*): [A-Za-z][A-Za-z0-9]*)"
+    r"(, (?:https response error )?StatusCode: [0-9]{3})?"
+    r"(?:, (?:RequestID|HostID): [^,]*)*"
+    r"(, api error [A-Za-z][A-Za-z0-9]*)?(?:: (.*))?$")
+POLICY_DENIAL = re.compile(
+    r"User: .+? (is not authorized to perform: [a-zA-Z0-9-]+:[a-zA-Z0-9]+)"
+    r"( on resource: .+?)?"
+    r" ((?:(?:with|because of) an explicit deny(?: in (?:a|an) [a-z -]+ policy)?"
+    r"|because no [a-z -]+ policy allows the [a-zA-Z0-9-]+:[a-zA-Z0-9]+ action)\.?)$")
+
+
+def provider_prose(match):
+    # Rebuild from structural fields; the prefix, request IDs and API message
+    # can all contain unquoted resource names, principals or submitted values.
+    operation, service, status, code, message = match.groups("")
+    result = operation + status + code
+    suffix = ""
+    denial = POLICY_DENIAL.fullmatch(message)
+    if denial:
+        result += ": User: [redacted] " + denial[1]
+        if denial[2]:
+            result += " on resource: [redacted]"
+        result += " " + denial[3]
+    elif code:
+        # Only a numeric quota slot may bypass the long-number scrubber.
+        quota = re.fullmatch(r"(Cannot exceed quota for [A-Za-z]+)(: [0-9]{1,6})?", message)
+        if quota:
+            result += ": " + quota[1]
+            suffix = quota[2] or ""
+        # A passive explanation can name the reporting service, not an arbitrary actor.
+        elif re.fullmatch(r"The [a-z]+(?: [a-z]+ed (?:for|by|in) the [a-z]+)? (?:cannot|must|can only) be [a-z]+ed"
+                          rf"(?: by {service})?\.?", message) and not VALUE_CONTEXT.search(message):
+            result += ": " + message
+    return result, suffix
+
+
+def diagnostic_prose(text):
+    """Keep a bounded line of prose, not continuations, identifiers or value dumps."""
+    line = text.split("\n", 1)[0].split("\r", 1)[0].strip(" ")
+    if (len(line) > 4096 or not line.isascii() or not line.isprintable()
+            or "[" in line or "]" in line or SENSITIVE_DIAGNOSTIC.search(text)):
+        return ""
+    if line.removesuffix(".").lower() in OS_ERRORS:
+        return line[:360]
+    suffix = ""
+    failure = API_FAILURE.search(line)
+    if failure:
+        line, suffix = provider_prose(failure)
+    elif "operation error " in line or "api error " in line or "::" in line or "arn:" in line:
+        return ""
+    else:
+        # Unstructured labels introduce arbitrary values, not trusted prose.
+        line, separator, reason = line.partition(":")
+        if reason.strip().removesuffix(".").lower() in OS_ERRORS or TYPE_REQUIREMENT.fullmatch(reason.strip()):
+            suffix = separator + reason
+        elif separator and line.lower() == "error writing state":
+            return ""
+        line = re.sub(r"(?i)(\b(?:got|received|but was|(?:found|provided|supplied) value)\b) .*",
+                      r"\1 [redacted]", line)
+        line = re.sub(r"(?i)(\b(?:bucket|zone)(?: with)?(?:[ -]?id)?) +.+", r"\1 [redacted]", line)
+    line = re.sub(r"\([^()]*\)|\"[^\"\\]*\"|(?<!\w)'[^'\\]*'|\b\d{4,}\b",
+                  "[redacted]", line)
+    # Opaque unquoted identifiers can also occur without a field label.
+    line = re.sub(r"\b(?=[A-Za-z0-9-]{8,}\b)(?=[A-Za-z-]*\d)(?=[0-9-]*[A-Za-z])[A-Za-z0-9-]+"
+                  r"|\b[A-Z]{10,}\b", "[redacted]", line)
+    # Permit internal apostrophes in prose, never unmatched quote delimiters.
+    checked = re.sub(r"(?<=[A-Za-z])'(?=[A-Za-z])", "", line)
+    if re.search(r"::|[^A-Za-z0-9 .,;:!?\[\]-]|\w\.\w|\d{4}|[A-Za-z0-9-]{32,}", checked):
+        return ""
+    if re.search(r"(?i)private|request.?id|host.?id|session.?id", checked):
+        return ""
+    if not re.search(r"[A-Za-z]", line.replace("[redacted]", "")):
+        return ""
+    line += suffix
+    return line if len(line) <= 360 else line[:357] + "..."
+
+
 def diagnostic_hint(diagnostic, sources, addresses):
     location = "source unavailable"
     span = diagnostic.get("range")
@@ -1198,13 +1286,24 @@ def diagnostic_hint(diagnostic, sources, addresses):
     if isinstance(address, str) and address in addresses:
         location += f"; declaration {addresses[address]}"
     priority = (hint is None, location == "source unavailable")
+    if not hint and isinstance(summary, str) and summary.strip() and isinstance(detail, str):
+        # The summary can label an otherwise innocuous-looking detail as a credential.
+        hint = diagnostic_prose(summary)
+        if hint and (TYPE_REQUIREMENT.fullmatch(detail) or
+                     (not VALUE_CONTEXT.search(summary) and ":" not in summary)):
+            reason = diagnostic_prose(detail)
+            # SDK summaries without a delimited target can include arbitrary names.
+            if reason.startswith("operation error ") and not hint.endswith(" [redacted]"):
+                hint = reason
+            elif reason != hint and " " in reason:
+                hint += "; " + reason
     if not hint and location != "source unavailable":
         hint = "unknown error; inspect the declaration and inputs privately"
     return priority, f"{location}; {hint or UNKNOWN_DIAGNOSTIC}"
 
 
 def report_failure(work, phase, sources):
-    """Render at most three safe errors. Never echo tool text, even on parse failure."""
+    """Render at most three sanitized errors, never raw streams or malformed records."""
     hints = []
     truncated = False
     for stream in ("out", "err"):
