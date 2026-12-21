@@ -119,7 +119,8 @@ class RolePolicyTests(unittest.TestCase):
             for path in work.rglob("*.tf"):
                 self.assertNotIn('resource "aws_iam_openid_connect_provider"', path.read_text())
                 self.assertNotIn('import {', path.read_text())
-            self.assertEqual(set(work.iterdir()), {work / "envs", work / "modules"})
+            self.assertEqual(set(work.iterdir()), {work / "envs", work / "modules", work / "realm.json"})
+            self.assertEqual((work / "realm.json").read_text(), "{}")
             self.assertEqual(list((work / "envs").iterdir()), [work / "envs/stack"])
             self.assertFalse(list(work.rglob("backend_override.tf")))
 

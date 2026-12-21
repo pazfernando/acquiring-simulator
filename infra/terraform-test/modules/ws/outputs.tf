@@ -1,0 +1,1 @@
+../../../terraform/modules/ws/outputs.tf

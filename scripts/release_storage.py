@@ -2,7 +2,7 @@
 import hashlib
 from pathlib import Path
 
-from terraform_test_plan import PlanError, REGION, release_bucket, strict_json, reconcile, same_value
+from terraform_test_plan import PlanError, REGION, release_bucket, strict_json, same_value
 
 FRAGMENT = "5cfaea22a412d0de7357dff7eb7799b71a8ec40984bd62ed1658734d0eb1c943"
 KINDS = {"aws_s3_bucket" + suffix for suffix in (
@@ -97,12 +97,13 @@ def attributes(kind, values, binding, phase):
         check(default.get("kms_master_key_id") in (None, ""), phase + " encryption key")
 
 
-def state(snapshot, binding):
+def state(snapshot, binding, *, partial=False):
     resources = snapshot["resources"]
     storage = [r for r in resources if not r.get("module") and r["type"].startswith("aws_s3")]
     if not storage:
         return {}
-    check(len(storage) == len(KINDS) and {r["type"] for r in storage} == KINDS, "state inventory")
+    kinds = {r["type"] for r in storage}
+    check(len(storage) == len(kinds) and kinds <= KINDS, "state inventory")
     for row in storage:
         instance = single(row.get("instances"), "state instance shape")
         values = instance.get("attributes")
@@ -113,8 +114,18 @@ def state(snapshot, binding):
         if row["type"] == "aws_s3_bucket":
             check(values.get("arn") == "arn:aws:s3:::" + release_bucket(binding), "state bucket ARN")
         attributes(row["type"], values, binding, "state")
-    check(len(resources) > len(storage), "incomplete stack state")
+    if partial and (kinds != KINDS or len(resources) == len(storage)):
+        return dict(managed_storage=True, incomplete_storage=True)
+    check(kinds == KINDS and len(resources) > len(storage), "incomplete stack state")
     return dict(managed_storage=True)
+
+
+def pending(mask):
+    if isinstance(mask, dict):
+        return any(map(pending, mask.values()))
+    if isinstance(mask, list):
+        return any(map(pending, mask))
+    return mask is not False
 
 
 def changes(plan, binding, create):
@@ -132,34 +143,34 @@ def changes(plan, binding, create):
               and (change["before"] is None if create else same_value(change["before"], change["after"])),
               phase + " transition")
         attributes(row["type"], change["after"], binding, phase)
-    planned = [r for r in plan["planned_values"]["root_module"]["resources"] if r["type"].startswith("aws_s3")]
-    check(len(planned) == len(selected)
-          and all(r.get("mode") == "managed" and r.get("address") == r["type"]+".release"
-                  and isinstance(r.get("values"), dict) for r in planned)
-          and {r["address"] for r in planned} == {r["address"] for r in selected}, phase + " planned inventory")
-    for row in selected:
-        change = row["change"]
-        view = next(r for r in planned if r["address"] == row["address"])
         mask = change.get("after_unknown", {})
-        check(isinstance(mask, dict), phase + " mask shape")
-        check(mask.get("region", False) is False, phase + " region mask")
+        check(mask.get("region", False) is False and mask.get("bucket", False) is False, phase + " region mask")
+        protected = {"aws_s3_bucket": ("force_destroy",), "aws_s3_bucket_policy": ("policy",),
+                     "aws_s3_bucket_public_access_block": BLOCKS}
+        for key in protected.get(row["type"], ()):
+            check(not pending(mask.get(key, False)), phase + " pending " + key)
+        if row["type"] == "aws_s3_bucket_versioning" and "versioning_configuration" in mask:
+            config = single(mask["versioning_configuration"], phase + " versioning mask")
+            check(config.get("status", False) is False, phase + " pending versioning")
+        if row["type"].endswith("_ownership_controls"):
+            check(not pending(mask.get("rule", False)), phase + " pending ownership")
         if row["type"].endswith("_encryption_configuration") and "rule" in mask:
-            # The pinned release.tf sets AES256 and no key. AWS 6.74.0 can mark
-            # the omitted Optional+Computed key unknown on create. Reconcile
-            # requires absent/null on BOTH sides; no-op permits no pending leaf.
+            # The omitted KMS key may be computed on an AES256 create only.
             rule = single(mask["rule"], phase + " encryption rule mask")
             field = "apply_server_side_encryption_by_default"
             if field in rule:
                 default = single(rule[field], phase + " encryption default mask")
-                check(default.keys() <= {"sse_algorithm", "kms_master_key_id"}
-                      and default.get("sse_algorithm", False) is False, phase + " encryption algorithm mask")
+                check(default.get("sse_algorithm", False) is False, phase + " encryption algorithm mask")
                 key = default.get("kms_master_key_id", False)
-                check(key is False or (create is True and key is True), phase + " encryption key mask")
-        try:
-            pending = reconcile(change["after"], view["values"], mask)
-        except PlanError:
-            raise PlanError(f"TEST release storage: {phase} mask projection; reconcile privately") from None
-        check(create or not pending, phase + " pending value")
+                check(key is False or (create and key is True and
+                      change["after"]["rule"][0][field][0].get("kms_master_key_id") is None),
+                      phase + " encryption key mask")
+                if key is True:
+                    resources = plan["planned_values"]["root_module"]["resources"]
+                    projected = single([r["values"] for r in resources if r["address"] == row["address"]],
+                                       phase + " encryption projection")
+                    check(projected["rule"][0][field][0].get("kms_master_key_id") is None, phase + " mask projection")
+        check(create or not pending(mask), phase + " pending value")
     if not create:
         prior = plan["prior_state"]["values"]["root_module"]["resources"]
         previous = [r for r in prior if r["type"].startswith("aws_s3")]

@@ -10,7 +10,7 @@ from terraform_test_plan import BACKENDS, release_bucket
 import release_storage
 
 
-def stage(read, work, account, commit, coordinates, *, role, absent=False, authorized=None):
+def stage(read, work, account, commit, coordinates, *, role, absent=False, incomplete=False, authorized=None):
     bucket, run, artifact, digest = coordinates
     binding = dict(account=account, role=role)
     require(bucket == release_bucket(binding), "unexpected ZIP storage")
@@ -22,8 +22,8 @@ def stage(read, work, account, commit, coordinates, *, role, absent=False, autho
     key = f"releases/test/{manifest}/lambda.zip"
     intent = dict(bucket=bucket, key=key, version=None, run=run, artifact_id=artifact_id,
                   size=path.stat().st_size, sha256_b64=base64.b64encode(hashlib.sha256(path.read_bytes()).digest()).decode())
-    if absent:
-        require(authorized is None, "cannot publish to absent storage")
+    if absent or incomplete:
+        require(authorized is None, "cannot publish to absent or incomplete storage")
         return intent
     with prerequisite("verify existing private versioned Ohio release storage and read access before ZIP staging."):
         verify_private_bucket(read, args)

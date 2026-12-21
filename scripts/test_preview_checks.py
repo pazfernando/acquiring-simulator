@@ -204,6 +204,31 @@ class PreviewChecks(unittest.TestCase):
         state = dict(zones=[z["ZoneName"] for z in zones], certs=[ohio["CertificateArn"], viewer["CertificateArn"]],
                      challenges=[["_proof.test.example", "_expected.example"]])
         self.assertIsNone(run([ohio], [viewer], state)["external_validation"])
+        pending = [cert | dict(Status="PENDING_VALIDATION", DomainValidationOptions=[
+            dict(DomainName=wildcard, ValidationStatus="PENDING_VALIDATION", ResourceRecord=challenge)])
+            for cert in (ohio, viewer)]
+        binding = BACKEND | inputs
+        resources = [dict(type="aws_acm_certificate", mode="managed", name=name,
+                          instances=[dict(index_key=0, attributes=dict(domain_name=wildcard, arn=cert["CertificateArn"]))])
+                     for name, cert in zip(("test", "viewer"), pending)]
+        resources.append(dict(type="aws_subnet", module="module.network", mode="managed", name="public",
+                              instances=[dict(index_key=1, attributes=dict(availability_zone="us-east-2a"))]))
+        partial = preview.existing(dict(resources=resources), binding)
+        result = run(pending[:1], pending[1:], partial, missing=True)
+        self.assertEqual(result["availability_zones"], ["us-east-2b", "us-east-2a"])
+        self.assertIsNone(result["existing_certificate"])
+        self.assertIsNone(result["viewer_certificate"])
+        self.assertIsNone(result["external_validation"])
+        self.assertIsNone(run(pending[:1], pending[1:], state, missing=True)["external_validation"])
+        self.assertEqual(run(pending[:1], pending[1:], partial)["external_validation"], state["challenges"][0])
+        outputs = {key: {"value": cert["CertificateArn"]} for key, cert in
+                   zip(("test_certificate_arn", "viewer_certificate_arn"), pending)}
+        for pair in (pending, [ohio, pending[1]]):
+            with self.assertRaisesRegex(preview.PlanError, "not ready"):
+                preview.ready_certificates(MagicMock(side_effect=[{"Certificate": c} for c in pair]),
+                                           result, outputs, partial["certs"])
+        preview.ready_certificates(MagicMock(side_effect=[{"Certificate": ohio}, {"Certificate": viewer}]),
+                                   result, outputs, partial["certs"])
         for regional, edge in (([viewer], []), ([], [ohio]), ([], [viewer, viewer]),
                                ([], [viewer | dict(Status="PENDING_VALIDATION")])):
             with self.assertRaises(preview.PlanError):

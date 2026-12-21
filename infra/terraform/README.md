@@ -70,11 +70,11 @@ Only this pinned value may match a nonempty value outside the `test` Environment
 GitHub Required reviewers on `test` alone governs approval and self-review for both routes. Retired variables and secrets are ignored.
 The `console`, `auth`, `ws`, `api`, `acl` and `processor` hosts are derived
 from the validated base domain. The workflow
-materializes a private root using the pinned backend and providers from `envs/stack`.
+copies the [versioned TEST root](../terraform-test/envs/stack/main.tf), modules and lock into private scratch. Runtime data stays separate.
 Both operations use the verified protected-main bundle. On confirmed fresh absence,
 the full plan includes the ZIP bucket and five controls. Existing managed
-storage requires six verified no-ops. Conforming external storage remains
-external. See the [full-plan decision](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-full-infra-plan-20261218.md).
+storage requires six verified no-ops before writes. Conforming external storage remains
+external. The [TEST delivery decision](../../docs/aws-operation-a.md#test-delivery-decision) supersedes historical saved-plan approvals and first-install tracking.
 Standalone PLAN takes the native lock, reads CI and object history and ends at
 `inspected` without saving a remote plan, applying infrastructure or installing the product.
 The TEST root uses one wildcard name. It discovers or requests the CloudFront
@@ -87,8 +87,9 @@ verify state, outputs and storage, then clear Terraform credentials before relea
 See [authorization, timing and recovery](../../docs/aws-operation-a.md#private-test-plan-and-apply).
 
 The external TEST backend is the sole deployment control record. Check owner,
-region, privacy, SSE-S3 and complete history. Require confirmed absence or full
-state. Reject storage-only state, active locks, drift and suspected loss. Bind
+region, privacy, SSE-S3 and complete available history. Require confirmed absence for a fresh stack.
+Inspect clearly owned partial or storage-only state. Refuse writes on incomplete protected storage,
+missing journal, unauthorized drift or suspected loss. Respect active locks. Bind
 version or conditional ETag, size and SHA-256 plus lineage and serial. Unversioned
 loss can be undetectable. Never infer historical safety from discovery.
 Use S3-native `use_lockfile` and encrypted state and `.tflock` writes.
@@ -314,7 +315,7 @@ protection).
 2. CloudFront standard request logs are not enabled (bucket-ACL conflict);
    request visibility comes from WAF logs with credential headers redacted.
 3. The legacy SAM function chain is not yet reproduced in Terraform.
-4. Generated TEST stacks pull the [pinned Keycloak Linux amd64 manifest](test-diagnostic/supply.json) directly from Quay on Fargate. Only the task receives a public IPv4; its dedicated security group allows outbound TCP 443 and accepts TCP 8080 only from the ALB. No NAT or subnet auto-assignment. See [hosting decision and migration limits](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-keycloak-quay-20261218.md). Hosted availability remains unverified.
+4. The [isolated TEST stack](../terraform-test/envs/stack/main.tf) pulls the [pinned Keycloak Linux amd64 manifest](test-diagnostic/supply.json) directly from Quay on Fargate. Only the task receives a public IPv4; its dedicated security group allows outbound TCP 443 and accepts TCP 8080 only from the ALB. No NAT or subnet auto-assignment. See [hosting decision and migration limits](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-keycloak-quay-20261218.md). Hosted availability remains unverified.
 5. No alarm notification contact exists until `alarm_topic_arn` is supplied.
 6. `aurora_engine_version` defaults to the major version `17`; a minor pin is a
    deployment input for reproducibility.
@@ -324,7 +325,7 @@ Only `deploy-product.yml` invokes the full TEST route. See the [operator guide](
 
 Terraform owns the three infrastructure functions (console, WS authorizer and notifier), API integrations and console infrastructure. The isolated root creates them with an inert local ZIP. Only the release session after verified APPLY installs application code using the exact S3 version. The private root targets stable `acq-sim-test-{acl,processor}:test` aliases and exposes the actual API IDs. Product code owns those two functions plus the private network and issuer functions, published versions, aliases and REST invoke grants. A prior Terraform-owned grant would require deletion: stop for reconciliation, never migrate it automatically. Product execution checks the deployed resource IDs and exact state version again before writing, stages console bytes and runs smoke without invoking Terraform. Public activation remains blocked.
 
-[TEST event recording](../../docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-event-recording-20261218.md) needs no allocation input at plan, release or startup. The transactional journal/event statement permits only `PutItem` and `ConditionCheckItem` with its existing enclosing-operation and leading-key restrictions. The generated TEST root retains historical `mtls` address labels but uses server HTTPS and AWS_IAM POST methods. Only the release session reads ACL `GET /version`. Check the exact `version_read_arn`. [Service policy](test-diagnostic/iam.tftpl) binds execution roles to method ARNs and function sources. The isolated root creates one protected `SIGN_VERIFY` key. Only issuer signs; processor reads public material. Network forwards unchanged proof. Stop for separate reconciliation of legacy identity, key or invocation ownership. See [installation](../../docs/test-installation.md) for presenter import, direct scope checks and release readback.
+[TEST event recording](../../docs/ai-sdlc/work-items/WI-ACQ-OBS-001/adr-test-event-recording-20261218.md) needs no allocation input at plan, release or startup. The transactional journal/event statement permits only `PutItem` and `ConditionCheckItem` with its existing enclosing-operation and leading-key restrictions. The versioned TEST root retains historical `mtls` address labels but uses server HTTPS and AWS_IAM POST methods. Only the release session reads ACL `GET /version`. Check the exact `version_read_arn`. [Service policy](test-diagnostic/iam.tftpl) binds execution roles to method ARNs and function sources. The isolated root creates one protected `SIGN_VERIFY` key. Only issuer signs; processor reads public material. Network forwards unchanged proof. Stop for separate reconciliation of legacy identity, key or invocation ownership. See [installation](../../docs/test-installation.md) for presenter import, direct scope checks and release readback.
 
 The opt-in WebSocket idle trigger uses a minute rule and four staggered sweep
 requests. The ≤30-second idle-close objective concerns locally invalid mandates,

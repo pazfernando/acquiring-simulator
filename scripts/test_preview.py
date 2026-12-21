@@ -65,9 +65,9 @@ def existing(snapshot, binding):
                 check(matches(rf"arn:aws:acm:{region}:{binding['account']}:certificate/{UUID}", attrs["arn"]),
                       "foreign managed certificate")
                 certs.append(attrs["arn"])
-    check(len(certs) <= 2 and len(subnets) == 2 and subnets[0] != subnets[1], "incomplete test foundation")
+    check(len(certs) <= 2 and len(set(subnets.values())) == len(subnets), "ambiguous test foundation")
     check(len(challenges) <= min(1, len(certs)), "incomplete wildcard validation ownership")
-    return {"zones": [subnets[0], subnets[1]], "certs": certs, "records": sorted(records),
+    return {"zones": [subnets.get(0), subnets.get(1)], "certs": certs, "records": sorted(records),
             "challenges": challenges}
 
 
@@ -116,15 +116,17 @@ def discover(read, inputs, state):
             check(record["Type"] == "CNAME" and not record.get("SetIdentifier")
                   and len(record["ResourceRecords"]) == 1, "unexpected wildcard validation record")
             seen.append([name, record["ResourceRecords"][0]["Value"].rstrip(".")])
-    check(seen == challenges
-          and sorted(actual) == (state.get("records", []) if state else []),
+    check((not seen or seen == challenges)
+          and all(row in (state or {}).get("records", []) for row in actual),
           "test DNS collision or incomplete listing")
     zones = sorted(z["ZoneName"] for z in read("ec2", "describe-availability-zones")["AvailabilityZones"]
                    if z["RegionName"] == REGION and z["State"] == "available"
                    and z["ZoneType"] == "availability-zone" and not z.get("Messages")
                    and z["OptInStatus"] in ("opt-in-not-required", "opted-in")
                    and matches(REGION + "[a-z]", z["ZoneName"]))
-    chosen = state["zones"] if state else zones[:2]
+    pinned = state["zones"] if state else [None, None]
+    available = iter(z for z in zones if z not in pinned)
+    chosen = [next(available, None) if z is None else z for z in pinned]
     check(len(set(zones)) == len(zones) and len(set(chosen)) == 2 and set(chosen) <= set(zones),
           "two usable stable test zones required")
     owned = state["certs"] if state else []
@@ -152,7 +154,6 @@ def discover(read, inputs, state):
                       and matches_dns[0]["ResourceRecords"][0]["Value"].rstrip(".") == value,
                       "conflicting shared validation record")
                 external = challenge
-        check(not owned or external, "missing validation ownership")
     return inputs | selected | {"availability_zones": chosen, "external_validation": external,
                                 "reused_challenge": reused}
 
@@ -180,17 +181,19 @@ def select_certificate(read, inputs, region, owned, challenges, shared):
             check(not advertised, "unverified wildcard certificate")
             continue
         now = time.time()
-        check(cert["Status"] == "ISSUED" and cert["Type"] == "AMAZON_ISSUED"
+        pending = arn in owned and cert["Status"] == "PENDING_VALIDATION"
+        check(cert["Type"] == "AMAZON_ISSUED"
               and cert["KeyAlgorithm"] in ("RSA_2048", "EC_prime256v1")
-              and datetime.fromisoformat(cert["NotBefore"]).timestamp() <= now
-              and datetime.fromisoformat(cert["NotAfter"]).timestamp() > now + 86400,
+              and (pending or issued(cert, now)),
               "unverified wildcard certificate")
         candidates.append(arn)
         if arn in owned:
             check(primary == wildcard, "unexpected managed wildcard identity")
         options = [v for v in cert.get("DomainValidationOptions", []) if v["DomainName"].lower() == wildcard]
+        if pending and not any("ResourceRecord" in v for v in options):
+            continue
         if any("ResourceRecord" in option for option in options) or arn in owned:
-            check(len(options) == 1 and options[0]["ValidationStatus"] == "SUCCESS"
+            check(len(options) == 1 and (pending or options[0]["ValidationStatus"] == "SUCCESS")
                   and options[0].get("ResourceRecord", {}).get("Type") == "CNAME", "unverified ACM challenge")
             record = options[0]["ResourceRecord"]
             challenge = [record["Name"].lower().removesuffix("."), record["Value"].removesuffix(".")]
@@ -200,3 +203,19 @@ def select_certificate(read, inputs, region, owned, challenges, shared):
             shared.append(challenge)
     check(len(candidates) <= 1 and (not owned or owned == candidates), "ambiguous wildcard ownership")
     return (candidates[0] if candidates and not owned else None), challenge
+
+
+def issued(cert, now):
+    return (cert["Status"] == "ISSUED" and datetime.fromisoformat(cert["NotBefore"]).timestamp() <= now
+            and datetime.fromisoformat(cert["NotAfter"]).timestamp() > now + 86400)
+
+
+def ready_certificates(read, inputs, outputs, owned):
+    for region, key, output in ((REGION, "existing_certificate", "test_certificate_arn"),
+                                ("us-east-1", "viewer_certificate", "viewer_certificate_arn")):
+        arn = outputs[output]["value"]
+        check(matches(rf"arn:aws:acm:{region}:{inputs['aws_account_id']}:certificate/{UUID}", arn)
+              and (arn == inputs[key] if inputs[key] else arn in owned), "unexpected TEST certificate output")
+        cert = read("acm", "describe-certificate", "--region", region, "--certificate-arn", arn)["Certificate"]
+        check(cert["CertificateArn"] == arn and issued(cert, time.time())
+              and "*." + inputs["base_domain"] in cert["SubjectAlternativeNames"], "TEST certificate not ready")

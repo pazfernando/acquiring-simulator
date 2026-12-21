@@ -120,9 +120,9 @@ def installed_backend(call, account, api, backend, config):
                 configuration=stack.fingerprint(config), previous_sha256_b64=live["CodeSha256"])
 
 
-def live_functions(call, state):
+def live_functions(call, state, *, partial=False):
     functions = state["functions"]
-    require(functions.keys() == set(stack.RELEASE_FUNCTION_NAMES.values()), "missing stack ownership")
+    require(partial or functions.keys() == set(stack.RELEASE_FUNCTION_NAMES.values()), "missing stack ownership")
     result = {}
     for name, config in functions.items():
         fn = ("--function-name", config["FunctionArn"])
@@ -203,9 +203,22 @@ def ownership(call, binding, data, specs, functions):
             for name, spec in specs.items()}, assets, identity
 
 
-def prior_installation(call, env, binding, state, bundle):
+def prior_installation(call, env, binding, state, bundle, serving_state=None):
     if state is None:
         return stack.fingerprint(None)
+    if serving_state:
+        account = binding["account"]
+        if not state["console"] or serving_generation(call, console_bucket(binding), account)[0] is None:
+            issuer = state["issuer"]
+            verify = (stack.installation.verify_issuer_key if stack.SOURCE_DENY in issuer
+                      else stack.installation.verify_prior_issuer)
+            verify(call, account, issuer.get(stack.ISSUER))
+            live = live_functions(call, state, partial=True)
+            require(all(v["previous_sha256_b64"] == stack.INACTIVE_B64 for v in live.values()),
+                    "unproven initial TEST code")
+            return stack.fingerprint(None)
+        require(stack.ISSUER in state["issuer"], "cannot verify serving TEST installation without issuer key")
+        state = serving_state()
     data = state["resources"]
     if state.get("issuer") == {}:
         # Without a key we cannot authenticate a serving backend configuration.

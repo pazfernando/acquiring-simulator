@@ -1,8 +1,10 @@
 # Operation A · TEST installation
 
-**Hosted validation pending.** See the [full-plan decision](ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-full-infra-plan-20261218.md) for planning order and the [first installation decision](ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-first-install-20261218.md) for TEST scope and identity. The locked AWS provider 6.74.0 and Ohio KMS behavior have not been validated for this key. Stop on incompatibility; no fallback key or algorithm.
+**Hosted validation pending.** Follow the [TEST delivery decision](aws-operation-a.md#test-delivery-decision) for initial creation, updates and no-op. Earlier first-install tracking and separate saved-plan approvals are superseded. The locked AWS provider 6.74.0 and Ohio KMS behavior have not been validated for this key. Stop on incompatibility; no fallback key or algorithm.
 
 ## Foundation and first PLAN
+
+PLAN is optional and inspection-only. The versioned TEST root can plan with pending managed certificates, incomplete DNS, unresolved subnets, missing functions or incomplete outputs. Review sanitized changes and restrictions. Neither state nor a successful plan proves readiness. No prior PLAN or second review is required for APPLY.
 
 Use only [Deploy Product](aws-operation-a.md#manual-test-terraform) on protected main. The workflow derives the target from the account, workflow role, backend bucket/key, Ohio, base domain and zone. The route captures fingerprints outside the Environment; the protected writer compares them against effective settings before federation and execution. Fingerprints are internal, never operator inputs. Only Ohio may be shared. The legacy foundation commands are retired. No local AWS login, second role, private input, manual setup or additional setting applies.
 
@@ -12,9 +14,11 @@ Neither TEST nor production uses an SSM custody record. The [owner decision and 
 
 ### First ZIP storage
 
-On confirmed fresh absence, review all six storage creates alongside the full stack. Existing managed storage must match; conforming external storage is never imported. Authorize the verified candidate and TEST target once before APPLY plans. Validate actions, unknowns and pending checks and apply the same private runner-local bytes once even for zero changes. Reject partial state and unproven prior code. Three stack functions start with a non-executable archive. After state and storage verification, credentials are cleared. Wait 905 seconds without credentials before publishing a new ZIP under the separate release session. [Review, permissions and recovery](aws-operation-a.md#first-zip-from-protected-ci).
+On confirmed fresh absence, review all six storage creates alongside the full stack. Existing managed storage must match; conforming external storage is never imported. Authorize the verified candidate and TEST target once before APPLY plans. Inspect partial state with the same full plan. Incomplete storage or suspected data loss blocks writes. Verify prior installed code and apply only the checked runner-local bytes once, even for zero changes. Three stack functions start with a non-executable archive. After state and storage verification, credentials are cleared. Wait 905 seconds without credentials before publishing a new ZIP under the separate release session. [Review, permissions and recovery](aws-operation-a.md#first-zip-from-protected-ci).
 
 ### Reading a refusal
+
+An existing alias destination or TLS certificate attachment must be known and unchanged. On an existing console bucket, creating a missing policy requires an explicit `NoSuchBucketPolicy` from the owner-bound policy-status read. Creating `config.json` requires complete empty version and deletion history for that prefix. Existing, denied or ambiguous evidence blocks those writes. A missing state entry alone cannot authorize an overwrite. Reconcile privately before a newly authorized attempt.
 
 Failed storage, image, task, key or scope validation stops delivery. A staged version may remain; preserve evidence and reconcile through the protected path. Do not publish raw diagnostics or retry an uncertain effect. A console create requires one exact `GetBucketLocation` / `NoSuchBucket` service response, status 254 and empty stdout, before creation. Denial, extra text or competing results block the operation.
 

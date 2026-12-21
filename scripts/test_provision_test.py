@@ -179,9 +179,19 @@ def full_render(changes, existing):
         if kind == "aws_wafv2_web_acl_association":
             value.update(resource_arn="lb", web_acl_arn="acl")
         if kind == "aws_lb_listener":
-            value.update(arn="https", load_balancer_arn="lb", protocol="HTTPS", port=443,
+            value.update(arn="https", load_balancer_arn="lb", protocol="HTTPS", port=443, certificate_arn="regional",
                          default_action=[dict(type="fixed-response", fixed_response=[dict(status_code="403")],
                                               forward=[], target_group_arn=None)])
+        if kind == "aws_api_gateway_domain_name":
+            value.update(regional_certificate_arn="regional")
+        if kind == "aws_apigatewayv2_domain_name":
+            value.update(domain_name_configuration=[dict(certificate_arn="regional")])
+        if kind == "aws_cloudfront_distribution":
+            value.update(viewer_certificate=[dict(acm_certificate_arn="viewer")])
+        if kind == "aws_s3_object" and name == "config":
+            value.update(key="config.json")
+        if kind == "aws_route53_record" and name != "validation":
+            value.update(alias=[dict(name="old.example", zone_id="ZTARGET", evaluate_target_health=False)])
         if kind == "aws_lb_listener_rule":
             paths = ("/realms/acq-test/protocol/openid-connect/*", "/realms/acq-test/login-actions/*",
                      "/realms/acq-test/.well-known/*", "/resources/*", "/.well-known/*")
@@ -873,7 +883,7 @@ class StackDispatch(unittest.TestCase):
         self.code_update = False
         self.version = "v1"
         self.extra_rules = []
-        self.dns = {"allow_overwrite": False}
+        self.dns = {"allow_overwrite": False, "alias": [dict(name="old.example", zone_id="ZTARGET")]}
         self.unknown = {}
         self.noop = False
         self.failure = None
@@ -1087,6 +1097,10 @@ class StackDispatch(unittest.TestCase):
                                 stem = "acq-sim-test-" if name in ("lambda_errors", "dynamodb_throttles") else ""
                                 suffixes = [f'["{stem}{key}"]' for key in keys]
                             attrs = {"name": name}
+                            if kind == "aws_acm_certificate":
+                                attrs.update(domain_name="*.test.example")
+                            if kind == "aws_api_gateway_integration":
+                                attrs.update(uri=self.planning_inputs[component.removeprefix("mtls_")+"_backend_lambda_invoke_arn"])
                             if kind == "aws_kms_key":
                                 attrs.update(customer_master_key_spec=ISSUER_CURVE, key_usage="SIGN_VERIFY",
                                              multi_region=False, enable_key_rotation=False, is_enabled=True)
@@ -1519,16 +1533,35 @@ class StackDispatch(unittest.TestCase):
         }
         lookup = provision.aws_json
 
-        def attempt(pair, valid=False, *, drift=False, missing=(), refusal=None, foreign=False, collision=False):
+        def attempt(pair, valid=False, *, drift=False, missing=(), refusal=None, foreign=False, collision=False,
+                    recovery=None):
             self.missing_issuer = missing
             snapshot = ProductGate.output_snapshot()
             rest = [r for r in snapshot["resources"] if r["type"] != "aws_kms_key"]
             signing = [r for r in signing_state if r["type"]+"."+r["name"] not in missing]
             if ISSUER in missing:
                 del snapshot["outputs"]["issuer_key_sha256"]
+            rows = [journal, *subnets, *signing, *functions, *rest, *pair]
+            certs = {}
+            if recovery:
+                snapshot["outputs"] = {}
+                rows = [subnets[1], *signing, functions[0], rest[0]]
+                if recovery != "journal":
+                    rows.append(journal)
+                if recovery == "storage":
+                    bucket = provision.release_bucket(BACKEND)
+                    rows.append(dict(mode="managed", name="release", type="aws_s3_bucket",
+                                     provider='provider["registry.terraform.io/hashicorp/aws"]',
+                                     instances=[dict(attributes=dict(bucket=bucket, id=bucket, force_destroy=False,
+                                                                     arn="arn:aws:s3:::" + bucket))]))
+                for name, region in (("test", "us-east-2"), ("viewer", "us-east-1")):
+                    wildcard = "*.test.example"
+                    cert = f"arn:aws:acm:{region}:{account}:certificate/12345678-0000-0000-0000-000000000002"
+                    rows.append(resource("aws_acm_certificate", dict(domain_name=wildcard, arn=cert), name=name))
+                    certs[region] = dict(CertificateArn=cert, DomainName=wildcard, SubjectAlternativeNames=[wildcard],
+                                         Status="PENDING_VALIDATION", Type="AMAZON_ISSUED", KeyAlgorithm="RSA_2048")
             body = json.dumps(dict(version=4, serial=7, lineage="12345678-1234-1234-1234-123456789012",
-                                   outputs=snapshot["outputs"],
-                                   resources=[journal, *subnets, *signing, *functions, *rest, *pair])).encode()
+                                   outputs=snapshot["outputs"], resources=rows)).encode()
             head = dict(ContentLength=len(body), VersionId=self.state, ServerSideEncryption="AES256")
 
             self.state_size = len(body)
@@ -1574,15 +1607,38 @@ class StackDispatch(unittest.TestCase):
 
             self.verbs.clear()
             def read(env, stage, service, *args, **kwargs):
-                return (state_read if service == "lambda" else lookup)(env, stage, service, *args, **kwargs)
+                if service == "acm" and recovery:
+                    cert = certs[args[2]]
+                    return {"CertificateSummaryList": [cert]} if args[0] == "list-certificates" else {"Certificate": cert}
+                return (state_read if service in ("kms", "iam", "lambda") else lookup)(env, stage, service, *args, **kwargs)
 
-            with patch.object(config, "aws_json", state_read), patch.object(provision, "aws_json", read):
-                result = self.dispatch("execute", expected=0 if valid and not drift and not refusal else 1)
+            def recovering(args, **kwargs):
+                response = self.tool(args, **kwargs)
+                if recovery and args[0] == "terraform" and args[2] == "show":
+                    plan = json.loads(response.stdout)
+                    for item in plan["resource_changes"]:
+                        if (item["address"] in list(provision.RELEASE_FUNCTIONS)[1:]
+                                or item["address"] in ("aws_route53_record.validation[0]", "module.network.aws_subnet.public[0]")
+                                or item["type"] == "aws_acm_certificate_validation"
+                                or item["address"].endswith(".release") and item["type"] != "aws_s3_bucket"):
+                            item["change"].update(actions=["create"], before=None)
+                    response.stdout = json.dumps(plan).encode()
+                return response
+
+            with (patch.object(config, "aws_json", state_read), patch.object(provision, "aws_json", read),
+                  patch.object(provision.subprocess, "run", recovering)):
+                result = self.dispatch("execute", expected=0 if valid and not drift and not refusal else 1,
+                                       OPERATION="APPLY" if refusal else "PLAN")
                 if missing:
                     with self.assertRaisesRegex(provision.PlanError, "issuer source restriction|signing inventory"):
                         config.read_state({}, BACKEND | dict(state_version=self.state, base_domain="test.example",
                                                             backend_region="us-east-1", release_outputs=True), self.work)
             self.assertEqual(self.verbs, ["init", "validate", "plan", "show"] if valid else [])
+            if recovery:
+                self.assertEqual(self.planning_inputs["availability_zones"], ["us-east-2b", "us-east-2a"])
+                self.assertIsNone(self.planning_inputs["viewer_certificate"])
+                self.assertEqual("release_policy" in self.planning_inputs, recovery == "storage")
+                self.assertEqual("APPLY blocked:" in result, not refusal and recovery != "stack")
             success = "No changes." if self.noop else "Changes detected"
             self.assertIn(refusal or ("backend changed" if drift else success if valid else "cursor state"), result)
             if valid and not drift and not refusal:
@@ -1597,6 +1653,11 @@ class StackDispatch(unittest.TestCase):
         self.state = "null"
         attempt([], True)
         self.state = "v1"
+        attempt([], True, recovery="stack")
+        attempt([], True, recovery="stack", foreign=True, refusal="unproven initial TEST code")
+        for incomplete in ("storage", "journal"):
+            attempt([], True, recovery=incomplete)
+            attempt([], True, recovery=incomplete, refusal="incomplete protected storage")
         attempt([], True)
         attempt([], True, missing={SOURCE_DENY})
         attempt([], True, missing={ISSUER, SOURCE_DENY})
@@ -1729,60 +1790,122 @@ class StackDispatch(unittest.TestCase):
         self.assertNotIn("release=", (self.work / "output").read_text())
         self.assertNotIn("apply", self.verbs)
 
-    def test_incomplete_inventory_or_uncertain_checks_never_report_success(self):
+    def test_existing_public_bindings(self):
         self.product_route(full=True)
-        self.objects[self.artifact["bucket"], self.artifact["key"]] = (self.bundle / "lambda/lambda.zip").read_bytes()
-        for fault in ("inventory", "missing", "failed", "unknown", "move", "deferred", "foreign"):
-            def damaged(args, **kwargs):
-                response = self.tool(args, **kwargs)
-                if args[0] == "terraform" and args[2] == "show":
-                    plan = json.loads(response.stdout)
-                    if fault == "inventory":
-                        plan["resource_changes"] = [item for item in plan["resource_changes"]
-                                                    if item["type"] != "aws_vpc"]
-                    elif fault == "missing":
-                        del plan["checks"]
-                    elif fault == "move":
-                        plan["resource_changes"][0]["previous_address"] = "private diagnostic"
-                    elif fault == "foreign":
-                        plan["resource_changes"][0]["type"] = "private diagnostic"
-                    elif fault == "deferred":
-                        plan["deferred_changes"] = [{}]
-                    else:
-                        plan["checks"][0]["instances"][0]["status"] = fault
-                    response.stdout = json.dumps(plan).encode()
-                return response
-            with self.subTest(fault=fault), patch.object(provision.subprocess, "run", damaged):
-                self.dispatch("execute", 1, OPERATION="PLAN")
-                self.assertFalse((self.work / "summary").exists() or (self.work / "output").exists())
-                self.assertFalse(list(self.work.rglob("review.tfplan")))
+        self.state = "v1"
 
-    def test_reduced_render_never_authorizes_inspection_handoff_or_saved_apply(self):
+        def proposed(args, **kwargs):
+            result = self.tool(args, **kwargs)
+            if args[0] == "terraform" and args[2] == "show":
+                plan = json.loads(result.stdout)
+                row = next(r for r in plan["resource_changes"] if r["address"] == address)
+                change = row["change"]
+                change["actions"] = ["update"]
+                if fault == "changed":
+                    if block:
+                        change["after"][block][0][key] = "other"
+                    else:
+                        change["after"][key] = "other"
+                elif fault == "pending":
+                    del change["after"][block or key]
+                    change["after_unknown"] = {block or key: True}
+                elif fault == "masked":
+                    change["after_unknown"] = {block: [{key: True}]} if block else {key: True}
+                result.stdout = json.dumps(plan).encode()
+            return result
+
+        for address, block, key in (
+            ("aws_route53_record.console_a", "alias", "name"),
+            ("aws_route53_record.console_aaaa", "alias", "zone_id"),
+            ("module.keycloak.aws_lb_listener.https", None, "certificate_arn"),
+            ("module.mtls_acl.aws_api_gateway_domain_name.this", None, "regional_certificate_arn"),
+            ("module.api.aws_apigatewayv2_domain_name.console", "domain_name_configuration", "certificate_arn"),
+            ("module.ws.aws_apigatewayv2_domain_name.ws", "domain_name_configuration", "certificate_arn"),
+            ("module.console.aws_cloudfront_distribution.console", "viewer_certificate", "acm_certificate_arn"),
+        ):
+            for fault in ("changed", "pending", "masked", "unchanged"):
+                with self.subTest(address=address, fault=fault), patch.object(provision.subprocess, "run", proposed):
+                    allowed = fault == "unchanged"
+                    self.dispatch("execute", 0 if allowed else 1, OPERATION="PLAN")
+                    summary = self.work / "summary"
+                    if not allowed:
+                        reason = "DNS alias destination" if block == "alias" else "TLS attachment"
+                        self.assertIn("APPLY blocked:** changed or unresolved TEST " + reason, summary.read_text())
+                        self.dispatch("execute", 1, OPERATION="APPLY")
+                        self.assertNotIn("apply", self.verbs)
+                    else:
+                        self.assertNotIn("APPLY blocked", summary.read_text())
+                        (self.work / "output").unlink()
+                    summary.unlink()
+
+    def test_partial_console_requires_absence_before_put(self):
+        self.product_route(full=True)
+        self.state = "v1"
+        bucket = workload_fixture()["console_bucket_name"]
+
+        def proposed(args, **kwargs):
+            result = self.tool(args, **kwargs)
+            if args[0] == "terraform" and args[2] == "show":
+                plan = json.loads(result.stdout)
+                row = next(r for r in plan["resource_changes"] if r["address"] == "module.console." + resource)
+                row["change"].update(actions=["create"], before=None)
+                result.stdout = json.dumps(plan).encode()
+            return result
+
+        def lookup(env, stage, service, action, *args, **kwargs):
+            if bucket in args and action == operation:
+                if fault == "denied":
+                    raise provision.PlanError("AccessDenied")
+                if fault == "ambiguous":
+                    return {"IsTruncated": True}
+                if resource.endswith(".console"):
+                    if fault == "absent":
+                        raise provision.NoBucketPolicy("missing")
+                    return {"PolicyStatus": {"IsPublic": False}}
+                self.assertIn("config.json", args)
+                if fault == "existing":
+                    return dict(Name=bucket, Prefix="config.json", IsTruncated=False,
+                                Versions=[dict(Key="config.json", IsLatest=True, VersionId="v1")])
+            return self.aws(env, stage, service, action, *args, **kwargs)
+
+        for resource, operation in (("aws_s3_bucket_policy.console", "get-bucket-policy-status"),
+                                    ("aws_s3_object.config", "list-object-versions")):
+            for fault in ("existing", "denied", "ambiguous", "absent"):
+                with (self.subTest(resource=resource, fault=fault), patch.object(provision.subprocess, "run", proposed),
+                      patch.object(provision, "aws_json", lookup)):
+                    self.verbs.clear()
+                    self.state = "v1"
+                    allowed = fault == "absent"
+                    self.dispatch("execute", 0 if allowed else 1, OPERATION="PLAN")
+                    summary = self.work / "summary"
+                    if allowed:
+                        (self.work / "output").unlink()
+                    else:
+                        self.assertIn("APPLY blocked", summary.read_text())
+                        self.assertIn("TEST console " + ("policy" if resource.endswith(".console") else "config.json"),
+                                      summary.read_text())
+                    self.dispatch("execute", 0 if allowed else 1, OPERATION="APPLY")
+                    self.assertEqual(self.verbs.count("apply"), int(allowed))
+                    if allowed:
+                        (self.work / "output").unlink()
+                    summary.unlink()
+
+    def test_inspect_actual_changes_and_reject_unsafe_effects(self):
         self.product_route(full=True)
         self.objects[self.artifact["bucket"], self.artifact["key"]] = (self.bundle / "lambda/lambda.zip").read_bytes()
-        console = "module.api.aws_lambda_function.console"
-        faults = ("only-environment", "duplicate", "missing-console", "missing-instance", "duplicate-instance",
-                  "wrong-index", "wrong-module", "output", "unknown", "foreign-check", "legacy-delete",
-                  'module.network.aws_vpc_endpoint.interface["kms"]',
-                  "module.keycloak.aws_wafv2_web_acl_association.keycloak[0]",
-                  "module.keycloak.aws_lb_listener_rule.allowlisted_paths[4]",
-                  "module.network.aws_route_table_association.private[1]", "public-db", "direct", "wrong-image",
+        faults = ("move", "import", "delete", "replace", "deferred", "drift", "legacy-delete",
+                  "public-db", "direct", "wrong-image",
                   "private-task", "shared-egress", "subnet-ip", "wrong-arch", "wrong-subnets",
                   "public4", "public6", "extra-group", "shared-id", "missing-ingress", "self", "prefix",
                   "default-forward", "admin", "wildcard", "host", "listener", "target", "extra-forward",
-                  "missing-route", "foreign-igw", "waf", "planned-only", "masked-ingress", "regex",
-                  "extra-route", "default-200", "http", "extra-action",
-                  'module.observability.aws_cloudwatch_metric_alarm.lambda_errors["acq-sim-test-ws-authorizer"]',
-                  'module.observability.aws_cloudwatch_metric_alarm.dynamodb_throttles["acq-sim-test-events"]')
+                  "missing-route", "foreign-igw", "waf", "masked-ingress", "regex",
+                  "extra-route", "default-200", "http", "extra-action", "missing-default", "extra-default")
 
         def damaged(args, **kwargs):
             response = self.tool(args, **kwargs)
             if args[0] != "terraform" or args[2] != "show":
                 return response
             plan = json.loads(response.stdout)
-            checks = plan["checks"]
-            by_address = {row["address"]["to_display"]: row for row in checks}
-            check = by_address[console]
             after = {r["address"]: r["change"]["after"] for r in plan["resource_changes"]}
             app = after["module.network.aws_security_group.app"]
             rule = after["module.keycloak.aws_lb_listener_rule.allowlisted_paths[0]"]
@@ -1790,11 +1913,6 @@ class StackDispatch(unittest.TestCase):
             if fault in ("public4", "public6"):
                 extra = dict(cidr_blocks=["0.0.0.0/0"]) if fault == "public4" else dict(ipv6_cidr_blocks=["::/0"])
                 app["ingress"].append(app["ingress"][0] | dict(security_groups=[]) | extra)
-            elif fault == "planned-only":
-                module = next(m for m in plan["planned_values"]["root_module"]["child_modules"]
-                              if m["address"] == "module.network")
-                next(r for r in module["resources"] if r["address"] == "module.network.aws_security_group.app")[
-                    "values"] = app | dict(ingress=[])
             elif fault == "missing-ingress":
                 del app["ingress"]
             elif fault == "masked-ingress":
@@ -1823,6 +1941,8 @@ class StackDispatch(unittest.TestCase):
                 after["module.keycloak.aws_lb_listener.https"]["protocol"] = "HTTP"
             elif fault == "extra-action":
                 rule["action"].append(dict(type="forward", target_group_arn="other"))
+            elif fault in ("missing-default", "extra-default"):
+                after["module.keycloak.aws_lb_listener.https"]["default_action"] *= 0 if fault == "missing-default" else 2
             elif fault == "regex":
                 rule["condition"][0]["path_pattern"][0]["regex_values"] = [".*"]
             elif fault in ("admin", "wildcard"):
@@ -1862,32 +1982,18 @@ class StackDispatch(unittest.TestCase):
                 legacy = change("aws_secretsmanager_secret.history_cursor[0]", None, "aws_secretsmanager_secret")
                 legacy["change"].update(before={"name": "private diagnostic"}, actions=["delete"])
                 plan["resource_changes"].append(legacy)
-            elif fault == "only-environment":
-                plan["checks"] = [by_address["var.environment"]]
-            elif fault == "duplicate":
-                checks[0] = check
-            elif fault == "missing-console":
-                checks.remove(check)
-            elif fault == "missing-instance":
-                del check["instances"]
-            elif fault == "duplicate-instance":
-                check["instances"] *= 2
-            elif fault == "wrong-index":
-                by_address["aws_route53_record.validation"]["instances"][0]["address"]["instance_key"] = False
-            elif fault == "wrong-module":
-                check["instances"][0]["address"]["module"] = "module.console"
-            elif fault == "output":
-                del plan["output_changes"]["alarm_names"]
-                del plan["planned_values"]["outputs"]["alarm_names"]
-            elif fault == "unknown":
-                check["status"] = check["instances"][0]["status"] = "unknown"
-            elif fault == "foreign-check":
-                checks[0] = passing_check("var.private_diagnostic")
+            elif fault == "move":
+                plan["resource_changes"][0]["previous_address"] = "private diagnostic"
+            elif fault == "import":
+                plan["resource_changes"][0]["change"]["importing"] = {"id": "private diagnostic"}
+            elif fault in ("delete", "replace"):
+                plan["resource_changes"][0]["change"]["actions"] = ["delete"] if fault == "delete" else ["delete", "create"]
+            elif fault == "drift":
+                plan["resource_drift"] = [{}]
+            elif fault == "deferred":
+                plan["deferred_changes"] = [{}]
             else:
-                root = plan["planned_values"]["root_module"]
-                for rows in (plan["resource_changes"], next(m["resources"] for m in root["child_modules"]
-                                                           if m["address"] == fault.rsplit(".", 2)[0])):
-                    rows.remove(next(r for r in rows if r["address"] == fault))
+                self.fail(fault)
             response.stdout = json.dumps(plan).encode()
             return response
 
@@ -1902,17 +2008,13 @@ class StackDispatch(unittest.TestCase):
                     self.assertNotIn("output", self.verbs)
                     self.assertEqual(self.verbs[-1], "show")
                     summary = self.work / "summary"
-                    if fault == "unknown":
-                        text = summary.read_text()
-                        self.assertIn("INCOMPLETE", text)
-                        self.assertIn("ACL and audience", text)
-                        self.assertNotIn("No changes.", text)
-                        self.assertNotIn("kms", (text + logs).replace("aws_kms_key", ""))
+                    if phase == "PLAN":
+                        self.assertIn("Address | Action", summary.read_text())
+                        if fault in ("missing-route", "extra-route", "extra-action", "missing-default", "extra-default"):
+                            self.assertIn("APPLY blocked:** unsafe TEST Keycloak public boundary", summary.read_text())
+                        self.assertNotIn("private diagnostic", summary.read_text())
                         summary.unlink()
-                    else:
-                        self.assertFalse(summary.exists())
-                    if phase != "saved":
-                        self.assertNotIn(("fixture-test-state", "plans/test/202.tfplan"), self.objects)
+                    self.assertFalse(self.objects.keys() - {(self.artifact["bucket"], self.artifact["key"])})
 
     def test_unversioned_existing_task_ingress_on_all_plan_routes(self):
         self.product_route(full=True)
@@ -1946,22 +2048,25 @@ class StackDispatch(unittest.TestCase):
                 self.assertFalse({"apply", "output"} & set(self.verbs))
                 self.assertFalse((self.work / "output").exists())
 
-    def test_conditional_inventory_uses_resolved_inputs(self):
-        with TemporaryDirectory() as directory:
-            root = provision.materialize(Path(directory))
-            inputs = dict(availability_zones=["a", "b"], existing_certificate="regional",
-                          viewer_certificate=None, external_validation=["challenge", "target"])
-            resources, checks, _ = provision.inventory(root, inputs)
-            self.assertFalse(checks["aws_acm_certificate_validation.test"])
-            self.assertFalse(checks["aws_route53_record.validation"])
-            self.assertIn("aws_acm_certificate_validation.viewer[0]", resources)
-            self.assertNotIn("module.network.aws_nat_gateway.this[0]", resources)
-            live, _, _ = provision.inventory(root, inputs | {"enable_test_live_trace": True})
-            extra = live.keys() - resources.keys()
-            self.assertEqual(len(extra), 22)
-            self.assertTrue(all(a.startswith("module.ws.") for a in extra))
-            self.assertIn('module.ws.aws_lambda_permission.lifecycle["$connect"]', extra)
-            self.assertIn('module.ws.aws_iam_role_policy_attachment.idle["states"]', extra)
+    def test_mixed_subnet_and_deferred_validation_inspection(self):
+        self.pending_route()
+        def partial(plan, root):
+            rows = {r["address"]: r["change"] for r in plan["resource_changes"]}
+            subnet = rows["module.network.aws_subnet.public[1]"]
+            del subnet["after"]["id"]
+            subnet["after_unknown"] = {"id": True}
+            service = rows["module.keycloak.aws_ecs_service.keycloak"]
+            service["after"]["network_configuration"][0]["subnets"] = ["public0", None]
+            service["after_unknown"] = {"network_configuration": [{"subnets": [False, True]}]}
+            del plan["output_changes"]["acl_api_id"]
+            del plan["planned_values"]
+            del plan["configuration"]
+        self.damage = partial
+        self.inspect()
+        summary = (self.work / "summary").read_text()
+        self.assertIn("module.network.aws_subnet.public[1]", summary)
+        self.assertIn("Pending Terraform", summary)
+        self.assertNotIn("apply", self.verbs)
 
     def test_external_certificates_have_passing_configuration_without_instances(self):
         self.product_route(full=True)
@@ -2054,7 +2159,7 @@ class StackDispatch(unittest.TestCase):
         if reused:
             region = "us-east-2" if reused == "existing_certificate" else "us-east-1"
             arn = f"arn:aws:acm:{region}:{BACKEND['account']}:certificate/12345678-1234-1234-1234-123456789abc"
-            self.challenge = external or ["_" + "a"*32 + ".test.example", "_" + "b"*32 + ".abc.acm-validations.aws"]
+            self.challenge = list(external) if external else ["_" + "a"*32 + ".test.example", "_" + "b"*32 + ".abc.acm-validations.aws"]
 
             def lookup(env, stage, service, action, *args, **kwargs):
                 name, value = self.challenge
@@ -2069,7 +2174,7 @@ class StackDispatch(unittest.TestCase):
                         DomainValidationOptions=[dict(DomainName=wildcard, ValidationStatus="SUCCESS",
                             ResourceRecord=dict(Name=name.upper()+".", Type="CNAME", Value=value+"."))]))
                 if action == "list-resource-record-sets" and external:
-                    return dict(ResourceRecordSets=[dict(Name=name, Type="CNAME", ResourceRecords=[dict(Value=value)])])
+                    return dict(ResourceRecordSets=[dict(Name=external[0], Type="CNAME", ResourceRecords=[dict(Value=external[1])])])
                 return self.aws(env, stage, service, action, *args, **kwargs)
 
             self.enterContext(patch.object(provision, "aws_json", lookup))
@@ -2088,13 +2193,13 @@ class StackDispatch(unittest.TestCase):
                 change["after_unknown"]["validation_record_fqdns"] = mask
 
         self.damage = damage
-        for mask in ([True], [0], "wrong name"):
+        for mask in ([True], "wrong name"):
             self.assertIn("unproven pending ACM", self.dispatch("execute", 1, OPERATION="PLAN"))
         for mask in ("omitted", [False]):
-            self.assertIn("PENDING ACM", self.dispatch("execute", OPERATION="PLAN"))
+            self.assertIn("Pending Terraform", self.dispatch("execute", OPERATION="PLAN"))
         self.inspect()
         self.assertNotIn("aws_route53_record.validation[0]", (self.work / "summary").read_text())
-        for mask in ([True], [0], [None], [], [False, False], None, False, {}, "wrong name"):
+        for mask in ([True], "wrong name"):
             with self.subTest(mask=mask):
                 self.assertIn("unproven pending ACM", self.dispatch("execute", 1))
                 self.assertNotIn("apply", self.verbs)
@@ -2118,7 +2223,7 @@ class StackDispatch(unittest.TestCase):
             plan["variables"]["reused_challenge"]["value"] = None
 
         self.damage = substitute
-        self.assertIn("unproven pending ACM", self.dispatch("execute", 1))
+        self.assertIn("unexpected TEST target input", self.dispatch("execute", 1))
         self.damage = lambda plan, root: None
         for index in (0, 1):
             def change_challenge(plan, root):
@@ -2157,7 +2262,7 @@ class StackDispatch(unittest.TestCase):
         self.damage = first_create
         self.inspect()
         text = (self.work / "summary").read_text()
-        self.assertIn("PENDING ACM — checked during APPLY", text)
+        self.assertIn("Pending Terraform", text)
         self.assertIn("aws_route53_record.validation[0]", text)
         self.assertNotIn("release=", (self.work / "output").read_text())
         self.dispatch("execute")
@@ -2200,6 +2305,12 @@ class StackDispatch(unittest.TestCase):
                              "aws_wafv2_web_acl.keycloak[0]"):
                 defer(issuer + resource, "arn")
             defer(issuer + "aws_lb_listener.https", "load_balancer_arn")
+            defer(issuer + "aws_lb_listener.https", "certificate_arn")
+            defer("aws_route53_record.console_a", "alias")
+            defer("module.mtls_acl.aws_api_gateway_domain_name.this", "regional_certificate_arn")
+            defer("module.api.aws_apigatewayv2_domain_name.console", "domain_name_configuration")
+            defer("module.ws.aws_apigatewayv2_domain_name.ws", "domain_name_configuration")
+            defer("module.console.aws_cloudfront_distribution.console", "viewer_certificate")
             rows[issuer + "aws_lb_listener.https"]["after_unknown"]["default_action"] = [{"order": True}]
             for key in ("resource_arn", "web_acl_arn"):
                 defer(issuer + "aws_wafv2_web_acl_association.keycloak[0]", key)
@@ -2218,13 +2329,13 @@ class StackDispatch(unittest.TestCase):
         external = ["_" + "a"*32 + ".test.example", "_" + "b"*32 + ".abc.acm-validations.aws"]
         self.pending_route("existing_certificate", external)
         logs = self.dispatch("execute", OPERATION="PLAN")
-        self.assertIn("PENDING ACM — checked during APPLY", logs)
-        self.assertIn("aws_acm_certificate_validation.viewer[0]", logs)
+        self.assertIn("Pending Terraform", logs)
+        self.assertIn("aws_acm_certificate_validation.viewer[0]", (self.work / "summary").read_text())
         self.assertNotIn(external[0], logs)
         self.assertNotIn(external[1], logs)
         self.assertEqual((self.work / "output").read_text().strip(), "outcome=inspected")
         self.assertFalse(any(key.startswith("plans/") for _, key in self.objects))
-        external[1] = "_wrong.invalid"
+        self.challenge[1] = "_wrong.invalid"
         self.dispatch("execute", 1, OPERATION="PLAN")
 
     def test_pending_single_region_timeout_blocks_release(self):
@@ -2245,39 +2356,17 @@ class StackDispatch(unittest.TestCase):
         self.assertNotIn("output", self.verbs)
         self.assertNotIn("release=", (self.work / "output").read_text())
 
-    def test_pending_boolean_masks_on_plan_and_saved_readback(self):
+    def test_pending_dns_cannot_hide_overwrite_or_zone(self):
         self.pending_route("existing_certificate")
-
         def damage(plan, root):
-            masks = {row["address"]: row["change"]["after_unknown"] for row in plan["resource_changes"]
-                     if "after_unknown" in row["change"]}
-            target = masks[address]
-            if field == "resource_record_value":
-                target = target["domain_validation_options"][0]
-            target[field] = value
-
-        record = "aws_route53_record.validation[0]"
-        cert = "aws_acm_certificate.viewer[0]"
-        validation = "aws_acm_certificate_validation.viewer[0]"
-        invalid = [(record, "records", mask) for mask in (1, [1], [], [True, True], [False], None)]
-        invalid.extend([(record, "allow_overwrite", 0), (cert, "resource_record_value", 1),
-                        (cert, "domain_name", 0), (validation, "region", 0),
-                        (validation, "validation_record_fqdns", [1])])
+            record = next(r for r in plan["resource_changes"] if r["address"] == "aws_route53_record.validation[0]")
+            record["change"]["after_unknown"][field] = True
         self.damage = damage
-        for address, field, value in invalid:
-            with self.subTest(stage="plan", field=field, value=value):
-                self.assertIn("unproven pending ACM", self.dispatch("execute", 1, OPERATION="PLAN"))
-        address, field, value = record, "records", True
-        self.assertIn("PENDING ACM", self.dispatch("execute", OPERATION="PLAN"))
-        self.inspect()
-        for address, field, value in invalid:
-            with self.subTest(stage="readback", field=field, value=value):
-                self.assertIn("unproven pending ACM", self.dispatch("execute", 1))
-                self.assertNotIn("apply", self.verbs)
-                self.assertNotIn("release=", (self.work / "output").read_text())
-        address, field, value = record, "records", True
-        self.dispatch("execute")
-        self.assertEqual(self.verbs.count("apply"), 1)
+        for field in ("allow_overwrite", "zone_id", "type"):
+            for phase in ("PLAN", "APPLY"):
+                with self.subTest(field=field, phase=phase):
+                    self.assertIn("unsafe ACM challenge", self.dispatch("execute", 1, OPERATION=phase))
+                    self.assertNotIn("apply", self.verbs)
 
     def test_pending_readback_requires_exact_challenge_proof(self):
         self.pending_route()
@@ -2286,11 +2375,8 @@ class StackDispatch(unittest.TestCase):
             items = {r["address"]: r for r in plan["resource_changes"]}
             cert = items["aws_acm_certificate.test[0]"]
             dns = items["aws_route53_record.validation[0]"]["change"]
-            checks = {r["address"]["to_display"]: r for r in plan["checks"]}
-            check = checks["aws_route53_record.validation"]
-            if fault in checks:
-                row = checks[fault]
-                row["status"] = row["instances"][0]["status"] = "unknown"
+            if fault == "realm":
+                (root.parents[1] / "realm.json").write_text("{}")
             elif fault == "network-source":
                 source = root.parents[1] / "modules/network/main.tf"
                 source.write_text(source.read_text().replace("aws_internet_gateway.this.id", "aws_nat_gateway.this.id"))
@@ -2299,23 +2385,6 @@ class StackDispatch(unittest.TestCase):
                 source.write_text(source.read_text().replace("    precondition {",
                     '    precondition {\n      condition = local.unrelated\n      error_message = "other"\n    }\n'
                     '    precondition {', 1))
-            elif fault == "reference":
-                row = next(r for r in plan["configuration"]["root_module"]["resources"]
-                           if r["address"] == "aws_acm_certificate_validation.viewer")
-                row["expressions"]["certificate_arn"]["references"] = ["aws_acm_certificate.test[0].arn"]
-            elif fault == "prior":
-                plan["prior_state"]["values"]["root_module"]["resources"].append(
-                    dict(address=cert["address"], mode="managed", type=cert["type"], values={}))
-            elif fault == "provider":
-                plan["configuration"]["root_module"]["resources"][0]["provider_config_key"] = "foreign"
-            elif fault == "duplicate":
-                check["instances"] *= 2
-            elif fault == "missing":
-                del check["instances"]
-            elif fault == "computed":
-                cert["change"]["after_unknown"]["domain_validation_options"][0]["resource_record_value"] = False
-            elif fault == "known":
-                cert["change"]["after"]["domain_validation_options"][0]["resource_record_type"] = "TXT"
             elif fault == "update":
                 cert["change"].update(actions=["update"], before={})
             elif fault == "account":
@@ -2324,9 +2393,7 @@ class StackDispatch(unittest.TestCase):
                 dns["after"][fault] = {"zone_id": "ZOTHER", "type": "TXT", "allow_overwrite": True}[fault]
 
         self.damage = damage
-        for fault in ("network-source", "extra", "reference", "prior", "provider", "duplicate", "missing", "computed", "known", "update",
-                      "account", "zone_id", "type", "allow_overwrite", "module.api.var.edge_origin_verify",
-                      "module.console.var.origin_verify_secret", "module.api.aws_lambda_function.console"):
+        for fault in ("network-source", "extra", "realm", "update", "account", "zone_id", "type", "allow_overwrite"):
             with self.subTest(fault=fault):
                 self.dispatch("execute", 1)
                 self.assertNotIn("apply", self.verbs)
@@ -2445,29 +2512,12 @@ class StackDispatch(unittest.TestCase):
                 return response
             plan = json.loads(response.stdout)
             row = next(r["change"] for r in plan["resource_changes"] if r["type"] == "aws_dynamodb_table")
-            output = plan["output_changes"]["acl_api_id"]
-            view = plan["planned_values"]["outputs"]["acl_api_id"]
             if fault == "before":
                 row["before"]["name"] = "other"
             elif fault == "mask":
                 row["after_unknown"] = {"name": True}
             elif fault == "type":
                 row["before"]["flag"], row["after"]["flag"] = 1, True
-                for module in plan["planned_values"]["root_module"]["child_modules"]:
-                    for item in module["resources"]:
-                        if item["type"] == "aws_dynamodb_table":
-                            item["values"]["flag"] = True
-                            break
-            elif fault == "output":
-                view["value"] = "other"
-            elif fault == "sensitive":
-                view["sensitive"] = True
-            elif fault == "output-type":
-                view["type"] = "bool"
-            elif fault == "output-before":
-                output["before"] = "other"
-            else:
-                output["after_unknown"] = True
             response.stdout = json.dumps(plan).encode()
             return response
 
@@ -2475,7 +2525,7 @@ class StackDispatch(unittest.TestCase):
             if saved:
                 self.inspect()
                 (self.work / "output").unlink()
-            for fault in ("before", "mask", "type", "output", "sensitive", "output-type", "output-before", "unknown"):
+            for fault in ("before", "mask", "type"):
                 with self.subTest(saved=saved, fault=fault), patch.object(provision.subprocess, "run", damaged):
                     self.dispatch("execute", 1, OPERATION="APPLY")
                     self.assertFalse((self.work / "output").exists())
