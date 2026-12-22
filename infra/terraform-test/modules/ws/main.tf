@@ -1,3 +1,7 @@
+locals {
+  inactive_zip_hash = filebase64sha256(var.inactive_zip_path)
+}
+
 data "aws_iam_policy_document" "lambda_assume" {
   statement {
     effect  = "Allow"
@@ -60,8 +64,8 @@ resource "aws_lambda_function" "authorizer" {
   architectures    = ["arm64"]
   memory_size      = 512
   timeout          = 10
-  filename         = "./inactive.zip"
-  source_code_hash = filebase64sha256("./inactive.zip")
+  filename         = var.inactive_zip_path
+  source_code_hash = local.inactive_zip_hash
 
   environment {
     variables = merge({
@@ -166,8 +170,8 @@ resource "aws_lambda_function" "notifier" {
   architectures    = ["arm64"]
   memory_size      = 512
   timeout          = 15
-  filename         = "./inactive.zip"
-  source_code_hash = filebase64sha256("./inactive.zip")
+  filename         = var.inactive_zip_path
+  source_code_hash = local.inactive_zip_hash
 
   # N-04: callbacks go through the WebSocket custom domain (the default
   # execute-api endpoint is disabled). Per the API Gateway @connections

@@ -1,3 +1,7 @@
+variable "realm_path" {
+  type = string
+}
+
 variable "name_prefix" {
   type = string
 }

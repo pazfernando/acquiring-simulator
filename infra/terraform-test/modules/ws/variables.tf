@@ -1,3 +1,7 @@
+variable "inactive_zip_path" {
+  type = string
+}
+
 variable "name_prefix" {
   description = "Prefix for resource names."
   type        = string

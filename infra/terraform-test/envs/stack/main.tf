@@ -3,6 +3,8 @@ locals {
   realm_name  = var.realm_name == "" ? "acq-${var.environment}" : var.realm_name
   issuer_url  = "https://${var.auth_fqdn}/realms/${local.realm_name}"
 
+  # Only the private plan workspace contains these runtime files.
+  inactive_zip_path = "./inactive.zip"
 
   common_tags = merge(
     {
@@ -81,6 +83,7 @@ module "api" {
 
   name_prefix         = local.name_prefix
   environment         = var.environment
+  inactive_zip_path   = local.inactive_zip_path
   api_audience        = var.console_audience
   issuer_url          = local.issuer_url
   api_fqdn            = var.api_fqdn
@@ -152,6 +155,7 @@ module "ws" {
     event_stream = module.data.event_stream_arn
     ttl          = var.connections_ttl_attribute
   } : null
+  inactive_zip_path      = local.inactive_zip_path
   connections_table_name = module.data.connections_table
   connections_table_arn  = module.data.table_arns["connections"]
   guardrail_policy_arn   = module.identity.runtime_guardrail_policy_arn
@@ -174,6 +178,7 @@ module "keycloak" {
   auth_fqdn                  = var.auth_fqdn
   certificate_arn            = local.test_certificate_arn
   realm_name                 = local.realm_name
+  realm_path                 = "${path.root}/../../realm.json"
   keycloak_image_digest      = var.keycloak_image_digest
   keycloak_cpu               = var.keycloak_cpu
   keycloak_memory            = var.keycloak_memory

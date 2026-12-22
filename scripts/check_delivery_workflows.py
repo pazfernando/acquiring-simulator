@@ -43,7 +43,6 @@ not run (missing file, unparsable YAML, missing PyYAML).
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import re
 import sys
@@ -101,7 +100,7 @@ FORBIDDEN_COMMANDS = [
     r"\bgh\s+pr\s+merge\b",
 ]
 
-GATE_JOBS = ("build-test", "secret-scan", "iac-and-dependency-scan", "codeql", "workflow-policy")
+GATE_JOBS = ("workflow-policy", "build-test", "secret-scan", "iac-and-dependency-scan", "codeql")
 RELEASE_JOB = "release-artifact"
 SUMMARY_JOB = "gate-summary"
 TERRAFORM_GATE = "terraform-static"
@@ -268,7 +267,11 @@ def dispatch_inputs(doc: dict) -> dict:
     return inputs if isinstance(inputs, dict) else {}
 
 
-PACKAGE_COMMAND = "python3 -B scripts/maven_transfer.py package"
+MAVEN = ("mvn -B -ntp -Daether.transport.http.retryHandler.count=0 "
+         "-Daether.connector.http.retryHandler.count=0")
+PACKAGE_COMMAND = f"{MAVEN} -DskipTests clean package > /dev/null 2>&1"
+VERIFY_COMMAND = (f"{MAVEN} '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,"
+                  "!ConsolePurchaseBrowserIT,!WsNotifierHandlerIT' verify > /dev/null 2>&1")
 
 
 def manual_codeql(job: dict) -> bool:
@@ -292,7 +295,7 @@ fi
              "with": {"distribution": "temurin", "java-version": "25", "cache": "maven"}},
             {"name": "Initialize CodeQL", "uses": f"github/codeql-action/init@{pin}",
              "with": {"languages": "java-kotlin", "build-mode": "manual"}},
-            {"name": "Compile for CodeQL", "run": PACKAGE_COMMAND},
+            {"name": "Compile for CodeQL", "timeout-minutes": 15, "run": PACKAGE_COMMAND},
             {"name": "Analyze", "uses": f"github/codeql-action/analyze@{pin}"},
         ],
     }
@@ -371,17 +374,9 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
     test_steps = steps_of(job_map.get("build-test", {}))
     test_commands = [step.get("run", "") for step in test_steps
                      if "if" not in step and not step.get("continue-on-error")]
-    wrapper = ast.parse((REPO_ROOT / "scripts/maven_transfer.py").read_text())
-    goals = [ast.literal_eval(node.value) for node in wrapper.body if isinstance(node, ast.Assign)
-             and any(isinstance(target, ast.Name) and target.id == "GOALS" for target in node.targets)]
     report.check(
         "general and isolated Maven suites and browser JS contracts are required",
-        test_commands.count("python3 -B scripts/maven_transfer.py verify") == 1
-        and goals == [{
-            "verify": ["-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT,!WsNotifierHandlerIT",
-                       "verify"],
-            "package": ["-DskipTests", "clean", "package"],
-        }]
+        test_commands.count(VERIFY_COMMAND) == 1
         and any("bash src/test/h1/run-loopback.sh |" in command
                 and "bash src/test/h1/run-loopback.sh --purchase |" in command
                 and "bash src/test/h1/run-loopback.sh --notifier |" in command for command in test_commands)
@@ -684,17 +679,19 @@ def check_ci(doc: dict, text: str, report: Report) -> None:
         and "Test not deployed by CI" in summary_run and "deploy-product" in summary_run
         and not any("provision_test.py" in run_text(job) for job in job_map.values()),
     )
+    # Check the native failure condition as a whole, including the scope of the PR exception.
+    required = ("candidate", *GATE_JOBS, TERRAFORM_GATE)
+    failures = " || ".join(f"needs.{gate}.result != 'success'" for gate in required)
+    failure_if = (f"always() && ( {failures} || (needs.release-artifact.result != 'success' && "
+                  "!(github.event_name == 'pull_request' && needs.release-artifact.result == 'skipped')) )")
+    summary_steps = steps_of(summary or {})
     report.check(
         "a required-check summary fails the workflow when any gate did not succeed",
-        (set(GATE_JOBS) | {"candidate", RELEASE_JOB, TERRAFORM_GATE}) == summary_needs
-        and summary.get("if") == "always()" and "if needs.keys() != expected:" in summary_run
-        and not summary.get("continue-on-error") and len(steps_of(summary)) == 2
-        and steps_of(summary)[0].get("env") == {"NEEDS": "${{ toJSON(needs) }}"}
-        and not ({"if", "continue-on-error"} & steps_of(summary)[0].keys())
-        and 'if result != "success":' in summary_run
-        and 'os.environ["GITHUB_EVENT_NAME"] == "pull_request"' in summary_run
-        and "::error::" in summary_run
-        and "success" in summary_run,
+        set(required) | {RELEASE_JOB} == summary_needs
+        and summary.get("if") == "always()" and not summary.get("continue-on-error")
+        and len(summary_steps) == 2 and "continue-on-error" not in summary_steps[0]
+        and " ".join(str(summary_steps[0].get("if", "")).split()) == failure_if
+        and summary_steps[0].get("run") == "exit 1",
         f"needs={sorted(summary_needs)}",
     )
 
@@ -1219,22 +1216,30 @@ def main(argv: list[str]) -> int:
     static_jobs = jobs(static_doc)
     static = static_jobs.get("static", {})
     static_run = run_text(static)
+    test_root = "infra/terraform-test/envs/stack"
+    validations = [step for step in steps_of(static)
+                   if "terraform validate" in step.get("run", "")]
     terraform_report.check(
         "reusable Terraform job is static, exact-revision and isolates historical validation from the test stack",
         on_block(static_doc) == {"workflow_call": None}
         and static_doc.get("permissions") == {"contents": "read"}
         and set(static_jobs) == {"static"}
         and not ({"environment", "if", "secrets", "permissions"} & static.keys())
+        and [step.get("with") for step in steps_using(static, "actions/checkout@")]
+        == [{"ref": "${{ github.sha }}", "persist-credentials": False}]
         and 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"' in static_run
-        and static_run.count("terraform init -backend=false") == 2
-        and 'python3 -B scripts/test_terraform_root.py "$work"' in static_run
+        and static_run.count("terraform init") == len(validations) == 3
+        and {step.get("working-directory") for step in validations}
+        == {"infra/terraform/bootstrap-sse-s3", "infra/terraform/envs/stack", test_root}
+        and all(not ({"if", "continue-on-error"} & step.keys())
+                and step["run"].splitlines() == [
+                    "terraform init -backend=false"
+                    + (" -lockfile=readonly" if step["working-directory"] == test_root else "")
+                    + " -input=false -no-color",
+                    "terraform validate -no-color",
+                ] for step in validations)
         and "--diagnostic" not in static_run and "--omit-recovery-input" not in static_run
-        and 'terraform -chdir="$work/envs/stack" init -backend=false -lockfile=readonly' in static_run
-        and 'terraform -chdir="$work/envs/stack" validate -no-color' in static_run
         and "$work/bootstrap" not in static_run
-        and {step.get("working-directory") for step in steps_of(static)
-             if "terraform validate" in step.get("run", "")}
-        == {"infra/terraform/bootstrap-sse-s3", "infra/terraform/envs/stack"}
         and not any(re.search(pattern, static_run) for pattern in MUTATION_PATTERNS)
         and all(use.startswith(("actions/", "hashicorp/setup-terraform@",
                                 "terraform-linters/setup-tflint@"))

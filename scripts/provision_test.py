@@ -238,8 +238,8 @@ def verify_artifact(read, path, artifact, account):
 
 # Includes the certificate predicates, provider aliases/account restrictions,
 # attachment references and overrides. Re-review before changing the pin.
-ACM_ROOT = "a67805bd296a47d2506cc3d82cd6c4d759888bc50dd57c055f2e5c11ac915dc1"
-MANAGED_ROOT = "475b30fa68fd9e6ee60012505edd595d1489e023d42ffb4b1ab46ff3bdae7d3b"
+ACM_ROOT = "f29038213ea2782ee6d91b747ba1e544cfcf93f0cd3cfc2e2f0c69ebbc961d5f"
+MANAGED_ROOT = "c55a7e219643c254ec1caaa7485d544a73ee91d5e174a7c3aa2cdc485c99882a"
 
 
 def expected_root(binding):

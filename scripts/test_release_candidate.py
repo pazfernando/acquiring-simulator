@@ -2,9 +2,7 @@
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
-import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -244,23 +242,36 @@ class Resolution(unittest.TestCase):
                 self.candidate.download(Path(tmp))
 
     def test_summary_accepts_only_pr_skip_and_complete_gate_success(self):
-        doc, _ = policy.load(policy.DEFAULT_CI)
-        script = doc["jobs"]["gate-summary"]["steps"][0]["run"]
-        gates = {name: {"result": "success"} for name in ci.GATES | {"release-artifact"}}
+        doc, text = policy.load(policy.DEFAULT_CI)
+        summary = doc["jobs"]["gate-summary"]
+        step = summary["steps"][0]
+        check = "a required-check summary fails the workflow when any gate did not succeed"
 
-        def summary(event, needs):
-            return subprocess.run(["bash", "-c", script], capture_output=True,
-                                  env=dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME=event,
-                                           NEEDS=json.dumps(needs))).returncode
+        def failures():
+            report = policy.Report("summary")
+            policy.check_ci(doc, text, report)
+            return [name for name, ok, _ in report.rows if not ok]
 
-        self.assertEqual(summary("push", gates), 0)
-        for name in gates:
-            incomplete = gates.copy()
-            del incomplete[name]
-            self.assertNotEqual(summary("push", incomplete), 0)
-            for result in ("failure", "skipped", "cancelled"):
-                self.assertNotEqual(summary("push", gates | {name: {"result": result}}), 0)
-        self.assertEqual(summary("pull_request", gates | {"release-artifact": {"result": "skipped"}}), 0)
+        self.assertEqual(failures(), [])
+        gates = ci.GATES | {"release-artifact"}
+        for gate in gates:
+            with self.subTest(missing=gate), patch.dict(summary, needs=sorted(gates - {gate})):
+                self.assertIn(check, failures())
+        condition = step["if"]
+        for old, new in (
+            *((f"needs.{gate}.result != 'success'", f"needs.{gate}.result == 'failure'") for gate in gates),
+            ("always()", "success()"),
+            ("'pull_request'", "'push'"),
+            ("== 'skipped'", "!= 'success'"),
+            ("||", "&&"),
+        ):
+            with self.subTest(old=old):
+                changed = condition.replace(old, new, 1)
+                self.assertNotEqual(changed, condition)
+                with patch.dict(step, {"if": changed}):
+                    self.assertIn(check, failures())
+        with patch.dict(step, run="exit 0"):
+            self.assertIn(check, failures())
 
     def test_untrusted_archive_and_receipt_refused(self):
         p = self.provider
@@ -280,12 +291,17 @@ class Resolution(unittest.TestCase):
         self.assertFalse((self.work / "output").exists())
 
     def test_policy_mutations(self):
-        text = policy.DEFAULT_CI.read_text()
+        doc, text = policy.load(policy.DEFAULT_CI)
+        baseline = policy.Report("baseline")
+        policy.check_ci(doc, text, baseline)
+        self.assertEqual([name for name, ok, _ in baseline.rows if not ok], [])
         for old, new in (("github.ref_protected", "github.run_attempt == '1'"), ("actions: read", "actions: write"),
                          ("codeql, terraform-static", "codeql"), ("== 'absent'", "!= 'absent'"),
                          ("retention-days: 90", "retention-days: 90\n          overwrite: true"),
                          ("steps.verified.outputs.artifact_id", "steps.store.outputs.artifact-id"),
-                         ("maven_transfer.py verify", "maven_transfer.py package"),
+                         ("verify > /dev/null", "package > /dev/null"),
+                         ("!ConsolePurchaseBrowserIT", "!OtherTest"),
+                         ("-DskipTests clean package", "-DskipTests clean validate"),
                          ("concurrency:", "missing-concurrency:"), ("if-no-files-found: warn", "if-no-files-found: ignore"),
                          ('digest="$(sha256sum candidate-output/release-manifest.json)"', 'digest=""'),
                          ("Verify stored release bundle", "Different integrity step"),
@@ -293,6 +309,7 @@ class Resolution(unittest.TestCase):
                           "github.run_attempt }}\n          path: candidate-output/")):
             with self.subTest(old=old):
                 mutated = text.replace(old, new, 1)
+                self.assertNotEqual(mutated, text)
                 report = policy.Report("mutation")
                 policy.check_ci(policy.yaml.safe_load(mutated), mutated, report)
                 self.assertTrue(any(not ok for _, ok, _ in report.rows))

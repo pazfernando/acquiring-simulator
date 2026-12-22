@@ -1,3 +1,7 @@
+locals {
+  inactive_zip_hash = filebase64sha256(var.inactive_zip_path)
+}
+
 data "aws_iam_policy_document" "lambda_assume" {
   statement {
     effect  = "Allow"
@@ -80,8 +84,8 @@ resource "aws_lambda_function" "console" {
   architectures    = ["arm64"]
   memory_size      = var.memory_mb
   timeout          = var.timeout_seconds
-  filename         = "./inactive.zip"
-  source_code_hash = filebase64sha256("./inactive.zip")
+  filename         = var.inactive_zip_path
+  source_code_hash = local.inactive_zip_hash
 
   environment {
     variables = merge(var.environment == "test" && length(var.test_acl_fqdn) > 0 ? {

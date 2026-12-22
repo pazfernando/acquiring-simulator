@@ -1,6 +1,7 @@
 locals {
-  realm_url = "https://${var.auth_fqdn}/realms/${var.realm_name}"
-  db_host   = aws_rds_cluster.keycloak.endpoint
+  realm_url  = "https://${var.auth_fqdn}/realms/${var.realm_name}"
+  realm_json = file(var.realm_path)
+  db_host    = aws_rds_cluster.keycloak.endpoint
 }
 
 ############################################################
@@ -193,7 +194,7 @@ resource "aws_ecs_task_definition" "keycloak" {
       essential = true
 
       entryPoint = ["/bin/bash", "-ec"]
-      command    = ["umask 077; mkdir -p /opt/keycloak/data/import; printf '%s' \"$1\" > /opt/keycloak/data/import/acq-test-realm.json; exec /opt/keycloak/bin/kc.sh start --import-realm", "test-import", file("${path.root}/../../realm.json")]
+      command    = ["umask 077; mkdir -p /opt/keycloak/data/import; printf '%s' \"$1\" > /opt/keycloak/data/import/acq-test-realm.json; exec /opt/keycloak/bin/kc.sh start --import-realm", "test-import", local.realm_json]
 
       portMappings = [
         { containerPort = 8080, protocol = "tcp" },
