@@ -500,6 +500,9 @@ class ProvisioningChecks(unittest.TestCase):
         after, view, mask = (values["rule"][0][field][0] for values in
                              (encryption["after"], planned, encryption["after_unknown"]))
         storage.changes(plan, BACKEND, True)
+        with patch.dict(plan, prior_state={"values": {"root_module": {"resources": views[:1]}}}):
+            with self.assertRaisesRegex(provision.PlanError, "create prior state"):
+                storage.changes(plan, BACKEND, True)
         for target, key, invalid in (
             (after, "kms_master_key_id", ("key", " ", "", False, 0, [], {})),
             (view, "kms_master_key_id", ("key", "", False)),
@@ -1243,6 +1246,8 @@ class StackDispatch(unittest.TestCase):
                         item["change"].update(before=item["change"]["after"].copy(), actions=["no-op"])
             elif self.state:
                 for item in changes:
+                    if getattr(self, "missing_storage", False) and item["address"].endswith(".release"):
+                        continue
                     item["change"].update(before=item["change"]["after"].copy(), actions=["no-op"])
                 if not self.noop:
                     changes[4]["change"].update(actions=["update"])
@@ -1282,13 +1287,10 @@ class StackDispatch(unittest.TestCase):
                     digest = IDS["issuer_key_sha256"]
                     plan["output_changes"]["issuer_key_sha256"].update(before=digest, after=digest)
                     plan["planned_values"]["outputs"]["issuer_key_sha256"]["value"] = digest
-            if getattr(self, "missing_storage", False):
-                plan.pop("prior_state")
-            if self.state == "storage" or self.state and hasattr(self, "missing_storage"):
-                plan["prior_state"]["values"]["root_module"]["resources"] = [
+            if self.state == "storage" or self.state and getattr(self, "missing_storage", None) is False:
+                plan["prior_state"]["values"]["root_module"]["resources"].extend(
                     dict(mode="managed", type=r["type"], address=r["address"], values=r["change"]["before"])
-                    for r in changes if r["address"].endswith(".release") or
-                    self.state != "storage" and r["address"] in ("aws_kms_key.issuer", "aws_iam_role_policy.issuer_source")]
+                    for r in changes if r["address"].endswith(".release"))
             if getattr(self, "pending", False):
                 pending_render(plan, self.planning_inputs)
                 self.damage(plan, root)
@@ -1907,7 +1909,7 @@ class StackDispatch(unittest.TestCase):
             return dict(version=version, lineage=self.lineage, serial=serial,
                         zones=workload_fixture()["availability_zones"], certs=[]) | (
                 {"resources": IDS, **getattr(self, "release_state", {})} if binding.get("release_outputs") else {}) | (
-                dict(managed_storage=True, storage_only=False) if hasattr(self, "missing_storage") else {})
+                dict(managed_storage=True, storage_only=False) if getattr(self, "missing_storage", None) is False else {})
 
         self.enterContext(patch.object(provision, "read_state", state))
         self.prior = self.enterContext(patch.object(deploy_product, "prior_installation", return_value=provision.fingerprint(None)))
@@ -2765,6 +2767,20 @@ class StackDispatch(unittest.TestCase):
             archive.symlink_to(root / "main.tf")
             with self.assertRaises(ValueError):
                 provision.root_identity(root)
+
+    def test_absent_release_with_retained_state_is_inspection_only(self):
+        self.product_route(full=True)
+        self.state, self.missing_storage = "v2", True
+        self.inspect()
+        summary = (self.work / "summary").read_text()
+        for kind in storage_fixture():
+            self.assertIn(f"`{kind}.release` | create", summary)
+        self.assertIn("APPLY blocked:** incomplete protected storage", summary)
+        self.assertNotIn("plan create prior state", summary)
+        self.assertNotIn("private diagnostic", summary)
+        self.assertIn("missing existing release storage", self.dispatch("execute", 1))
+        self.assertNotIn("apply", self.verbs)
+        self.assertFalse(self.objects)
 
     def test_first_storage_and_stack_one_review(self):
         prior_installation = deploy_product.prior_installation

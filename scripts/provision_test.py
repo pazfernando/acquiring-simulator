@@ -492,7 +492,6 @@ def check_plan(plan, binding, inputs, fresh, read, env, *, restrictions=None):
             and isinstance(plan.get("checks", []), list)
             and all(c["status"] in ("pass", "unknown") for c in plan.get("checks", [])),
             "incomplete plan or unsupported actions")
-    require(not binding.get("create_storage") or fresh and not state, "unexpected storage transition")
     require(plan["resource_changes"] or plan.get("output_changes"), "empty Terraform change document")
     for rows in (plan["resource_changes"], plan.get("resource_drift", [])):
         seen = set()
@@ -535,6 +534,7 @@ def check_effects(plan, binding, inputs, fresh, read, env):
     creating = binding.get("create_storage", False)
     if creating or state.get("managed_storage"):
         release_storage.changes(plan, binding, creating)
+    require(not creating or fresh and not state, "unexpected storage transition")
     if binding.get("product"):
         require(not state.get("incomplete_storage") and not state.get("storage_only") and state.get("journal", True),
                 "incomplete protected storage or missing journal; reconcile privately")
@@ -1077,8 +1077,8 @@ def run_stack(environ, binding, inputs, plan_run):
             try:
                 location = read("s3api", "get-bucket-location", *args)
             except MissingBucket:
-                require(initial_stack or observed.get("managed_storage"), "missing existing release storage")
-                storage = initial_stack
+                require(initial_stack or inspection, "missing existing release storage")
+                storage = True
                 incomplete = not initial_stack
             else:
                 require(location == {"LocationConstraint": REGION},
