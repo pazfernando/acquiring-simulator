@@ -16,13 +16,16 @@ import unittest
 from unittest.mock import MagicMock, patch
 from zipfile import ZipFile
 
-import check_delivery_workflows as delivery
+import yaml
+
 import deploy_product
 import provision_test as provision
 import stage_initial_zip
 from test_terraform_test_plan import BACKEND, enrolled, workload_fixture
 from test_terraform_root import guard_state, guard_plan, issuer_policies, ISSUER, SOURCE_DENY, check_issuer_state
 from verify_test_release import DEPENDENCIES, ReleaseRefused
+
+WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 
 ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
 ARTIFACT = {"bucket": "fixture-artifacts", "key": "releases/test/" + "b"*64 + "/lambda.zip",
@@ -1364,8 +1367,8 @@ class StackDispatch(unittest.TestCase):
         return out.getvalue()
 
     def plan_workflow(self, config):
-        caller, _ = delivery.load(delivery.DEFAULT_TERRAFORM.with_name("deploy-product.yml"))
-        workflow, _ = delivery.load(delivery.DEFAULT_TERRAFORM)
+        caller = yaml.safe_load((WORKFLOWS / "deploy-product.yml").read_text())
+        workflow = yaml.safe_load((WORKFLOWS / "terraform.yml").read_text())
         route, job = (workflow["jobs"][name] for name in ("route", "writer"))
         self.assertNotIn("environment", route)
         self.assertEqual(job["needs"], ["route", "static"])
@@ -1390,7 +1393,7 @@ class StackDispatch(unittest.TestCase):
         context = {"${{ needs.route.outputs." + key + " }}": value
                    for key, value in resolve(route["outputs"], outputs).items()}
         defaults = {"${{ inputs." + key + " }}": item["default"]
-                    for key, item in delivery.dispatch_inputs(caller).items()}
+                    for key, item in caller[True]["workflow_dispatch"]["inputs"].items()}  # YAML parses on as True
         defaults["${{ needs.candidate.outputs.candidate }}"] = self.env["CANDIDATE"]
         inputs = resolve(caller["jobs"]["infrastructure"]["with"], defaults)
         context.update({"${{ inputs." + key + " }}": value for key, value in inputs.items()})
@@ -1443,7 +1446,7 @@ class StackDispatch(unittest.TestCase):
     def test_real_writer_and_result_with_partial_state(self):
         """Only the CLI responses are synthetic. Use the workflow's actual guard and pipes."""
         self.federated_fixture()
-        workflow, _ = delivery.load(delivery.DEFAULT_TERRAFORM)
+        workflow = yaml.safe_load((WORKFLOWS / "terraform.yml").read_text())
         writer = workflow["jobs"]["writer"]["steps"]
         steps = {s["id"]: s for s in writer if "id" in s}
         result = workflow["jobs"]["result"]["steps"][-1]["run"]

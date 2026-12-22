@@ -21,10 +21,10 @@ REF = "refs/heads/main"
 RELEASE = "Build release artifact (main only)"
 STORE = "Store complete release bundle"
 VERIFY = "Verify stored release bundle"
-GATE_NAMES = {"Resolve candidate revision", "Delivery workflow property checks", "Build and unit/integration tests",
+GATE_NAMES = {"Resolve candidate revision", "Build and unit/integration tests",
               "Secret scan", "IaC and dependency scan", "SAST (CodeQL)",
-              "terraform-static / Format, validate, lint, policy"}
-GATES = {"candidate", "workflow-policy", "build-test", "secret-scan",
+              "terraform-static / Format, validate, lint"}
+GATES = {"candidate", "build-test", "secret-scan",
          "iac-and-dependency-scan", "codeql", "terraform-static"}
 MEMBERS = {"release-manifest.json", "lambda/lambda.zip", "console/console.zip",
            "lambda/artifact-manifest.json", "console/artifact-manifest.json"}

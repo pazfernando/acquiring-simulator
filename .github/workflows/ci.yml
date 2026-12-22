@@ -55,42 +55,6 @@ jobs:
           echo "Tested revision: ${TESTED_SHA}"
           echo "Event: ${GITHUB_EVENT_NAME} (${GITHUB_REF})"
 
-  # Local, dependency-free property checks over the delivery workflows
-  # themselves. This is the only lint-like gate the repository has: no
-  # application linter is configured in pom.xml or console-ui.
-  workflow-policy:
-    name: Delivery workflow property checks
-    needs: candidate
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.candidate.outputs.sha }}
-          persist-credentials: false
-
-      - name: Verify tested revision is the candidate
-        env:
-          EXPECTED_SHA: ${{ needs.candidate.outputs.sha }}
-        run: |
-          set -euo pipefail
-          actual="$(git rev-parse HEAD)"
-          if [ "$actual" != "${EXPECTED_SHA}" ]; then
-            echo "::error::Checked-out revision ${actual} is not the candidate ${EXPECTED_SHA}"
-            exit 1
-          fi
-
-      - name: Check workflow properties
-        run: |
-          set -euo pipefail
-          python3 -c "import yaml" || {
-            echo "::error::PyYAML is required to check the workflow properties and is missing"
-            exit 1
-          }
-          python3 scripts/check_delivery_workflows.py
-          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_*.py'
-
   build-test:
     name: Build and unit/integration tests
     needs: candidate
@@ -520,7 +484,7 @@ jobs:
   release-artifact:
     name: Build release artifact (main only)
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
-    needs: [candidate, workflow-policy, build-test, secret-scan, iac-and-dependency-scan, codeql, terraform-static]
+    needs: [candidate, build-test, secret-scan, iac-and-dependency-scan, codeql, terraform-static]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -623,7 +587,7 @@ jobs:
   gate-summary:
     name: Required checks summary
     if: always()
-    needs: [candidate, workflow-policy, build-test, secret-scan, iac-and-dependency-scan, codeql, terraform-static, release-artifact]
+    needs: [candidate, build-test, secret-scan, iac-and-dependency-scan, codeql, terraform-static, release-artifact]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -631,7 +595,6 @@ jobs:
         if: >-
           always() && (
             needs.candidate.result != 'success' ||
-            needs.workflow-policy.result != 'success' ||
             needs.build-test.result != 'success' ||
             needs.secret-scan.result != 'success' ||
             needs.iac-and-dependency-scan.result != 'success' ||

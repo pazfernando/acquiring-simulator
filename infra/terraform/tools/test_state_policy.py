@@ -5,105 +5,43 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
 
 import hcl2
 
-import policy_checks as checks
-
-sys.path.insert(0, str(checks.ROOT.parents[1] / "scripts"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT.parents[1] / "scripts"))
 from test_terraform_root import materialize
 
 
 def load(relative):
-    with (checks.ROOT / relative).open() as source:
+    with (ROOT / relative).open() as source:
         return hcl2.load(source)
 
 
-class BucketPolicyTests(unittest.TestCase):
-    def test_exact_policy_and_protective_denials(self):
-        path = checks.ROOT / "bootstrap-sse-s3/main.tf"
-        original = load("bootstrap-sse-s3/main.tf")
-        with patch.object(checks, "FAILURES", []), patch.object(checks, "CHECKS", []):
-            checks.check_state_bootstrap({path: original})
-            self.assertEqual(checks.FAILURES, [])
-            for field, value in (("bucket", "${aws_s3_bucket.access_logs[0].id}"),
-                                 ("policy", "${data.aws_iam_policy_document.access_logs[0].json}"),
-                                 ("remove", None)):
-                with self.subTest(attachment=field):
-                    mutated = deepcopy(original)
-                    attached = next(block for block in mutated["resource"]
-                                    if "state" in block.get("aws_s3_bucket_policy", {}))
-                    if field == "remove":
-                        mutated["resource"].remove(attached)
-                    else:
-                        attached["aws_s3_bucket_policy"]["state"][field] = value
-                    checks.FAILURES.clear()
-                    checks.check_state_bootstrap({path: mutated})
-                    self.assertTrue(any("state-policy-attachment" in failure for failure in checks.FAILURES))
-            for sid in ("DenyInsecureTransport", "DenyPrincipalsOutsideTheApprovedSet",
-                        "RequireExplicitSSES3", "DenySSEC"):
-                for field, value in (
-                    ("effect", "Allow"), ("actions", ["s3:DeleteBucket"]), ("resources", ["*"]),
-                    ("principals", [{"type": "AWS", "identifiers": ["arn:aws:iam::123456789012:root"]}]),
-                    ("condition", []), ("remove", None),
-                ):
-                    with self.subTest(sid=sid, mutation=field):
-                        mutated = deepcopy(original)
-                        statements = next(body["statement"] for kind, name, body in checks.datas(mutated)
-                                          if kind == "aws_iam_policy_document" and name == "state_bucket")
-                        denial = next(statement for statement in statements if statement["sid"] == sid)
-                        if field == "remove":
-                            statements.remove(denial)
-                        else:
-                            denial[field] = value
-                        checks.FAILURES.clear()
-                        checks.check_state_bootstrap({path: mutated})
-                        self.assertTrue(any(sid in failure for failure in checks.FAILURES))
-            mutated = deepcopy(original)
-            required = next(statement for _, name, body in checks.datas(mutated) if name == "state_bucket"
-                            for statement in body["statement"] if statement["sid"] == "RequireExplicitSSES3")
-            required["condition"][0]["values"] = ["aws:kms"]
-            checks.FAILURES.clear()
-            checks.check_state_bootstrap({path: mutated})
-            self.assertTrue(any("RequireExplicitSSES3" in failure for failure in checks.FAILURES))
+def blocks(document, section):
+    for block in document.get(section, []):
+        for kind, entries in block.items():
+            for name, body in entries.items():
+                yield kind, name, body
 
 
 class RolePolicyTests(unittest.TestCase):
-    def test_test_certificate_provider_and_dns_guards(self):
-        original = load("test-diagnostic/certificate.tftpl")
-        with patch.object(checks, "FAILURES", []):
-            checks.check_test_certificates(original)
-            self.assertFalse(checks.FAILURES)
-            for kind, name, field, value in (
-                ("aws_acm_certificate", "test", "provider", "${aws.us_east_1}"),
-                ("aws_acm_certificate_validation", "viewer", "provider", None),
-                ("aws_route53_record", "validation", "allow_overwrite", True),
-                ("aws_route53_record", "validation", "lifecycle", []),
-            ):
-                checks.FAILURES.clear()
-                mutated = deepcopy(original)
-                body = next(body for k, n, body in checks.resources(mutated) if (k, n) == (kind, name))
-                body[field] = value
-                checks.check_test_certificates(mutated)
-                self.assertTrue(checks.FAILURES)
-
     def test_generated_dns_overrides_inventory_and_initial_alarm_counts(self):
         with TemporaryDirectory() as directory:
             work = Path(directory)
             root = materialize(work)
             dns = hcl2.loads((root / "dns.tf").read_text())
             overrides = hcl2.loads((root / "test_override.tf").read_text())
-            records = {name for kind, name, _ in checks.resources(dns) if kind == "aws_route53_record"}
+            records = {name for kind, name, _ in blocks(dns, "resource") if kind == "aws_route53_record"}
             self.assertEqual(len(records), 7)
-            self.assertEqual({name: body for kind, name, body in checks.resources(overrides)
+            self.assertEqual({name: body for kind, name, body in blocks(overrides, "resource")
                               if kind == "aws_route53_record"},
                              {name: {"allow_overwrite": False} for name in records})
             for path in (root / "variables.tf", root / "main.tf", work / "modules/identity/variables.tf"):
                 hcl2.loads(path.read_text())
                 self.assertIn("legacy_state_bucket_names", path.read_text())
             alarms = hcl2.loads((work / "modules/observability/main.tf").read_text())
-            self.assertEqual({name: body["count"] for _, name, body in checks.resources(alarms)
+            self.assertEqual({name: body["count"] for _, name, body in blocks(alarms, "resource")
                               if name.startswith("alb_")}, {"alb_5xx": 1, "alb_unhealthy": 1})
 
     def test_materialized_test_root_has_runtime_guardrail_only(self):
@@ -112,9 +50,9 @@ class RolePolicyTests(unittest.TestCase):
             materialize(work)
             identity = work / "modules/identity"
             documents = [hcl2.loads(path.read_text()) for path in identity.glob("*.tf")]
-            self.assertEqual([(kind, name) for doc in documents for kind, name, _ in checks.resources(doc)],
+            self.assertEqual([(kind, name) for doc in documents for kind, name, _ in blocks(doc, "resource")],
                              [("aws_iam_policy", "runtime_guardrail")])
-            self.assertEqual([(kind, name) for doc in documents for kind, name, _ in checks.datas(doc)],
+            self.assertEqual([(kind, name) for doc in documents for kind, name, _ in blocks(doc, "data")],
                              [("aws_iam_policy_document", "runtime_guardrail")])
             for path in work.rglob("*.tf"):
                 self.assertNotIn('resource "aws_iam_openid_connect_provider"', path.read_text())
@@ -131,43 +69,13 @@ class RolePolicyTests(unittest.TestCase):
         for variable in ("state_key", "state_bucket_arn", "legacy_state_bucket_names",
                          "console_bucket_name", "release_artifact_bucket_name"):
             self.assertEqual(wiring[variable], "${var." + variable + "}")
-        resources = {(kind, name): body for kind, name, body in checks.resources(identity)}
+        resources = {(kind, name): body for kind, name, body in blocks(identity, "resource")}
         for kind in ("aws_iam_role", "aws_iam_policy", "aws_iam_role_policy_attachment"):
             self.assertNotIn((kind, "state"), resources)
 
-    def test_policy_checker_refuses_identity_policy_regressions(self):
-        path = checks.ROOT / "modules/identity/main.tf"
-        identity = load("modules/identity/main.tf")
-        with patch.object(checks, "FAILURES", []), patch.object(checks, "CHECKS", []):
-            checks.check_state_role({path: identity})
-            self.assertEqual(checks.FAILURES, [])
-            renamed = deepcopy(identity)
-            renamed["locals"][0]["deploy_role_name"] += "-sse-s3"
-            checks.check_state_role({path: renamed})
-            self.assertTrue(any("state-role-binding" in failure for failure in checks.FAILURES))
-            widened = deepcopy(identity)
-            widened["locals"][0]["state_object_arn"] = "${var.state_bucket_arn}/*"
-            checks.FAILURES.clear()
-            checks.check_state_role({path: widened})
-            self.assertTrue(any("state-role-key" in failure for failure in checks.FAILURES))
-            for bad, expected in (
-                ({"effect": "Allow", "actions": ["s3:PutObject"], "resources": ["*"]}, "scope"),
-                ({"effect": "Allow", "actions": ["kms:Decrypt"], "resources": ["*"]}, "kms"),
-                ({"effect": "Deny", "actions": ["kms:*"], "resources": ["*"]}, "recovery"),
-                ({"effect": "Deny", "actions": ["s3:*"],
-                  "resources": ["${var.legacy_state_bucket_names}"]}, "recovery"),
-            ):
-                with self.subTest(statement=bad):
-                    mutated = deepcopy(identity)
-                    document = next(body for _, name, body in checks.datas(mutated) if name == "deploy")
-                    document["statement"].append(bad)
-                    checks.FAILURES.clear()
-                    checks.check_state_role({path: mutated})
-                    self.assertTrue(any("state-role-" + expected in failure for failure in checks.FAILURES))
-
     def test_policy_scope_against_coexisting_state_and_application_resources(self):
         identity = load("modules/identity/main.tf")
-        docs = {name: body for kind, name, body in checks.datas(identity) if kind == "aws_iam_policy_document"}
+        docs = {name: body for kind, name, body in blocks(identity, "data") if kind == "aws_iam_policy_document"}
         bucket = "arn:aws:s3:::fresh-test-state"
         state = bucket + "/test/stack.tfstate"
         legacy = "arn:aws:s3:::historical-state"

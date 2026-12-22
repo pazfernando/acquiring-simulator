@@ -9,7 +9,8 @@ import tempfile
 import time
 import unittest
 
-import check_delivery_workflows as delivery
+import yaml
+
 from test_terraform_root import materialize
 from terraform_test_plan import valid_state_key
 
@@ -109,7 +110,7 @@ print("{}")
 
 class NativeWriter(unittest.TestCase):
     def setUp(self):
-        doc, _ = delivery.load(delivery.DEFAULT_TERRAFORM)
+        doc = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github/workflows/terraform.yml").read_text())
         self.script = next(s["run"] for s in doc["jobs"]["writer"]["steps"] if s.get("id") == "stack")
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.base / "scripts").mkdir()
