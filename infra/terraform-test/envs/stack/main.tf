@@ -1,18 +1,37 @@
-locals {
-  name_prefix = "acq-sim-${var.environment}"
-  realm_name  = var.realm_name == "" ? "acq-${var.environment}" : var.realm_name
-  issuer_url  = "https://${var.auth_fqdn}/realms/${local.realm_name}"
+module "target" {
+  source           = "../../modules/target"
+  environment      = var.environment
+  aws_account_id   = var.aws_account_id
+  aws_role_arn     = var.aws_role_arn
+  aws_region       = var.aws_region
+  state_bucket_arn = var.state_bucket_arn
+  state_key        = var.state_key
+  base_domain      = var.base_domain
+  dns_zone_id      = var.dns_zone_id
+}
 
-  # Only the private plan workspace contains these runtime files.
-  inactive_zip_path = "./inactive.zip"
+locals {
+  name_prefix         = "acq-sim-${module.target.environment}"
+  realm_name          = "acq-${module.target.environment}"
+  hosts               = { for service in ["console", "auth", "ws", "api", "acl", "processor"] : service => "${service}.${var.base_domain}" }
+  console_bucket_name = "${local.name_prefix}-console-${var.aws_account_id}-${var.aws_region}"
+  console_audience    = "${local.realm_name}-console"
+  ws_audience         = "${local.realm_name}-observation"
+  demo_subject        = var.environment == "test" ? "${local.realm_name}-console-demo" : null
+  issuer_url          = "https://${local.hosts.auth}/realms/${local.realm_name}"
+
+  supply_path     = "${path.root}/../../../terraform/test-diagnostic/supply.json"
+  supply          = jsondecode(file(local.supply_path))
+  live_trace      = var.environment == "test" && local.supply.live
+  connections_ttl = local.live_trace ? "expiresAt" : null
 
   common_tags = merge(
     {
-      "app"         = "acquiring-simulator"
-      "environment" = var.environment
-      "managed-by"  = "terraform"
+      "app"        = "acquiring-simulator"
+      "managed-by" = "terraform"
     },
     var.tags,
+    { environment = var.environment },
   )
 }
 
@@ -56,26 +75,25 @@ module "data" {
   enable_point_in_time_recovery = var.enable_point_in_time_recovery
   journal_ttl_attribute         = var.journal_ttl_attribute
   event_ttl_attribute           = var.event_ttl_attribute
-  connections_ttl_attribute     = var.connections_ttl_attribute
-  enable_event_stream           = var.environment == "test" && var.enable_test_live_trace
+  connections_ttl_attribute     = local.connections_ttl
+  enable_event_stream           = local.live_trace
   tags                          = local.common_tags
 }
 
 module "identity" {
   source = "../../modules/identity"
 
-  name_prefix                  = local.name_prefix
-  environment                  = var.environment
-  aws_account_id               = var.aws_account_id
-  state_bucket_arn             = var.state_bucket_arn
-  state_key                    = var.state_key
-  legacy_state_bucket_names    = var.legacy_state_bucket_names
-  console_bucket_name          = var.console_bucket_name
-  release_artifact_bucket_name = var.release_artifact_bucket_name
-  github_oidc_subject          = var.github_oidc_subject
-  create_oidc_provider         = var.create_oidc_provider
-  oidc_provider_arn            = var.existing_oidc_provider_arn
-  tags                         = local.common_tags
+  name_prefix               = local.name_prefix
+  environment               = var.environment
+  aws_account_id            = var.aws_account_id
+  state_bucket_arn          = var.state_bucket_arn
+  state_key                 = var.state_key
+  legacy_state_bucket_names = var.legacy_state_bucket_names
+  console_bucket_name       = local.console_bucket_name
+  github_oidc_subject       = var.github_oidc_subject
+  create_oidc_provider      = var.create_oidc_provider
+  oidc_provider_arn         = var.existing_oidc_provider_arn
+  tags                      = local.common_tags
 }
 
 module "api" {
@@ -83,12 +101,12 @@ module "api" {
 
   name_prefix         = local.name_prefix
   environment         = var.environment
-  inactive_zip_path   = local.inactive_zip_path
-  api_audience        = var.console_audience
+  lambda_zip          = local.lambda_zip
+  api_audience        = local.console_audience
   issuer_url          = local.issuer_url
-  api_fqdn            = var.api_fqdn
+  api_fqdn            = local.hosts.api
   certificate_arn     = local.test_certificate_arn
-  demo_subject        = var.demo_subject
+  demo_subject        = local.demo_subject
   edge_origin_verify  = random_password.origin_verify.result
   journal_table_name  = module.data.journal_table
   journal_table_arn   = module.data.table_arns["journal"]
@@ -96,8 +114,8 @@ module "api" {
   event_table_arn     = module.data.table_arns["events"]
   registry_table_name = module.data.registry_table
   registry_table_arn  = module.data.table_arns["registry"]
-  test_ws_audience    = var.environment == "test" ? var.ws_audience : null
-  test_acl_fqdn       = var.acl_fqdn
+  test_ws_audience    = local.ws_audience
+  test_acl_fqdn       = local.hosts.acl
 
   guardrail_policy_arn = module.identity.runtime_guardrail_policy_arn
   log_retention_days   = var.log_retention_days
@@ -105,7 +123,9 @@ module "api" {
 }
 
 module "console" {
-  source = "../../modules/console"
+  source            = "../../modules/console"
+  environment       = var.environment
+  console_client_id = var.environment == "test" ? "console-demo" : local.console_audience
 
   providers = {
     aws           = aws
@@ -114,48 +134,54 @@ module "console" {
 
   name_prefix          = local.name_prefix
   aws_account_id       = var.aws_account_id
-  console_fqdn         = var.console_fqdn
-  console_bucket_name  = var.console_bucket_name
+  console_fqdn         = local.hosts.console
+  console_bucket_name  = local.console_bucket_name
   certificate_arn      = local.viewer_certificate_arn
   http_api_domain_name = module.api.origin_domain_name
   origin_verify_secret = random_password.origin_verify.result
-  auth_fqdn            = var.auth_fqdn
-  ws_fqdn              = var.ws_fqdn
+  auth_fqdn            = local.hosts.auth
+  ws_fqdn              = local.hosts.ws
   issuer_url           = local.issuer_url
-  console_audience     = var.console_audience
-  test_release_sha256  = var.environment == "test" ? var.test_console_release_sha256 : null
+  console_audience     = local.console_audience
+  test_release_sha256  = var.test_console_release_sha256
   waf_api_rate_limit   = var.waf_api_rate_limit
   log_retention_days   = var.log_retention_days
   tags                 = local.common_tags
-  test_oidc = var.environment == "test" ? {
-    subject      = var.demo_subject
-    ws_audience  = var.ws_audience
-    live_context = var.enable_test_live_trace ? var.test_live_demo_context : null
-  } : null
+  test_oidc = {
+    subject     = local.demo_subject
+    ws_audience = local.ws_audience
+    live_context = local.live_trace ? {
+      acquirerRef = "ACQ-SIM-001"
+      merchantRef = "MERCH-SIM-001"
+      terminalRef = "TERM-SIM-001"
+      currency    = "USD"
+    } : null
+  }
 }
 
 module "ws" {
-  source = "../../modules/ws"
+  source      = "../../modules/ws"
+  environment = var.environment
 
   name_prefix     = local.name_prefix
   aws_region      = var.aws_region
   aws_account_id  = var.aws_account_id
-  ws_fqdn         = var.ws_fqdn
+  ws_fqdn         = local.hosts.ws
   certificate_arn = local.test_certificate_arn
-  ws_api_audience = var.ws_audience
-  demo_subject    = var.demo_subject
-  allowed_origin  = "https://${var.console_fqdn}"
-  test_authority = var.environment == "test" ? {
+  ws_api_audience = local.ws_audience
+  demo_subject    = local.demo_subject
+  allowed_origin  = "https://${local.hosts.console}"
+  test_authority = {
     issuer_url       = local.issuer_url
-    console_audience = var.console_audience
-  } : null
-  test_live = var.environment == "test" && var.enable_test_live_trace ? {
+    console_audience = local.console_audience
+  }
+  test_live = local.live_trace ? {
     event_table  = module.data.event_table
     event_arn    = module.data.table_arns["events"]
     event_stream = module.data.event_stream_arn
-    ttl          = var.connections_ttl_attribute
+    ttl          = local.connections_ttl
   } : null
-  inactive_zip_path      = local.inactive_zip_path
+  lambda_zip             = local.lambda_zip
   connections_table_name = module.data.connections_table
   connections_table_arn  = module.data.table_arns["connections"]
   guardrail_policy_arn   = module.identity.runtime_guardrail_policy_arn
@@ -175,18 +201,18 @@ module "keycloak" {
   alb_security_group_id      = module.network.alb_security_group_id
   app_security_group_id      = module.network.app_security_group_id
   db_security_group_id       = module.network.db_security_group_id
-  auth_fqdn                  = var.auth_fqdn
+  auth_fqdn                  = local.hosts.auth
   certificate_arn            = local.test_certificate_arn
   realm_name                 = local.realm_name
-  realm_path                 = "${path.root}/../../realm.json"
-  keycloak_image_digest      = var.keycloak_image_digest
+  realm_json                 = local.realm_json
+  keycloak_image_digest      = "quay.io/keycloak/keycloak@${local.supply.keycloak.linux_amd64}"
   keycloak_cpu               = var.keycloak_cpu
   keycloak_memory            = var.keycloak_memory
   task_cpu_architecture      = var.keycloak_task_cpu_architecture
   aurora_engine_version      = var.aurora_engine_version
   db_min_acu                 = var.db_min_acu
   db_max_acu                 = var.db_max_acu
-  bootstrap_admin_secret_arn = var.environment == "test" ? null : var.bootstrap_admin_secret_arn
+  bootstrap_admin_secret_arn = var.bootstrap_admin_secret_arn
   enable_container_insights  = var.enable_container_insights
   waf_rate_limit             = var.waf_login_rate_limit
   create_waf                 = true
@@ -196,13 +222,14 @@ module "keycloak" {
 
 module "mtls_acl" {
   source         = "../../modules/mtls"
+  aws_region     = var.aws_region
+  environment    = var.environment
   aws_account_id = var.aws_account_id
 
   name_prefix               = "${local.name_prefix}-acl"
-  api_fqdn                  = var.acl_fqdn
+  api_fqdn                  = local.hosts.acl
   certificate_arn           = local.test_certificate_arn
-  backend_lambda_invoke_arn = var.acl_backend_lambda_invoke_arn
-  backend_lambda_name       = var.acl_backend_lambda_name
+  backend_lambda_invoke_arn = local.backend_uri["acl"]
 
   test_authority       = { registry_arn = module.data.table_arns["registry"] }
   guardrail_policy_arn = module.identity.runtime_guardrail_policy_arn
@@ -212,13 +239,14 @@ module "mtls_acl" {
 
 module "mtls_processor" {
   source         = "../../modules/mtls"
+  aws_region     = var.aws_region
+  environment    = var.environment
   aws_account_id = var.aws_account_id
 
   name_prefix               = "${local.name_prefix}-processor"
-  api_fqdn                  = var.processor_fqdn
+  api_fqdn                  = local.hosts.processor
   certificate_arn           = local.test_certificate_arn
-  backend_lambda_invoke_arn = var.processor_backend_lambda_invoke_arn
-  backend_lambda_name       = var.processor_backend_lambda_name
+  backend_lambda_invoke_arn = local.backend_uri["processor"]
 
   test_authority       = { registry_arn = module.data.table_arns["registry"] }
   guardrail_policy_arn = module.identity.runtime_guardrail_policy_arn

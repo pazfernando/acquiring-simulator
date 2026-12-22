@@ -1,5 +1,5 @@
-variable "inactive_zip_path" {
-  type = string
+variable "lambda_zip" {
+  type = object({ filename = string, code_sha256 = string })
 }
 
 variable "name_prefix" {

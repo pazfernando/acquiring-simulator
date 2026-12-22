@@ -1,7 +1,3 @@
-locals {
-  inactive_zip_hash = filebase64sha256(var.inactive_zip_path)
-}
-
 data "aws_iam_policy_document" "lambda_assume" {
   statement {
     effect  = "Allow"
@@ -44,20 +40,24 @@ data "aws_iam_policy_document" "console" {
     resources = [var.event_table_arn]
   }
 
-  statement {
-    sid       = "CreateTestMandate"
-    effect    = "Allow"
-    actions   = ["dynamodb:PutItem"]
-    resources = [var.registry_table_arn]
-    condition {
-      test     = "ForAllValues:StringLike"
-      variable = "dynamodb:LeadingKeys"
-      values   = ["ENV#test#MANDATE#*"]
-    }
-    condition {
-      test     = "Null"
-      variable = "dynamodb:LeadingKeys"
-      values   = ["false"]
+  dynamic "statement" {
+    for_each = var.environment == "test" ? [var.environment] : []
+
+    content {
+      sid       = "CreateTestMandate"
+      effect    = "Allow"
+      actions   = ["dynamodb:PutItem"]
+      resources = [var.registry_table_arn]
+      condition {
+        test     = "ForAllValues:StringLike"
+        variable = "dynamodb:LeadingKeys"
+        values   = ["ENV#${var.environment}#MANDATE#*"]
+      }
+      condition {
+        test     = "Null"
+        variable = "dynamodb:LeadingKeys"
+        values   = ["false"]
+      }
     }
   }
 }
@@ -76,31 +76,30 @@ resource "aws_iam_role_policy_attachment" "console_guardrail" {
 output "console_role_name" { value = aws_iam_role.console.name }
 
 resource "aws_lambda_function" "console" {
-  function_name    = "${var.name_prefix}-console-api"
-  description      = "Console HTTP API for the synthetic acquiring simulator"
-  role             = aws_iam_role.console.arn
-  handler          = var.handler
-  runtime          = var.runtime
-  architectures    = ["arm64"]
-  memory_size      = var.memory_mb
-  timeout          = var.timeout_seconds
-  filename         = var.inactive_zip_path
-  source_code_hash = local.inactive_zip_hash
+  function_name = "${var.name_prefix}-console-api"
+  description   = "Console HTTP API for the synthetic acquiring simulator"
+  role          = aws_iam_role.console.arn
+  handler       = var.handler
+  runtime       = var.runtime
+  architectures = ["arm64"]
+  memory_size   = var.memory_mb
+  timeout       = var.timeout_seconds
+  filename      = var.lambda_zip.filename
+  code_sha256   = var.lambda_zip.code_sha256
 
   environment {
-    variables = merge(var.environment == "test" && length(var.test_acl_fqdn) > 0 ? {
+    variables = merge(var.environment == "test" ? {
+      DEMO_SUBJECT     = var.demo_subject
       TEST_ACL_ENABLED = "true"
-      TEST_ACL_FQDN    = var.test_acl_fqdn
-      } : {}, var.environment == "test" && var.test_ws_audience != null ? {
-      WS_API_AUDIENCE = var.test_ws_audience
       } : {}, {
+      TEST_ACL_FQDN              = var.test_acl_fqdn
+      WS_API_AUDIENCE            = var.test_ws_audience
       ENVIRONMENT                = var.environment
       JOURNAL_TABLE              = var.journal_table_name
       EVENT_TABLE                = var.event_table_name
       REGISTRY_TABLE             = var.registry_table_name
       OIDC_ISSUER_URL            = var.issuer_url
       OAUTH_AUDIENCE_CONSOLE     = var.api_audience
-      DEMO_SUBJECT               = var.demo_subject
       REGISTRY_CACHE_TTL_SECONDS = "30"
       HISTORY_TTL_DAYS           = "7"
       # N-02 closure (owner Option B): the boundary check compares the received
@@ -112,14 +111,17 @@ resource "aws_lambda_function" "console" {
   }
 
   lifecycle {
-    ignore_changes = [filename, source_code_hash, s3_bucket, s3_key, s3_object_version]
+    postcondition {
+      condition     = self.code_sha256 == var.lambda_zip.code_sha256
+      error_message = "Installed code differs from the candidate."
+    }
     precondition {
-      condition = var.environment != "test" || try(
+      condition = try(
         length(var.test_acl_fqdn) > 0 && length(trimspace(var.test_ws_audience)) > 0 &&
         var.test_ws_audience != var.api_audience,
         false
       )
-      error_message = "Test requires an ACL identity and a separate observation audience."
+      error_message = "Each target requires an ACL identity and a separate observation audience."
     }
   }
 

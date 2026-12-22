@@ -29,3 +29,7 @@ surefire-report.xml
 !**/surefire-reports/**/
 !**/reports/**/*.md
 !**/surefire-reports/**/*.md
+
+!/infra/terraform-test/modules/target/
+/infra/terraform-test/modules/target/*
+!/infra/terraform-test/modules/target/main.tf

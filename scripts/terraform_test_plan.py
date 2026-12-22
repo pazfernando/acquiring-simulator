@@ -584,6 +584,62 @@ def verify_current_state(env, binding):
     return state["ContentLength"]
 
 
+ORIGIN = "random_password.origin_verify"
+
+
+def fingerprint(payload):
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def initial_outputs(outputs, base):
+    """Only public URLs derived without managed resources can predate installation."""
+    if not isinstance(outputs, dict):
+        return False
+    if not outputs:
+        return True
+    if not base:
+        return False
+    hosts = derived_hosts(base)
+    urls = {"console_url": "https://" + hosts["console_fqdn"],
+            "issuer_url": "https://" + hosts["auth_fqdn"] + "/realms/acq-test",
+            "ws_url": "wss://" + hosts["ws_fqdn"],
+            "acl_api_url": "https://" + hosts["acl_fqdn"],
+            "processor_api_url": "https://" + hosts["processor_fqdn"]}
+    return all(name in urls and isinstance(output, dict) and output.get("value") == urls[name]
+               and output.get("type", "string") == "string" and output.get("sensitive", False) is False
+               for name, output in outputs.items())
+
+
+def initial_inventory(resources):
+    """Return only identities, never the origin credential or raw attributes."""
+    inventory = {}
+    for row in resources:
+        if row["mode"] == "data":
+            if (row["type"] not in ("aws_region", "aws_iam_policy_document")
+                    or row.get("provider") != 'provider["registry.terraform.io/hashicorp/aws"]'
+                    or not matches(r"\w+", row.get("name"))
+                    or not all(isinstance(i["attributes"], dict) and i["attributes"]
+                               and not i.keys() & {"deposed", "status"} for i in row["instances"])):
+                return None
+            continue
+        if (inventory or row["mode"] != "managed" or "module" in row or row["type"] != "random_password"
+                or row["name"] != "origin_verify" or len(row["instances"]) != 1
+                or row.get("provider") != 'provider["registry.terraform.io/hashicorp/random"]'):
+            return None
+        instance = row["instances"][0]
+        attrs = instance["attributes"]
+        secret = attrs.get("result")
+        if (instance.keys() & {"index_key", "deposed", "status"} or attrs.get("id") != "none"
+                or attrs.get("length") != 48 or attrs.get("special") is not False
+                or not matches("[A-Za-z0-9]{48}", secret)
+                or any(not same_value(attrs.get(key, 8), 8) or sum(map(check, secret)) < 8
+                       for key, check in (("min_upper", str.isupper), ("min_lower", str.islower),
+                                          ("min_numeric", str.isdigit)))):
+            return None
+        inventory[ORIGIN] = fingerprint(attrs)
+    return inventory
+
+
 def read_state(env, binding, work):
     size = verify_current_state(env, binding)
     # Linux runner: an anonymous file means there is no state pathname to
@@ -606,7 +662,7 @@ def read_state(env, binding, work):
             snapshot = strict_json(raw)
         except (ValueError, RecursionError):
             raise PlanError("test state is not valid JSON") from None
-        if (not isinstance(snapshot, dict) or snapshot.get("version") != 4
+        if (not isinstance(snapshot, dict) or not same_value(snapshot.get("version"), 4)
                 or not matches(UUID, snapshot.get("lineage"))
                 or type(snapshot.get("serial")) is not int or snapshot["serial"] < 0
                 or not isinstance(snapshot.get("resources"), list)):
@@ -619,10 +675,17 @@ def read_state(env, binding, work):
             identity = identity | {"sha256": hashlib.sha256(raw).hexdigest()}
         result = {"version": identity, "lineage": snapshot["lineage"], "serial": snapshot["serial"]} | storage
         if inspecting:
+            if not journal and initial_outputs(snapshot.get("outputs"), binding.get("base_domain", env.get("BASE_DOMAIN"))):
+                result["initial_inventory"] = initial_inventory(snapshot["resources"])
             result["journal"] = journal
             result["functions"] = stack_functions(snapshot, binding["account"], partial=True)
             result["console"] = any(r.get("module") == "module.console" and r["type"] == "aws_s3_bucket"
                                     and r["instances"] for r in snapshot["resources"])
+        retained = (binding.get("state") or {}).get("initial_inventory")
+        if binding.get("release_outputs") and retained:
+            passwords = [r for r in snapshot["resources"] if r["type"] == "random_password"]
+            if initial_inventory(passwords) != retained:
+                raise PlanError("changed TEST origin password")
         prior = binding.get("prior_outputs", False) and not binding.get("release_outputs")
         if binding.get("product") or binding.get("release_outputs") or prior:
             issuer = check_issuer_state(snapshot, binding["account"], PlanError)

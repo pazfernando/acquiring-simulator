@@ -46,18 +46,6 @@ variable "console_bucket_name" {
   }
 }
 
-variable "release_artifact_bucket_name" {
-  description = "Reviewed artifact publication bucket."
-  type        = string
-  nullable    = false
-
-  validation {
-    condition     = can(regex("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", var.release_artifact_bucket_name))
-    error_message = "Use a literal artifact bucket name."
-  }
-}
-
-
 variable "legacy_state_bucket_names" {
   description = "Base: reviewed historical state bucket inventory, explicitly supplied even when empty. Isolated TEST: known exclusions only; empty means none known."
   type        = set(string)

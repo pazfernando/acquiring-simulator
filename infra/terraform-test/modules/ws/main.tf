@@ -1,6 +1,4 @@
-locals {
-  inactive_zip_hash = filebase64sha256(var.inactive_zip_path)
-}
+variable "environment" { type = string }
 
 data "aws_iam_policy_document" "lambda_assume" {
   statement {
@@ -55,26 +53,29 @@ resource "aws_iam_role_policy_attachment" "authorizer_guardrail" {
 
 resource "aws_lambda_function" "authorizer" {
   lifecycle {
-    ignore_changes = [filename, source_code_hash, s3_bucket, s3_key, s3_object_version]
+    postcondition {
+      condition     = self.code_sha256 == var.lambda_zip.code_sha256
+      error_message = "Installed code differs from the candidate."
+    }
   }
-  function_name    = "${var.name_prefix}-ws-authorizer"
-  role             = aws_iam_role.authorizer.arn
-  handler          = var.authorizer_handler
-  runtime          = "java25"
-  architectures    = ["arm64"]
-  memory_size      = 512
-  timeout          = 10
-  filename         = var.inactive_zip_path
-  source_code_hash = local.inactive_zip_hash
+  function_name = "${var.name_prefix}-ws-authorizer"
+  role          = aws_iam_role.authorizer.arn
+  handler       = var.authorizer_handler
+  runtime       = "java25"
+  architectures = ["arm64"]
+  memory_size   = 512
+  timeout       = 10
+  filename      = var.lambda_zip.filename
+  code_sha256   = var.lambda_zip.code_sha256
 
   environment {
-    variables = merge({
-      WS_API_AUDIENCE  = var.ws_api_audience
-      DEMO_SUBJECT     = var.demo_subject
+    variables = merge(var.demo_subject == null ? {} : { DEMO_SUBJECT = var.demo_subject }, {
+      WS_API_AUDIENCE = var.ws_api_audience
+
       ALLOWED_ORIGIN   = var.allowed_origin
       SUBPROTOCOL_NAME = var.subprotocol_name
       }, var.test_authority == null ? {} : {
-      ENVIRONMENT            = "test"
+      ENVIRONMENT            = var.environment
       OIDC_ISSUER_URL        = var.test_authority.issuer_url
       OAUTH_AUDIENCE_CONSOLE = var.test_authority.console_audience
     })
@@ -161,33 +162,35 @@ resource "aws_iam_role_policy_attachment" "notifier_guardrail" {
 
 resource "aws_lambda_function" "notifier" {
   lifecycle {
-    ignore_changes = [filename, source_code_hash, s3_bucket, s3_key, s3_object_version]
+    postcondition {
+      condition     = self.code_sha256 == var.lambda_zip.code_sha256
+      error_message = "Installed code differs from the candidate."
+    }
   }
-  function_name    = "${var.name_prefix}-ws-notifier"
-  role             = aws_iam_role.notifier.arn
-  handler          = var.notifier_handler
-  runtime          = "java25"
-  architectures    = ["arm64"]
-  memory_size      = 512
-  timeout          = 15
-  filename         = var.inactive_zip_path
-  source_code_hash = local.inactive_zip_hash
+  function_name = "${var.name_prefix}-ws-notifier"
+  role          = aws_iam_role.notifier.arn
+  handler       = var.notifier_handler
+  runtime       = "java25"
+  architectures = ["arm64"]
+  memory_size   = 512
+  timeout       = 15
+  filename      = var.lambda_zip.filename
+  code_sha256   = var.lambda_zip.code_sha256
 
   # N-04: callbacks go through the WebSocket custom domain (the default
   # execute-api endpoint is disabled). Per the API Gateway @connections
   # documentation, a custom-domain callback URL omits the stage.
   environment {
-    variables = merge({
+    variables = merge(var.test_live != null && var.demo_subject != null ? { DEMO_SUBJECT = var.demo_subject } : {}, {
       CONNECTIONS_TABLE      = var.connections_table_name
       WS_MANAGEMENT_ENDPOINT = "https://${var.ws_fqdn}"
-      ENVIRONMENT            = var.test_live == null ? var.name_prefix : "test"
+      ENVIRONMENT            = var.environment
       }, var.test_live == null ? {} : {
       CONNECTIONS_TTL_ATTRIBUTE = var.test_live.ttl
       SUBPROTOCOL_NAME          = var.subprotocol_name
       EVENT_TABLE               = var.test_live.event_table
       EVENT_STREAM_ARN          = var.test_live.event_stream
       OIDC_ISSUER_URL           = var.test_authority.issuer_url
-      DEMO_SUBJECT              = var.demo_subject
     })
   }
 

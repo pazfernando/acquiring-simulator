@@ -14,288 +14,146 @@ jobs:
   static:
     uses: ./.github/workflows/terraform-checks.yml
 
-  route:
-    name: Validate Terraform dispatch
+  # Read metadata before naming an Environment: deployment: false alone does
+  # not prevent implicit creation. No checkout, candidate or settings here.
+  settings:
+    needs: static
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     permissions:
-      contents: read
-    outputs:
-      outside_account_id: ${{ steps.scope.outputs.outside_account_id }}
-      outside_role_arn: ${{ steps.scope.outputs.outside_role_arn }}
-      outside_scope: ${{ steps.scope.outputs.outside_scope }}
+      actions: read
     steps:
-      - shell: bash
+      - name: Require the protected manual caller before Environment lookup
+        env:
+          TRUSTED: >-
+            ${{ github.event_name == 'workflow_dispatch' && github.ref_protected &&
+                github.ref == 'refs/heads/main' && github.repository_id == '1464183820' &&
+                github.repository_owner_id == '819418' &&
+                github.workflow_ref == 'pazfernando/acquiring-simulator/.github/workflows/deploy-product.yml@refs/heads/main' }}
+        run: test "$TRUSTED" = true
+      - name: Require the exact dispatch target and operation
         env:
           TARGET: ${{ inputs.target }}
           OPERATION: ${{ inputs.operation }}
-          CANDIDATE: ${{ inputs.candidate }}
-          REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
-          REF_PROTECTED: ${{ github.ref_protected }}
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ||
-                "$GITHUB_REPOSITORY" != pazfernando/acquiring-simulator ||
-                "$GITHUB_REPOSITORY_ID" != 1464183820 ||
-                "$REPOSITORY_OWNER_ID" != 819418 ||
-                "$GITHUB_REF" != refs/heads/main || "$REF_PROTECTED" != true ||
-                "$TARGET" != test || ( "$OPERATION" != PLAN && "$OPERATION" != APPLY ) ]]; then
-            echo "::error::Terraform requires manual test dispatch on protected main in the canonical repository."
-            exit 1
-          fi
-          if [[ ! "$CANDIDATE" =~ ^[1-9][0-9]*:[1-9][0-9]*:[a-f0-9]{64}$ ]]; then
-            echo "::error::Expected a verified CI candidate for the full Test plan."
-            exit 1
-          fi
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - &verify_revision
-        name: Verify checked-out revision
-        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Capture the non-environment view for scope verification
-        id: scope
+          EXPECTED_TARGET: ${{ inputs.target == 'test' && 'test' || 'production' }}
+          EXPECTED_OPERATION: ${{ inputs.operation == 'PLAN' && 'PLAN' || 'APPLY' }}
+        run: test "$TARGET/$OPERATION" = "$EXPECTED_TARGET/$EXPECTED_OPERATION"
+      - name: Check selected Environment
         env:
-          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
-          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
-          DNS_ZONE_ID: ${{ vars.DNS_ZONE_ID }}
-          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
-          TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
-        run: python3 -B scripts/terraform_test_plan.py scope
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ inputs.target }}
+        run: gh api "repos/$GITHUB_REPOSITORY/environments/$TARGET" --silent
 
-  writer:
-    name: ${{ inputs.operation }} TEST ${{ github.sha }} / ${{ inputs.candidate }}
-    outputs:
-      outcome: ${{ steps.stack.outputs.outcome }}
-      product: ${{ steps.product.outcome }}
-    needs: [route, static]
-    environment: ${{ inputs.target }}
+  handoff:
+    name: Verify ${{ inputs.operation }} package for ${{ inputs.target }} / ${{ inputs.candidate }}
+    needs: settings
+    environment:
+      name: ${{ inputs.target }}
+      deployment: false
     runs-on: ubuntu-latest
-    timeout-minutes: 80
-    concurrency:
-      group: acquiring-simulator-test-writer
-      cancel-in-progress: false
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
-      id-token: write
+    env:
+      CANDIDATE: ${{ inputs.candidate }}
+      TF_VAR_candidate: ${{ inputs.candidate }}
+      CHECKPOINT_DISABLE: "1"
+      TF_IN_AUTOMATION: "true"
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Start conservative job and session budget before setup and OIDC
-        run: echo "TEST_BUDGET_START=$(cut -d. -f1 /proc/uptime)" >> "$GITHUB_ENV"
-      - *checkout
-      - *verify_revision
-      - name: Recheck reviewed bindings before requesting AWS identity
-        id: binding
-        env: &test_inputs
-          OPERATION: ${{ inputs.operation }}
-          CANDIDATE: ${{ inputs.candidate }}
+      - name: Require the protected manual caller and its candidate
+        run: |
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_WORKFLOW_REF" = pazfernando/acquiring-simulator/.github/workflows/deploy-product.yml@refs/heads/main
+          [[ "$CANDIDATE" =~ ^[1-9][0-9]*:[1-9][0-9]*:[a-f0-9]{64}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify checked-out revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Create private workspace
+        id: workspace
+        run: mkdir -m 700 "$RUNNER_TEMP/direct-bundle"
+
+      - name: Download the selected archive and verify its digest before extraction
+        env:
           GH_TOKEN: ${{ github.token }}
-          OUTSIDE_SCOPE: ${{ needs.route.outputs.outside_scope }}
-          GITHUB_REF_PROTECTED: ${{ github.ref_protected }}
-          OUTSIDE_AWS_ACCOUNT_ID: ${{ needs.route.outputs.outside_account_id }}
-          OUTSIDE_AWS_ROLE_ARN: ${{ needs.route.outputs.outside_role_arn }}
-          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
-          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
-          TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
-          BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
-          DNS_ZONE_ID: ${{ vars.DNS_ZONE_ID }}
-        run: python3 -B scripts/provision_test.py bind
+        run: |
+          cd "$RUNNER_TEMP/direct-bundle"
+          IFS=: read -r run artifact _ <<< "$CANDIDATE"
+          url="repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact"
+          gh api "$url" | jq -er --arg run "$run" --arg sha "$GITHUB_SHA" '
+            select(.expired == false and (.workflow_run.id | tostring) == $run and .workflow_run.head_sha == $sha)
+            | .digest' > archive.digest
+          gh api "$url/zip" > release.zip
+          test "$(cat archive.digest)" = "sha256:$(sha256sum release.zip | cut -d' ' -f1)"
+
+      - name: Bind the release manifest and verify the console package
+        run: |
+          cd "$RUNNER_TEMP/direct-bundle"
+          unzip -q release.zip -d bundle
+          cd bundle
+          printf '%s  release-manifest.json\n' "${CANDIDATE##*:}" | sha256sum --strict --check
+          jq -er '.packages.console | "\(.sha256)  console/console.zip", "\(.manifest_sha256)  console/artifact-manifest.json"' release-manifest.json | sha256sum --strict --check
+          chmod -R a-w .
+
+      - name: Expose only the original read-only bundle at the stack path
+        id: link
+        run: ln -sT "$RUNNER_TEMP/direct-bundle/bundle" infra/terraform-test/bundle
+
+      - name: Verify direct Lambda upload limits and seven distinct handler entries
+        run: |
+          cd infra/terraform-test/bundle/lambda
+          test "$(stat -c %s lambda.zip)" -le 52428800
+          expanded=$(unzip -p lambda.zip | wc -c)
+          test "$expanded" -lt 262144000
+          unzip -Z1 lambda.zip | sort -u | grep -Exc 'com/acquiring/simulator/adapter/aws/(Console|WsConnectAuthorizer|WsNotifier|TestAcl|TestProcessor|TestNetwork|TestIssuer)Handler\.class' | grep -qx 7
+
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
           terraform_version: 1.17.2
           terraform_wrapper: false
-      - name: Assume the existing test role
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ steps.binding.outputs.role }}
-          allowed-account-ids: ${{ steps.binding.outputs.account }}
-          aws-region: ${{ steps.binding.outputs.region }}
-          audience: sts.amazonaws.com
-          role-session-name: terraform-test-plan
-          role-duration-seconds: 2700
-          mask-aws-account-id: true
-          unset-current-credentials: true
-          translate-env-variables: false
-          action-timeout-s: 60
-      - name: Inspect or apply the private TEST plan
-        id: stack
-        env: *test_inputs
-        shell: bash
-        run: |
-          set -euCo pipefail
-          umask 077
-          [[ $GITHUB_JOB == writer && ( $OPERATION == PLAN || $OPERATION == APPLY ) ]]
-          echo "::group::Verify TEST target, candidate and private inputs"
-          coproc CHECKS { exec setsid python3 -B scripts/provision_test.py guard 3>&1 >&2; }
-          guard=$CHECKS_PID
-          exec 7<&"${CHECKS[0]}" 8>&"${CHECKS[1]}"
-          writer=${CHECKS[1]}
-          exec {writer}>&-
-          phase=preparation
-          child=
-          before=
-          cleanup() {
-            local status=$?
-            trap '' INT TERM
-            # Cancellation may arrive between the background launch and finish.
-            if [[ -n $before && $! != "$before" ]]; then child=$!; fi
-            if [[ -n $child ]]; then
-              kill -INT "$child" 2>/dev/null || :
-              wait "$child" 2>/dev/null || :
-              kill -KILL -- "-$child" 2>/dev/null || :
-            elif [[ $phase != apply && $phase != "emergency state and applied state" ]] &&
-                 (( status == 130 || status == 143 )); then
-              kill -TERM "$guard" 2>/dev/null || :
-            fi
-            exec 8>&-
-            if ! wait "$guard" && (( status == 0 )); then status=1; fi
-            echo "::endgroup::"
-            if (( status )); then
-              echo "::error::TEST $GITHUB_JOB stopped during $phase; verify the attempt privately"
-            fi
-            exit "$status"
-          }
-          trap cleanup EXIT
-          trap 'exit 130' INT
-          trap 'exit 143' TERM
-          ready() {
-            local checkpoint
-            IFS= read -r checkpoint <&7
-            [[ $checkpoint == "$1" ]]
-            phase=$1
-            echo "::endgroup::"
-            echo "::group::Terraform $phase"
-            before=$!
-          }
-          finish() {
-            child=$!
-            before=
-            local status=0
-            wait "$child" || status=$?
-            # Once Terraform exits, stop residual providers in its own group
-            # before the guard inspects state or removes scratch.
-            kill -KILL -- "-$child" 2>/dev/null || :
-            child=
-            echo "Terraform $phase: exit $status"
-            case $status in
-              130|143) echo "::error::Terraform $phase interrupted" ;;
-            esac
-            printf '%s\n' "$status" >&8
-            if (( status != 0 )) && [[ $phase:$status != plan:2 ]]; then
-              exit "$status"
-            fi
-            phase=$1
-            echo "::endgroup::"
-            echo "::group::TEST $phase"
-          }
-
-          IFS= read -r directory <&7
-          [[ $directory =~ ^test-stack-[a-z0-9_]+$ ]]
-          work=$RUNNER_TEMP/$directory
-          cd "$work/envs/stack"
-          # Remove ambient exports without putting session credentials on argv.
-          mapfile -t inherited < <(compgen -e)
-          export -n "${inherited[@]}"
-          export PATH AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
-          export HOME="$work" TMPDIR="$work" AWS_REGION=us-east-2 AWS_PAGER=''
-          export AWS_EC2_METADATA_DISABLED=true AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true
-          export TF_WORKSPACE=default TF_IN_AUTOMATION=true CHECKPOINT_DISABLE=1
-          # Restore INT for background commands and isolate each process group.
-          ready init
-          env --default-signal=INT setsid terraform init -json -input=false -lockfile=readonly -backend-config="$work/backend.tfbackend" \
-            7<&- 8>&- >"$work/init.out" 2>"$work/init.err" &
-          finish validation
-          ready validate
-          env --default-signal=INT setsid terraform validate -json 7<&- 8>&- >"$work/validate.out" 2>"$work/validate.err" &
-          finish "plan preparation"
-          ready plan
-          env --default-signal=INT setsid terraform plan -json -input=false \
-            -lock=true -lock-timeout=60s -detailed-exitcode -var-file="$work/inputs.tfvars.json" \
-            -out="$work/review.tfplan" 7<&- 8>&- >"$work/plan.out" 2>"$work/plan.err" &
-          finish "plan integrity"
-          ready show
-          env --default-signal=INT setsid terraform show -json "$work/review.tfplan" 7<&- 8>&- >"$work/show.out" 2>"$work/show.err" &
-          finish "plan classification"
-          if [[ $OPERATION == APPLY ]]; then
-            ready apply
-            env --default-signal=INT setsid terraform apply -json -input=false \
-              -lock=true -lock-timeout=60s "$work/review.tfplan" 7<&- 8>&- >"$work/apply.out" 2>"$work/apply.err" &
-            finish "emergency state and applied state"
-            ready output
-            env --default-signal=INT setsid terraform output -json 7<&- 8>&- >"$work/output.out" 2>"$work/output.err" &
-            finish "outputs, storage and cleanup"
-          fi
-          IFS= read -r result <&7
-          [[ $result == complete ]]
-      - name: Clear Terraform session before product binding
-        if: always()
-        run: printf '%s\n' AWS_ACCESS_KEY_ID= AWS_SECRET_ACCESS_KEY= AWS_SESSION_TOKEN= >> "$GITHUB_ENV"
-      - name: Allow newly enabled ZIP versioning to propagate without credentials
-        if: inputs.operation == 'APPLY' && steps.stack.outputs.propagation == 'true'
-        run: sleep 905
-      - name: Verify stack handoff and terminal authorization
-        id: terminal
-        if: inputs.operation == 'APPLY'
-        env: &product_inputs
-          OPERATION: ${{ inputs.operation }}
-          CANDIDATE: ${{ inputs.candidate }}
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REF_PROTECTED: ${{ github.ref_protected }}
-          OUTSIDE_SCOPE: ${{ needs.route.outputs.outside_scope }}
-          OUTSIDE_AWS_ACCOUNT_ID: ${{ needs.route.outputs.outside_account_id }}
-          OUTSIDE_AWS_ROLE_ARN: ${{ needs.route.outputs.outside_role_arn }}
-          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
-          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
-          TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
-          BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
-          DNS_ZONE_ID: ${{ vars.DNS_ZONE_ID }}
-          STACK: ${{ steps.stack.outcome }}
-          OUTCOME: ${{ steps.stack.outputs.outcome }}
-          RELEASE: ${{ steps.stack.outputs.release }}
-        run: python3 -B scripts/deploy_product.py bind
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
-        if: steps.terminal.outputs.role != ''
-        with:
-          role-to-assume: ${{ steps.terminal.outputs.role }}
-          allowed-account-ids: ${{ steps.terminal.outputs.account }}
-          aws-region: ${{ steps.terminal.outputs.region }}
-          audience: sts.amazonaws.com
-          role-session-name: test-release
-          role-duration-seconds: 1200
-          mask-aws-account-id: true
-          unset-current-credentials: true
-          translate-env-variables: false
-          action-timeout-s: 60
-      - name: Install synthetic backends, stage console and verify smoke
-        id: product
-        if: steps.terminal.outputs.role != ''
-        env: *product_inputs
-        run: python3 -B scripts/deploy_product.py deploy
-
-  result:
-    needs: [writer]
-    if: ${{ !cancelled() }}
-    permissions: {}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require full inspection or successful product completion
+      - name: Validate the selected Environment without providers or backend
+        working-directory: infra/terraform-test/modules/target
         env:
-          OPERATION: ${{ inputs.operation }}
-          WRITER: ${{ needs.writer.result }}
-          OUTCOME: ${{ needs.writer.outputs.outcome }}
-          PRODUCT: ${{ needs.writer.outputs.product }}
+          TF_VAR_environment: ${{ fromJSON('{"test":"test","production":"prod"}')[inputs.target] }}
+          TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}
+          TF_VAR_aws_role_arn: ${{ vars.AWS_ROLE_ARN }}
+          TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+          TF_VAR_state_bucket_arn: arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}
+          TF_VAR_state_key: ${{ vars.TF_STATE_KEY }}
+          TF_VAR_base_domain: ${{ vars.BASE_DOMAIN }}
+          TF_VAR_dns_zone_id: ${{ vars.DNS_ZONE_ID }}
+        run: terraform plan -input=false -no-color
+
+      - name: Initialize the shared stack without state access
+        working-directory: infra/terraform-test/envs/stack
+        run: terraform init -backend=false -lockfile=readonly -input=false -no-color
+
+      - name: Validate the checked-out stack
+        working-directory: infra/terraform-test/envs/stack
+        run: terraform validate -no-color
+
+      - name: Recheck the original selected release and Lambda ZIP at the stack path
+        working-directory: infra/terraform-test/modules/lambda-package
+        run: terraform plan -input=false -no-color -var="bundle=../../bundle"
+
+      - name: Stop before cloud credentials or infrastructure access
         run: |
-          case "$OPERATION:$WRITER:$OUTCOME:$PRODUCT" in
-            PLAN:success:inspected:skipped) echo "INSPECTED; no deployment" ;;
-            APPLY:success:applied:success) echo "DEPLOYED; acceptance NOT_RUN" ;;
-            PLAN:*) echo "::error::TEST inspection failed or incomplete"; exit 1 ;;
-            *) echo "::error::DEPLOYMENT_FAILED; check authorization, stack and release"; exit 1 ;;
-          esac
+          echo "::error::Offline checks only. Live PLAN and APPLY blocked pending target provenance, discovery, state, installation and authorization controls."
+          exit 1
+
+      - name: Detach the stack bundle
+        if: always() && steps.link.outcome == 'success'
+        run: unlink infra/terraform-test/bundle
+
+      - name: Remove private package workspace
+        if: always() && steps.workspace.outcome == 'success'
+        run: |
+          chmod -R u+w "$RUNNER_TEMP/direct-bundle"
+          rm -rf -- "$RUNNER_TEMP/direct-bundle"
+

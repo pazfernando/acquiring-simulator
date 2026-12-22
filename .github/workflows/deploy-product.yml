@@ -15,47 +15,43 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
-# Serialize the whole release without taking the nested test writer lock.
 concurrency:
-  group: acquiring-simulator-test-product
+  group: acquiring-simulator-${{ inputs.target }}-product
   cancel-in-progress: false
 
 jobs:
   candidate:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
     outputs:
       candidate: ${{ steps.ci.outputs.candidate }}
     steps:
-      - name: Validate TEST dispatch
+      - name: Require an exact target and operation on protected main
         env:
           TARGET: ${{ inputs.target }}
           OPERATION: ${{ inputs.operation }}
           TRUSTED: ${{ github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected }}
         run: |
-          if [[ "$TRUSTED" != true || "$TARGET" != test || ( "$OPERATION" != PLAN && "$OPERATION" != APPLY ) ]]; then
-            echo "::error::Expected target test and operation PLAN or APPLY."
-            exit 1
-          fi
+          test "$TRUSTED" = true
+          test "$GITHUB_WORKFLOW_REF" = pazfernando/acquiring-simulator/.github/workflows/deploy-product.yml@refs/heads/main
+          test "$TARGET" = test || test "$TARGET" = production
+          test "$OPERATION" = PLAN || test "$OPERATION" = APPLY
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      # Transitional read-only selector: protected push, effective gates,
+      # upload history and exact bundle. Never invoke bind or deploy.
       - id: ci
+        name: Resolve verified CI run, artifact ID and manifest SHA-256
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/deploy_product.py candidate
 
   infrastructure:
     needs: candidate
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
     uses: ./.github/workflows/terraform.yml
     with:
       target: ${{ inputs.target }}

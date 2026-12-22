@@ -26,7 +26,8 @@ from deploy_test_release import TEST_REPOSITORY, provenance_env, require_current
 from terraform_test_plan import (
     BACKENDS, BUCKET, INIT_TIMEOUT, LOCK_CLEANUP_TIMEOUT, PLAN_TIMEOUT, NoBucketPolicy, PlanError, REGION, SESSION, check_scope,
     aws_json, backend_binding, interrupted, is_sse_s3, matches, object_version, read_state, stack_inputs, strict_json,
-    TEST_VARIABLES, backend_args, verify_bucket, current_matches, SESSION_SECONDS, AWS_TIMEOUT,
+    TEST_VARIABLES, backend_args, verify_bucket, current_matches, SESSION_SECONDS, AWS_TIMEOUT, ORIGIN, fingerprint,
+    initial_outputs,
 )
 from test_terraform_root import (guard_plan, materialize, check_issuer_plan, inactive_archive,
                                  INACTIVE_B64, ISSUER, SOURCE_DENY)
@@ -480,10 +481,13 @@ def check_console_creates(changes, read, bucket, account):
         require(not versions and not deletes, "TEST console config.json history exists")
 
 
+def first_install(state):
+    return state is None or state.get("initial_inventory") is not None
+
+
 def check_plan(plan, binding, inputs, fresh, read, env, *, restrictions=None):
     """Require a consistent document on both routes. Only effects can be advisory."""
-    state = binding.get("state") or {}
-    require(fresh == (binding.get("state") is None), "inconsistent stack observation")
+    require(fresh == first_install(binding.get("state")), "inconsistent stack observation")
     require(matches(r"1\.[0-9]+", plan["format_version"]) and plan["terraform_version"] == "1.17.2"
             and plan.get("complete") is True and plan.get("errored") is False
             and plan.get("deferred_changes", []) == [] and plan.get("action_invocations", []) == []
@@ -534,9 +538,24 @@ def check_effects(plan, binding, inputs, fresh, read, env):
     creating = binding.get("create_storage", False)
     if creating or state.get("managed_storage"):
         release_storage.changes(plan, binding, creating)
-    require(not creating or fresh and not state, "unexpected storage transition")
+    require(not creating or fresh, "unexpected storage transition")
+    retained = state.get("initial_inventory")
+    if retained is not None:
+        prior = (plan.get("prior_state") or {}).get("values", {})
+        root = prior.get("root_module", {})
+        old = [r for module in [root, *root.get("child_modules", [])]
+               for r in module.get("resources", []) if r["mode"] != "data"]
+        previous = {name: {"value": change["before"]} for name, change in plan.get("output_changes", {}).items()
+                    if change.get("before") is not None}
+        require(initial_outputs(prior.get("outputs", {}), inputs["base_domain"])
+                and initial_outputs(previous, inputs["base_domain"])
+                and not any(m.get("child_modules") for m in root.get("child_modules", []))
+                and [r["address"] for r in old] == list(retained)
+                and all(r["mode"] == "managed" and r["type"] == "random_password"
+                        and fingerprint(r["values"]) == retained[ORIGIN]
+                        for r in old), "unexpected prior TEST inventory")
     if binding.get("product"):
-        require(not state.get("incomplete_storage") and not state.get("storage_only") and state.get("journal", True),
+        require(not state.get("incomplete_storage") and not state.get("storage_only") and (fresh or state.get("journal", True)),
                 "incomplete protected storage or missing journal; reconcile privately")
         targets = {r["address"]: r["change"].get("after") or {} for r in plan["resource_changes"]}
         creating_ingress = any(r["address"] == "module.network.aws_vpc_security_group_ingress_rule.app_from_alb"
@@ -566,6 +585,20 @@ def check_effects(plan, binding, inputs, fresh, read, env):
             continue
         create = actions == ["create"]
         before, after = change["before"], change["after"]
+        if retained is not None and (address == ORIGIN or item["type"] == "random_password"):
+            require(address == ORIGIN and item["type"] == "random_password" and "deposed" not in item
+                    and actions == (["no-op"] if retained else ["create"]), "unexpected TEST origin change")
+        if retained and address == ORIGIN:
+            projected = [r["values"] for r in plan["planned_values"]["root_module"]["resources"]
+                         if r["address"] == ORIGIN]
+            require(fingerprint(before) == retained[ORIGIN]
+                    and len(projected) == 1 and isinstance(projected[0], dict)
+                    and all(same_value(projected[0][key], before[key]) for key in projected[0].keys() & before.keys())
+                    and not release_storage.pending(change.get("after_unknown", {}))
+                    and all(change.get(side, {}).get("result") is True
+                            for side in ("before_sensitive", "after_sensitive")), "unverified TEST origin password")
+            changes[address] = actions
+            continue
         if (creating or state.get("managed_storage")) and address == item["type"] + ".release" and item["type"] in release_storage.KINDS:
             changes[address] = actions
             continue
@@ -663,6 +696,8 @@ def check_effects(plan, binding, inputs, fresh, read, env):
             require("/releases/test/" not in after["code"] and
                     (create or "/releases/test/" not in before["code"]),
                     "manual provisioning cannot switch the active console release")
+    if retained is not None:
+        require(ORIGIN in changes, "missing TEST origin password")
     if binding.get("product"):
         check_console_creates(changes, read, inputs["console_bucket_name"], binding["account"])
     require(set(RELEASE_FUNCTIONS) | {CONSOLE_SWITCH} <= changes.keys(), "missing stack release resources")
@@ -692,10 +727,6 @@ def verify_installs(environ, work, read, installs, plan_run, account):
             and artifact["key"] == f"releases/test/{manifest}/lambda.zip", "unexpected candidate object")
     path, _, _ = candidate_zip(work, environ["GITHUB_SHA"], run, artifact_id, manifest)
     require(verify_artifact(read, path, artifact, account) == artifact, "candidate checksum differs from plan")
-
-
-def fingerprint(payload):
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def github(path):
@@ -1060,10 +1091,10 @@ def run_stack(environ, binding, inputs, plan_run):
         if binding.get("product"):
             require(backend_snapshot(binding) == binding["discovery"], "backend protections changed")
         observed = observe_backend(read, env, work, binding, bucket_args, located=True)
-        require(observed is not None or not ((inputs.get("enable_test_live_trace") and not binding.get("product"))
+        initial_stack = first_install(observed)
+        require(not initial_stack or not ((inputs.get("enable_test_live_trace") and not binding.get("product"))
                                              or inputs.get("test_console_release_sha256")),
                 "initial stack must leave LIVE and console release inactive")
-        initial_stack = observed is None
         product = binding.get("product")
         inspection = bool(product and standalone)
         restrictions = [] if inspection else None
@@ -1139,7 +1170,7 @@ def run_stack(environ, binding, inputs, plan_run):
                 bootstrap_scope.get().cache_clear()
             require(backend_snapshot(binding) == binding["discovery"], "backend protections changed")
         require(operation(environ) == plan_run, "inactive plan run")
-        if product and (incomplete or (observed or {}).get("journal") is False):
+        if product and (incomplete or not initial_stack and observed.get("journal") is False):
             message = "incomplete protected storage or missing journal; reconcile privately"
             require(inspection, message)
             restrictions.append(message)

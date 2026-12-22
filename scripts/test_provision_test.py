@@ -2782,6 +2782,107 @@ class StackDispatch(unittest.TestCase):
         self.assertNotIn("apply", self.verbs)
         self.assertFalse(self.objects)
 
+    def test_reconciled_empty_install(self):
+        self.reconciled_install(empty=True)
+
+    def test_reconciled_password_install(self):
+        self.reconciled_install(empty=False)
+
+    def test_reconciled_derived_outputs(self):
+        self.reconciled_install(empty=True, derived=True)
+
+    def reconciled_install(self, empty, derived=False):
+        import terraform_test_plan as config
+        prior = deploy_product.prior_installation
+        self.product_route(full=True)
+        self.prior.side_effect = prior
+        self.state, self.missing_storage = "v1", True
+        post = provision.read_state
+        secret = "Aa12" * 12
+        attrs = dict(id="none", result=secret, length=48, special=False)
+        password = dict(mode="managed", type="random_password", name="origin_verify",
+                        provider='provider["registry.terraform.io/hashicorp/random"]',
+                        instances=[dict(attributes=attrs)])
+        data = dict(mode="data", type="aws_region", name="current", module="module.network",
+                    provider='provider["registry.terraform.io/hashicorp/aws"]',
+                    instances=[dict(attributes=dict(name="us-east-2"))])
+        snapshot = dict(version=4, serial=2, lineage=self.lineage, outputs={}, resources=[] if empty else [data, password])
+        if derived:
+            urls = dict(console_url="https://console.test.example", issuer_url="https://auth.test.example/realms/acq-test",
+                        ws_url="wss://ws.test.example", acl_api_url="https://acl.test.example",
+                        processor_api_url="https://processor.test.example")
+            snapshot["outputs"] = {key: dict(type="string", value=url) for key, url in urls.items()}
+
+        def read(env, stage, service, action, *args, **kwargs):
+            if service == "iam" and action == "get-role-policy":
+                raise config.MissingIssuerSource("absent")
+            if stage not in ("Existing test state", "Test state read"):
+                return self.aws(env, stage, service, action, *args, **kwargs)
+            body = json.dumps(snapshot).encode()
+            head = dict(ContentLength=len(body), VersionId="v1", ServerSideEncryption="AES256")
+            if action == "get-object":
+                Path(args[-1]).write_bytes(body)
+                head["ContentRange"] = f"bytes 0-{len(body)-1}/{len(body)}"
+            return head
+
+        def render(args, **kwargs):
+            if args[0] != "terraform" or args[2] != "show":
+                return self.tool(args, **kwargs)
+            with patch.object(self, "state", None):
+                result = self.tool(args, **kwargs)
+            plan = json.loads(result.stdout)
+            plan["output_changes"]["issuer_key_sha256"].update(after=None, after_unknown=True)
+            old = plan["prior_state"]["values"]["root_module"]["resources"]
+            row = next(r for r in plan["resource_changes"] if r["type"] == "random_password")
+            if empty:
+                old.clear()
+                if derived:
+                    plan["prior_state"]["values"]["outputs"] = snapshot["outputs"]
+                    for key, url in urls.items():
+                        plan["output_changes"][key].update(before=url, after=url, actions=["no-op"])
+                        plan["planned_values"]["outputs"][key]["value"] = url
+                if fault == "tables":
+                    plan["output_changes"]["table_names"].update(actions=["update"], before={"events": "old"})
+            else:
+                old[0]["values"] = attrs
+                row["change"].update(actions=["no-op"], before=attrs, after=attrs,
+                                     before_sensitive={"result": True}, after_sensitive={"result": True})
+                if fault == "omit":
+                    plan["resource_changes"].remove(row)
+                elif fault == "tamper":
+                    row["change"].update(before=attrs | {"result": "B"*48}, after=attrs | {"result": "B"*48})
+                elif fault == "expose":
+                    row["change"]["after_sensitive"].clear()
+                elif fault == "replace":
+                    row["change"].update(actions=["delete", "create"])
+                elif fault == "projection":
+                    projected = plan["planned_values"]["root_module"]["resources"]
+                    next(r for r in projected if r["address"] == config.ORIGIN)["values"] = attrs | {"result": "Bb34"*12}
+                elif fault:
+                    row["change"].update(actions=[fault], after=None, before=attrs)
+            result.stdout = json.dumps(plan).encode()
+            return result
+
+        with (patch.object(config, "aws_json", read), patch.object(provision, "aws_json", read),
+              patch.object(provision, "read_state", lambda *a: (post if self.state == "v2" else config.read_state)(*a)),
+              patch.object(provision.subprocess, "run", render)):
+            if empty and not derived:
+                fault = "tables"
+                with self.subTest(fault=fault):
+                    self.dispatch("execute", 1, OPERATION="APPLY")
+                    self.assertNotIn("apply", self.verbs)
+            if not empty:
+                for fault in ("omit", "tamper", "expose", "forget", "replace", "projection"):
+                    with self.subTest(fault=fault):
+                        log = self.dispatch("execute", 1, OPERATION="APPLY")
+                        self.assertIn("TEST origin", log)
+                        self.assertNotIn(secret, log)
+                        self.assertNotIn("apply", self.verbs)
+            fault = None
+            self.assertNotIn(secret, self.dispatch("execute", OPERATION="APPLY"))
+        self.assertEqual(self.verbs.count("apply"), 1)
+        self.assertNotIn(secret, (self.work / "summary").read_text())
+
     def test_first_storage_and_stack_one_review(self):
         prior_installation = deploy_product.prior_installation
         self.product_route(full=True)

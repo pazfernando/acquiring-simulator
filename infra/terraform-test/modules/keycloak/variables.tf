@@ -1,4 +1,4 @@
-variable "realm_path" {
+variable "realm_json" {
   type = string
 }
 

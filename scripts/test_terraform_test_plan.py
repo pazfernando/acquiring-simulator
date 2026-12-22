@@ -416,6 +416,40 @@ class BackendTests(unittest.TestCase):
 
         return respond
 
+    def test_reconciled_inventory_checks_origin_minima(self):
+        snapshot = json.loads(self.body)
+        for secret in ("a"*48, "Aa1"*3 + "1"*39, "Aa"*24):
+            with self.subTest():
+                attrs = dict(id="none", length=48, special=False, result=secret,
+                             min_upper=8, min_lower=8, min_numeric=8)
+                password = dict(mode="managed", type="random_password", name="origin_verify",
+                                provider='provider["registry.terraform.io/hashicorp/random"]',
+                                instances=[dict(attributes=attrs)])
+                self.body = json.dumps(snapshot | dict(resources=[password], outputs={})).encode()
+                self.head["ContentLength"] = len(self.body)
+                with tempfile.TemporaryDirectory() as work, patch.object(plan, "aws_json", self.responses()):
+                    state = plan.read_state({}, BINDING | {"product": "fixture"}, work)
+                self.assertIsNone(state.get("initial_inventory"))
+
+    def test_partial_or_conflicting_inventory_never_qualifies_for_installation(self):
+        snapshot = json.loads(self.body)
+        password = dict(mode="managed", type="random_password", name="origin_verify",
+                        provider='provider["registry.terraform.io/hashicorp/random"]',
+                        instances=[dict(attributes=dict(id="none", length=48, special=False, result="Aa12"*12))])
+        partial = dict(mode="managed", type="aws_vpc", name="this", module="module.network",
+                       instances=[dict(attributes=dict(id="vpc-fixture"))])
+        for rows, outputs in (([], None), ([], {"acl_api_id": {"value": "old"}}),
+                              ([password, partial], {}), ([partial | {"instances": []}], {}),
+                              ([password, password], {}), ([password | {"module": "module.other"}], {}),
+                              ([password | {"provider": "unknown"}], {}),
+                              ([password | {"instances": [password["instances"][0] | {"status": "tainted"}]}], {})):
+            self.body = json.dumps(snapshot | dict(resources=rows, outputs=outputs)).encode()
+            self.head["ContentLength"] = len(self.body)
+            with tempfile.TemporaryDirectory() as work, patch.object(plan, "aws_json", self.responses()):
+                state = plan.read_state({}, BINDING | {"product": "fixture"}, work)
+            self.assertIsNone(state.get("initial_inventory"))
+            self.assertNotIn("Aa12", str(state))
+
     def test_expected_owner_version_encryption_and_exact_state_read(self):
         with (tempfile.TemporaryDirectory() as directory,
               patch.object(plan, "aws_json", side_effect=self.responses()) as aws):

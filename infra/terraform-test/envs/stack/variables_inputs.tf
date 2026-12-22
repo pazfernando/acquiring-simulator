@@ -1,54 +1,13 @@
-variable "console_audience" {
-  description = "Console API audience (resource-server identifier). Deployment input."
-  type        = string
-}
-
-
-
-variable "ws_audience" {
-  description = "WebSocket API audience."
-  type        = string
-}
-
-variable "demo_subject" {
-  description = "The single demo subject shared by the HTTP and WebSocket authorizers."
-  type        = string
-}
-
-
-
-
-
-variable "acl_backend_lambda_invoke_arn" {
-  description = "Invoke ARN of the ACL backend Lambda."
-  type        = string
-}
-
-variable "acl_backend_lambda_name" {
-  description = "Name of the ACL backend Lambda."
-  type        = string
-}
-
-variable "processor_backend_lambda_invoke_arn" {
-  description = "Invoke ARN of the processor backend Lambda (ISO C2 boundary)."
-  type        = string
-}
-
-variable "processor_backend_lambda_name" {
-  description = "Name of the processor backend Lambda."
-  type        = string
-}
-
-
-
-
-
-variable "keycloak_image_digest" {
-  description = "Keycloak image pinned by digest (@sha256:...). Deployment input."
-  type        = string
+# The same CI selection as the provider-free package check, not a new setting.
+variable "candidate" {
+  type = string
 }
 
 variable "bootstrap_admin_secret_arn" {
+  validation {
+    condition     = var.bootstrap_admin_secret_arn == null
+    error_message = "Do not grant bootstrap administrator access."
+  }
   description = "Optional Secrets Manager ARN with one-time bootstrap admin credentials (JSON username/password)."
   type        = string
   default     = null
@@ -126,12 +85,6 @@ variable "event_ttl_attribute" {
   default     = null
 }
 
-variable "connections_ttl_attribute" {
-  description = "Optional DynamoDB TTL attribute for connection records (null disables TTL)."
-  type        = string
-  default     = null
-}
-
 variable "log_retention_days" {
   description = "Log retention (owner direction: one week)."
   type        = number
@@ -147,25 +100,6 @@ variable "alarm_topic_arn" {
   description = "Optional SNS topic for alarm actions. No contact is invented."
   type        = string
   default     = null
-}
-
-
-
-variable "enable_test_live_trace" {
-  description = "Opt-in test WebSocket routes and EVENT stream; requires separate hosted verification."
-  type        = bool
-  default     = false
-}
-
-variable "test_live_demo_context" {
-  description = "Synthetic demo terminal represented by the current test mandate."
-  type = object({
-    acquirerRef = string
-    merchantRef = string
-    terminalRef = string
-    currency    = string
-  })
-  default = null
 }
 
 variable "test_console_release_sha256" {

@@ -18,21 +18,10 @@ variable "certificate_arn" {
   type        = string
 }
 
-
-
 variable "backend_lambda_invoke_arn" {
   description = "Invoke ARN of the backend Lambda that implements this service boundary."
   type        = string
 }
-
-variable "backend_lambda_name" {
-  description = "Name of the backend Lambda, for the invoke permission."
-  type        = string
-}
-
-
-
-
 
 variable "stage_name" {
   description = "API stage name."
@@ -70,13 +59,3 @@ variable "tags" {
 }
 variable "test_authority" { type = object({ registry_arn = string }) }
 
-variable "test_backend_version" {
-  description = "Numeric published backend version required for the test invoke permission."
-  type        = string
-  default     = null
-
-  validation {
-    condition     = var.test_backend_version == null || can(regex("^[1-9][0-9]*$", var.test_backend_version))
-    error_message = "Test backend must use a numeric published Lambda version."
-  }
-}

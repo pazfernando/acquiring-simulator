@@ -1,6 +1,6 @@
 locals {
   realm_url  = "https://${var.auth_fqdn}/realms/${var.realm_name}"
-  realm_json = file(var.realm_path)
+  realm_json = var.realm_json
   db_host    = aws_rds_cluster.keycloak.endpoint
 }
 
@@ -187,6 +187,19 @@ resource "aws_ecs_task_definition" "keycloak" {
     cpu_architecture        = var.task_cpu_architecture
   }
 
+  lifecycle {
+    precondition {
+      condition = try(
+        jsondecode(local.realm_json).realm == var.realm_name &&
+        (var.realm_name == "acq-test" || (
+          jsondecode(local.realm_json).enabled == false &&
+          length(setsubtract(keys(jsondecode(local.realm_json)), ["realm", "enabled", "sslRequired"])) == 0
+        )), false
+      )
+      error_message = "Realm must match the target. Do not import TEST presenter identities into production."
+    }
+  }
+
   container_definitions = jsonencode([
     {
       name      = "keycloak"
@@ -194,7 +207,7 @@ resource "aws_ecs_task_definition" "keycloak" {
       essential = true
 
       entryPoint = ["/bin/bash", "-ec"]
-      command    = ["umask 077; mkdir -p /opt/keycloak/data/import; printf '%s' \"$1\" > /opt/keycloak/data/import/acq-test-realm.json; exec /opt/keycloak/bin/kc.sh start --import-realm", "test-import", local.realm_json]
+      command    = ["umask 077; mkdir -p /opt/keycloak/data/import; printf '%s' \"$1\" > /opt/keycloak/data/import/${var.realm_name}-realm.json; exec /opt/keycloak/bin/kc.sh start --import-realm", "${trimprefix(var.realm_name, "acq-")}-import", local.realm_json]
 
       portMappings = [
         { containerPort = 8080, protocol = "tcp" },
@@ -298,9 +311,9 @@ resource "aws_lb_listener" "https" {
 
 locals {
   allowed_paths = [
-    "/realms/acq-test/protocol/openid-connect/*",
-    "/realms/acq-test/login-actions/*",
-    "/realms/acq-test/.well-known/*",
+    "/realms/${var.realm_name}/protocol/openid-connect/*",
+    "/realms/${var.realm_name}/login-actions/*",
+    "/realms/${var.realm_name}/.well-known/*",
     "/resources/*",
     "/.well-known/*",
   ]
@@ -350,9 +363,10 @@ resource "aws_ecs_service" "keycloak" {
   health_check_grace_period_seconds = 60
 
   network_configuration {
-    subnets          = var.public_subnet_ids
+    # The public task exception is TEST-only. No production egress is provisioned.
+    subnets          = var.realm_name == "acq-test" ? var.public_subnet_ids : var.private_subnet_ids
     security_groups  = [var.app_security_group_id]
-    assign_public_ip = true
+    assign_public_ip = var.realm_name == "acq-test"
   }
 
   load_balancer {
