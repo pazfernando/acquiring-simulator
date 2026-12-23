@@ -12,11 +12,6 @@ variable "environment" {
   }
 }
 
-variable "availability_zones" {
-  description = "Two AZs in aws_region. Deployment input."
-  type        = list(string)
-}
-
 variable "dns_zone_id" { type = string }
 
 variable "state_bucket_arn" {
@@ -27,11 +22,6 @@ variable "state_bucket_arn" {
 variable "state_key" {
   description = "Exact default workspace key configured in the backend."
   type        = string
-}
-
-variable "legacy_state_bucket_names" {
-  description = "Base: reviewed historical state bucket inventory; confirm absence before supplying an empty set. Isolated TEST: known exclusions only; empty means none known."
-  type        = set(string)
 }
 
 variable "github_oidc_subject" {

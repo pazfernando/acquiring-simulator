@@ -58,11 +58,41 @@ resource "random_password" "origin_verify" {
   min_numeric = 8
 }
 
+data "aws_availability_zones" "standard" {
+  state = "available"
+
+  filter {
+    name   = "zone-type"
+    values = ["availability-zone"]
+  }
+}
+
+locals {
+  # The network module requires exactly two; never pad incomplete discovery.
+  available_zones = sort(distinct([
+    for zone in data.aws_availability_zones.standard.names : zone if can(regex("^us-east-2[a-z]$", zone))
+  ]))
+}
+
+# Keep both subnet tiers on their original indexes as new zones become available.
+resource "terraform_data" "network_zones" {
+  input = slice(local.available_zones, 0, min(2, length(local.available_zones)))
+
+  lifecycle {
+    ignore_changes = [input]
+
+    postcondition {
+      condition     = length(self.input) == 2 && length(setintersection(self.input, local.available_zones)) == 2
+      error_message = "Both selected network zones must be distinct and available. Check discovery and state before retrying."
+    }
+  }
+}
+
 module "network" {
   source = "../../modules/network"
 
   name_prefix             = local.name_prefix
-  availability_zones      = var.availability_zones
+  availability_zones      = terraform_data.network_zones.input
   create_nat_gateways     = false
   flow_log_retention_days = var.log_retention_days
   tags                    = local.common_tags
@@ -83,17 +113,16 @@ module "data" {
 module "identity" {
   source = "../../modules/identity"
 
-  name_prefix               = local.name_prefix
-  environment               = var.environment
-  aws_account_id            = var.aws_account_id
-  state_bucket_arn          = var.state_bucket_arn
-  state_key                 = var.state_key
-  legacy_state_bucket_names = var.legacy_state_bucket_names
-  console_bucket_name       = local.console_bucket_name
-  github_oidc_subject       = var.github_oidc_subject
-  create_oidc_provider      = var.create_oidc_provider
-  oidc_provider_arn         = var.existing_oidc_provider_arn
-  tags                      = local.common_tags
+  name_prefix          = local.name_prefix
+  environment          = var.environment
+  aws_account_id       = var.aws_account_id
+  state_bucket_arn     = var.state_bucket_arn
+  state_key            = var.state_key
+  console_bucket_name  = local.console_bucket_name
+  github_oidc_subject  = var.github_oidc_subject
+  create_oidc_provider = var.create_oidc_provider
+  oidc_provider_arn    = var.existing_oidc_provider_arn
+  tags                 = local.common_tags
 }
 
 module "api" {

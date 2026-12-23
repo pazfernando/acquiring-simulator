@@ -46,17 +46,6 @@ variable "console_bucket_name" {
   }
 }
 
-variable "legacy_state_bucket_names" {
-  description = "Base: reviewed historical state bucket inventory, explicitly supplied even when empty. Isolated TEST: known exclusions only; empty means none known."
-  type        = set(string)
-  nullable    = false
-
-  validation {
-    condition     = alltrue([for bucket in var.legacy_state_bucket_names : can(regex("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", bucket))])
-    error_message = "Use literal historical state bucket names."
-  }
-}
-
 variable "github_oidc_subject" {
   description = "Exact OIDC subject GitHub emits for this repository and environment (classic or immutable form). No wildcard is accepted."
   type        = string

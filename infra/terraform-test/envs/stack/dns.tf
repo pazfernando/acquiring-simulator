@@ -1,10 +1,26 @@
+data "aws_route53_zone" "public" {
+  zone_id      = var.dns_zone_id
+  private_zone = false
+
+  lifecycle {
+    precondition {
+      condition     = can(regex("^Z[A-Z0-9]{1,32}$", var.dns_zone_id))
+      error_message = "A hosted zone ID is required for a scoped lookup."
+    }
+    postcondition {
+      condition     = self.zone_id == var.dns_zone_id && self.private_zone == false && lower(trimsuffix(self.name, ".")) == var.base_domain
+      error_message = "The selected ID must identify the exact public zone for the base domain."
+    }
+  }
+}
+
 locals {
   # Fixed, documented CloudFront alias hosted-zone id.
   cloudfront_hosted_zone_id = "Z2FDTNDATAQYW2"
 }
 
 resource "aws_route53_record" "console_a" {
-  zone_id = var.dns_zone_id
+  zone_id = data.aws_route53_zone.public.zone_id
   name    = local.hosts.console
   type    = "A"
 
@@ -16,7 +32,7 @@ resource "aws_route53_record" "console_a" {
 }
 
 resource "aws_route53_record" "console_aaaa" {
-  zone_id = var.dns_zone_id
+  zone_id = data.aws_route53_zone.public.zone_id
   name    = local.hosts.console
   type    = "AAAA"
 
@@ -28,7 +44,7 @@ resource "aws_route53_record" "console_aaaa" {
 }
 
 resource "aws_route53_record" "auth_a" {
-  zone_id = var.dns_zone_id
+  zone_id = data.aws_route53_zone.public.zone_id
   name    = local.hosts.auth
   type    = "A"
 
@@ -40,7 +56,7 @@ resource "aws_route53_record" "auth_a" {
 }
 
 resource "aws_route53_record" "ws_a" {
-  zone_id = var.dns_zone_id
+  zone_id = data.aws_route53_zone.public.zone_id
   name    = local.hosts.ws
   type    = "A"
 
@@ -52,7 +68,7 @@ resource "aws_route53_record" "ws_a" {
 }
 
 resource "aws_route53_record" "api_a" {
-  zone_id = var.dns_zone_id
+  zone_id = data.aws_route53_zone.public.zone_id
   name    = local.hosts.api
   type    = "A"
 
@@ -64,7 +80,7 @@ resource "aws_route53_record" "api_a" {
 }
 
 resource "aws_route53_record" "acl_a" {
-  zone_id = var.dns_zone_id
+  zone_id = data.aws_route53_zone.public.zone_id
   name    = local.hosts.acl
   type    = "A"
 
@@ -76,7 +92,7 @@ resource "aws_route53_record" "acl_a" {
 }
 
 resource "aws_route53_record" "processor_a" {
-  zone_id = var.dns_zone_id
+  zone_id = data.aws_route53_zone.public.zone_id
   name    = local.hosts.processor
   type    = "A"
 

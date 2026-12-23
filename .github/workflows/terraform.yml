@@ -56,7 +56,7 @@ jobs:
       actions: read
     env:
       CANDIDATE: ${{ inputs.candidate }}
-      TF_VAR_candidate: ${{ inputs.candidate }}
+      TF_WORKSPACE: default
       CHECKPOINT_DISABLE: "1"
       TF_IN_AUTOMATION: "true"
     defaults:
@@ -119,39 +119,80 @@ jobs:
           terraform_wrapper: false
       - name: Validate the selected Environment without providers or backend
         working-directory: infra/terraform-test/modules/target
-        env:
+        env: &target
+          TF_DATA_DIR: &data_dir ${{ runner.temp }}/direct-bundle/stack-data
+          TF_VAR_candidate: &candidate_id ${{ inputs.candidate }}
           TF_VAR_environment: ${{ fromJSON('{"test":"test","production":"prod"}')[inputs.target] }}
           TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}
           TF_VAR_aws_role_arn: ${{ vars.AWS_ROLE_ARN }}
           TF_VAR_aws_region: ${{ vars.AWS_REGION }}
-          TF_VAR_state_bucket_arn: arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}
-          TF_VAR_state_key: ${{ vars.TF_STATE_KEY }}
+          TF_VAR_state_bucket_arn: &state_bucket_arn arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}
+          TF_VAR_state_key: &state_key ${{ vars.TF_STATE_KEY }}
           TF_VAR_base_domain: ${{ vars.BASE_DOMAIN }}
           TF_VAR_dns_zone_id: ${{ vars.DNS_ZONE_ID }}
-        run: terraform plan -input=false -no-color
+        run: terraform plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/target.log" 2>&1
+
+      # Actions string comparisons ignore case. Only this exact bucket has an approved region.
+      - name: Require the bucket pinned in state.tfbackend
+        env:
+          TF_VAR_state_bucket_arn: *state_bucket_arn
+        run: test "$TF_VAR_state_bucket_arn" = arn:aws:s3:::acq-sim-tfstate-650251690024-us-east-1-an
 
       - name: Initialize the shared stack without state access
-        working-directory: infra/terraform-test/envs/stack
-        run: terraform init -backend=false -lockfile=readonly -input=false -no-color
+        working-directory: &stack infra/terraform-test/envs/stack
+        run: terraform init -backend=false -lockfile=readonly -input=false -no-color > "$RUNNER_TEMP/direct-bundle/offline-init.log" 2>&1
 
       - name: Validate the checked-out stack
-        working-directory: infra/terraform-test/envs/stack
-        run: terraform validate -no-color
+        working-directory: *stack
+        run: &validate terraform validate -no-color > "$RUNNER_TEMP/direct-bundle/validate.log" 2>&1
 
       - name: Recheck the original selected release and Lambda ZIP at the stack path
-        working-directory: infra/terraform-test/modules/lambda-package
-        run: terraform plan -input=false -no-color -var="bundle=../../bundle"
+        working-directory: &package infra/terraform-test/modules/lambda-package
+        env: &candidate
+          TF_VAR_candidate: *candidate_id
+        run: &verify terraform plan -input=false -no-color -var="bundle=../../bundle" > "$RUNNER_TEMP/direct-bundle/package.log" 2>&1
 
       - name: Stop before cloud credentials or infrastructure access
         run: |
-          echo "::error::Offline checks only. Live PLAN and APPLY blocked pending target provenance, discovery, state, installation and authorization controls."
+          echo "::error::Offline only. Both operations blocked pending settings provenance, credentials and caller verification, state continuity, discovery inputs, installation ownership, plan protection and effects review, and target approvals."
           exit 1
+
+      # Unreachable for both operations. No credentials granted or discovery values invented.
+      - name: Initialize the selected backend without migration
+        working-directory: *stack
+        env: &backend
+          TF_DATA_DIR: *data_dir
+          TF_VAR_state_key: *state_key
+        run: terraform init -backend-config=state.tfbackend -backend-config="key=$TF_VAR_state_key" -lockfile=readonly -input=false -no-color > "$RUNNER_TEMP/direct-bundle/init.log" 2>&1
+
+      - name: Validate the initialized stack
+        working-directory: *stack
+        env: *backend
+        run: *validate
+
+      - name: Create one fresh private full plan for this attempt
+        working-directory: *stack
+        env: *target
+        run: terraform plan -input=false -lock=true -no-color -out="$RUNNER_TEMP/direct-bundle/stack.tfplan" > "$RUNNER_TEMP/direct-bundle/plan.log" 2>&1
+
+      # Ownership, actual effects and applicable authorizations must be established before writes.
+      - name: Recheck the selected manifest and Lambda ZIP immediately before apply
+        if: success() && inputs.operation == 'APPLY'
+        working-directory: *package
+        env: *candidate
+        run: *verify
+
+      - name: Apply only this attempt's saved plan
+        if: success() && inputs.operation == 'APPLY'
+        working-directory: *stack
+        env: *backend
+        run: terraform apply -input=false -lock=true -no-color "$RUNNER_TEMP/direct-bundle/stack.tfplan" > "$RUNNER_TEMP/direct-bundle/apply.log" 2>&1
 
       - name: Detach the stack bundle
         if: always() && steps.link.outcome == 'success'
         run: unlink infra/terraform-test/bundle
 
-      - name: Remove private package workspace
+      - name: Remove private bundle, backend metadata, logs and any saved plan
         if: always() && steps.workspace.outcome == 'success'
         run: |
           chmod -R u+w "$RUNNER_TEMP/direct-bundle"
