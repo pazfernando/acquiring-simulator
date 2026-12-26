@@ -63,39 +63,65 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ inputs.target }}
+          # Effective queue-time snapshot for this personal repository, not live inventory.
+          # Match JSON keys (including empty values); require the same separator for
+          # selected keys so an unexpected serialization fails closed. contains ignores case.
+          SELECTED_KEYS: >-
+            ${{ contains(toJSON(vars), format('"{0}_AWS_ACCOUNT_ID":', inputs.target)) &&
+                contains(toJSON(vars), format('"{0}_AWS_REGION":', inputs.target)) &&
+                contains(toJSON(vars), format('"{0}_AWS_ROLE_ARN":', inputs.target)) &&
+                contains(toJSON(vars), format('"{0}_TF_STATE_BUCKET":', inputs.target)) &&
+                contains(toJSON(vars), format('"{0}_TF_STATE_KEY":', inputs.target)) &&
+                contains(toJSON(vars), format('"{0}_TF_STATE_REGION":', inputs.target)) &&
+                contains(toJSON(vars), format('"{0}_BASE_DOMAIN":', inputs.target)) &&
+                contains(toJSON(vars), format('"{0}_DNS_ZONE_ID":', inputs.target)) }}
+          FLAT_KEYS: >-
+            ${{ contains(toJSON(vars), '"AWS_ACCOUNT_ID":') ||
+                contains(toJSON(vars), '"AWS_REGION":') ||
+                contains(toJSON(vars), '"AWS_ROLE_ARN":') ||
+                contains(toJSON(vars), '"TF_STATE_BUCKET":') ||
+                contains(toJSON(vars), '"TF_STATE_KEY":') ||
+                contains(toJSON(vars), '"TF_STATE_REGION":') ||
+                contains(toJSON(vars), '"BASE_DOMAIN":') ||
+                contains(toJSON(vars), '"DNS_ZONE_ID":') }}
         run: |
           set -euo pipefail
-          trap 'rc=$?; trap - ERR; echo "::error::Promotion admission rejected: live Environment, ruleset, workflow or variable controls invalid." >&2; exit $rc' ERR
+          if [[ $SELECTED_KEYS != true || $FLAT_KEYS != false ]]; then
+            echo "::error::Promotion admission rejected: missing target or conflicting flat variable names." >&2
+            exit 1
+          fi
+          # Only fixed operation labels reach the log, including on parser failures.
+          exec 3>&2 2>/dev/null
+          operation="control setup"
+          trap 'rc=$?; echo "::error::Promotion admission rejected: $operation invalid response." >&3; exit "$rc"' ERR
+          read_control() {
+            operation=$1
+            shift
+            if ! gh api "$@"; then
+              echo "::error::Promotion admission rejected: $operation request denied or failed." >&3
+              exit 1
+            fi
+          }
           repo="repos/$GITHUB_REPOSITORY"
           case "$TARGET" in
-            test) caller="deploy-product.yml"; prefix="TEST" ;;
-            prod) caller="release-promotion.yml"; prefix="PROD" ;;
+            test) caller="deploy-product.yml" ;;
+            prod) caller="release-promotion.yml" ;;
             *) exit 1 ;;
           esac
           work=$(mktemp -d "$RUNNER_TEMP/controls.XXXXXXXX")
           trap 'rm -rf -- "$work"' EXIT
 
-          gh api "$repo/actions/runs/$GITHUB_RUN_ID" > "$work/run.json"
+          read_control "workflow run" "$repo/actions/runs/$GITHUB_RUN_ID" > "$work/run.json"
           jq -e --argjson attempt "$GITHUB_RUN_ATTEMPT" --arg event "$GITHUB_EVENT_NAME" --arg path ".github/workflows/$caller" '
             .repository.id == 1464183820 and .head_repository.id == 1464183820
             and .path == $path and .event == $event and .run_attempt == $attempt
             and (.workflow_id | numbers | . > 0)' "$work/run.json" > /dev/null
           wid=$(jq -er '.workflow_id' "$work/run.json")
-          gh api "$repo/actions/workflows/$caller" > "$work/workflow.json"
+          read_control "caller workflow" "$repo/actions/workflows/$caller" > "$work/workflow.json"
           jq -e --argjson wid "$wid" --arg path ".github/workflows/$caller" '
             .path == $path and .state == "active" and .id == $wid' "$work/workflow.json" > /dev/null
 
-          gh api "$repo/actions/variables?per_page=100" --paginate --slurp > "$work/variables.json"
-          base=(AWS_ACCOUNT_ID AWS_REGION AWS_ROLE_ARN TF_STATE_BUCKET TF_STATE_KEY TF_STATE_REGION BASE_DOMAIN DNS_ZONE_ID)
-          base_json=$(printf '%s\n' "${base[@]}" | jq -R . | jq -s .)
-          jq -e --arg prefix "$prefix" --argjson base "$base_json" '
-            [.[] | .variables[]? | .name] as $names
-            | select(($names | length) == ($names | unique | length))
-            | select($base | all(. as $b | ($names | index($prefix + "_" + $b)) != null))
-            | select($base | all(. as $b | ($names | index($b)) == null))
-          ' "$work/variables.json" > /dev/null
-
-          gh api "$repo/environments/$TARGET" > "$work/environment.json"
+          read_control "Environment" "$repo/environments/$TARGET" > "$work/environment.json"
           jq -e --arg target "$TARGET" '
             .name == $target and (.id | numbers | . > 0 and . == floor)
             and (.can_admins_bypass == false)
@@ -121,16 +147,16 @@ jobs:
           while IFS=' ' read -r reviewer_id reviewer_login; do
             [[ $reviewer_id =~ ^[1-9][0-9]*$ ]]
             [[ $reviewer_login =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ ]]
-            gh api "users/$reviewer_login" > "$work/user.json"
+            read_control "reviewer identity" "users/$reviewer_login" > "$work/user.json"
             jq -e --arg login "$reviewer_login" --argjson id "$reviewer_id" '
               .type == "User" and .login == $login and (.id | numbers | . == $id)' "$work/user.json" > /dev/null
-            gh api "$repo/collaborators/$reviewer_login/permission" > "$work/permission.json"
+            read_control "reviewer permission" "$repo/collaborators/$reviewer_login/permission" > "$work/permission.json"
             jq -e '
               (.permission == "admin" or .permission == "maintain" or .permission == "write")
               and (.role_name == "admin" or .role_name == "maintain" or .role_name == "write")' "$work/permission.json" > /dev/null
           done < "$work/reviewers"
 
-          gh api "$repo/environments/$TARGET/deployment-branch-policies?per_page=100" --paginate --slurp > "$work/policies.json"
+          read_control "deployment policies" "$repo/environments/$TARGET/deployment-branch-policies?per_page=100" --paginate --slurp > "$work/policies.json"
           if [[ $TARGET == test ]]; then
             jq -e '
               (map(.branch_policies | type == "array") | all)
@@ -146,15 +172,16 @@ jobs:
             ' "$work/policies.json" > /dev/null
           fi
 
-          gh api "$repo/rules/branches/main" > "$work/main-rules.json"
+          read_control "main rules" "$repo/rules/branches/main" > "$work/main-rules.json"
           jq -e 'type == "array"
             and any(.[]; .type == "deletion")
             and any(.[]; .type == "non_fast_forward")
             and any(.[]; .type == "pull_request")' "$work/main-rules.json" > /dev/null
-          gh api "$repo/branches/main" | jq -e '.protected == true and (.commit.sha | test("^[a-f0-9]{40}$"))' > /dev/null
+          read_control "main branch" "$repo/branches/main" > "$work/main.json"
+          jq -e '.protected == true and (.commit.sha | test("^[a-f0-9]{40}$"))' "$work/main.json" > /dev/null
 
           if [[ $TARGET == prod ]]; then
-            gh api "$repo/rulesets?includes_parents=true&per_page=100" --paginate --slurp > "$work/rulesets.json"
+            read_control "ruleset list" "$repo/rulesets?includes_parents=true&per_page=100" --paginate --slurp > "$work/rulesets.json"
             printf '[]\n' > "$work/tag-rulesets.json"
             jq -ers '
               select(length == 1) | .[0]
@@ -166,7 +193,7 @@ jobs:
               | .[] | select(.target == "tag" and .enforcement == "active") | .id
             ' "$work/rulesets.json" > "$work/tag-ids"
             while IFS= read -r id; do
-              gh api "$repo/rulesets/$id" > "$work/one.json"
+              read_control "tag ruleset" "$repo/rulesets/$id" > "$work/one.json"
               jq -es --argjson id "$id" 'select(length == 2 and .[1].id == $id) | .[0] + [.[1]]' "$work/tag-rulesets.json" "$work/one.json" > "$work/next.json"
               mv "$work/next.json" "$work/tag-rulesets.json"
             done < "$work/tag-ids"
@@ -186,7 +213,7 @@ jobs:
                 and prohibits("update") and prohibits("deletion"))
             ' "$work/tag-rulesets.json" > /dev/null
             # A matching push actor and a creation exception do not prove publisher authorization.
-            echo "::error::PROD blocked: no approved binding between the tag sender and creation bypass actors." >&2
+            echo "::error::PROD blocked: no approved binding between the tag sender and creation bypass actors." >&3
             exit 1
           fi
 
@@ -551,6 +578,45 @@ jobs:
         run: |
           echo "::error::Offline only. PLAN and APPLY disabled pending restricted access, state continuity, ownership, effects safeguards and verified approvals."
           exit 1
+      # Keep fresh inventory mandatory before federation. Live read permission
+      # remains unproven; snapshot validation does not enable activation.
+      - &live_inventory
+        name: Require live repository variable inventory before federation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            test) prefix=TEST ;;
+            prod) prefix=PROD ;;
+            *) exit 1 ;;
+          esac
+          work=$(mktemp -d "$RUNNER_TEMP/inventory.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          if ! gh api "repos/$GITHUB_REPOSITORY/actions/variables?per_page=100" --paginate --slurp > "$work/variables.json" 2>/dev/null; then
+            echo "::error::Repository variable inventory request denied or failed." >&2
+            exit 1
+          fi
+          base=(AWS_ACCOUNT_ID AWS_REGION AWS_ROLE_ARN TF_STATE_BUCKET TF_STATE_KEY TF_STATE_REGION BASE_DOMAIN DNS_ZONE_ID)
+          base_json=$(printf '%s\n' "${base[@]}" | jq -R . | jq -s .)
+          if ! jq -es --arg prefix "$prefix" --argjson base "$base_json" '
+            select(length == 1) | .[0]
+            | select(type == "array" and length > 0)
+            | select(all(.[]; type == "object" and (.variables | type == "array")))
+            | [.[] | .variables[]] as $records
+            | select(all(.[]; .total_count == ($records | length)))
+            | select(all($records[];
+                type == "object" and (.name | type == "string" and test("^[A-Za-z_][A-Za-z0-9_]*\\z"))))
+            | [$records[].name | ascii_upcase] as $names
+            | select(all($names[]; startswith("GITHUB_") | not))
+            | select(($names | length) == ($names | unique | length))
+            | select($base | all(. as $b | ($names | index($prefix + "_" + $b)) != null))
+            | select($base | all(. as $b | ($names | index($b)) == null))
+          ' "$work/variables.json" > /dev/null 2>&1; then
+            echo "::error::Repository variable inventory invalid response." >&2
+            exit 1
+          fi
       - &oidc
         name: Require GitHub OIDC before assuming the selected role
         run: |
@@ -931,6 +997,7 @@ jobs:
           test "$(wc -c < "$summary")" -le 65536
           cat "$summary" >> "$GITHUB_STEP_SUMMARY"
       - *disabled
+      - *live_inventory
       - *oidc
       - *federation
       - *identity
@@ -1036,6 +1103,7 @@ jobs:
       - *packages
       - *assets
       - *disabled
+      - *live_inventory
       - *oidc
       - *federation
       - *identity
