@@ -22,8 +22,8 @@ variable "aws_account_id" {
 variable "aws_region" {
   type = string
   validation {
-    condition     = var.aws_region == "us-east-2"
-    error_message = "Workloads must use us-east-2."
+    condition     = var.aws_region == (var.environment == "test" ? "us-east-2" : "us-east-1")
+    error_message = "Expected us-east-2 for TEST or us-east-1 for PROD."
   }
 }
 

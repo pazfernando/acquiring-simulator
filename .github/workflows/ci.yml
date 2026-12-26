@@ -483,7 +483,7 @@ jobs:
   # Reruns must reuse the original verified bytes if already published.
   release-artifact:
     name: Build release artifact (main only)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected && needs.candidate.outputs.sha == github.sha
     needs: [candidate, build-test, secret-scan, iac-and-dependency-scan, codeql, terraform-static]
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -518,13 +518,74 @@ jobs:
 
       - name: Resolve immutable publication
         id: lookup
-        env: &release_lookup
+        env:
           GH_TOKEN: ${{ github.token }}
-          GATES: ${{ toJSON(needs) }}
-        run: python3 -B scripts/release_candidate.py inspect
+        shell: bash
+        run: &publication |
+          set -euo pipefail
+          [[ $GITHUB_REPOSITORY == pazfernando/acquiring-simulator && $GITHUB_REPOSITORY_ID == 1464183820 && $GITHUB_REPOSITORY_OWNER_ID == 819418 ]]
+          [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/heads/main ]]
+          [[ $GITHUB_WORKFLOW_REF == "$GITHUB_REPOSITORY/.github/workflows/ci.yml@refs/heads/main" && $GITHUB_REF_PROTECTED == true ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          run="$repo/actions/runs/$GITHUB_RUN_ID"
+          [[ $GITHUB_SHA =~ ^[a-f0-9]{40}$ && $GITHUB_RUN_ID =~ ^[1-9][0-9]*$ && $GITHUB_RUN_ATTEMPT =~ ^[1-9][0-9]*$ ]]
+          cd "$RUNNER_TEMP"
+          gh api "$run/jobs?filter=all&per_page=100" --paginate --slurp > jobs.json
+          gh api "$run/artifacts?per_page=100" --paginate --slurp > artifacts.json
+          gh api "$repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA" |
+            jq -e '.total_count == 1 and (.workflow_runs | length) == 1 and (.workflow_runs[0] |
+              .id == (env.GITHUB_RUN_ID|tonumber) and .run_attempt == (env.GITHUB_RUN_ATTEMPT|tonumber)
+              and .event == "push" and .head_branch == "main" and .head_sha == env.GITHUB_SHA
+              and .path == ".github/workflows/ci.yml" and .repository.id == 1464183820 and .head_repository.id == 1464183820
+              and .status == "in_progress" and .conclusion == null)' > /dev/null
+          gh api "$repo/branches/main" | jq -e '.protected == true and .commit.sha == env.GITHUB_SHA' > /dev/null
+
+          # needs covers this execution. Partial reruns inherit the latest result of each gate.
+          jq -ner --slurpfile jobs jobs.json --slurpfile artifacts artifacts.json '
+            def positive: type == "number" and . > 0 and . == floor;
+            def rows($key):
+              select(.[0] | all(.[$key] | type == "array")) | [.[0][] | .[$key][]] as $rows
+              | select((.[0] | map(.total_count) | unique) == [$rows|length]
+                and ($rows | all(.id|positive) and length == (unique_by(.id)|length))) | $rows;
+            def green: .status == "completed" and .conclusion == "success";
+            def store: .name == "Store complete release bundle";
+            def verify: .name == "Verify stored release bundle";
+            (env.GITHUB_RUN_ATTEMPT|tonumber) as $attempt | (env.GITHUB_RUN_ID|tonumber) as $run
+            | ["Resolve candidate revision","Build and unit/integration tests","Secret scan",
+               "IaC and dependency scan","SAST (CodeQL)","terraform-static / Format, validate, lint"] as $gates
+            | ($jobs | rows("jobs")) as $all
+            | select($all | all(.run_id == $run and .head_sha == env.GITHUB_SHA and (.run_attempt|positive) and .run_attempt <= $attempt)
+                and ([.[] | .run_attempt | select(. < $attempt)] | unique) == [range(1;$attempt)])
+            | select([$all[] | select(.name as $n | $gates | index($n))] | group_by(.name)
+                | length == 6 and all(length == (unique_by(.run_attempt)|length) and (max_by(.run_attempt)|green)))
+            | [$all[] | select(.name == "Build release artifact (main only)" and .run_attempt < $attempt)] as $past
+            | select($past | length == (unique_by(.run_attempt)|length) and all(.status == "completed"))
+            | ($artifacts | rows("artifacts") | map(select(.name | test("^test-evidence-"+env.GITHUB_SHA+"(-[1-9][0-9]*)?\\z") | not))
+                | select(length <= 1) | .[0]) as $item
+            | select($item == null or ($item | .name == "bundle-"+env.GITHUB_SHA+"-"+env.GITHUB_RUN_ID
+                and .expired == false and (.expires_at|fromdate) > now and (.digest|test("^sha256:[a-f0-9]{64}\\z"))
+                and (.size_in_bytes|positive) and .size_in_bytes <= 536870912 and (.workflow_run | .id == $run
+                  and .repository_id == 1464183820 and .head_repository_id == 1464183820 and .head_sha == env.GITHUB_SHA and .head_branch == "main")))
+            | (($item.id // "absent")|tostring) as $id
+            | select(env.EXPECT == null or env.EXPECT == $id)
+            | ($item != null and env.NEW_ID != $id) as $reuse
+            | select($reuse or $attempt == 1 or any($past[]; .run_attempt == 1))
+            | select(all($past[]; [.steps[]? | select(store or verify)] as $s |
+                ($s == [] and .conclusion == "skipped") or
+                (.conclusion as $result | $s | length >= 1 and (.[0] | store and .status == "completed") and (map(select(store))|length) == 1 and
+                  ((.[0].conclusion == "skipped" and $result != "success") or
+                   (length == 2 and (.[1] | verify and green) and ((.[0]|green) or .[0].conclusion == "skipped"))))))
+            | [$past[] | select(any(.steps[]?; store and .conclusion != "skipped"))] as $uploads
+            | select(if $reuse then ($uploads | length == 1 and (.[0]|green) and
+                (.[0].steps[] | select(store) | (.started_at|fromdate) <= ($item.created_at|fromdate) and ($item.created_at|fromdate) <= (.completed_at|fromdate)))
+                else $uploads == [] and all($past[]; .conclusion != "success") end)
+            | ($uploads[0].run_attempt // $attempt) as $producer
+            | select(env.ARCHIVE == null or ((env.MANIFEST|test("^[a-f0-9]{64}\\z")) and env.ARCHIVE == $item.digest and env.BYTES == ($item.size_in_bytes|tostring)
+                and env.PRODUCER == ($producer|tostring)))
+            | if env.ARCHIVE then "artifact_id=\($id)\nmanifest_sha256=\(env.MANIFEST)"
+              else "existing=\($id)\nproducer=\($producer)\ndigest=\($item.digest // "")" end' >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 25
-        if: steps.lookup.outputs.existing == 'absent'
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -540,26 +601,101 @@ jobs:
           -Daether.connector.http.retryHandler.count=0
           -DskipTests clean package > /dev/null 2>&1
 
+      - name: Package Lambda and console once
+        if: steps.lookup.outputs.existing == 'absent'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C TZ=UTC
+          mkdir candidate-output candidate-output/{lambda,console}
+          [[ ! -e target/lambda/BOOT-INF && ! -e target/lambda/lambda ]]
+          # Check the active API and WS defaults; historical mTLS is packaged, not deployed.
+          for spec in terraform-stack/modules/api:handler:Console \
+                      terraform-stack/modules/ws:authorizer_handler:WsConnectAuthorizer \
+                      terraform-stack/modules/ws:notifier_handler:WsNotifier \
+                      terraform/modules/mtls:authorizer_handler:MtlsAuthorizer; do
+            IFS=: read -r module key name <<< "$spec"
+            actual=$(awk -v key="\"$key\"" '$1=="variable"{found=($2==key)} found && $1=="default"{print $3}' "infra/$module/variables.tf")
+            test "$actual" = "\"com.acquiring.simulator.adapter.aws.${name}Handler::handleRequest\""
+          done
+          compgen -G 'target/lambda/lib/aws-lambda-java-core-*.jar' > /dev/null
+          for jar in target/lambda/lib/*.jar; do unzip -tqq "$jar"; done
+          for name in Console WsConnectAuthorizer WsNotifier MtlsAuthorizer TestAcl TestProcessor TestNetwork TestIssuer; do
+            cls="com.acquiring.simulator.adapter.aws.${name}Handler"
+            javap -public "target/lambda/${cls//.//}.class" > "$RUNNER_TEMP/signature"
+            grep -Eq '^public (final )?class ' "$RUNNER_TEMP/signature"
+            grep -Fq "public $cls();" "$RUNNER_TEMP/signature"
+            grep -Eq '^  public void handleRequest\(java\.io\.InputStream, java\.io\.OutputStream, com\.amazonaws\.services\.lambda\.runtime\.Context\)( throws java\.io\.IOException)?;$' "$RUNNER_TEMP/signature"
+          done
+          for kind in lambda console; do
+            src=target/lambda
+            if [[ $kind == console ]]; then src=console-ui; fi
+            test -d "$src"
+            find "$src" ! -type d \( ! -type f -o -empty -o -name $'*\n*' \) -print -quit > "$RUNNER_TEMP/invalid"
+            test ! -s "$RUNNER_TEMP/invalid"
+            cp -R "$src" "$RUNNER_TEMP/$kind"
+            (cd "$RUNNER_TEMP/$kind"
+             find . -type f -exec chmod 644 {} + -exec touch -t 200001010000 {} +
+             find . -type f -printf '%P\n' | sort | zip -qX "$GITHUB_WORKSPACE/candidate-output/$kind/$kind.zip" -@)
+          done
+
+      # Derive the same canonical manifests from the downloaded ZIPs, including on reuse.
       - name: Package and bind the complete release bundle
         if: steps.lookup.outputs.existing == 'absent'
         id: bundle
         env:
-          SOURCE_COMMIT: ${{ needs.candidate.outputs.sha }}
-          SOURCE_REF: ${{ github.ref }}
-          WORKFLOW_RUN_ID: ${{ github.run_id }}
-          WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
-          WORKFLOW_REF: ${{ github.workflow_ref }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
+          ROOT: candidate-output
+          PRODUCER: ${{ steps.lookup.outputs.producer }}
+        shell: bash
+        run: &manifests |
           set -euo pipefail
-          python3 scripts/package_candidate.py candidate-output
-          digest="$(sha256sum candidate-output/release-manifest.json)"
+          export LC_ALL=C
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          jq -n '{schema_version:1,source_commit:env.GITHUB_SHA,source_ref:env.GITHUB_REF,repository:env.GITHUB_REPOSITORY,
+            workflow_ref:env.GITHUB_WORKFLOW_REF,workflow_run_id:env.GITHUB_RUN_ID,workflow_run_attempt:env.PRODUCER}' > "$work/base"
+          printf '%s\n' auth/callback.html index.html styles.css js/{app,form,live-trace,render,server-history,session-history}.js \
+            js/token/{callback-page,dev-stub-provider,oidc-browser-flow,oidc-callback,oidc-issuer,oidc-pkce-client}.js | sort > "$work/assets"
+          jq -Rn '{static_files:[inputs]}' < "$work/assets" > "$work/console"
+          jq -n 'def handlers: with_entries(.value="com.acquiring.simulator.adapter.aws."+ .value +"Handler::handleRequest");
+            {lambda_handlers_by_stack_artifact_input:({console_api_artifact:"Console",ws_authorizer_artifact:"WsConnectAuthorizer",
+              ws_notifier_artifact:"WsNotifier",mtls_authorizer_artifact:"MtlsAuthorizer"}|handlers),
+             test_backend_handlers:({acl:"TestAcl",processor:"TestProcessor",issuer:"TestIssuer",network:"TestNetwork"}|handlers)}' > "$work/lambda"
+          for kind in lambda console; do
+            file="$ROOT/$kind/$kind.zip"
+            unzip -tqq "$file"
+            jar tf "$file" > "$work/list"
+            sort -u "$work/list" | cmp -s - "$work/list"
+            if [[ $kind == console ]]; then
+              cmp -s "$work/list" "$work/assets"
+            else
+              grep -Exc 'com/acquiring/simulator/adapter/aws/(Console|WsConnectAuthorizer|WsNotifier|MtlsAuthorizer|TestAcl|TestProcessor|TestNetwork|TestIssuer)Handler\.class' "$work/list" | grep -qx 8
+            fi
+            hash=$(sha256sum "$file" | cut -d' ' -f1)
+            b64=$(xxd -r -p <<< "$hash" | base64 -w0)
+            jq -Ss --arg k "$kind" --arg sha "$hash" --arg b64 "$b64" --argjson size "$(stat -c %s "$file")" '
+              add + {product:"acquiring-simulator",kind:$k,artifact:($k+".zip"),sha256:$sha,sha256_b64:$b64,size_bytes:$size}' \
+              "$work/base" "$work/$kind" > "$work/$kind.json"
+            digest=$(sha256sum "$work/$kind.json")
+            jq --arg hash "${digest%% *}" '{key:.kind,value:{path:(.kind+"/"+.artifact),sha256,size_bytes,
+              manifest_path:(.kind+"/artifact-manifest.json"),manifest_sha256:$hash}}' "$work/$kind.json" > "$work/$kind.entry"
+          done
+          jq -Ss '.[0] + {packages:(.[1:]|from_entries)}' "$work/base" "$work"/*.entry > "$work/release.json"
+          for kind in lambda console release; do
+            dest="$ROOT/$kind/artifact-manifest.json"
+            if [[ $kind == release ]]; then dest="$ROOT/release-manifest.json"; fi
+            if [[ $ROOT == candidate-output ]]; then cp "$work/$kind.json" "$dest"; else cmp -s "$work/$kind.json" "$dest"; fi
+          done
+          digest=$(sha256sum "$ROOT/release-manifest.json")
           echo "manifest_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
 
       - name: Recheck publication before upload
         if: steps.lookup.outputs.existing == 'absent'
-        env: *release_lookup
-        run: python3 -B scripts/release_candidate.py before-upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECT: absent
+        shell: bash
+        run: *publication
 
       - name: Store complete release bundle
         if: steps.lookup.outputs.existing == 'absent'
@@ -571,16 +707,65 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+      - name: Check upload receipt and read only the five expected files
+        id: archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXISTING: ${{ steps.lookup.outputs.existing }}
+          DIGEST: ${{ steps.lookup.outputs.digest }}
+          UPLOADED_ID: ${{ steps.store.outputs.artifact-id }}
+          UPLOADED_DIGEST: ${{ steps.store.outputs.artifact-digest }}
+          MANIFEST: ${{ steps.bundle.outputs.manifest_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          if [[ $EXISTING == absent ]]; then
+            EXISTING=$UPLOADED_ID
+            DIGEST=sha256:$UPLOADED_DIGEST
+            [[ $MANIFEST =~ ^[a-f0-9]{64}$ ]]
+          else
+            test -z "$UPLOADED_ID$UPLOADED_DIGEST$MANIFEST"
+          fi
+          [[ $EXISTING =~ ^[1-9][0-9]*$ && $DIGEST =~ ^sha256:[a-f0-9]{64}$ ]]
+          ulimit -f 524288
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$EXISTING/zip" > release.zip
+          echo "${DIGEST#sha256:}  release.zip" | sha256sum --strict --check
+          files=(console/{artifact-manifest.json,console.zip} lambda/{artifact-manifest.json,lambda.zip} release-manifest.json)
+          printf '%s\n' "${files[@]}" > members
+          jar tf release.zip | LC_ALL=C sort | cmp -s - members
+          unzip -Z1 release.zip | LC_ALL=C sort | cmp -s - members
+          unzip -Z -l release.zip '*' | awk '
+            NF != 10 || $1 !~ /^[-?]/ || $4 <= 0 || $5 !~ /^[bt]/ {exit 1}
+            {bytes += $4} END {if (NR != 5 || bytes > 536870912) exit 1}'
+          mkdir received received/{lambda,console}
+          for file in "${files[@]}"; do
+            unzip -p release.zip "$file" > "received/$file"
+            if [[ -n $MANIFEST ]]; then cmp -s "received/$file" "$GITHUB_WORKSPACE/candidate-output/$file"; fi
+          done
+          if [[ -n $MANIFEST ]]; then echo "$MANIFEST  received/release-manifest.json" | sha256sum --strict --check; fi
+          printf 'id=%s\ndigest=%s\nbytes=%s\n' "$EXISTING" "$DIGEST" "$(stat -c %s release.zip)" >> "$GITHUB_OUTPUT"
+
+      - name: Check stored manifests against both package digests and original provenance
+        id: checked
+        env:
+          ROOT: ${{ runner.temp }}/received
+          PRODUCER: ${{ steps.lookup.outputs.producer }}
+        shell: bash
+        run: *manifests
+
       - name: Verify stored release bundle
         id: verified
         env:
           GH_TOKEN: ${{ github.token }}
-          GATES: ${{ toJSON(needs) }}
-          EXISTING: ${{ steps.lookup.outputs.existing }}
-          UPLOADED_ID: ${{ steps.store.outputs.artifact-id }}
-          UPLOADED_DIGEST: ${{ steps.store.outputs.artifact-digest }}
-          MANIFEST: ${{ steps.bundle.outputs.manifest_sha256 }}
-        run: python3 -B scripts/release_candidate.py verify
+          EXPECT: ${{ steps.archive.outputs.id }}
+          ARCHIVE: ${{ steps.archive.outputs.digest }}
+          MANIFEST: ${{ steps.checked.outputs.manifest_sha256 }}
+          BYTES: ${{ steps.archive.outputs.bytes }}
+          NEW_ID: ${{ steps.store.outputs.artifact-id }}
+          PRODUCER: ${{ steps.lookup.outputs.producer }}
+        shell: bash
+        run: *publication
 
   # Fails the workflow if any required gate did not succeed. A skipped,
   # cancelled or failed gate is never treated as a pass.

@@ -4,8 +4,10 @@ on:
   workflow_call:
     inputs:
       target: {type: string, required: true}
-      operation: {type: string, required: true}
       candidate: {type: string, required: true}
+      sha: {type: string, required: true}
+      tag: {type: string, required: false, default: ''}
+      tag_object: {type: string, required: false, default: ''}
 
 permissions:
   contents: read
@@ -14,187 +16,1298 @@ jobs:
   static:
     uses: ./.github/workflows/terraform-checks.yml
 
-  # Read metadata before naming an Environment: deployment: false alone does
-  # not prevent implicit creation. No checkout, candidate or settings here.
-  settings:
+  # Read-only admission. No checkout of candidate or tagged code and no OIDC.
+  admission:
     needs: static
     runs-on: ubuntu-latest
-    permissions:
-      actions: read
-    steps:
-      - name: Require the protected manual caller before Environment lookup
-        env:
-          TRUSTED: >-
-            ${{ github.event_name == 'workflow_dispatch' && github.ref_protected &&
-                github.ref == 'refs/heads/main' && github.repository_id == '1464183820' &&
-                github.repository_owner_id == '819418' &&
-                github.workflow_ref == 'pazfernando/acquiring-simulator/.github/workflows/deploy-product.yml@refs/heads/main' }}
-        run: test "$TRUSTED" = true
-      - name: Require the exact dispatch target and operation
-        env:
-          TARGET: ${{ inputs.target }}
-          OPERATION: ${{ inputs.operation }}
-          EXPECTED_TARGET: ${{ inputs.target == 'test' && 'test' || 'production' }}
-          EXPECTED_OPERATION: ${{ inputs.operation == 'PLAN' && 'PLAN' || 'APPLY' }}
-        run: test "$TARGET/$OPERATION" = "$EXPECTED_TARGET/$EXPECTED_OPERATION"
-      - name: Check selected Environment
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TARGET: ${{ inputs.target }}
-        run: gh api "repos/$GITHUB_REPOSITORY/environments/$TARGET" --silent
-
-  handoff:
-    name: Verify ${{ inputs.operation }} package for ${{ inputs.target }} / ${{ inputs.candidate }}
-    needs: settings
-    environment:
-      name: ${{ inputs.target }}
-      deployment: false
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
-    env:
-      CANDIDATE: ${{ inputs.candidate }}
-      TF_WORKSPACE: default
-      CHECKPOINT_DISABLE: "1"
-      TF_IN_AUTOMATION: "true"
-    defaults:
+      deployments: read
+    defaults: &defaults
       run:
         shell: bash
     steps:
-      - name: Require the protected manual caller and its candidate
+      - &caller
+        name: Require the validated delivery caller and target
+        env:
+          TARGET: ${{ inputs.target }}
+          CANDIDATE: ${{ inputs.candidate }}
+          CANDIDATE_SHA: ${{ inputs.sha }}
+          TAG: ${{ inputs.tag }}
+          TAG_OBJECT: ${{ inputs.tag_object }}
         run: |
-          test "$GITHUB_EVENT_NAME" = workflow_dispatch
-          test "$GITHUB_WORKFLOW_REF" = pazfernando/acquiring-simulator/.github/workflows/deploy-product.yml@refs/heads/main
-          [[ "$CANDIDATE" =~ ^[1-9][0-9]*:[1-9][0-9]*:[a-f0-9]{64}$ ]]
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Promotion admission rejected: caller, target or event binding invalid." >&2; exit $rc' ERR
+          [[ $GITHUB_REPOSITORY == pazfernando/acquiring-simulator ]]
+          [[ $GITHUB_REPOSITORY_ID == 1464183820 && $GITHUB_REPOSITORY_OWNER_ID == 819418 ]]
+          [[ $TARGET == test || $TARGET == prod ]]
+          [[ $CANDIDATE =~ ^[1-9][0-9]*:[1-9][0-9]*:[a-f0-9]{64}$ ]]
+          [[ $CANDIDATE_SHA =~ ^[a-f0-9]{40}$ ]]
+          if [[ $TARGET == test ]]; then
+            [[ $GITHUB_EVENT_NAME == workflow_run ]]
+            [[ $GITHUB_REF == refs/heads/main && $GITHUB_REF_PROTECTED == true ]]
+            [[ $GITHUB_WORKFLOW_REF == "$GITHUB_REPOSITORY/.github/workflows/deploy-product.yml@refs/heads/main" ]]
+            [[ -z $TAG && -z $TAG_OBJECT ]]
+          else
+            [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_TYPE == tag && $GITHUB_REF_PROTECTED == true ]]
+            [[ $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            [[ $GITHUB_REF == "refs/tags/$TAG" ]]
+            [[ $TAG_OBJECT =~ ^[a-f0-9]{40}$ ]]
+            [[ $GITHUB_WORKFLOW_REF == "$GITHUB_REPOSITORY/.github/workflows/release-promotion.yml@refs/tags/$TAG" ]]
+          fi
+
+      - &live_controls
+        name: Verify live target controls and protected refs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Promotion admission rejected: live Environment, ruleset, workflow or variable controls invalid." >&2; exit $rc' ERR
+          repo="repos/$GITHUB_REPOSITORY"
+          case "$TARGET" in
+            test) caller="deploy-product.yml"; prefix="TEST" ;;
+            prod) caller="release-promotion.yml"; prefix="PROD" ;;
+            *) exit 1 ;;
+          esac
+          work=$(mktemp -d "$RUNNER_TEMP/controls.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+
+          gh api "$repo/actions/runs/$GITHUB_RUN_ID" > "$work/run.json"
+          jq -e --argjson attempt "$GITHUB_RUN_ATTEMPT" --arg event "$GITHUB_EVENT_NAME" --arg path ".github/workflows/$caller" '
+            .repository.id == 1464183820 and .head_repository.id == 1464183820
+            and .path == $path and .event == $event and .run_attempt == $attempt
+            and (.workflow_id | numbers | . > 0)' "$work/run.json" > /dev/null
+          wid=$(jq -er '.workflow_id' "$work/run.json")
+          gh api "$repo/actions/workflows/$caller" > "$work/workflow.json"
+          jq -e --argjson wid "$wid" --arg path ".github/workflows/$caller" '
+            .path == $path and .state == "active" and .id == $wid' "$work/workflow.json" > /dev/null
+
+          gh api "$repo/actions/variables?per_page=100" --paginate --slurp > "$work/variables.json"
+          base=(AWS_ACCOUNT_ID AWS_REGION AWS_ROLE_ARN TF_STATE_BUCKET TF_STATE_KEY TF_STATE_REGION BASE_DOMAIN DNS_ZONE_ID)
+          base_json=$(printf '%s\n' "${base[@]}" | jq -R . | jq -s .)
+          jq -e --arg prefix "$prefix" --argjson base "$base_json" '
+            [.[] | .variables[]? | .name] as $names
+            | select(($names | length) == ($names | unique | length))
+            | select($base | all(. as $b | ($names | index($prefix + "_" + $b)) != null))
+            | select($base | all(. as $b | ($names | index($b)) == null))
+          ' "$work/variables.json" > /dev/null
+
+          gh api "$repo/environments/$TARGET" > "$work/environment.json"
+          jq -e --arg target "$TARGET" '
+            .name == $target and (.id | numbers | . > 0 and . == floor)
+            and (.can_admins_bypass == false)
+            and (.protection_rules | type == "array")
+            and ([.protection_rules[] | select(.type == "required_reviewers")] as $rr
+              | ($rr | length) == 1
+              and ($rr[0].prevent_self_review == false)
+              and ($rr[0].reviewers | type == "array" and length > 0)
+              and (($rr[0].reviewers | map(.reviewer.id)) | length == (unique | length))
+              and all($rr[0].reviewers[];
+                .type == "User"
+                and (.reviewer | type == "object")
+                and (.reviewer.login | type == "string")
+                and (.reviewer.login | test("^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"))
+                and (.reviewer.id | numbers | . > 0 and . == floor)))
+          ' "$work/environment.json" > /dev/null
+          env_id=$(jq -er '.id | numbers | select(. > 0 and . == floor)' "$work/environment.json")
+          env_updated=$(jq -er '.updated_at | select(type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))' "$work/environment.json")
+          jq -r '.protection_rules[] | select(.type == "required_reviewers") | .reviewers[] | "\(.reviewer.id) \(.reviewer.login)"' "$work/environment.json" > "$work/reviewers"
+          test -s "$work/reviewers"
+          reviewer_count=$(wc -l < "$work/reviewers")
+          [[ $reviewer_count -ge 1 ]]
+          while IFS=' ' read -r reviewer_id reviewer_login; do
+            [[ $reviewer_id =~ ^[1-9][0-9]*$ ]]
+            [[ $reviewer_login =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ ]]
+            gh api "users/$reviewer_login" > "$work/user.json"
+            jq -e --arg login "$reviewer_login" --argjson id "$reviewer_id" '
+              .type == "User" and .login == $login and (.id | numbers | . == $id)' "$work/user.json" > /dev/null
+            gh api "$repo/collaborators/$reviewer_login/permission" > "$work/permission.json"
+            jq -e '
+              (.permission == "admin" or .permission == "maintain" or .permission == "write")
+              and (.role_name == "admin" or .role_name == "maintain" or .role_name == "write")' "$work/permission.json" > /dev/null
+          done < "$work/reviewers"
+
+          gh api "$repo/environments/$TARGET/deployment-branch-policies?per_page=100" --paginate --slurp > "$work/policies.json"
+          if [[ $TARGET == test ]]; then
+            jq -e '
+              (map(.branch_policies | type == "array") | all)
+              and ([.[] | .branch_policies[]] as $p |
+                ($p | length) > 0 and ($p | all(.type == "branch" and .name == "main")))
+            ' "$work/policies.json" > /dev/null
+          else
+            jq -e '
+              (map(.branch_policies | type == "array") | all)
+              and ([.[] | .branch_policies[]] as $p |
+                ($p | length) > 0
+                and ($p | all(.type == "tag" and (.name | test("^v[0-9*\\[]")))))
+            ' "$work/policies.json" > /dev/null
+          fi
+
+          gh api "$repo/rules/branches/main" > "$work/main-rules.json"
+          jq -e 'type == "array"
+            and any(.[]; .type == "deletion")
+            and any(.[]; .type == "non_fast_forward")
+            and any(.[]; .type == "pull_request")' "$work/main-rules.json" > /dev/null
+          gh api "$repo/branches/main" | jq -e '.protected == true and (.commit.sha | test("^[a-f0-9]{40}$"))' > /dev/null
+
+          if [[ $TARGET == prod ]]; then
+            gh api "$repo/rulesets?includes_parents=true&per_page=100" --paginate --slurp > "$work/rulesets.json"
+            printf '[]\n' > "$work/tag-rulesets.json"
+            jq -ers '
+              select(length == 1) | .[0]
+              | select(type == "array" and all(.[]; type == "array"))
+              | [.[][]]
+              | select(all(.[]; type == "object" and (.id | type == "number" and . <= 9007199254740991
+                  and (tostring | test("\\A[1-9][0-9]*\\z")))))
+              | select(length == (map(.id) | unique | length))
+              | .[] | select(.target == "tag" and .enforcement == "active") | .id
+            ' "$work/rulesets.json" > "$work/tag-ids"
+            while IFS= read -r id; do
+              gh api "$repo/rulesets/$id" > "$work/one.json"
+              jq -es --argjson id "$id" 'select(length == 2 and .[1].id == $id) | .[0] + [.[1]]' "$work/tag-rulesets.json" "$work/one.json" > "$work/next.json"
+              mv "$work/next.json" "$work/tag-rulesets.json"
+            done < "$work/tag-ids"
+            jq -e --slurpfile event "$GITHUB_EVENT_PATH" --arg actor "$GITHUB_ACTOR_ID" '
+              def covers_release:
+                .target == "tag" and .enforcement == "active"
+                and .conditions.ref_name.exclude == []
+                and (.conditions.ref_name.include | type == "array" and all(.[]; type == "string")
+                  and any(.[]; . == "refs/tags/v*" or . == "~ALL"))
+                and (.rules | type == "array" and all(.[]; type == "object" and (.type | type == "string")));
+              def prohibits($action): any(.rules[]; .type == $action);
+              ($event | length == 1 and .[0].created == true and .[0].sender.type == "User"
+                and (.[0].sender.id | type == "number" and tostring == $actor and $actor != "0"))
+              and any(.[]; covers_release and prohibits("creation")
+                and (.bypass_actors | type == "array" and any(.[]; .bypass_mode == "always")))
+              and any(.[]; covers_release and .bypass_actors == [] and (prohibits("creation") | not)
+                and prohibits("update") and prohibits("deletion"))
+            ' "$work/tag-rulesets.json" > /dev/null
+            # A matching push actor and a creation exception do not prove publisher authorization.
+            echo "::error::PROD blocked: no approved binding between the tag sender and creation bypass actors." >&2
+            exit 1
+          fi
+
+          {
+            printf 'ENV_ID=%s\n' "$env_id"
+            printf 'ENV_UPDATED_AT=%s\n' "$env_updated"
+            printf 'ENV_REVIEWER_COUNT=%s\n' "$reviewer_count"
+          } >> "$GITHUB_ENV"
+
+      - &metadata
+        name: Resolve and validate target-prefixed repository metadata
+        env:
+          TARGET: ${{ inputs.target }}
+          CANDIDATE: ${{ inputs.candidate }}
+          TEST_AWS_ACCOUNT_ID: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+          TEST_AWS_REGION: ${{ vars.TEST_AWS_REGION }}
+          TEST_AWS_ROLE_ARN: ${{ vars.TEST_AWS_ROLE_ARN }}
+          TEST_TF_STATE_BUCKET: ${{ vars.TEST_TF_STATE_BUCKET }}
+          TEST_TF_STATE_KEY: ${{ vars.TEST_TF_STATE_KEY }}
+          TEST_TF_STATE_REGION: ${{ vars.TEST_TF_STATE_REGION }}
+          TEST_BASE_DOMAIN: ${{ vars.TEST_BASE_DOMAIN }}
+          TEST_DNS_ZONE_ID: ${{ vars.TEST_DNS_ZONE_ID }}
+          PROD_AWS_ACCOUNT_ID: ${{ vars.PROD_AWS_ACCOUNT_ID }}
+          PROD_AWS_REGION: ${{ vars.PROD_AWS_REGION }}
+          PROD_AWS_ROLE_ARN: ${{ vars.PROD_AWS_ROLE_ARN }}
+          PROD_TF_STATE_BUCKET: ${{ vars.PROD_TF_STATE_BUCKET }}
+          PROD_TF_STATE_KEY: ${{ vars.PROD_TF_STATE_KEY }}
+          PROD_TF_STATE_REGION: ${{ vars.PROD_TF_STATE_REGION }}
+          PROD_BASE_DOMAIN: ${{ vars.PROD_BASE_DOMAIN }}
+          PROD_DNS_ZONE_ID: ${{ vars.PROD_DNS_ZONE_ID }}
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Promotion admission rejected: target-prefixed metadata missing or invalid." >&2; exit $rc' ERR
+          case "$TARGET" in
+            test) prefix="TEST"; logical="test" ;;
+            prod) prefix="PROD"; logical="prod" ;;
+            *) exit 1 ;;
+          esac
+          get() {
+            local key="${prefix}_$1"
+            # Command substitution would otherwise discard trailing newlines.
+            [[ ${!key:-} != *$'\n'* ]] || return 1
+            printf '%s' "${!key:-}"
+          }
+          account=$(get AWS_ACCOUNT_ID)
+          region=$(get AWS_REGION)
+          role_arn=$(get AWS_ROLE_ARN)
+          state_bucket=$(get TF_STATE_BUCKET)
+          state_key=$(get TF_STATE_KEY)
+          state_region=$(get TF_STATE_REGION)
+          base_domain=$(get BASE_DOMAIN)
+          dns_zone=$(get DNS_ZONE_ID)
+          [[ $account =~ ^[0-9]{12}$ ]]
+          [[ $region =~ ^[a-z]{2}-[a-z]+-[0-9]$ ]]
+          [[ $role_arn =~ ^arn:aws:iam::${account}:role/[A-Za-z0-9+=,.@_/-]{1,128}$ ]]
+          [[ $state_bucket =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
+          if [[ $state_key == plans || $state_key == plans/* ]]; then
+            echo "::error::TF_STATE_KEY must not equal plans or use the reserved plans/ prefix." >&2
+            exit 1
+          fi
+          [[ $state_key =~ ^([A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*\.tfstate$ && $state_key != *'..'* && $state_key != *'.tflock'* ]]
+          [[ $state_region =~ ^[a-z]{2}-[a-z]+-[0-9]$ ]]
+          [[ $base_domain =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]
+          [[ $dns_zone =~ ^Z[A-Z0-9]{1,32}$ ]]
+          # Shared metadata does not establish cross-target isolation.
+          [[ $account == 650251690024 ]]
+          [[ $role_arn == arn:aws:iam::650251690024:role/github-oidc ]]
+          [[ $state_bucket == acq-sim-tfstate-650251690024-us-east-1-an ]]
+          [[ $state_region == us-east-1 ]]
+          [[ $dns_zone == Z04859459S1V8RXNLR90 ]]
+          if [[ $TARGET == test ]]; then
+            [[ $region == us-east-2 ]]
+            [[ $state_key == env/test/terraform.tfstate ]]
+            [[ $base_domain == test.acq-sim.cloudio.click ]]
+          else
+            [[ $region == us-east-1 ]]
+            [[ $state_key == env/production/terraform.tfstate ]]
+            [[ $base_domain == prod.acq-sim.cloudio.click ]]
+          fi
+          [[ $CANDIDATE =~ ^[1-9][0-9]*:[1-9][0-9]*:[a-f0-9]{64}$ ]]
+          {
+            printf 'LOGICAL_ENVIRONMENT=%s\n' "$logical"
+            printf 'AWS_ACCOUNT_ID=%s\n' "$account"
+            printf 'AWS_REGION=%s\n' "$region"
+            printf 'AWS_ROLE_ARN=%s\n' "$role_arn"
+            printf 'TF_STATE_BUCKET=%s\n' "$state_bucket"
+            printf 'TF_STATE_KEY=%s\n' "$state_key"
+            printf 'TF_STATE_REGION=%s\n' "$state_region"
+            printf 'BASE_DOMAIN=%s\n' "$base_domain"
+            printf 'DNS_ZONE_ID=%s\n' "$dns_zone"
+            printf 'PLAN_TTL_SECONDS=7200\n'
+            printf 'TF_VAR_candidate=%s\n' "$CANDIDATE"
+            printf 'TF_VAR_environment=%s\n' "$logical"
+            printf 'TF_VAR_aws_account_id=%s\n' "$account"
+            printf 'TF_VAR_aws_region=%s\n' "$region"
+            printf 'TF_VAR_aws_role_arn=%s\n' "$role_arn"
+            printf 'TF_VAR_state_bucket_arn=arn:aws:s3:::%s\n' "$state_bucket"
+            printf 'TF_VAR_state_key=%s\n' "$state_key"
+            printf 'TF_VAR_base_domain=%s\n' "$base_domain"
+            printf 'TF_VAR_dns_zone_id=%s\n' "$dns_zone"
+          } >> "$GITHUB_ENV"
+
+  plan:
+    name: PLAN ${{ inputs.target }} / ${{ inputs.candidate }}
+    needs: admission
+    outputs:
+      attempt: ${{ github.run_attempt }}
+      plan_version: ${{ steps.plan.outputs.plan_version }}
+      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
+      plan_key: ${{ steps.plan.outputs.plan_key }}
+      context_version: ${{ steps.plan.outputs.context_version }}
+      context_sha256: ${{ steps.plan.outputs.context_sha256 }}
+      context_key: ${{ steps.plan.outputs.context_key }}
+      expires_epoch: ${{ steps.plan.outputs.expires_epoch }}
+      expires_at: ${{ steps.plan.outputs.expires_at }}
+      created_at: ${{ steps.plan.outputs.created_at }}
+      plan_changes: ${{ steps.plan.outputs.plan_changes }}
+      target: ${{ steps.plan.outputs.target }}
+      sha: ${{ steps.plan.outputs.sha }}
+      candidate: ${{ steps.plan.outputs.candidate }}
+      tag: ${{ steps.plan.outputs.tag }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: &write
+      contents: read
+      actions: read
+      deployments: read
+      id-token: write
+    env:
+      TARGET: ${{ inputs.target }}
+      CANDIDATE: ${{ inputs.candidate }}
+      CANDIDATE_SHA: ${{ inputs.sha }}
+      TAG: ${{ inputs.tag }}
+      TAG_OBJECT: ${{ inputs.tag_object }}
+      LOGICAL_ENVIRONMENT: ${{ inputs.target == 'test' && 'test' || 'prod' }}
+      TF_WORKSPACE: default
+      CHECKPOINT_DISABLE: "1"
+      TF_IN_AUTOMATION: "true"
+    defaults: *defaults
+    steps:
+      - *caller
+      - *live_controls
+      - *metadata
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: refs/heads/main
           persist-credentials: false
-      - name: Verify checked-out revision
-        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-
-      - name: Create private workspace
-        id: workspace
-        run: mkdir -m 700 "$RUNNER_TEMP/direct-bundle"
-
-      - name: Download the selected archive and verify its digest before extraction
+      - &verify_revision
+        name: Verify reviewed protected main revision
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Promotion admission rejected: checked-out revision is not protected main." >&2; exit $rc' ERR
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" | jq -er 'select(.protected == true) | .commit.sha | select(test("^[a-f0-9]{40}$"))')
+          [[ $(git rev-parse HEAD) == "$main_sha" ]]
+          [[ $main_sha =~ ^[a-f0-9]{40}$ ]]
+      - &fingerprint
+        name: Bind effective target configuration fingerprint
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Promotion admission rejected: configuration fingerprint failed." >&2; exit $rc' ERR
+          root="infra/terraform-stack/envs/stack"
+          bound=$(mktemp)
+          trap 'rm -f -- "$bound"' EXIT
+          {
+            printf 'target=%s\n' "$TARGET"
+            printf 'logical=%s\n' "$LOGICAL_ENVIRONMENT"
+            printf 'env_id=%s\n' "$ENV_ID"
+            printf 'env_updated=%s\n' "$ENV_UPDATED_AT"
+            printf 'env_reviewers=%s\n' "$ENV_REVIEWER_COUNT"
+            for key in AWS_ACCOUNT_ID AWS_REGION AWS_ROLE_ARN TF_STATE_BUCKET TF_STATE_KEY TF_STATE_REGION BASE_DOMAIN DNS_ZONE_ID; do
+              printf '%s=%s\n' "$key" "${!key}"
+            done
+            find "$root" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+            find infra/terraform-stack/modules -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+            sha256sum .github/workflows/terraform.yml .github/workflows/deploy-product.yml .github/workflows/release-promotion.yml
+          } > "$bound"
+          fp=$(sha256sum "$bound" | cut -d' ' -f1)
+          [[ $fp =~ ^[a-f0-9]{64}$ ]]
+          printf 'CONFIG_FINGERPRINT=%s\n' "$fp" >> "$GITHUB_ENV"
+      - name: Bind the Terraform root for this target
+        run: |
+          set -euo pipefail
+          printf 'TF_ROOT=%s\n' "infra/terraform-stack/envs/stack" >> "$GITHUB_ENV"
+      - &workspace
+        name: Create private workspace
+        id: workspace
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/direct-bundle"
+          stat -c 'identity=%d:%i' "$RUNNER_TEMP/direct-bundle" >> "$GITHUB_OUTPUT"
+      - &download
+        name: Download the selected archive and verify its digest before extraction
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Candidate verification failed: release artifact or manifest invalid." >&2; exit $rc' ERR
           cd "$RUNNER_TEMP/direct-bundle"
-          IFS=: read -r run artifact _ <<< "$CANDIDATE"
+          IFS=: read -r run artifact manifest_sha <<< "$CANDIDATE"
+          [[ $run =~ ^[1-9][0-9]*$ && $artifact =~ ^[1-9][0-9]*$ && $manifest_sha =~ ^[a-f0-9]{64}$ ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/actions/workflows/ci.yml" > ci-workflow.json
+          jq -e '.path == ".github/workflows/ci.yml" and .state == "active" and (.id | numbers | . > 0)' ci-workflow.json > /dev/null
+          wid=$(jq -er '.id' ci-workflow.json)
+          gh api "$repo/actions/runs/$run" | jq -e --arg sha "$CANDIDATE_SHA" --argjson wid "$wid" '
+            .path == ".github/workflows/ci.yml" and .event == "push" and .head_branch == "main"
+            and .head_sha == $sha and .status == "completed" and .conclusion == "success"
+            and .workflow_id == $wid and (.run_attempt | numbers | . > 0)
+            and .repository.id == 1464183820 and .head_repository.id == 1464183820' > /dev/null
+          name="bundle-$CANDIDATE_SHA-$run"
+          gh api "$repo/actions/runs/$run/artifacts?name=$name" > artifacts.json
+          jq -e --arg name "$name" --argjson run "$run" --arg sha "$CANDIDATE_SHA" --argjson artifact "$artifact" '
+            select(.total_count == 1 and (.artifacts | length) == 1) | .artifacts[0]
+            | select(.id == $artifact and .name == $name and .expired == false and (.expires_at | fromdate) > now
+              and (.size_in_bytes | numbers | . > 0 and . <= 536870912)
+              and (.workflow_run | .id == $run and .head_sha == $sha and .head_branch == "main"
+                and .repository_id == 1464183820 and .head_repository_id == 1464183820))' artifacts.json > item
           url="repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact"
-          gh api "$url" | jq -er --arg run "$run" --arg sha "$GITHUB_SHA" '
-            select(.expired == false and (.workflow_run.id | tostring) == $run and .workflow_run.head_sha == $sha)
-            | .digest' > archive.digest
+          gh api "$url" | jq -e --argjson artifact "$artifact" --arg name "$name" --argjson run "$run" --arg sha "$CANDIDATE_SHA" --arg manifest "$manifest_sha" '
+            select(.id == $artifact and .name == $name and .expired == false and (.expires_at | fromdate) > now
+            and (.size_in_bytes | numbers | . > 0 and . <= 536870912)
+            and (.digest | strings | test("^sha256:[a-f0-9]{64}$"))
+            and (.workflow_run.id == $run and .workflow_run.head_sha == $sha
+              and .workflow_run.head_branch == "main" and .workflow_run.repository_id == 1464183820
+              and .workflow_run.head_repository_id == 1464183820))' > item
+          ulimit -f 536871
           gh api "$url/zip" > release.zip
-          test "$(cat archive.digest)" = "sha256:$(sha256sum release.zip | cut -d' ' -f1)"
-
-      - name: Bind the release manifest and verify the console package
+          archive_sha=$(sha256sum release.zip | cut -d' ' -f1)
+          jq -e --arg hash "sha256:$archive_sha" --argjson bytes "$(stat -c %s release.zip)" \
+            '.digest == $hash and .size_in_bytes == $bytes and $bytes <= 536870912' item > /dev/null
+          producer=$(gh api --paginate --slurp "$repo/actions/runs/$run/jobs?filter=all&per_page=100" |
+            jq -er --slurpfile item item --arg run "$run" --arg sha "$CANDIDATE_SHA" '
+              def green: .status == "completed" and .conclusion == "success";
+              def store: .name == "Store complete release bundle";
+              def verify: .name == "Verify stored release bundle";
+              ($item[0].created_at | fromdate) as $created
+              | select((map(.total_count) | unique) == [[.[].jobs[].id] | unique | length])
+              | [.[].jobs[] | select(.name == "Build release artifact (main only)" and any(.steps[]?; store and .conclusion != "skipped"))]
+              | select(length == 1) | .[0] | select(green and (.run_id | tostring) == $run and .head_sha == $sha)
+              | select([.steps[] | select(store or verify)] | length == 2 and all(green) and (.[1] | verify)
+                  and (.[0] | store and (.started_at | fromdate) <= $created and $created <= (.completed_at | fromdate)))
+              | .run_attempt | numbers | select(. > 0)')
+          unzip -p release.zip release-manifest.json > manifest 2> unzip.log
+          jq -se --arg run "$run" --arg producer "$producer" --arg sha "$CANDIDATE_SHA" 'length == 1 and (.[0] |
+            .workflow_run_attempt == $producer and .workflow_run_id == $run
+            and .source_commit == $sha and .source_ref == "refs/heads/main"
+            and .repository == env.GITHUB_REPOSITORY and .workflow_ref == env.GITHUB_REPOSITORY + "/.github/workflows/ci.yml@refs/heads/main")' manifest > /dev/null 2> manifest.log
+          test "$(sha256sum manifest | cut -d' ' -f1)" = "$manifest_sha"
+          {
+            printf 'ARCHIVE_SHA256=%s\n' "$archive_sha"
+            printf 'MANIFEST_SHA256=%s\n' "$manifest_sha"
+            printf 'CI_RUN_ID=%s\n' "$run"
+            printf 'ARTIFACT_ID=%s\n' "$artifact"
+            printf 'PRODUCER_ATTEMPT=%s\n' "$producer"
+          } >> "$GITHUB_ENV"
+          if [[ $TARGET == test ]]; then
+            gh api "$repo/branches/main" | jq -e --arg sha "$CANDIDATE_SHA" '.protected == true and .commit.sha == $sha' > /dev/null
+          fi
+      - &manifest
+        name: Bind the release manifest and make the bundle read-only
         run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Candidate verification failed: bundle inventory invalid." >&2; exit $rc' ERR
           cd "$RUNNER_TEMP/direct-bundle"
-          unzip -q release.zip -d bundle
+          files=(console/{artifact-manifest.json,console.zip} lambda/{artifact-manifest.json,lambda.zip} release-manifest.json)
+          printf '%s\n' "${files[@]}" > members
+          unzip -Z1 release.zip 2> list.log | LC_ALL=C sort | cmp -s - members
+          unzip -Z -l release.zip '*' 2> types.log | awk '
+            NF != 10 || $1 !~ /^[-?]/ || $4 <= 0 || $5 !~ /^[bt]/ {exit 1}
+            {bytes += $4} END {if (NR != 5 || bytes > 536870912) exit 1}'
+          mkdir bundle bundle/{console,lambda}
+          ulimit -f 536871
+          for file in "${files[@]}"; do
+            unzip -p release.zip "$file" > "bundle/$file" 2>> unzip.log
+            test -s "bundle/$file"
+          done
           cd bundle
-          printf '%s  release-manifest.json\n' "${CANDIDATE##*:}" | sha256sum --strict --check
-          jq -er '.packages.console | "\(.sha256)  console/console.zip", "\(.manifest_sha256)  console/artifact-manifest.json"' release-manifest.json | sha256sum --strict --check
+          printf '%s  release-manifest.json\n' "${MANIFEST_SHA256:-${CANDIDATE##*:}}" | sha256sum --strict --check
           chmod -R a-w .
-
-      - name: Expose only the original read-only bundle at the stack path
+      - &link
+        name: Expose only the original read-only bundle at the stack path
         id: link
-        run: ln -sT "$RUNNER_TEMP/direct-bundle/bundle" infra/terraform-test/bundle
-
-      - name: Verify direct Lambda upload limits and seven distinct handler entries
+        run: ln -sT "$RUNNER_TEMP/direct-bundle/bundle" infra/terraform-stack/bundle
+      - &limits
+        name: Verify direct Lambda upload limits and seven distinct handler entries
         run: |
-          cd infra/terraform-test/bundle/lambda
+          set -euo pipefail
+          cd infra/terraform-stack/bundle/lambda
           test "$(stat -c %s lambda.zip)" -le 52428800
           expanded=$(unzip -p lambda.zip | wc -c)
           test "$expanded" -lt 262144000
           unzip -Z1 lambda.zip | sort -u | grep -Exc 'com/acquiring/simulator/adapter/aws/(Console|WsConnectAuthorizer|WsNotifier|TestAcl|TestProcessor|TestNetwork|TestIssuer)Handler\.class' | grep -qx 7
-
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      - &terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
           terraform_version: 1.17.2
           terraform_wrapper: false
-      - name: Validate the selected Environment without providers or backend
-        working-directory: infra/terraform-test/modules/target
-        env: &target
-          TF_DATA_DIR: &data_dir ${{ runner.temp }}/direct-bundle/stack-data
-          TF_VAR_candidate: &candidate_id ${{ inputs.candidate }}
-          TF_VAR_environment: ${{ fromJSON('{"test":"test","production":"prod"}')[inputs.target] }}
-          TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}
-          TF_VAR_aws_role_arn: ${{ vars.AWS_ROLE_ARN }}
-          TF_VAR_aws_region: ${{ vars.AWS_REGION }}
-          TF_VAR_state_bucket_arn: &state_bucket_arn arn:aws:s3:::${{ vars.TF_STATE_BUCKET }}
-          TF_VAR_state_key: &state_key ${{ vars.TF_STATE_KEY }}
-          TF_VAR_base_domain: ${{ vars.BASE_DOMAIN }}
-          TF_VAR_dns_zone_id: ${{ vars.DNS_ZONE_ID }}
-        run: terraform plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/target.log" 2>&1
-
-      # Actions string comparisons ignore case. Only this exact bucket has an approved region.
-      - name: Require the bucket pinned in state.tfbackend
+      - &settings
+        name: Validate target settings available in this job without providers or backend
+        working-directory: infra/terraform-stack/modules/target
         env:
-          TF_VAR_state_bucket_arn: *state_bucket_arn
-        run: test "$TF_VAR_state_bucket_arn" = arn:aws:s3:::acq-sim-tfstate-650251690024-us-east-1-an
-
-      - name: Initialize the shared stack without state access
-        working-directory: &stack infra/terraform-test/envs/stack
-        run: terraform init -backend=false -lockfile=readonly -input=false -no-color > "$RUNNER_TEMP/direct-bundle/offline-init.log" 2>&1
-
-      - name: Validate the checked-out stack
-        working-directory: *stack
-        run: &validate terraform validate -no-color > "$RUNNER_TEMP/direct-bundle/validate.log" 2>&1
-
-      - name: Recheck the original selected release and Lambda ZIP at the stack path
-        working-directory: &package infra/terraform-test/modules/lambda-package
-        env: &candidate
-          TF_VAR_candidate: *candidate_id
-        run: &verify terraform plan -input=false -no-color -var="bundle=../../bundle" > "$RUNNER_TEMP/direct-bundle/package.log" 2>&1
-
-      - name: Stop before cloud credentials or infrastructure access
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
+        run: terraform plan -input=false -no-color > /dev/null 2>&1
+      - &bucket
+        name: Require the bucket pinned in state.tfbackend
         run: |
-          echo "::error::Offline only. Both operations blocked pending settings provenance, credentials and caller verification, state continuity, discovery inputs, installation ownership, plan protection and effects review, and target approvals."
+          set -euo pipefail
+          if [[ $TARGET == test ]]; then
+            test "$TF_VAR_state_bucket_arn" = "arn:aws:s3:::acq-sim-tfstate-650251690024-us-east-1-an"
+          fi
+      - &init_offline
+        name: Validate the checked-out stack without state access
+        working-directory: &stack infra/terraform-stack/envs/stack
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/offline-data
+        run: |
+          set -euo pipefail
+          terraform init -backend=false -lockfile=readonly -input=false -no-color > "$RUNNER_TEMP/direct-bundle/offline-init.log" 2>&1
+          terraform validate -no-color > "$RUNNER_TEMP/direct-bundle/validate.log" 2>&1
+      - &packages
+        name: Verify the selected release, both manifests and both ZIPs at the stack path
+        working-directory: infra/terraform-stack/modules/lambda-package
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/package-data
+        run: terraform plan -input=false -no-color -var="bundle=../../bundle" > /dev/null 2>&1
+      - &assets
+        name: Materialize the verified console in the private workspace
+        id: assets
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/direct-bundle"
+          archive=bundle/console/console.zip
+          unzip -Z1 "$archive" > entries
+          unzip -Z -l "$archive" | grep -Ec '^-rw-r--r-- ' | grep -qx 15
+          jq -er '.static_files[]' bundle/console/artifact-manifest.json | diff -q entries -
+          find "$GITHUB_WORKSPACE/console-ui" -type f -size +0c -printf '%P\n' | LC_ALL=C sort | diff -q entries -
+          mkdir -m 700 assets
+          mkdir assets/auth assets/js assets/js/token
+          unzip -p "$archive" auth/callback.html > assets/auth/callback.html
+          unzip -p "$archive" index.html > assets/index.html
+          unzip -p "$archive" js/app.js > assets/js/app.js
+          unzip -p "$archive" js/form.js > assets/js/form.js
+          unzip -p "$archive" js/live-trace.js > assets/js/live-trace.js
+          unzip -p "$archive" js/render.js > assets/js/render.js
+          unzip -p "$archive" js/server-history.js > assets/js/server-history.js
+          unzip -p "$archive" js/session-history.js > assets/js/session-history.js
+          unzip -p "$archive" js/token/callback-page.js > assets/js/token/callback-page.js
+          unzip -p "$archive" js/token/dev-stub-provider.js > assets/js/token/dev-stub-provider.js
+          unzip -p "$archive" js/token/oidc-browser-flow.js > assets/js/token/oidc-browser-flow.js
+          unzip -p "$archive" js/token/oidc-callback.js > assets/js/token/oidc-callback.js
+          unzip -p "$archive" js/token/oidc-issuer.js > assets/js/token/oidc-issuer.js
+          unzip -p "$archive" js/token/oidc-pkce-client.js > assets/js/token/oidc-pkce-client.js
+          unzip -p "$archive" styles.css > assets/styles.css
+          chmod -R a-w assets
+          diff -qr --no-dereference "$GITHUB_WORKSPACE/console-ui" assets
+          ln -sT "$RUNNER_TEMP/direct-bundle/assets" "$GITHUB_WORKSPACE/infra/terraform-stack/console-assets"
+      - &disabled
+        name: Stop before cloud credentials or infrastructure access
+        run: |
+          echo "::error::Offline only. PLAN and APPLY disabled pending restricted access, state continuity, ownership, effects safeguards and verified approvals."
           exit 1
-
-      # Unreachable for both operations. No credentials granted or discovery values invented.
-      - name: Initialize the selected backend without migration
-        working-directory: *stack
-        env: &backend
-          TF_DATA_DIR: *data_dir
-          TF_VAR_state_key: *state_key
-        run: terraform init -backend-config=state.tfbackend -backend-config="key=$TF_VAR_state_key" -lockfile=readonly -input=false -no-color > "$RUNNER_TEMP/direct-bundle/init.log" 2>&1
-
-      - name: Validate the initialized stack
-        working-directory: *stack
-        env: *backend
-        run: *validate
-
-      - name: Create one fresh private full plan for this attempt
-        working-directory: *stack
-        env: *target
-        run: terraform plan -input=false -lock=true -no-color -out="$RUNNER_TEMP/direct-bundle/stack.tfplan" > "$RUNNER_TEMP/direct-bundle/plan.log" 2>&1
-
-      # Ownership, actual effects and applicable authorizations must be established before writes.
-      - name: Recheck the selected manifest and Lambda ZIP immediately before apply
-        if: success() && inputs.operation == 'APPLY'
-        working-directory: *package
-        env: *candidate
-        run: *verify
-
-      - name: Apply only this attempt's saved plan
-        if: success() && inputs.operation == 'APPLY'
-        working-directory: *stack
-        env: *backend
-        run: terraform apply -input=false -lock=true -no-color "$RUNNER_TEMP/direct-bundle/stack.tfplan" > "$RUNNER_TEMP/direct-bundle/apply.log" 2>&1
-
-      - name: Detach the stack bundle
-        if: always() && steps.link.outcome == 'success'
-        run: unlink infra/terraform-test/bundle
-
-      - name: Remove private bundle, backend metadata, logs and any saved plan
-        if: always() && steps.workspace.outcome == 'success'
+      - &oidc
+        name: Require GitHub OIDC before assuming the selected role
         run: |
-          chmod -R u+w "$RUNNER_TEMP/direct-bundle"
-          rm -rf -- "$RUNNER_TEMP/direct-bundle"
+          test -n "$ACTIONS_ID_TOKEN_REQUEST_URL"
+          test -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+      - &federation
+        name: Assume the single target-scoped role with GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          role-session-name: terraform-${{ env.LOGICAL_ENVIRONMENT }}-plan
+          allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
+          unset-current-credentials: true
+          mask-aws-account-id: true
+      - &identity
+        name: Verify the authenticated target caller before backend access
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Promotion identity verification failed." >&2; exit $rc' ERR
+          expected_session="terraform-${LOGICAL_ENVIRONMENT}-plan"
+          aws sts get-caller-identity > "$RUNNER_TEMP/direct-bundle/caller.json"
+          jq -e --arg account "$AWS_ACCOUNT_ID" --arg arn "arn:aws:sts::${AWS_ACCOUNT_ID}:assumed-role/${AWS_ROLE_ARN##*/}/$expected_session" '
+            .Account == $account and .Arn == $arn' "$RUNNER_TEMP/direct-bundle/caller.json" > /dev/null
+      - &storage_checks
+        name: Verify state and plan storage bindings before access
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Storage binding verification failed." >&2; exit $rc' ERR
+          work="$RUNNER_TEMP/direct-bundle"
+          if ! location=$(aws s3api get-bucket-location --bucket "$TF_STATE_BUCKET" --query LocationConstraint --output text 2>/dev/null); then
+            echo "::error::State bucket location lookup failed." >&2
+            exit 1
+          fi
+          # S3 returns a null LocationConstraint for us-east-1. Blank stdout is not a null result.
+          case "$location" in
+            None|null) location=us-east-1 ;;
+          esac
+          [[ $location =~ ^[a-z]{2}-[a-z]+-[0-9]$ && $location == "$TF_STATE_REGION" ]]
+          expected_owner=$(aws s3api list-buckets --query Owner.ID --output text 2>/dev/null)
+          [[ $expected_owner =~ ^[a-f0-9]{64}$ ]]
+          bucket_owner=$(aws s3api get-bucket-acl --bucket "$TF_STATE_BUCKET" --query Owner.ID --output text 2>/dev/null)
+          [[ $bucket_owner =~ ^[a-f0-9]{64}$ ]]
+          [[ $bucket_owner == "$expected_owner" ]]
+          for bucket in "$TF_STATE_BUCKET"; do
+            aws s3api get-bucket-encryption --bucket "$bucket" > "$work/enc.json" 2>/dev/null
+            jq -e '.ServerSideEncryptionConfiguration.Rules | type == "array" and length > 0
+              and all(.[]; .ApplyServerSideEncryptionByDefault.SSEAlgorithm == "AES256"
+                or .ApplyServerSideEncryptionByDefault.SSEAlgorithm == "aws:kms")' "$work/enc.json" > /dev/null
+            aws s3api get-public-access-block --bucket "$bucket" > "$work/pab.json" 2>/dev/null
+            jq -e '.PublicAccessBlockConfiguration |
+              .BlockPublicAcls == true and .IgnorePublicAcls == true
+              and .BlockPublicPolicy == true and .RestrictPublicBuckets == true' "$work/pab.json" > /dev/null
+            aws s3api get-bucket-ownership-controls --bucket "$bucket" > "$work/own.json" 2>/dev/null
+            jq -e '.OwnershipControls.Rules | type == "array" and length > 0
+              and all(.[]; .ObjectOwnership == "BucketOwnerEnforced")' "$work/own.json" > /dev/null
+          done
+          aws s3api get-bucket-versioning --bucket "$TF_STATE_BUCKET" > "$work/versioning.json" 2>/dev/null
+          jq -e '.Status == "Enabled"' "$work/versioning.json" > /dev/null
+          aws s3api get-bucket-policy-status --bucket "$TF_STATE_BUCKET" > "$work/policy-status.json" 2>/dev/null
+          jq -e '.PolicyStatus.IsPublic == false' "$work/policy-status.json" > /dev/null
+          aws s3api get-bucket-policy --bucket "$TF_STATE_BUCKET" --query Policy --output text > "$work/policy.txt" 2>/dev/null
+          jq -e 'type == "object" and (.Statement | type == "array" or type == "object")
+            and ([.Statement] | flatten | all(
+              .Effect != "Allow" or (
+                (.Principal != "*")
+                and ((.Principal.AWS? // null) != "*")
+                and ((.Principal | type) != "string")
+              )))' "$work/policy.txt" > /dev/null
+          aws s3api list-object-versions --no-paginate --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --prefix "$TF_STATE_KEY" > "$work/state-history.json" 2> "$work/history.err"
+          test ! -s "$work/history.err"
+          jq -es --arg bucket "$TF_STATE_BUCKET" --arg key "$TF_STATE_KEY" '
+            length == 1 and (.[0] |
+              .IsTruncated == false and .NextKeyMarker == null and .NextVersionIdMarker == null
+              and all(.KeyMarker, .VersionIdMarker; . == null or . == "")
+              and ((has("Name") | not) or .Name == $bucket) and ((has("Prefix") | not) or .Prefix == $key)
+              and (has("Error") | not)
+              and ({Versions: [], DeleteMarkers: []} + . |
+                all(.Versions, .DeleteMarkers; type == "array" and all(.[]; .Key | type == "string" and length > 0))))
+          ' "$work/state-history.json" > /dev/null 2>&1
 
+      - name: Initialize target backend and record state baseline
+        id: baseline
+        working-directory: *stack
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/stack-data
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Target backend initialization or state baseline verification failed." >&2; exit $rc' ERR
+          work="$RUNNER_TEMP/direct-bundle"
+          backend="$work/review-backend.tfbackend"
+          umask 077
+          {
+            printf 'bucket = "%s"\n' "$TF_STATE_BUCKET"
+            printf 'key = "%s"\n' "$TF_STATE_KEY"
+            printf 'region = "%s"\n' "$TF_STATE_REGION"
+            printf 'encrypt = true\n'
+            printf 'use_lockfile = true\n'
+            printf 'allowed_account_ids = ["%s"]\n' "$AWS_ACCOUNT_ID"
+          } > "$backend"
+          backend_sha=$(sha256sum "$backend" | cut -d' ' -f1)
+          [[ $backend_sha =~ ^[a-f0-9]{64}$ ]]
+          terraform init -backend-config="$backend" -lockfile=readonly -input=false -no-color > "$work/init.log" 2>&1
+          terraform validate -no-color > "$work/validate.log" 2>&1
+          test -f .terraform.lock.hcl
+          lockfile_sha=$(sha256sum .terraform.lock.hcl | cut -d' ' -f1)
+          [[ $lockfile_sha =~ ^[a-f0-9]{64}$ ]]
+          head_rc=0
+          aws s3api head-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --key "$TF_STATE_KEY" > "$work/state-head.json" 2> "$work/state-head.err" || head_rc=$?
+          if [[ $head_rc -eq 0 ]]; then
+            state_absent=false
+            state_etag=$(jq -r '.ETag // ""' "$work/state-head.json" | tr -d '"')
+            state_size=$(jq -er '.ContentLength | numbers' "$work/state-head.json")
+            state_version=$(jq -r '.VersionId // "null"' "$work/state-head.json")
+            [[ $state_etag =~ ^[a-f0-9]{32}(-[0-9]+)?$ ]]
+            [[ $state_size =~ ^[0-9]+$ ]]
+            [[ $state_version =~ ^([A-Za-z0-9._-]+|null)$ ]]
+            terraform state pull > "$work/state-before.json" 2> "$work/state-pull.err"
+            state_lineage=$(jq -er '.lineage | strings | select(test("^[A-Za-z0-9-]+$"))' "$work/state-before.json")
+            state_serial=$(jq -er '.serial | numbers | select(. >= 0 and . == floor)' "$work/state-before.json")
+          else
+            [[ $head_rc == 254 && $(<"$work/state-head.err") =~ ^"An error occurred ("(404|NoSuchKey)") when calling the HeadObject operation: "("Not Found"|"The specified key does not exist.")$ ]]
+            state_absent=true
+            state_etag=""
+            state_size=0
+            state_version="null"
+            state_lineage=""
+            state_serial=0
+            jq -e --arg key "$TF_STATE_KEY" '
+              ([((.Versions // [])[]), ((.DeleteMarkers // [])[])] | map(select(.Key == $key)) | length) == 0
+            ' "$work/state-history.json" > /dev/null
+          fi
+          {
+            printf 'STATE_LINEAGE=%s\n' "$state_lineage"
+            printf 'STATE_SERIAL=%s\n' "$state_serial"
+            printf 'STATE_VERSION_ID=%s\n' "$state_version"
+            printf 'STATE_ETAG=%s\n' "$state_etag"
+            printf 'STATE_SIZE=%s\n' "$state_size"
+            printf 'STATE_ABSENT=%s\n' "$state_absent"
+            printf 'BACKEND_CONFIG_SHA256=%s\n' "$backend_sha"
+            printf 'LOCKFILE_SHA256=%s\n' "$lockfile_sha"
+            printf 'BACKEND_CONFIG_FILE=%s\n' "$backend"
+          } >> "$GITHUB_ENV"
+
+      - name: Create and inspect the saved plan and store private plan custody
+        id: plan
+        working-directory: *stack
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/stack-data
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Plan creation, inspection or private custody failed." >&2; exit $rc' ERR
+          work="$RUNNER_TEMP/direct-bundle"
+          created_epoch=$(date -u +%s)
+          [[ $PLAN_TTL_SECONDS =~ ^[1-9][0-9]*$ ]]
+          expires_epoch=$((created_epoch + PLAN_TTL_SECONDS))
+          created_at=$(date -u -d "@$created_epoch" +%Y-%m-%dT%H:%M:%SZ)
+          expires_at=$(date -u -d "@$expires_epoch" +%Y-%m-%dT%H:%M:%SZ)
+          plan_rc=0
+          terraform plan -input=false -lock=true -lock-timeout=60s -detailed-exitcode -out="$work/review.tfplan" -no-color > "$work/plan.log" 2>&1 || plan_rc=$?
+          case "$plan_rc" in
+            0|2) ;;
+            1) echo "::error::Terraform plan reported a failure." >&2; exit 1 ;;
+            *) echo "::error::Terraform plan returned an unexpected status." >&2; exit 1 ;;
+          esac
+          test -s "$work/review.tfplan"
+          plan_sha=$(sha256sum "$work/review.tfplan" | cut -d' ' -f1)
+          plan_size=$(stat -c %s "$work/review.tfplan")
+          [[ $plan_sha =~ ^[a-f0-9]{64}$ && $plan_size =~ ^[0-9]+$ && $plan_size -gt 0 && $plan_size -le 536870912 ]]
+          terraform show -json "$work/review.tfplan" > "$work/plan.json" 2> "$work/show.err"
+          if ! jq -es '
+            length == 1 and (.[0] |
+            .complete == true and (.resource_changes | type == "array")
+            and (has("errored") == false or .errored == false)
+            and (has("resource_drift") == false or .resource_drift == [])
+            and (has("import_changes") == false or .import_changes == [])
+            and (has("deferred_changes") == false or .deferred_changes == [])
+            and (has("action_invocations") == false or .action_invocations == [])
+            and (.resource_changes | all(
+              (.previous_address // null) == null
+              and (.change | has("importing") | not)
+              and (.change.actions as $a |
+                $a == ["no-op"] or $a == ["create"] or $a == ["update"] or $a == ["read"])))
+            and (has("output_changes") == false or (.output_changes | type == "object"))
+            and ((.output_changes // {}) | to_entries | all(
+              (.value | has("importing") | not)
+              and (.value.actions as $a | $a == ["no-op"] or $a == ["create"] or $a == ["update"]))))
+          ' "$work/plan.json" > "$work/plan-check.json" 2>/dev/null; then
+            echo "::error::Plan completeness and supported effects check failed." >&2
+            exit 1
+          fi
+          if [[ $STATE_ABSENT == false ]]; then
+            terraform state pull > "$work/state-after-plan.json" 2> "$work/state-pull-2.err"
+            jq -e --arg lineage "$STATE_LINEAGE" --argjson serial "$STATE_SERIAL" '
+              .lineage == $lineage and .serial == $serial' "$work/state-after-plan.json" > /dev/null
+          fi
+          plan_key="plans/$TARGET/$CANDIDATE_SHA/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/review.tfplan"
+          context_key="${plan_key%/*}/review-context.json"
+          plan_exit_code="$plan_rc"
+          lambda_manifest_sha=$(sha256sum "$work/bundle/lambda/artifact-manifest.json" | cut -d' ' -f1)
+          console_manifest_sha=$(sha256sum "$work/bundle/console/artifact-manifest.json" | cut -d' ' -f1)
+          plan_out=$(aws s3api put-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --key "$plan_key" --body "$work/review.tfplan" \
+            --if-none-match '*' --checksum-algorithm SHA256 2> "$work/put-plan.err")
+          plan_version=$(jq -r '.VersionId // empty' <<< "$plan_out")
+          [[ $plan_version =~ ^[A-Za-z0-9._-]{1,256}$ && $plan_version != null && $plan_version != "" ]]
+          aws s3api head-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --key "$plan_key" --version-id "$plan_version" > "$work/plan-head.json" 2>/dev/null
+          jq -e --arg v "$plan_version" --argjson size "$plan_size" '.VersionId == $v and .ContentLength == $size' "$work/plan-head.json" > /dev/null
+          jq -n \
+            --arg target "$TARGET" \
+            --arg logical_environment "$LOGICAL_ENVIRONMENT" \
+            --arg sha "$CANDIDATE_SHA" \
+            --arg tag "$TAG" \
+            --arg candidate "$CANDIDATE" \
+            --arg ci_run "$CI_RUN_ID" \
+            --arg artifact_id "$ARTIFACT_ID" \
+            --arg manifest_sha256 "$MANIFEST_SHA256" \
+            --arg archive_sha256 "$ARCHIVE_SHA256" \
+            --arg producer_attempt "$PRODUCER_ATTEMPT" \
+            --arg run_id "$GITHUB_RUN_ID" \
+            --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg plan_bucket "$TF_STATE_BUCKET" \
+            --arg plan_key "$plan_key" \
+            --arg plan_version "$plan_version" \
+            --arg plan_sha256 "$plan_sha" \
+            --argjson plan_size "$plan_size" \
+            --argjson plan_exit_code "$plan_exit_code" \
+            --arg context_key "$context_key" \
+            --arg created_at "$created_at" \
+            --arg expires_at "$expires_at" \
+            --argjson created_epoch "$created_epoch" \
+            --argjson expires_epoch "$expires_epoch" \
+            --arg environment_id "$ENV_ID" \
+            --arg environment_updated_at "$ENV_UPDATED_AT" \
+            --arg configuration_fingerprint "$CONFIG_FINGERPRINT" \
+            --arg backend_bucket "$TF_STATE_BUCKET" \
+            --arg backend_key "$TF_STATE_KEY" \
+            --arg backend_region "$TF_STATE_REGION" \
+            --arg backend_config_sha256 "$BACKEND_CONFIG_SHA256" \
+            --arg state_lineage "$STATE_LINEAGE" \
+            --argjson state_serial "$STATE_SERIAL" \
+            --arg state_version_id "$STATE_VERSION_ID" \
+            --arg state_etag "$STATE_ETAG" \
+            --argjson state_size "$STATE_SIZE" \
+            --argjson state_absent "$STATE_ABSENT" \
+            --arg terraform_version "$(terraform version -json | jq -r '.terraform_version')" \
+            --arg lockfile_sha256 "$LOCKFILE_SHA256" \
+            --arg lambda_manifest_sha256 "$lambda_manifest_sha" \
+            --arg console_manifest_sha256 "$console_manifest_sha" \
+            --arg root "$TF_ROOT" \
+            '{
+              schema: 1,
+              target: $target,
+              logical_environment: $logical_environment,
+              sha: $sha,
+              tag: $tag,
+              candidate: $candidate,
+              ci_run: $ci_run,
+              artifact_id: $artifact_id,
+              manifest_sha256: $manifest_sha256,
+              archive_sha256: $archive_sha256,
+              producer_attempt: $producer_attempt,
+              run_id: $run_id,
+              run_attempt: $run_attempt,
+              plan_bucket: $plan_bucket,
+              plan_key: $plan_key,
+              plan_version: $plan_version,
+              plan_sha256: $plan_sha256,
+              plan_size: $plan_size,
+              plan_exit_code: $plan_exit_code,
+              context_key: $context_key,
+              created_at: $created_at,
+              expires_at: $expires_at,
+              created_epoch: $created_epoch,
+              expires_epoch: $expires_epoch,
+              environment_id: $environment_id,
+              environment_updated_at: $environment_updated_at,
+              configuration_fingerprint: $configuration_fingerprint,
+              backend_bucket: $backend_bucket,
+              backend_key: $backend_key,
+              backend_region: $backend_region,
+              backend_config_sha256: $backend_config_sha256,
+              state_lineage: $state_lineage,
+              state_serial: $state_serial,
+              state_version_id: $state_version_id,
+              state_etag: $state_etag,
+              state_size: $state_size,
+              state_absent: $state_absent,
+              terraform_version: $terraform_version,
+              lockfile_sha256: $lockfile_sha256,
+              lambda_manifest_sha256: $lambda_manifest_sha256,
+              console_manifest_sha256: $console_manifest_sha256,
+              root: $root
+            }' > "$work/review-context.json"
+          context_sha=$(sha256sum "$work/review-context.json" | cut -d' ' -f1)
+          context_size=$(stat -c %s "$work/review-context.json")
+          [[ $context_sha =~ ^[a-f0-9]{64}$ && $context_size =~ ^[0-9]+$ && $context_size -gt 0 && $context_size -le 65536 ]]
+          context_out=$(aws s3api put-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --key "$context_key" --body "$work/review-context.json" \
+            --if-none-match '*' --checksum-algorithm SHA256 2> "$work/put-context.err")
+          context_version=$(jq -r '.VersionId // empty' <<< "$context_out")
+          [[ $context_version =~ ^[A-Za-z0-9._-]{1,256}$ && $context_version != null && $context_version != "" ]]
+          aws s3api head-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --key "$context_key" --version-id "$context_version" > "$work/context-head.json" 2>/dev/null
+          jq -e --arg v "$context_version" --argjson size "$context_size" '.VersionId == $v and .ContentLength == $size' "$work/context-head.json" > /dev/null
+          {
+            printf 'plan_version=%s\n' "$plan_version"
+            printf 'plan_sha256=%s\n' "$plan_sha"
+            printf 'plan_key=%s\n' "$plan_key"
+            printf 'context_version=%s\n' "$context_version"
+            printf 'context_sha256=%s\n' "$context_sha"
+            printf 'context_key=%s\n' "$context_key"
+            printf 'created_epoch=%s\n' "$created_epoch"
+            printf 'expires_epoch=%s\n' "$expires_epoch"
+            printf 'created_at=%s\n' "$created_at"
+            printf 'expires_at=%s\n' "$expires_at"
+            printf 'plan_changes=%s\n' "$plan_exit_code"
+            printf 'target=%s\n' "$TARGET"
+            printf 'sha=%s\n' "$CANDIDATE_SHA"
+            printf 'candidate=%s\n' "$CANDIDATE"
+            printf 'tag=%s\n' "$TAG"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish bounded allowlisted plan summary
+        env:
+          PLAN_VERSION: ${{ steps.plan.outputs.plan_version }}
+          PLAN_SHA256: ${{ steps.plan.outputs.plan_sha256 }}
+          CONTEXT_VERSION: ${{ steps.plan.outputs.context_version }}
+          CONTEXT_SHA256: ${{ steps.plan.outputs.context_sha256 }}
+          PLAN_CREATED_AT: ${{ steps.plan.outputs.created_at }}
+          PLAN_EXPIRES_AT: ${{ steps.plan.outputs.expires_at }}
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Plan summary generation or publication failed." >&2; exit $rc' ERR
+          work="$RUNNER_TEMP/direct-bundle"
+          summary="$work/plan-summary.md"
+          [[ $PLAN_VERSION =~ ^[A-Za-z0-9._-]{1,256}$ ]]
+          [[ $PLAN_SHA256 =~ ^[a-f0-9]{64}$ && $CONTEXT_SHA256 =~ ^[a-f0-9]{64}$ ]]
+          [[ $CONTEXT_VERSION =~ ^[A-Za-z0-9._-]{1,256}$ ]]
+          [[ $PLAN_CREATED_AT =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
+          [[ $PLAN_EXPIRES_AT =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
+          {
+            printf '### Promotion plan: `%s`\n\n' "$LOGICAL_ENVIRONMENT"
+            printf -- '- Target: `%s`\n' "$TARGET"
+            printf -- '- Commit: `%s`\n' "$CANDIDATE_SHA"
+            if [[ -n $TAG ]]; then printf -- '- Tag: `%s`\n' "$TAG"; else printf -- '- Tag: none\n'; fi
+            printf -- '- Candidate: CI run `%s`, artifact `%s`, manifest SHA-256 `%s`, archive SHA-256 `%s`\n' "$CI_RUN_ID" "$ARTIFACT_ID" "$MANIFEST_SHA256" "$ARCHIVE_SHA256"
+            printf -- '- CI run: [run %s](https://github.com/%s/actions/runs/%s)\n' "$CI_RUN_ID" "$GITHUB_REPOSITORY" "$CI_RUN_ID"
+            printf -- '- Delivery run/attempt: `%s` / `%s`\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf -- '- Plan object version: `%s`\n' "$PLAN_VERSION"
+            printf -- '- Plan SHA-256: `%s`\n' "$PLAN_SHA256"
+            printf -- '- Context object version/SHA-256: `%s` / `%s`\n' "$CONTEXT_VERSION" "$CONTEXT_SHA256"
+            printf -- '- Created UTC: `%s`; expires UTC: `%s`\n' "$PLAN_CREATED_AT" "$PLAN_EXPIRES_AT"
+            printf -- '- Restrictions: no deletion, replacement, drift, import, move or retargeting actions accepted.\n'
+            printf -- '- Product changes: release installation and post-apply verification remain pending inside the approved apply job; a no-op Terraform plan still follows that path.\n\n'
+            jq -r '
+              def clean: if test("\\A[A-Za-z_][A-Za-z0-9_-]*\\z") then . else error("Invalid identifier") end;
+              def resource_label:
+                (.module_address // "") as $path
+                | "(?![dD][89a-fA-F])[0-9a-fA-F]{4}" as $bmp
+                | "\\\\(?:[\"\\\\ntr]|u\($bmp)|U(?:0000\($bmp)|00(?:0[1-9a-fA-F]|10)[0-9a-fA-F]{4}))" as $escape
+                | "\\[(?:(0|[1-9][0-9]{0,18})|\"(?:[^\"\\\\\\x00-\\x1f$%]|\\$\\$\\{|%%\\{|[$%](?!\\{)|\($escape))*\")\\]" as $idx
+                | ((if .mode == "data" then "data." elif .mode == "managed" then "" else error("Invalid mode") end)
+                  + (.type | clean) + "." + (.name | clean)) as $local
+                | (if $path == "" then "" else $path + "." end) as $prefix
+                | if ($prefix | test("\\A(?:module\\.[A-Za-z_][A-Za-z0-9_-]*(?:\($idx))?\\.)*\\z"))
+                    and (.address | startswith($prefix + $local))
+                    and (.address | ltrimstr($prefix + $local) | test("\\A(?:\($idx))?\\z"))
+                    and (.address | all(scan($idx) | .[0]; length < 19 or . <= "9223372036854775807"))
+                  then ($prefix | gsub($idx; "")) + $local else error("Invalid resource address") end;
+              (.resource_changes // []) as $rc
+              | (.output_changes // {}) as $oc
+              | "Counts: add=\($rc | map(select(.change.actions == ["create"])) | length), update=\($rc | map(select(.change.actions == ["update"])) | length), replace=0, delete=0, no-op=\($rc | map(select(.change.actions == ["no-op"])) | length), read=\($rc | map(select(.change.actions == ["read"])) | length)",
+                "Drift: 0; imports: 0; moves: 0; unknowns: \([($rc[].change.after_unknown, $oc[].after_unknown) | .. | booleans | select(.)] | length)",
+                "| `Resource` | `Action` | `Type` |",
+                "| --- | --- | --- |",
+                ($rc[] | "| `\(resource_label)` | `\(.change.actions | join("/") | clean)` | `\(.type | clean)` |"),
+                ($oc | to_entries[] | "| `output:\(.key | clean)` | `\(.value.actions | join("/") | clean)` | `output` |")
+            ' "$work/plan.json" 2>/dev/null
+          } > "$summary"
+          test "$(wc -c < "$summary")" -le 65536
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+      - *disabled
+      - *oidc
+      - *federation
+      - *identity
+      - *storage_checks
+      - &detach_assets
+        name: Detach the console assets
+        if: always() && steps.assets.outcome == 'success'
+        run: |
+          link=infra/terraform-stack/console-assets
+          cmp -s <(readlink "$link") - <<< "$RUNNER_TEMP/direct-bundle/assets"
+          unlink "$link"
+          [[ ! -e "$link" && ! -L "$link" ]]
+      - &detach_bundle
+        name: Detach the stack bundle
+        if: always() && steps.link.outcome == 'success'
+        run: |
+          link=infra/terraform-stack/bundle
+          cmp -s <(readlink "$link") - <<< "$RUNNER_TEMP/direct-bundle/bundle"
+          unlink "$link"
+          [[ ! -e "$link" && ! -L "$link" ]]
+      - &cleanup
+        name: Remove private bundle, backend metadata and logs
+        if: always() && steps.workspace.outcome == 'success'
+        env:
+          WORKSPACE_ID: ${{ steps.workspace.outputs.identity }}
+        run: |
+          dir="$RUNNER_TEMP/direct-bundle"
+          [[ -d "$dir" && ! -L "$dir" && "$(stat -c %d:%i "$dir")" == "$WORKSPACE_ID" ]]
+          find "$dir" -type d -exec chmod u+w {} +
+          rm -rf -- "$dir"
+          [[ ! -e "$dir" && ! -L "$dir" ]]
+
+  apply:
+    name: APPLY ${{ inputs.target }} / ${{ inputs.candidate }}
+    needs: plan
+    if: success() && needs.plan.outputs.attempt == github.run_attempt && needs.plan.outputs.plan_version != '' && needs.plan.outputs.plan_sha256 != ''
+    environment:
+      name: ${{ inputs.target }}
+    outputs:
+      result: ${{ steps.result.outputs.result }}
+      applied_sha256: ${{ steps.result.outputs.applied_sha256 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: *write
+    env:
+      TARGET: ${{ inputs.target }}
+      CANDIDATE: ${{ inputs.candidate }}
+      CANDIDATE_SHA: ${{ inputs.sha }}
+      TAG: ${{ inputs.tag }}
+      TAG_OBJECT: ${{ inputs.tag_object }}
+      LOGICAL_ENVIRONMENT: ${{ inputs.target == 'test' && 'test' || 'prod' }}
+      TF_WORKSPACE: default
+      CHECKPOINT_DISABLE: "1"
+      TF_IN_AUTOMATION: "true"
+      PLAN_VERSION: ${{ needs.plan.outputs.plan_version }}
+      PLAN_SHA256: ${{ needs.plan.outputs.plan_sha256 }}
+      PLAN_KEY: ${{ needs.plan.outputs.plan_key }}
+      CONTEXT_VERSION: ${{ needs.plan.outputs.context_version }}
+      CONTEXT_SHA256: ${{ needs.plan.outputs.context_sha256 }}
+      CONTEXT_KEY: ${{ needs.plan.outputs.context_key }}
+      PLAN_EXPIRES_EPOCH: ${{ needs.plan.outputs.expires_epoch }}
+      PLAN_CHANGES: ${{ needs.plan.outputs.plan_changes }}
+      PLAN_CREATED_AT: ${{ needs.plan.outputs.created_at }}
+      PLAN_EXPIRES_AT: ${{ needs.plan.outputs.expires_at }}
+    defaults: *defaults
+    steps:
+      - *caller
+      - *live_controls
+      - *metadata
+      - *checkout
+      - *verify_revision
+      - *fingerprint
+      - name: Bind the Terraform root for this target
+        run: |
+          set -euo pipefail
+          printf 'TF_ROOT=%s\n' "infra/terraform-stack/envs/stack" >> "$GITHUB_ENV"
+      - name: Require the exact reviewed plan from this attempt
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Reviewed plan binding is missing or malformed." >&2; exit $rc' ERR
+          [[ $CANDIDATE_SHA =~ ^[a-f0-9]{40}$ ]]
+          [[ $PLAN_VERSION =~ ^[A-Za-z0-9._-]{1,256}$ ]]
+          [[ $CONTEXT_VERSION =~ ^[A-Za-z0-9._-]{1,256}$ ]]
+          [[ $PLAN_SHA256 =~ ^[a-f0-9]{64}$ && $CONTEXT_SHA256 =~ ^[a-f0-9]{64}$ ]]
+          [[ $PLAN_EXPIRES_EPOCH =~ ^[0-9]+$ ]]
+          now=$(date -u +%s)
+          if (( now >= 10#$PLAN_EXPIRES_EPOCH )); then
+            echo "::error::Reviewed plan expired before apply." >&2
+            exit 1
+          fi
+          [[ $PLAN_CHANGES == 0 || $PLAN_CHANGES == 2 ]]
+          [[ $PLAN_KEY == "plans/$TARGET/$CANDIDATE_SHA/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/review.tfplan" ]]
+          [[ $CONTEXT_KEY == "plans/$TARGET/$CANDIDATE_SHA/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/review-context.json" ]]
+      - *workspace
+      - *download
+      - *manifest
+      - *link
+      - *limits
+      - *terraform
+      - *settings
+      - *bucket
+      - *init_offline
+      - *packages
+      - *assets
+      - *disabled
+      - *oidc
+      - *federation
+      - *identity
+      - *storage_checks
+      - name: Revalidate the exact plan object, private context and state continuity
+        id: revalidate
+        working-directory: *stack
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/stack-data
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Reviewed plan, context or state revalidation failed." >&2; exit $rc' ERR
+          work="$RUNNER_TEMP/direct-bundle"
+          repo="repos/$GITHUB_REPOSITORY"
+          aws s3api get-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --key "$CONTEXT_KEY" --version-id "$CONTEXT_VERSION" "$work/review-context.json" > "$work/context-get.json" 2> "$work/context-get.err"
+          jq -e --arg v "$CONTEXT_VERSION" '.VersionId == $v' "$work/context-get.json" > /dev/null
+          [[ $(sha256sum "$work/review-context.json" | cut -d' ' -f1) == "$CONTEXT_SHA256" ]]
+          now=$(date -u +%s)
+          jq -e \
+            --arg target "$TARGET" \
+            --arg logical "$LOGICAL_ENVIRONMENT" \
+            --arg sha "$CANDIDATE_SHA" \
+            --arg tag "$TAG" \
+            --arg candidate "$CANDIDATE" \
+            --arg run "$GITHUB_RUN_ID" \
+            --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg plan_version "$PLAN_VERSION" \
+            --arg plan_sha "$PLAN_SHA256" \
+            --arg plan_key "$PLAN_KEY" \
+            --arg context_key "$CONTEXT_KEY" \
+            --arg env_id "$ENV_ID" \
+            --arg env_updated "$ENV_UPDATED_AT" \
+            --arg fp "$CONFIG_FINGERPRINT" \
+            --argjson expires "$PLAN_EXPIRES_EPOCH" \
+            --argjson now "$now" \
+            --argjson changes "$PLAN_CHANGES" '
+            .schema == 1 and .target == $target and .logical_environment == $logical
+            and .sha == $sha and .tag == $tag and .candidate == $candidate
+            and (.ci_run | tostring) == ($candidate | split(":")[0])
+            and (.artifact_id | tostring) == ($candidate | split(":")[1])
+            and .manifest_sha256 == ($candidate | split(":")[2])
+            and (.run_id | tostring) == $run and (.run_attempt | tostring) == $attempt
+            and .plan_version == $plan_version
+            and .plan_sha256 == $plan_sha and .plan_key == $plan_key and .context_key == $context_key
+            and (.environment_id | tostring) == $env_id and .environment_updated_at == $env_updated
+            and .configuration_fingerprint == $fp
+            and .plan_exit_code == $changes
+            and .expires_epoch == $expires and $now < $expires
+          ' "$work/review-context.json" > /dev/null
+          aws s3api get-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --key "$PLAN_KEY" --version-id "$PLAN_VERSION" "$work/review.tfplan" > "$work/plan-get.json" 2> "$work/plan-get.err"
+          jq -e --arg v "$PLAN_VERSION" '.VersionId == $v' "$work/plan-get.json" > /dev/null
+          [[ $(sha256sum "$work/review.tfplan" | cut -d' ' -f1) == "$PLAN_SHA256" ]]
+          [[ $(stat -c %s "$work/review.tfplan") == "$(jq -er '.plan_size | numbers' "$work/review-context.json")" ]]
+          [[ $(jq -er '.plan_bucket | strings' "$work/review-context.json") == "$TF_STATE_BUCKET" ]]
+          expected_backend_sha=$(jq -er '.backend_config_sha256 | strings' "$work/review-context.json")
+          backend_file="$work/review-backend.tfbackend"
+          umask 077
+          {
+            printf 'bucket = "%s"\n' "$TF_STATE_BUCKET"
+            printf 'key = "%s"\n' "$TF_STATE_KEY"
+            printf 'region = "%s"\n' "$TF_STATE_REGION"
+            printf 'encrypt = true\n'
+            printf 'use_lockfile = true\n'
+            printf 'allowed_account_ids = ["%s"]\n' "$AWS_ACCOUNT_ID"
+          } > "$backend_file"
+          [[ $(sha256sum "$backend_file" | cut -d' ' -f1) == "$expected_backend_sha" ]]
+          state_absent=$(jq -er '.state_absent | booleans | tostring' "$work/review-context.json")
+          if [[ $state_absent == true ]]; then
+            head_rc=0
+            aws s3api head-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --key "$TF_STATE_KEY" > "$work/state-head-now.json" 2> "$work/state-head-now.err" || head_rc=$?
+            [[ $head_rc == 254 && $(<"$work/state-head-now.err") =~ ^"An error occurred ("(404|NoSuchKey)") when calling the HeadObject operation: "("Not Found"|"The specified key does not exist.")$ ]]
+            aws s3api list-object-versions --no-paginate --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --prefix "$TF_STATE_KEY" > "$work/state-history-now.json" 2> "$work/history.err"
+            test ! -s "$work/history.err"
+            jq -es --arg bucket "$TF_STATE_BUCKET" --arg key "$TF_STATE_KEY" '
+              length == 1 and (.[0] |
+                .IsTruncated == false and .NextKeyMarker == null and .NextVersionIdMarker == null
+                and all(.KeyMarker, .VersionIdMarker; . == null or . == "")
+                and ((has("Name") | not) or .Name == $bucket) and ((has("Prefix") | not) or .Prefix == $key)
+                and (has("Error") | not)
+                and ({Versions: [], DeleteMarkers: []} + . |
+                  all(.Versions, .DeleteMarkers; type == "array" and all(.[]; .Key | type == "string" and length > 0 and . != $key))))
+            ' "$work/state-history-now.json" > /dev/null 2>&1
+          else
+            aws s3api head-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --key "$TF_STATE_KEY" > "$work/state-head-now.json" 2>/dev/null
+            jq -e \
+              --arg v "$(jq -er '.state_version_id' "$work/review-context.json")" \
+              --arg etag "$(jq -er '.state_etag' "$work/review-context.json")" \
+              --argjson size "$(jq -er '.state_size | numbers' "$work/review-context.json")" '
+              (.VersionId // "null") == $v
+              and ((.ETag // "") | gsub("\""; "")) == $etag
+              and .ContentLength == $size
+            ' "$work/state-head-now.json" > /dev/null
+          fi
+          expected_root=$(jq -er '.root | strings' "$work/review-context.json")
+          [[ $expected_root == "$TF_ROOT" ]]
+          terraform init -backend-config="$backend_file" -lockfile=readonly -input=false -no-color > "$work/init.log" 2>&1
+          terraform validate -no-color > "$work/validate.log" 2>&1
+          test -f .terraform.lock.hcl
+          [[ $(sha256sum .terraform.lock.hcl | cut -d' ' -f1) == "$(jq -er '.lockfile_sha256 | strings' "$work/review-context.json")" ]]
+          if [[ $state_absent == false ]]; then
+            terraform state pull > "$work/state-now.json" 2> "$work/state-pull.err"
+            jq -e --arg lineage "$(jq -er '.state_lineage' "$work/review-context.json")" \
+              --argjson serial "$(jq -er '.state_serial | numbers' "$work/review-context.json")" '
+              .lineage == $lineage and .serial == $serial' "$work/state-now.json" > /dev/null
+          fi
+
+      - name: Recheck protected trigger, binding and expiry immediately before apply
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Pre-apply freshness or protected binding recheck failed." >&2; exit $rc' ERR
+          work="$RUNNER_TEMP/direct-bundle"
+          repo="repos/$GITHUB_REPOSITORY"
+          if [[ $TARGET == test ]]; then
+            gh api "$repo/branches/main" | jq -e --arg sha "$CANDIDATE_SHA" '.protected == true and .commit.sha == $sha' > /dev/null
+          else
+            [[ $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            [[ $TAG_OBJECT =~ ^[a-f0-9]{40}$ ]]
+            gh api "$repo/git/ref/tags/$TAG" | jq -e --arg ref "refs/tags/$TAG" --arg oid "$TAG_OBJECT" '
+              .ref == $ref and .object.sha == $oid and .object.type == "tag"' > /dev/null
+            gh api "$repo/git/tags/$TAG_OBJECT" | jq -e --arg sha "$CANDIDATE_SHA" --arg tag "$TAG" '
+              .tag == $tag and .object.type == "commit" and .object.sha == $sha' > /dev/null
+            gh api "$repo/compare/$CANDIDATE_SHA...main" | jq -e --arg sha "$CANDIDATE_SHA" '
+              (.status == "ahead" or .status == "identical") and .merge_base_commit.sha == $sha' > /dev/null
+            for control in release-promotion.yml terraform.yml terraform-checks.yml; do
+              main_file=$(gh api "$repo/contents/.github/workflows/$control?ref=main" | jq -er 'select(.type == "file") | .sha | select(type == "string")')
+              tag_file=$(gh api "$repo/contents/.github/workflows/$control?ref=$CANDIDATE_SHA" | jq -er 'select(.type == "file") | .sha | select(type == "string")')
+              [[ $main_file =~ ^[a-f0-9]{40}$ && $main_file == "$tag_file" ]]
+            done
+            gh api "$repo/git/matching-refs/tags/v?per_page=100" --paginate --slurp > "$work/refs-now.json"
+            jq -e --arg tag "$TAG" '
+              def parts: capture("^v(?<a>[0-9]+)\\.(?<b>[0-9]+)\\.(?<c>[0-9]+)$")
+                | {a: (.a | tonumber), b: (.b | tonumber), c: (.c | tonumber)};
+              ($tag | parts) as $candidate
+              | [.[]? | .[]? | .ref | select(type == "string")
+                 | select(test("^refs/tags/v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))
+                 | sub("^refs/tags/"; "") | parts] as $versions
+              | ([ $versions[] | select(
+                  .a > $candidate.a
+                  or (.a == $candidate.a and .b > $candidate.b)
+                  or (.a == $candidate.a and .b == $candidate.b and .c > $candidate.c))] | length) == 0
+            ' "$work/refs-now.json" > /dev/null
+          fi
+          gh api "$repo/environments/$TARGET" > "$work/environment-now.json"
+          jq -e --arg target "$TARGET" --arg env_id "$ENV_ID" --arg env_updated "$ENV_UPDATED_AT" --argjson reviewer_count "$ENV_REVIEWER_COUNT" '
+            .name == $target and (.id | numbers | tostring) == $env_id
+            and .updated_at == $env_updated
+            and (.can_admins_bypass == false)
+            and (.protection_rules | type == "array")
+            and ([.protection_rules[] | select(.type == "required_reviewers")] as $rr
+              | ($rr | length) == 1
+              and ($rr[0].prevent_self_review == false)
+              and ($rr[0].reviewers | type == "array" and length == $reviewer_count and length > 0)
+              and (($rr[0].reviewers | map(.reviewer.id)) | length == (unique | length))
+              and all($rr[0].reviewers[];
+                .type == "User"
+                and (.reviewer | type == "object")
+                and (.reviewer.login | type == "string")
+                and (.reviewer.login | test("^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"))
+                and (.reviewer.id | numbers | . > 0 and . == floor)))
+          ' "$work/environment-now.json" > /dev/null
+          jq -r '.protection_rules[] | select(.type == "required_reviewers") | .reviewers[] | "\(.reviewer.id) \(.reviewer.login)"' "$work/environment-now.json" > "$work/reviewers-now"
+          while IFS=' ' read -r reviewer_id reviewer_login; do
+            [[ $reviewer_id =~ ^[1-9][0-9]*$ ]]
+            [[ $reviewer_login =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ ]]
+            gh api "users/$reviewer_login" > "$work/user-now.json"
+            jq -e --arg login "$reviewer_login" --argjson id "$reviewer_id" '
+              .type == "User" and .login == $login and (.id | numbers | . == $id)' "$work/user-now.json" > /dev/null
+            gh api "$repo/collaborators/$reviewer_login/permission" > "$work/permission-now.json"
+            jq -e '
+              (.permission == "admin" or .permission == "maintain" or .permission == "write")
+              and (.role_name == "admin" or .role_name == "maintain" or .role_name == "write")' "$work/permission-now.json" > /dev/null
+          done < "$work/reviewers-now"
+          now=$(date -u +%s)
+          [[ $now -lt $PLAN_EXPIRES_EPOCH ]]
+          [[ $(sha256sum "$work/review.tfplan" | cut -d' ' -f1) == "$PLAN_SHA256" ]]
+
+      - name: Apply the exact reviewed plan once
+        working-directory: *stack
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/stack-data
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Terraform apply failed or was interrupted; do not retry blindly." >&2; exit $rc' ERR
+          work="$RUNNER_TEMP/direct-bundle"
+          [[ $(sha256sum "$work/review.tfplan" | cut -d' ' -f1) == "$PLAN_SHA256" ]]
+          set +e
+          terraform apply -input=false -lock=true -lock-timeout=60s -no-color "$work/review.tfplan" > "$work/apply.log" 2>&1
+          apply_rc=$?
+          set -e
+          [[ $apply_rc -eq 0 ]]
+          [[ $(sha256sum "$work/review.tfplan" | cut -d' ' -f1) == "$PLAN_SHA256" ]]
+
+      - name: Verify state continuity, outputs, storage and installed functions
+        id: verify
+        working-directory: *stack
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/stack-data
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Post-apply verification failed; freeze and reconcile before retry." >&2; exit $rc' ERR
+          work="$RUNNER_TEMP/direct-bundle"
+          terraform state pull > "$work/state-after.json" 2> "$work/state-pull-after.err"
+          jq -e '
+            (.lineage | strings) and (.serial | numbers | . >= 0 and . == floor)' "$work/state-after.json" > /dev/null
+          context_lineage=$(jq -er '.state_lineage' "$work/review-context.json")
+          context_serial=$(jq -er '.state_serial | numbers' "$work/review-context.json")
+          state_absent=$(jq -er '.state_absent | booleans | tostring' "$work/review-context.json")
+          if [[ $state_absent == false ]]; then
+            jq -e --arg lineage "$context_lineage" --argjson serial "$context_serial" --argjson changes "$PLAN_CHANGES" '
+              .lineage == $lineage
+              and (if $changes == 2 then .serial > $serial else .serial == $serial end)
+            ' "$work/state-after.json" > /dev/null
+          else
+            jq -e --argjson changes "$PLAN_CHANGES" '
+              .lineage | strings' "$work/state-after.json" > /dev/null
+            if [[ $PLAN_CHANGES == 2 ]]; then
+              jq -e '.serial | numbers | . >= 1' "$work/state-after.json" > /dev/null
+            fi
+          fi
+          terraform output -json > "$work/outputs.json" 2> "$work/outputs.err"
+          for key in console_url issuer_url ws_url acl_api_url processor_api_url console_api_origin \
+            console_distribution_id console_bucket_name deploy_role_arn table_names \
+            acl_api_id processor_api_id acl_role_arn processor_role_arn version_read_arn; do
+            jq -e --arg k "$key" '.[$k].value != null' "$work/outputs.json" > /dev/null
+          done
+          jq -e '.console_api_endpoint_disabled.value == true' "$work/outputs.json" > /dev/null
+          console_bucket=$(jq -er '.console_bucket_name.value | strings | select(test("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"))' "$work/outputs.json")
+          aws s3api head-object --bucket "$console_bucket" --key index.html > /dev/null 2>&1
+          lambda_b64=$(jq -er '.sha256_b64 | strings | select(test("^[A-Za-z0-9+/]+=*$"))' "$work/bundle/lambda/artifact-manifest.json")
+          jq -r '
+            [.resources[] | select(.type == "aws_lambda_function") | .instances[] | .attributes.function_name]
+            | unique[]' "$work/state-after.json" > "$work/functions"
+          test "$(wc -l < "$work/functions")" -eq 7
+          while IFS= read -r function; do
+            [[ $function =~ ^[A-Za-z0-9_-]{1,140}$ ]]
+            aws lambda get-function-configuration --function-name "$function" > "$work/function.json" 2>/dev/null
+            jq -e --arg b64 "$lambda_b64" '
+              .State == "Active" and .CodeSha256 == $b64' "$work/function.json" > /dev/null
+            aws lambda list-aliases --function-name "$function" > "$work/aliases.json" 2>/dev/null
+            jq -e '(.Aliases | type == "array") and ((.Aliases | length) >= 1)' "$work/aliases.json" > /dev/null
+            aws lambda list-versions-by-function --function-name "$function" > "$work/versions.json" 2>/dev/null
+            jq -e '(.Versions | type == "array") and ([.Versions[] | select(.Version != "$LATEST")] | length >= 1)' "$work/versions.json" > /dev/null
+          done < "$work/functions"
+          [[ $(sha256sum "$work/review.tfplan" | cut -d' ' -f1) == "$PLAN_SHA256" ]]
+
+      - *detach_assets
+      - *detach_bundle
+      - *cleanup
+
+      - name: Publish verified delivery result
+        id: result
+        if: success() && steps.verify.outcome == 'success'
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Final delivery publication failed." >&2; exit $rc' ERR
+          [[ $PLAN_SHA256 =~ ^[a-f0-9]{64}$ ]]
+          [[ $PLAN_VERSION =~ ^[A-Za-z0-9._-]{1,256}$ ]]
+          [[ $PLAN_EXPIRES_AT =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
+          {
+            printf 'result=DEPLOYED\n'
+            printf 'applied_sha256=%s\n' "$PLAN_SHA256"
+          } >> "$GITHUB_OUTPUT"
+          {
+            printf '### Delivery result: DEPLOYED\n\n'
+            printf -- '- Target: `%s`\n' "$TARGET"
+            printf -- '- Commit: `%s`\n' "$CANDIDATE_SHA"
+            if [[ -n $TAG ]]; then printf -- '- Tag: `%s`\n' "$TAG"; else printf -- '- Tag: none\n'; fi
+            printf -- '- Candidate: `%s`\n' "$CANDIDATE"
+            printf -- '- Applied plan SHA-256: `%s`\n' "$PLAN_SHA256"
+            printf -- '- Plan object version: `%s`\n' "$PLAN_VERSION"
+            printf -- '- Plan expiry UTC: `%s`\n' "$PLAN_EXPIRES_AT"
+            printf -- '- Functional acceptance: NOT_RUN\n'
+          } >> "$GITHUB_STEP_SUMMARY"

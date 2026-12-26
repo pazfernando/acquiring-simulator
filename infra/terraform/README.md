@@ -69,7 +69,7 @@ Only this pinned value may match a nonempty value outside the `test` Environment
 GitHub Required reviewers on `test` alone governs approval and self-review for both routes. Retired variables and secrets are ignored.
 The `console`, `auth`, `ws`, `api`, `acl` and `processor` hosts are derived
 from the validated base domain. The workflow
-copies the [versioned TEST root](../terraform-test/envs/stack/main.tf), modules and lock into private scratch. Runtime data stays separate.
+copies the [versioned TEST root](../terraform-stack/envs/stack/main.tf), modules and lock into private scratch. Runtime data stays separate.
 Both operations use the verified protected-main bundle. On confirmed fresh absence,
 the full plan includes the ZIP bucket and five controls. Existing managed
 storage requires six verified no-ops before writes. Conforming external storage remains
@@ -313,7 +313,7 @@ throttling and the response-header policy.
 2. CloudFront standard request logs are not enabled (bucket-ACL conflict);
    request visibility comes from WAF logs with credential headers redacted.
 3. The legacy SAM function chain is not yet reproduced in Terraform.
-4. The [isolated TEST stack](../terraform-test/envs/stack/main.tf) pulls the [pinned Keycloak Linux amd64 manifest](test-diagnostic/supply.json) directly from Quay on Fargate. Only the task receives a public IPv4; its dedicated security group allows outbound TCP 443 and accepts TCP 8080 only from the ALB. No NAT or subnet auto-assignment. See [hosting decision and migration limits](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-keycloak-quay-20261218.md). Hosted availability remains unverified.
+4. The [isolated TEST stack](../terraform-stack/envs/stack/main.tf) pulls the [pinned Keycloak Linux amd64 manifest](test-diagnostic/supply.json) directly from Quay on Fargate. Only the task receives a public IPv4; its dedicated security group allows outbound TCP 443 and accepts TCP 8080 only from the ALB. No NAT or subnet auto-assignment. See [hosting decision and migration limits](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-keycloak-quay-20261218.md). Hosted availability remains unverified.
 5. No alarm notification contact exists until `alarm_topic_arn` is supplied.
 6. `aurora_engine_version` defaults to the major version `17`; a minor pin is a
    deployment input for reproducibility.

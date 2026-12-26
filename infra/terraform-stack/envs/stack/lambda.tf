@@ -18,14 +18,15 @@ data "aws_caller_identity" "delivery" {
       error_message = "Unreviewed Keycloak or LIVE supply pins."
     }
     postcondition {
-      condition     = self.account_id == var.aws_account_id && self.arn == "${local.assumed_role}/terraform-${var.environment}-plan"
+      condition     = self.account_id == var.aws_account_id && self.arn == local.plan_caller_arn
       error_message = "Wrong Terraform caller for this environment."
     }
   }
 }
 
 locals {
-  assumed_role = "arn:aws:sts::${var.aws_account_id}:assumed-role/${basename(var.aws_role_arn)}"
+  assumed_role    = "arn:aws:sts::${var.aws_account_id}:assumed-role/${basename(var.aws_role_arn)}"
+  plan_caller_arn = "${local.assumed_role}/terraform-${var.environment}-plan"
 
   # Integration URIs cannot depend on the functions: those require REST API IDs.
   backend_uri = {
@@ -53,7 +54,7 @@ locals {
         BOOT_INSTANCE_ID  = "${local.name_prefix}-acl"
         SERVICE_DOMAIN    = local.hosts.acl
         SERVICE_API_ID    = module.mtls_acl.api_id
-        VERSION_READER    = "${local.assumed_role}/${var.environment}-release"
+        VERSION_READER    = local.plan_caller_arn
         TEST_ACL_FQDN     = local.hosts.processor
         ENABLE_LIVE_TRACE = tostring(local.live_trace)
       })

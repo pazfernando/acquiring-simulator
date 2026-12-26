@@ -1,0 +1,338 @@
+name: release-promotion
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: acquiring-simulator-prod-delivery
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      candidate: ${{ steps.admission.outputs.candidate }}
+      sha: ${{ steps.admission.outputs.sha }}
+      tag: ${{ steps.admission.outputs.tag }}
+      tag_object: ${{ steps.admission.outputs.tag_object }}
+    steps:
+      - name: Require a strict protected stable tag creation event
+        env:
+          TRUSTED: ${{ github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref_protected }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_REF_TYPE: ${{ github.ref_type }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_AFTER: ${{ github.event.after }}
+          EVENT_DELETED: ${{ github.event.deleted }}
+          EVENT_FORCED: ${{ github.event.forced }}
+          EVENT_REPO: ${{ github.event.repository.id }}
+          EVENT_HEAD_REPO: ${{ github.event.repository.id }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::PROD admission rejected: tag event or caller invalid." >&2; exit $rc' ERR
+          [[ $TRUSTED == true ]]
+          [[ $EVENT_NAME == push ]]
+          [[ $EVENT_REF_TYPE == tag ]]
+          [[ $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ $EVENT_REF == "refs/tags/$TAG" ]]
+          [[ $EVENT_BEFORE == 0000000000000000000000000000000000000000 ]]
+          [[ $EVENT_AFTER =~ ^[a-f0-9]{40}$ ]]
+          [[ $EVENT_DELETED == false && $EVENT_FORCED == false ]]
+          [[ $EVENT_REPO == 1464183820 && $EVENT_HEAD_REPO == 1464183820 ]]
+          [[ $WORKFLOW_REF == "pazfernando/acquiring-simulator/.github/workflows/release-promotion.yml@refs/tags/$TAG" ]]
+
+      - id: admission
+        name: Verify protected tag, ancestry, reviewed workflow and TEST evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          SOURCE_AFTER: ${{ github.event.after }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::PROD admission rejected: provenance, workflow or TEST evidence invalid." >&2; exit $rc' ERR
+          [[ $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ $SOURCE_AFTER =~ ^[a-f0-9]{40}$ ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          work=$(mktemp -d "$RUNNER_TEMP/prod-selection.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          cd "$work"
+
+          gh api "$repo/actions/runs/$GITHUB_RUN_ID" > run.json
+          jq -e --argjson attempt "$GITHUB_RUN_ATTEMPT" '
+            .path == ".github/workflows/release-promotion.yml"
+            and .event == "push" and .run_attempt == $attempt
+            and .repository.id == 1464183820 and .head_repository.id == 1464183820
+            and (.workflow_id | numbers | . > 0)' run.json > /dev/null
+          wid=$(jq -er '.workflow_id' run.json)
+          gh api "$repo/actions/workflows/release-promotion.yml" > wf.json
+          jq -e --argjson wid "$wid" '
+            .path == ".github/workflows/release-promotion.yml"
+            and .state == "active" and .id == $wid' wf.json > /dev/null
+
+          gh api "$repo/git/ref/tags/$TAG" > ref.json
+          jq -e --arg ref "refs/tags/$TAG" '
+            .ref == $ref and .object.type == "tag"
+            and (.object.sha | strings | test("^[a-f0-9]{40}$"))' ref.json > /dev/null
+          tag_object=$(jq -er '.object.sha' ref.json)
+          [[ $tag_object == "$SOURCE_AFTER" ]]
+          oid="$tag_object"
+          commit=""
+          for _ in 1 2 3 4 5; do
+            gh api "$repo/git/tags/$oid" > tag.json
+            [[ $(jq -er '.tag | strings' tag.json) == "$TAG" ]]
+            kind=$(jq -er '.object.type | strings' tag.json)
+            next=$(jq -er '.object.sha | strings | select(test("^[a-f0-9]{40}$"))' tag.json)
+            if [[ $kind == commit ]]; then
+              commit="$next"
+              break
+            fi
+            [[ $kind == tag ]]
+            oid="$next"
+          done
+          [[ $commit =~ ^[a-f0-9]{40}$ ]]
+
+          gh api "$repo/branches/main" > main.json
+          jq -e '.protected == true and (.commit.sha | strings | test("^[a-f0-9]{40}$"))' main.json > /dev/null
+          gh api "$repo/compare/$commit...main" > compare.json
+          jq -e --arg sha "$commit" '
+            (.status == "ahead" or .status == "identical")
+            and .merge_base_commit.sha == $sha' compare.json > /dev/null
+          for control in release-promotion.yml terraform.yml terraform-checks.yml; do
+            main_blob=$(gh api "$repo/contents/.github/workflows/$control?ref=main" | jq -er 'select(.type == "file") | .sha | select(type == "string")')
+            tag_blob=$(gh api "$repo/contents/.github/workflows/$control?ref=$commit" | jq -er 'select(.type == "file") | .sha | select(type == "string")')
+            [[ $main_blob =~ ^[a-f0-9]{40}$ && $main_blob == "$tag_blob" ]]
+          done
+
+          gh api "$repo/rulesets?includes_parents=true&per_page=100" --paginate --slurp > rulesets.json
+          printf '[]\n' > tag-rulesets.json
+          jq -ers '
+            select(length == 1) | .[0]
+            | select(type == "array" and all(.[]; type == "array"))
+            | [.[][]]
+            | select(all(.[]; type == "object" and (.id | type == "number" and . <= 9007199254740991
+                and (tostring | test("\\A[1-9][0-9]*\\z")))))
+            | select(length == (map(.id) | unique | length))
+            | .[] | select(.target == "tag" and .enforcement == "active") | .id
+          ' rulesets.json > tag-ids
+          while IFS= read -r id; do
+            gh api "$repo/rulesets/$id" > one.json
+            jq -es --argjson id "$id" 'select(length == 2 and .[1].id == $id) | .[0] + [.[1]]' tag-rulesets.json one.json > next.json
+            mv next.json tag-rulesets.json
+          done < tag-ids
+          jq -e --slurpfile event "$GITHUB_EVENT_PATH" --arg actor "$GITHUB_ACTOR_ID" '
+            def covers_release:
+              .target == "tag" and .enforcement == "active"
+              and .conditions.ref_name.exclude == []
+              and (.conditions.ref_name.include | type == "array" and all(.[]; type == "string")
+                and any(.[]; . == "refs/tags/v*" or . == "~ALL"))
+              and (.rules | type == "array" and all(.[]; type == "object" and (.type | type == "string")));
+            def prohibits($action): any(.rules[]; .type == $action);
+            ($event | length == 1 and .[0].created == true and .[0].sender.type == "User"
+              and (.[0].sender.id | type == "number" and tostring == $actor and $actor != "0"))
+            and any(.[]; covers_release and prohibits("creation")
+              and (.bypass_actors | type == "array" and any(.[]; .bypass_mode == "always")))
+            and any(.[]; covers_release and .bypass_actors == [] and (prohibits("creation") | not)
+              and prohibits("update") and prohibits("deletion"))
+          ' tag-rulesets.json > /dev/null
+          # A matching push actor and a creation exception do not prove publisher authorization.
+          echo "::error::PROD blocked: no approved binding between the tag sender and creation bypass actors." >&2
+          exit 1
+
+          gh api "$repo/git/matching-refs/tags/v?per_page=100" --paginate --slurp > refs.json
+          jq -e --arg tag "$TAG" '
+            def parts: capture("^v(?<a>[0-9]+)\\.(?<b>[0-9]+)\\.(?<c>[0-9]+)$")
+              | {a: (.a | tonumber), b: (.b | tonumber), c: (.c | tonumber)};
+            ($tag | parts) as $candidate
+            | [.[]? | .[]? | .ref | strings
+               | select(test("^refs/tags/v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))
+               | sub("^refs/tags/"; "") | parts] as $versions
+            | ([ $versions[] | select(
+                .a > $candidate.a
+                or (.a == $candidate.a and .b > $candidate.b)
+                or (.a == $candidate.a and .b == $candidate.b and .c > $candidate.c))] | length) == 0
+          ' refs.json > /dev/null
+
+          gh api "$repo/actions/workflows/deploy-product.yml" > deploy-wf.json
+          jq -e '.path == ".github/workflows/deploy-product.yml" and .state == "active" and (.id | numbers | . > 0 and . == floor)' deploy-wf.json > /dev/null
+          deploy_wid=$(jq -er '.id' deploy-wf.json)
+          gh api "$repo/actions/workflows/deploy-product.yml/runs?event=workflow_run&per_page=100" --paginate --slurp > deploy-runs.json
+          jq -e --arg sha "$commit" --argjson wid "$deploy_wid" '
+            [.[]? | .workflow_runs[]? | select(
+              .path == ".github/workflows/deploy-product.yml" and .event == "workflow_run"
+              and .head_branch == "main" and .head_sha == $sha
+              and .repository.id == 1464183820 and .head_repository.id == 1464183820
+              and .workflow_id == $wid
+              and .status == "completed" and .conclusion == "success"
+              and (.id | numbers | . > 0 and . == floor)
+              and (.run_attempt | numbers | . > 0 and . == floor))] as $m
+            | select(($m | length) == 1 and ($m | map(.id) | unique | length) == 1)
+            | $m[0] | {id, run_attempt}' deploy-runs.json > deploy-run
+          deploy_run=$(jq -er '.id | numbers | select(. > 0 and . == floor)' deploy-run)
+          deploy_attempt=$(jq -er '.run_attempt | numbers | select(. > 0 and . == floor)' deploy-run)
+          gh api "$repo/actions/runs/$deploy_run/attempts/$deploy_attempt" > deploy-run.json
+          jq -e --arg sha "$commit" --argjson wid "$deploy_wid" --argjson id "$deploy_run" --argjson attempt "$deploy_attempt" '
+            .id == $id and .run_attempt == $attempt
+            and .path == ".github/workflows/deploy-product.yml" and .event == "workflow_run"
+            and .head_branch == "main" and .head_sha == $sha
+            and .repository.id == 1464183820 and .head_repository.id == 1464183820
+            and .workflow_id == $wid
+            and .status == "completed" and .conclusion == "success"
+            and (.run_started_at | type == "string")
+            and (.updated_at | type == "string")' deploy-run.json > /dev/null
+          gh api "$repo/deployments?environment=test&per_page=100" --paginate --slurp > deployments.json
+          jq -r --arg sha "$commit" '[.[]? | .[]? | select(.environment == "test" and .sha == $sha and .ref == "refs/heads/main" and (.id | numbers | . > 0 and . == floor)) | .id] | unique[]' deployments.json > deployment-ids
+          test -s deployment-ids
+          deployment_ok=false
+          deployment_id=""
+          while IFS= read -r deployment; do
+            [[ $deployment =~ ^[1-9][0-9]*$ ]]
+            gh api "$repo/deployments/$deployment" > deployment.json
+            jq -e --arg sha "$commit" --argjson id "$deployment" '
+              .id == $id and .sha == $sha and .ref == "refs/heads/main" and .environment == "test"
+              and (.created_at | type == "string")' deployment.json > /dev/null
+            gh api "$repo/deployments/$deployment/statuses?per_page=100" > statuses.json
+            if jq -e --slurpfile run deploy-run.json --slurpfile dep deployment.json '
+              type == "array" and length > 0
+              and .[0].state == "success" and .[0].environment == "test"
+              and (.[0].created_at | type == "string")
+              and (($run[0].run_started_at | fromdate) <= ($dep[0].created_at | fromdate))
+              and (($dep[0].created_at | fromdate) <= ($run[0].updated_at | fromdate))
+              and (($dep[0].created_at | fromdate) <= (.[0].created_at | fromdate))
+              and ((.[0].created_at | fromdate) <= ($run[0].updated_at | fromdate))' statuses.json > /dev/null; then
+              [[ $deployment_ok == false ]]
+              deployment_ok=true
+              deployment_id=$deployment
+            fi
+          done < deployment-ids
+          [[ $deployment_ok == true ]]
+          [[ $deployment_id =~ ^[1-9][0-9]*$ ]]
+
+          gh api "$repo/actions/workflows/ci.yml" > ci-wf.json
+          jq -e '.path == ".github/workflows/ci.yml" and .state == "active" and (.id | numbers | . > 0 and . == floor)' ci-wf.json > /dev/null
+          ci_wid=$(jq -er '.id' ci-wf.json)
+          gh api "$repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$commit" | jq -e --argjson wid "$ci_wid" --arg sha "$commit" '
+            select(.total_count == 1 and (.workflow_runs | length) == 1) | .workflow_runs[0]
+            | select(.path == ".github/workflows/ci.yml" and .event == "push" and .head_branch == "main"
+              and .head_sha == $sha and .repository.id == 1464183820 and .head_repository.id == 1464183820
+              and .workflow_id == $wid
+              and .status == "completed" and .conclusion == "success" and (.run_attempt | numbers | . > 0 and . == floor))
+            | {id,run_attempt}' > ci
+          run=$(jq -er '.id | numbers | select(. > 0 and . == floor)' ci)
+          ci_attempt=$(jq -er '.run_attempt | numbers | select(. > 0 and . == floor)' ci)
+          gh api "$repo/actions/runs/$run" > ci-run.json
+          jq -e --arg sha "$commit" --argjson wid "$ci_wid" --argjson run "$run" --argjson attempt "$ci_attempt" '
+            .id == $run and .run_attempt == $attempt
+            and .path == ".github/workflows/ci.yml" and .event == "push" and .head_branch == "main"
+            and .head_sha == $sha and .repository.id == 1464183820 and .head_repository.id == 1464183820
+            and .workflow_id == $wid and .status == "completed" and .conclusion == "success"
+            and (.updated_at | type == "string")' ci-run.json > /dev/null
+          name="bundle-$commit-$run"
+          gh api "$repo/actions/runs/$run/artifacts?name=$name" > artifacts.json
+          jq -e --arg name "$name" --argjson run "$run" --arg sha "$commit" '
+            select(.total_count == 1 and (.artifacts | length) == 1) | .artifacts[0]
+            | select(.name == $name and .expired == false and (.expires_at | type == "string") and (.expires_at | fromdate) > now
+              and (.size_in_bytes | numbers | . > 0 and . <= 536870912)
+              and (.workflow_run | .id == $run and .head_sha == $sha and .head_branch == "main"
+                and .repository_id == 1464183820 and .head_repository_id == 1464183820))' artifacts.json > item
+          artifact=$(jq -er '.id | numbers | select(. > 0 and . == floor)' item)
+          gh api "$repo/actions/artifacts/$artifact" > artifact.json
+          jq -e --argjson artifact "$artifact" --arg name "$name" --argjson run "$run" --arg sha "$commit" '
+            .id == $artifact and .name == $name and .expired == false and (.expires_at | type == "string") and (.expires_at | fromdate) > now
+            and (.size_in_bytes | numbers | . > 0 and . <= 536870912)
+            and (.digest | type == "string") and (.digest | test("^sha256:[a-f0-9]{64}$"))
+            and (.created_at | type == "string")
+            and (.workflow_run.id == $run and .workflow_run.head_sha == $sha
+              and .workflow_run.head_branch == "main" and .workflow_run.repository_id == 1464183820
+              and .workflow_run.head_repository_id == 1464183820)' artifact.json > /dev/null
+          ulimit -f 536871
+          gh api "$repo/actions/artifacts/$artifact/zip" > release.zip
+          jq -e --arg hash "sha256:$(sha256sum release.zip | cut -d' ' -f1)" --argjson bytes "$(stat -c %s release.zip)" \
+            '.digest == $hash and .size_in_bytes == $bytes and $bytes <= 536870912' artifact.json > /dev/null
+          jq -ne --slurpfile cirun ci-run.json --slurpfile item item --slurpfile deployrun deploy-run.json '
+            ($deployrun[0].run_started_at | fromdate) >= ($cirun[0].updated_at | fromdate)
+            and ($deployrun[0].run_started_at | fromdate) >= ($item[0].created_at | fromdate)' > /dev/null
+          gh api --paginate --slurp "$repo/actions/runs/$run/jobs?filter=all&per_page=100" > ci-jobs.json
+          producer=$(jq -er --slurpfile artifact artifact.json --arg run "$run" --arg sha "$commit" --argjson ci_attempt "$ci_attempt" '
+              def green: .status == "completed" and .conclusion == "success";
+              def store: .name == "Store complete release bundle";
+              def verify: .name == "Verify stored release bundle";
+              ($artifact[0].created_at | fromdate) as $created
+              | select((map(.total_count) | unique) == [[.[].jobs[].id] | unique | length])
+              | [.[].jobs[] | select(.name == "Build release artifact (main only)" and any(.steps[]?; store and .conclusion != "skipped"))]
+              | select(length == 1) | .[0] | select(green and (.run_id | tostring) == $run and .head_sha == $sha)
+              | select([.steps[] | select(store or verify)] | length == 2 and all(green) and (.[1] | verify)
+                  and (.[0] | store and (.started_at | fromdate) <= $created and $created <= (.completed_at | fromdate)))
+              | .run_attempt | numbers | select(. > 0 and . <= $ci_attempt)' ci-jobs.json)
+          jq -e --argjson run "$run" --arg sha "$commit" --argjson producer "$producer" '
+            def required: ["Resolve candidate revision","Build and unit/integration tests","Secret scan",
+              "IaC and dependency scan","SAST (CodeQL)","terraform-static / Format, validate, lint",
+              "Required checks summary"];
+            select((map(.total_count) | unique) == [[.[]?.jobs[]?.id] | unique | length])
+            | [.[]? | .jobs[]?] as $jobs
+            | select(($jobs | length) > 0 and ($jobs | all(.run_id == $run and .head_sha == $sha)))
+            | (required) as $req
+            | all($req[];
+                . as $name
+                | [$jobs[] | select(.name == $name and .run_attempt == $producer)] as $m
+                | ($m | length) == 1
+                  and ($m[0].status == "completed" and $m[0].conclusion == "success"))
+          ' ci-jobs.json > /dev/null
+          evidence_name="test-evidence-$commit-$producer"
+          gh api "$repo/actions/runs/$run/artifacts?name=$evidence_name" > evidence-artifacts.json
+          jq -e --arg name "$evidence_name" --argjson run "$run" --arg sha "$commit" '
+            select(.total_count == 1 and (.artifacts | length) == 1) | .artifacts[0]
+            | select(.name == $name and .expired == false and (.expires_at | type == "string") and (.expires_at | fromdate) > now
+              and (.digest | type == "string") and (.digest | test("^sha256:[a-f0-9]{64}$"))
+              and (.size_in_bytes | numbers | . > 0 and . <= 536870912)
+              and (.workflow_run | .id == $run and .head_sha == $sha and .head_branch == "main"
+                and .repository_id == 1464183820 and .head_repository_id == 1464183820))' evidence-artifacts.json > /dev/null
+          unzip -p release.zip release-manifest.json > manifest 2> unzip.log
+          jq -se --arg run "$run" --arg producer "$producer" --arg sha "$commit" 'length == 1 and (.[0] |
+            .workflow_run_attempt == $producer and .workflow_run_id == $run
+            and .source_commit == $sha and .source_ref == "refs/heads/main"
+            and .repository == env.GITHUB_REPOSITORY and .workflow_ref == env.GITHUB_REPOSITORY + "/.github/workflows/ci.yml@refs/heads/main")' manifest > /dev/null 2> manifest.log
+          digest=$(sha256sum manifest | cut -d' ' -f1)
+          echo "::error::PROD admission rejected: no machine-readable independent QA, Security and functional acceptance record bound to the candidate is available." >&2
+          exit 1
+          {
+            printf 'candidate=%s:%s:%s\n' "$run" "$artifact" "$digest"
+            printf 'sha=%s\n' "$commit"
+            printf 'tag=%s\n' "$TAG"
+            printf 'tag_object=%s\n' "$tag_object"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Stop before PROD activation
+        run: |
+          echo "::error::PROD activation is blocked pending hosted control verification and specific operational authorization."
+          exit 1
+
+  infrastructure:
+    needs: candidate
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+      id-token: write
+    uses: ./.github/workflows/terraform.yml
+    with:
+      target: prod
+      sha: ${{ needs.candidate.outputs.sha }}
+      tag: ${{ needs.candidate.outputs.tag }}
+      tag_object: ${{ needs.candidate.outputs.tag_object }}
+      candidate: ${{ needs.candidate.outputs.candidate }}

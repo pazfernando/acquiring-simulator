@@ -70,7 +70,7 @@ data "aws_availability_zones" "standard" {
 locals {
   # The network module requires exactly two; never pad incomplete discovery.
   available_zones = sort(distinct([
-    for zone in data.aws_availability_zones.standard.names : zone if can(regex("^us-east-2[a-z]$", zone))
+    for zone in data.aws_availability_zones.standard.names : zone if can(regex("^${var.aws_region}[a-z]$", zone))
   ]))
 }
 
@@ -308,4 +308,90 @@ module "observability" {
 
   alarm_topic_arn = var.alarm_topic_arn
   tags            = local.common_tags
+}
+
+# Only public bytes from the verified ZIP enter the private plan. The checkout
+# is an independent byte comparison, not a fallback for a missing release.
+locals {
+  console_assets = "${path.root}/../../console-assets"
+  console_types = {
+    "auth/callback.html"            = "text/html; charset=utf-8"
+    "js/app.js"                     = "text/javascript; charset=utf-8"
+    "js/form.js"                    = "text/javascript; charset=utf-8"
+    "js/live-trace.js"              = "text/javascript; charset=utf-8"
+    "js/render.js"                  = "text/javascript; charset=utf-8"
+    "js/server-history.js"          = "text/javascript; charset=utf-8"
+    "js/session-history.js"         = "text/javascript; charset=utf-8"
+    "js/token/callback-page.js"     = "text/javascript; charset=utf-8"
+    "js/token/dev-stub-provider.js" = "text/javascript; charset=utf-8"
+    "js/token/oidc-browser-flow.js" = "text/javascript; charset=utf-8"
+    "js/token/oidc-callback.js"     = "text/javascript; charset=utf-8"
+    "js/token/oidc-issuer.js"       = "text/javascript; charset=utf-8"
+    "js/token/oidc-pkce-client.js"  = "text/javascript; charset=utf-8"
+    "styles.css"                    = "text/css; charset=utf-8"
+  }
+  console_keys = setunion(keys(local.console_types), ["index.html"])
+  console_bytes = {
+    for key in local.console_keys : key => try(filebase64("${local.console_assets}/${key}"), null)
+  }
+  console_matches = try(
+    var.test_console_release_sha256 == null &&
+    fileset(local.console_assets, "**") == local.console_keys &&
+    tolist(jsondecode(file("${path.root}/../../bundle/console/artifact-manifest.json")).static_files) == sort(tolist(local.console_keys)) &&
+    alltrue([
+      for key, bytes in local.console_bytes :
+      bytes != "" && bytes == filebase64("${path.root}/../../../../console-ui/${key}")
+    ]),
+    false
+  )
+}
+
+resource "aws_s3_object" "console_asset" {
+  for_each = local.console_types
+
+  bucket                 = module.console.console_bucket_name
+  key                    = each.key
+  content_base64         = local.console_bytes[each.key]
+  content_type           = each.value
+  cache_control          = "no-store"
+  server_side_encryption = "AES256"
+  checksum_algorithm     = "SHA256"
+
+  lifecycle {
+    prevent_destroy = true
+
+    precondition {
+      condition     = local.console_matches
+      error_message = "Expected the complete verified console at stable root keys, matching the candidate checkout."
+    }
+  }
+
+  # Include config.json, optional LIVE integration and grants, even when
+  # no function or alias changes in this apply.
+  depends_on = [
+    module.lambda_package, module.network, module.data, module.identity,
+    module.api, module.console, module.ws, module.keycloak,
+    module.mtls_acl, module.mtls_processor, module.observability,
+    aws_lambda_alias.backend, aws_lambda_permission.backend,
+    aws_iam_role_policy.console_dispatch,
+    aws_route53_record.console_a, aws_route53_record.console_aaaa,
+    aws_route53_record.auth_a, aws_route53_record.ws_a, aws_route53_record.api_a,
+    aws_route53_record.acl_a, aws_route53_record.processor_a,
+  ]
+}
+
+resource "aws_s3_object" "console_index" {
+  bucket                 = module.console.console_bucket_name
+  key                    = "index.html"
+  content_base64         = local.console_bytes["index.html"]
+  content_type           = "text/html; charset=utf-8"
+  cache_control          = "no-store"
+  server_side_encryption = "AES256"
+  checksum_algorithm     = "SHA256"
+
+  lifecycle {
+    prevent_destroy = true
+  }
+
+  depends_on = [aws_s3_object.console_asset]
 }

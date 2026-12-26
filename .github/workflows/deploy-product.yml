@@ -1,59 +1,146 @@
 name: deploy-product
 
 on:
-  workflow_dispatch:
-    inputs:
-      target:
-        type: environment
-        required: true
-        default: test
-      operation:
-        type: choice
-        required: true
-        default: PLAN
-        options: [PLAN, APPLY]
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
+    branches: [main]
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: acquiring-simulator-${{ inputs.target }}-product
+  group: acquiring-simulator-test-delivery
   cancel-in-progress: false
 
 jobs:
   candidate:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     outputs:
       candidate: ${{ steps.ci.outputs.candidate }}
+      sha: ${{ steps.ci.outputs.sha }}
     steps:
-      - name: Require an exact target and operation on protected main
+      - name: Require successful protected main CI push completion
         env:
-          TARGET: ${{ inputs.target }}
-          OPERATION: ${{ inputs.operation }}
           TRUSTED: ${{ github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          SOURCE_EVENT: ${{ github.event.workflow_run.event }}
+          SOURCE_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          SOURCE_STATUS: ${{ github.event.workflow_run.status }}
+          SOURCE_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          SOURCE_RUN: ${{ github.event.workflow_run.id }}
+          SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          SOURCE_PATH: ${{ github.event.workflow_run.path }}
+          SOURCE_REPO: ${{ github.event.workflow_run.repository.id }}
+          SOURCE_HEAD_REPO: ${{ github.event.workflow_run.head_repository.id }}
+        shell: bash
         run: |
-          test "$TRUSTED" = true
-          test "$GITHUB_WORKFLOW_REF" = pazfernando/acquiring-simulator/.github/workflows/deploy-product.yml@refs/heads/main
-          test "$TARGET" = test || test "$TARGET" = production
-          test "$OPERATION" = PLAN || test "$OPERATION" = APPLY
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      # Transitional read-only selector: protected push, effective gates,
-      # upload history and exact bundle. Never invoke bind or deploy.
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Deployment admission rejected: caller or CI completion invalid." >&2; exit $rc' ERR
+          [[ $TRUSTED == true ]]
+          [[ $WORKFLOW_REF == pazfernando/acquiring-simulator/.github/workflows/deploy-product.yml@refs/heads/main ]]
+          [[ $EVENT_NAME == workflow_run ]]
+          [[ $SOURCE_EVENT == push && $SOURCE_BRANCH == main ]]
+          [[ $SOURCE_STATUS == completed && $SOURCE_CONCLUSION == success ]]
+          [[ $SOURCE_PATH == .github/workflows/ci.yml ]]
+          [[ $SOURCE_REPO == 1464183820 && $SOURCE_HEAD_REPO == 1464183820 ]]
+          [[ $SOURCE_RUN =~ ^[1-9][0-9]*$ && $SOURCE_ATTEMPT =~ ^[1-9][0-9]*$ ]]
+          [[ $SOURCE_SHA =~ ^[a-f0-9]{40}$ ]]
       - id: ci
         name: Resolve verified CI run, artifact ID and manifest SHA-256
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/deploy_product.py candidate
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          SOURCE_RUN: ${{ github.event.workflow_run.id }}
+          SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; trap - ERR; echo "::error::Deployment admission rejected: CI artifact, manifest or protected tip verification failed." >&2; exit $rc' ERR
+          repo="repos/$GITHUB_REPOSITORY"
+          work=$(mktemp -d "$RUNNER_TEMP/selection.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          cd "$work"
+          sha="$SOURCE_SHA"
+          [[ $SOURCE_RUN =~ ^[1-9][0-9]*$ && $SOURCE_ATTEMPT =~ ^[1-9][0-9]*$ ]]
+
+          gh api "$repo/branches/main" | jq -e --arg sha "$sha" '.protected == true and .commit.sha == $sha' > /dev/null
+          gh api "$repo/actions/workflows/ci.yml" > workflow
+          jq -e '.path == ".github/workflows/ci.yml" and .state == "active" and (.id | numbers | . > 0)' workflow > /dev/null
+          wid=$(jq -er '.id' workflow)
+
+          current() {
+            gh api "$repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$sha" |
+              jq -e --argjson wid "$wid" 'select(.total_count == 1 and (.workflow_runs | length) == 1) | .workflow_runs[0]
+                | select(.path == ".github/workflows/ci.yml" and .event == "push" and .head_branch == "main"
+                  and .head_sha == env.SOURCE_SHA and .repository.id == 1464183820 and .head_repository.id == 1464183820
+                  and .workflow_id == $wid
+                  and .status == "completed" and .conclusion == "success" and (.run_attempt | numbers | . > 0)) | {id,run_attempt}'
+          }
+          current > ci
+          run=$(jq -er '.id | numbers | select(. > 0 and . == floor)' ci)
+          test "$run" = "$SOURCE_RUN"
+          test "$(jq -er '.run_attempt' ci)" = "$SOURCE_ATTEMPT"
+          name="bundle-$sha-$run"
+          bundle() {
+            gh api "$repo/actions/runs/$run/artifacts?name=$name" |
+              jq -e --arg name "$name" --argjson run "$run" '
+                select(.total_count == 1 and (.artifacts | length) == 1) | .artifacts[0]
+                | select(.name == $name and .expired == false and (.expires_at | fromdate) > now
+                  and (.workflow_run | .id == $run and .head_sha == env.SOURCE_SHA and .head_branch == "main"
+                    and .repository_id == 1464183820 and .head_repository_id == 1464183820))'
+          }
+          bundle > item
+          id=$(jq -er '.id | numbers | select(. > 0 and . == floor)' item)
+          gh api "$repo/actions/artifacts/$id" | jq -e --arg name "$name" --argjson id "$id" --argjson run "$run" '
+            .id == $id and .name == $name and .expired == false and (.expires_at | fromdate) > now
+            and (.size_in_bytes | numbers | . > 0 and . <= 536870912)
+            and (.workflow_run.id == $run and .workflow_run.head_sha == env.SOURCE_SHA
+              and .workflow_run.head_branch == "main" and .workflow_run.repository_id == 1464183820
+              and .workflow_run.head_repository_id == 1464183820)' > /dev/null
+          ulimit -f 524288
+          gh api "$repo/actions/artifacts/$id/zip" > release.zip
+          jq -e --arg hash "sha256:$(sha256sum release.zip | cut -d' ' -f1)" --argjson bytes "$(stat -c %s release.zip)" \
+            '.digest == $hash and .size_in_bytes == $bytes and $bytes <= 536870912' item > /dev/null
+
+          # CI verifies gates and package receipts. Bind the original upload, not a reuse attempt.
+          producer=$(gh api --paginate --slurp "$repo/actions/runs/$run/jobs?filter=all&per_page=100" |
+            jq -er --slurpfile ci ci --slurpfile item item '
+              def green: .status == "completed" and .conclusion == "success";
+              def store: .name == "Store complete release bundle";
+              def verify: .name == "Verify stored release bundle";
+              ($item[0].created_at | fromdate) as $created
+              | select((map(.total_count) | unique) == [[.[].jobs[].id] | unique | length])
+              | [.[].jobs[] | select(.name == "Build release artifact (main only)" and any(.steps[]?; store and .conclusion != "skipped"))]
+              | select(length == 1) | .[0] | select(green and .run_id == $ci[0].id and .head_sha == env.SOURCE_SHA)
+              | select([.steps[] | select(store or verify)] | length == 2 and all(green) and (.[1] | verify)
+                  and (.[0] | store and (.started_at | fromdate) <= $created and $created <= (.completed_at | fromdate)))
+              | .run_attempt | numbers | select(. > 0 and . <= $ci[0].run_attempt)')
+          unzip -p release.zip release-manifest.json > manifest 2> unzip.log
+          jq -se --arg run "$run" --arg producer "$producer" 'length == 1 and (.[0] |
+            .workflow_run_attempt == $producer and .workflow_run_id == $run
+            and .source_commit == env.SOURCE_SHA and .source_ref == "refs/heads/main"
+            and .repository == env.GITHUB_REPOSITORY and .workflow_ref == env.GITHUB_REPOSITORY + "/.github/workflows/ci.yml@refs/heads/main")' manifest > /dev/null 2> manifest.log
+
+          digest=$(sha256sum manifest)
+          bundle | cmp -s item -
+          current | cmp -s ci -
+          gh api "$repo/branches/main" | jq -e --arg sha "$sha" '.protected == true and .commit.sha == $sha' > /dev/null
+          printf 'candidate=%s:%s:%s\nsha=%s\n' "$run" "$id" "${digest%% *}" "$sha" >> "$GITHUB_OUTPUT"
 
   infrastructure:
     needs: candidate
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+      id-token: write
     uses: ./.github/workflows/terraform.yml
     with:
-      target: ${{ inputs.target }}
-      operation: ${{ inputs.operation }}
+      target: test
+      sha: ${{ needs.candidate.outputs.sha }}
       candidate: ${{ needs.candidate.outputs.candidate }}

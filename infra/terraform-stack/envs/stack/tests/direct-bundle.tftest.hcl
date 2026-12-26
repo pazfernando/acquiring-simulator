@@ -1,7 +1,7 @@
 # Artifact compatibility only. No backend, real target settings or credentials.
 mock_provider "aws" {
   mock_data "aws_caller_identity" {
-    defaults = { arn = "arn:aws:sts::123456789012:assumed-role/mock/terraform-test-plan" }
+    defaults = { arn = "arn:aws:sts::123456789012:assumed-role/mock/terraform-stack-plan" }
   }
   mock_data "aws_iam_policy_document" {
     defaults = { json = "{}" }
