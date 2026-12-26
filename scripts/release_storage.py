@@ -182,12 +182,11 @@ def changes(plan, binding, create):
                                        phase + " encryption projection")
                     check(projected["rule"][0][field][0].get("kms_master_key_id") is None, phase + " mask projection")
         check(create or not pending(mask), phase + " pending value")
-    if not create:
-        prior = plan["prior_state"]["values"]["root_module"]["resources"]
-        previous = [r for r in prior if r["type"].startswith("aws_s3")]
+    prior = (plan.get("prior_state") or {}).get("values", {}).get("root_module", {}).get("resources", [])
+    previous = [r for r in prior if r["type"].startswith("aws_s3")]
+    if create:
+        check(not previous, phase + " prior state")
+    else:
         check(len(previous) == len(selected) and all(r["mode"] == "managed" for r in previous)
               and same_value({r["address"]: r["values"] for r in previous},
                              {r["address"]: r["change"]["before"] for r in selected}), phase + " prior state")
-    else:
-        check(not (plan.get("prior_state") or {}).get("values", {}).get("root_module", {}).get("resources"),
-              phase + " prior state")

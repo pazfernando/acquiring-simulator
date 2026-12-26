@@ -28,7 +28,6 @@ infra/terraform/
     observability/      # 7-day logs, alarms
     identity/           # runtime guardrail; production deploy identity; test-only override
   envs/stack/           # per-environment wiring; every unresolved value is required
-  tools/policy_checks.py
 ```
 
 ## Component mapping (design rev4)
@@ -70,7 +69,7 @@ Only this pinned value may match a nonempty value outside the `test` Environment
 GitHub Required reviewers on `test` alone governs approval and self-review for both routes. Retired variables and secrets are ignored.
 The `console`, `auth`, `ws`, `api`, `acl` and `processor` hosts are derived
 from the validated base domain. The workflow
-copies the [versioned TEST root](../terraform-test/envs/stack/main.tf), modules and lock into private scratch. Runtime data stays separate.
+copies the [versioned TEST root](../terraform-stack/envs/stack/main.tf), modules and lock into private scratch. Runtime data stays separate.
 Both operations use the verified protected-main bundle. On confirmed fresh absence,
 the full plan includes the ZIP bucket and five controls. Existing managed
 storage requires six verified no-ops before writes. Conforming external storage remains
@@ -148,7 +147,6 @@ Pinned tools, installed user-locally with checksum verification:
 - Terraform **1.17.2** (official `releases.hashicorp.com` SHA256SUMS)
 - tflint **0.66.0** + AWS ruleset **0.50.0** (official release checksums)
 - actionlint **1.7.12** (GitHub release asset digest)
-- python-hcl2 **7.3.1** in a user venv
 
 Provider pins: `hashicorp/aws` `= 6.74.0` and — since the N-02 closure —
 `hashicorp/random` `= 3.9.1`, both recorded in `envs/stack/.terraform.lock.hcl`.
@@ -159,9 +157,15 @@ terraform fmt -recursive -check -diff
 (cd bootstrap-sse-s3 && terraform init -backend=false -lockfile=readonly && terraform validate)
 (cd envs/stack && terraform init -backend=false && terraform validate)
 tflint --init && tflint --recursive
-python3 tools/policy_checks.py   # needs python-hcl2
 actionlint ../../.github/workflows/*.yml
 ```
+
+The reusable CI workflow checks formatting in both Terraform trees, validates
+the historical SSE-S3 root and both stack roots with the backend disabled,
+and runs TFLint recursively here and on the isolated TEST stack root.
+These checks and the security scans do not replace the retired workflow and
+Terraform policy assertions, including state access and origin protection.
+CI no longer discovers `scripts/test_*.py` or `infra/terraform/tools/test_*.py`.
 
 `terraform plan` is intentionally not part of local validation: it needs real
 inputs and credentials, and this slice is forbidden from contacting AWS.
@@ -211,12 +215,12 @@ inputs and credentials, and this slice is forbidden from contacting AWS.
 
 | Finding | Correction in this tree |
 | --- | --- |
-| N-02 (SEC-I1) origin/WAF bypass | Console HTTP API `disable_execute_api_endpoint = true`; dedicated regional custom domain (`api_fqdn` + `api_certificate_arn`) with API mapping and Route 53 alias; CloudFront `/api/*` origin = that domain (`module.api.origin_domain_name`), not execute-api. Policy check 13 enforces both. |
-| N-03 (SEC-I2) edge 403/404 masking | Distribution-wide `custom_error_response` removed; SPA deep links handled by a `viewer-request` CloudFront Function on the static behavior only. Policy check 14. |
+| N-02 (SEC-I1) origin/WAF bypass | Console HTTP API `disable_execute_api_endpoint = true`; dedicated regional custom domain (`api_fqdn` + `api_certificate_arn`) with API mapping and Route 53 alias; CloudFront `/api/*` origin = that domain (`module.api.origin_domain_name`), not execute-api. |
+| N-03 (SEC-I2) edge 403/404 masking | Distribution-wide `custom_error_response` removed; SPA deep links handled by a `viewer-request` CloudFront Function on the static behavior only. |
 | N-04 (SEC-I3) WS default endpoint | `disable_execute_api_endpoint = true` verified present in the pinned provider schema (hashicorp/aws 6.74.0) and set on the WebSocket API; notifier callbacks move to the custom domain (stage omitted, per the API Gateway `@connections` custom-domain rule). |
-| N-05 (SEC-I4) issuer WAF body exposure | No body-inspecting rule; the whole query string is redacted (the provider supports `query_string`, not per-argument redaction), covering OAuth `code`/`session_code`. Policy check 16 fails any future `field_to_match { body }`. |
-| N-06 (SEC-I5) event direct append | `dynamodb:PutItem` removed from the console role's event statement; `TransactWriteItems` added. Policy check 15. |
-| N-07 (SEC-I6) table deletion | Deletion protection enabled on journal/events/issuer_truth/registry; PITR stays an explicit deployment/cost input recorded against NV-05. Policy check 17. |
+| N-05 (SEC-I4) issuer WAF body exposure | No body-inspecting rule; the whole query string is redacted (the provider supports `query_string`, not per-argument redaction), covering OAuth `code`/`session_code`. |
+| N-06 (SEC-I5) event direct append | `dynamodb:PutItem` removed from the console role's event statement; `TransactWriteItems` added. |
+| N-07 (SEC-I6) table deletion | Deletion protection enabled on journal/events/issuer_truth/registry; PITR stays an explicit deployment/cost input recorded against NV-05. |
 
 **Residual (N-02, not closed by configuration alone):** the dedicated custom
 domain is still publicly resolvable, so a caller that resolves `api_fqdn`
@@ -248,7 +252,6 @@ API boundary reject any request whose header is absent or mismatched.
 | Value custody | `envs/stack/main.tf` → `modules/console`, `modules/api` | One generator, two consumer inputs. CloudFront receives it as the `sensitive = true` variable `origin_verify_secret`; the console Lambda receives the same value as `EDGE_ORIGIN_VERIFY` from the `sensitive = true` variable `edge_origin_verify`. `random_password.result` is sensitive in the provider schema and sensitivity propagates, so plan/apply prints `(sensitive value)`. Durable copy: encrypted remote state. Two provider-owned runtime copies are unavoidable (distribution configuration, function configuration) and are recorded as a residual in the contract delta §8.2 and in the DevOps report. |
 | Header injection | `modules/console/main.tf` | The `/api/*` origin adds exactly one `custom_header` whose name is the fixed `local.origin_verify_header` = **`X-Origin-Verify`**. Never added by a CloudFront Function, WAF rule, headers policy or the application. |
 | Leak exclusion | `modules/console/main.tf`, `modules/api/main.tf` | No CloudFront standard log is configured; WAF logging redacts `x-origin-verify` (plus `authorization`, `sec-websocket-protocol`); the API stage access-log format logs `$context` fields only and no request header at all; the value is not in any output, tfvars, CI variable, SSM parameter or artifact. Environment-variable copies are provider-owned runtime state, never logged. |
-| Machine assertion | `tools/policy_checks.py` check 18 (plus the extended check 12) | Fails on: a denylisted or drifted header name, a value that is not `random_password.origin_verify.result`, a literal or other value source, a default on either consumer variable, a non-sensitive variable, an output exposing it, the header in an authored log format, a missing WAF redaction, a CI variable, generation under 32 characters or with special characters enabled, a missing/incorrect `EDGE_ORIGIN_VERIFY` mapping, caching enabled on `/api/*`, more than one origin resolving `api_fqdn`, or the header name appearing in CloudFront Function source. |
 
 ### Header name: why `X-Origin-Verify`
 
@@ -262,8 +265,7 @@ CloudFront refuses to add a documented set of headers as origin custom headers:
 header any component in this tree treats semantically (`Authorization`,
 `Host`, `Origin`, `Cookie`, `Content-Type`, `Sec-WebSocket-Protocol` are the
 only ones that carry meaning), and is the name AWS uses in its own
-bypass-prevention description. `tools/policy_checks.py` encodes the denylist,
-so a future rename that collides with it fails the suite.
+bypass-prevention description.
 
 ### Override semantics (vendor-documented)
 
@@ -303,11 +305,7 @@ Every existing shape is unchanged: `disable_execute_api_endpoint = true` on the
 HTTP and WebSocket APIs, the dedicated regional custom-domain origin
 (`api_fqdn`, never `execute-api`), fail-closed required inputs with no
 fabricated defaults, the JWT authorizer with no anonymous path, stage
-throttling, the response-header policy, and policy checks 1–17 (backend, lock
-hygiene, secret literals, authorizer TTL, mTLS pins, OIDC subject, IAM shape,
-committed-state absence, provider pins, ingress, Lambda runtime, log formats,
-default endpoints, error pass-through, event atomicity, issuer WAF, deletion
-protection).
+throttling and the response-header policy.
 
 ## Known gaps (explicit)
 
@@ -315,7 +313,7 @@ protection).
 2. CloudFront standard request logs are not enabled (bucket-ACL conflict);
    request visibility comes from WAF logs with credential headers redacted.
 3. The legacy SAM function chain is not yet reproduced in Terraform.
-4. The [isolated TEST stack](../terraform-test/envs/stack/main.tf) pulls the [pinned Keycloak Linux amd64 manifest](test-diagnostic/supply.json) directly from Quay on Fargate. Only the task receives a public IPv4; its dedicated security group allows outbound TCP 443 and accepts TCP 8080 only from the ALB. No NAT or subnet auto-assignment. See [hosting decision and migration limits](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-keycloak-quay-20261218.md). Hosted availability remains unverified.
+4. The [isolated TEST stack](../terraform-stack/envs/stack/main.tf) pulls the [pinned Keycloak Linux amd64 manifest](test-diagnostic/supply.json) directly from Quay on Fargate. Only the task receives a public IPv4; its dedicated security group allows outbound TCP 443 and accepts TCP 8080 only from the ALB. No NAT or subnet auto-assignment. See [hosting decision and migration limits](../../docs/ai-sdlc/work-items/WI-ACQ-DELIVERY/adr-test-keycloak-quay-20261218.md). Hosted availability remains unverified.
 5. No alarm notification contact exists until `alarm_topic_arn` is supplied.
 6. `aurora_engine_version` defaults to the major version `17`; a minor pin is a
    deployment input for reproducibility.

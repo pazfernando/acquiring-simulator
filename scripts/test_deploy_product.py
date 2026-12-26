@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-import check_delivery_workflows as policy
+import yaml
+
 import deploy_product as product
 import provision_test as stack
 import stage_initial_zip as publication
@@ -24,6 +25,8 @@ from verify_test_release import ReleaseRefused
 
 from test_realm import subjects
 from test_terraform_test_plan import KEY_ID
+
+WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 KEY = f"arn:aws:kms:us-east-2:{ACCOUNT}:key/{KEY_ID}"
 ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
 IDS = dict(issuer_key_sha256=stack.hashlib.sha256(KEY.encode()).hexdigest(), acl_api_id="a123456789", processor_api_id="b123456789", console_distribution_id="E123456789")
@@ -685,19 +688,10 @@ class ProductGate(unittest.TestCase):
             path.write_bytes(raw)
 
     def test_real_graph_and_conditions(self):
-        path = policy.DEFAULT_TERRAFORM
-        infra, _ = policy.load(path)
-        caller, _ = policy.load(path.with_name("deploy-product.yml"))
-        self.assertFalse(path.with_name("stage-initial-zip.yml").exists())
-        self.assertNotIn("test-stage", policy.load(policy.DEFAULT_CI)[0]["jobs"])
+        caller = yaml.safe_load((WORKFLOWS / "deploy-product.yml").read_text())
+        self.assertFalse((WORKFLOWS / "stage-initial-zip.yml").exists())
+        self.assertNotIn("test-stage", yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"])
 
-        def valid(doc, tfdoc):
-            report = policy.Report("TEST")
-            policy.check_terraform(tfdoc, report)
-            policy.check_product(doc, tfdoc, report)
-            return all(ok for _, ok, _ in report.rows)
-
-        self.assertTrue(valid(caller, infra))
         guard, checkout, resolve = caller["jobs"]["candidate"]["steps"]
         for target, operation, status in (("test", "PLAN", 0), ("test", "APPLY", 0), ("production", "APPLY", 1),
                                           ("TEST", "PLAN", 1), ("test", "apply", 1), ("test", "", 1)):
@@ -707,22 +701,6 @@ class ProductGate(unittest.TestCase):
         for step in (checkout, resolve):
             self.assertNotIn("if", step)
         self.assertNotIn("if", caller["jobs"]["infrastructure"])
-        for job, delta in [
-            ("infrastructure", {"if": "needs.candidate.outputs.candidate != ''"}),
-            ("infrastructure", {"secrets": "inherit"}),
-            ("infrastructure", {"uses": "other.yml"}), ("infrastructure", {"concurrency": caller["concurrency"]}),
-            ("result", {"if": "always()"}), ("result", {"outputs": {"release": "ready"}}),
-            ("writer", {"if": "success()"}), ("writer", {"continue-on-error": True}),
-            ("writer", {"permissions": {"contents": "write"}}), ("writer", {"environment": "other"}),
-        ]:
-            a, b = deepcopy(caller), deepcopy(infra)
-            (a if job in a["jobs"] else b)["jobs"][job].update(delta)
-            self.assertFalse(valid(a, b), job)
-        for index, delta in [(-4, {"run": "true"}), (-3, {"if": "always()"}),
-                             (-2, {"if": "always()"}), (-1, {"continue-on-error": True})]:
-            b = deepcopy(infra)
-            b["jobs"]["writer"]["steps"][index].update(delta)
-            self.assertFalse(valid(caller, b))
 
     def test_candidate_pins_unique_push_run_and_bundle(self):
         with TemporaryDirectory() as tmp, patch.object(stack, "verify_source"), \
@@ -743,7 +721,7 @@ class ProductGate(unittest.TestCase):
             self.assertEqual(output.read_text(), "candidate=" + env["CANDIDATE"] + "\n")
 
     def test_caller_requires_terminal_product_success(self):
-        infra, _ = policy.load(policy.DEFAULT_TERRAFORM)
+        infra = yaml.safe_load((WORKFLOWS / "terraform.yml").read_text())
         script = infra["jobs"]["result"]["steps"][0]["run"]
         for values in (("PLAN", "success", "inspected", "skipped"), ("APPLY", "success", "applied", "success")):
             env = dict(zip(("OPERATION", "WRITER", "OUTCOME", "PRODUCT"), values))

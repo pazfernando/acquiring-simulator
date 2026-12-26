@@ -1,0 +1,28 @@
+2026-12-23T21:48:49.442207+00:00 Terraform 1.17.2 linux_amd64 dbfef0be43ba2117481be510d3b83a2d8cdfa6ae7ec69c5aeb04b3947956ff7e 7.0.0-44-generic Python 3.12.3 fixture bb7ae479dca79d08086c5175b569799a1e7039cbc6aa55d600c9f7995aba3fd5
+isolation OK: initial-A lo only; clean env/home; no Docker socket; aws/gh denied; empty workdir
+initial-A create rc=2 state unchanged, lock released 4351772fe95fa3e30e03f3014ef1c7aa0df9d62a18af434ec76c7d8f0c4150fb
+isolation OK: initial-B lo only; clean env/home; no Docker socket; aws/gh denied; empty workdir
+initial-B create rc=0 apply calls=1; resource verified; lock released 4351772fe95fa3e30e03f3014ef1c7aa0df9d62a18af434ec76c7d8f0c4150fb
+isolation OK: contention lo only; clean env/home; no Docker socket; aws/gh denied; empty workdir
+contention: rc=1 lock refused; no plan or state change
+isolation OK: noop-A lo only; clean env/home; no Docker socket; aws/gh denied; empty workdir
+noop-A no-op rc=0 state unchanged, lock released 52f81b984ca1a1dd37ca67e3ffb068134290e6c08d6bf6bde0dc9f85a88280df
+isolation OK: noop-B lo only; clean env/home; no Docker socket; aws/gh denied; empty workdir
+noop-B no-op rc=0 apply calls=1; resource verified; lock released 52f81b984ca1a1dd37ca67e3ffb068134290e6c08d6bf6bde0dc9f85a88280df
+isolation OK: waiting-A lo only; clean env/home; no Docker socket; aws/gh denied; empty workdir
+waiting-A update rc=2 state unchanged, lock released f3d444115e2178c06e1c7071f35c06311d870e890d625050727da62179176372
+isolation OK: path lo only; clean env/home; no Docker socket; aws/gh denied; empty workdir
+path fixture preflight refused; apply calls=0; state unchanged
+isolation OK: dependency lo only; clean env/home; no Docker socket; aws/gh denied; empty workdir
+dependency fixture preflight refused; apply calls=0; state unchanged
+isolation OK: digest lo only; clean env/home; no Docker socket; aws/gh denied; empty workdir
+digest fixture preflight refused; apply calls=0; state unchanged
+isolation OK: independent-A lo only; clean env/home; no Docker socket; aws/gh denied; empty workdir
+independent-A update rc=2 state unchanged, lock released 204090492ebb0f0894250952b96da28e616a0d1aa284e384baec2546f2dfe928
+isolation OK: independent-B lo only; clean env/home; no Docker socket; aws/gh denied; empty workdir
+independent-B update rc=0 apply calls=1; resource verified; lock released 204090492ebb0f0894250952b96da28e616a0d1aa284e384baec2546f2dfe928
+isolation OK: state lo only; clean env/home; no Docker socket; aws/gh denied; empty workdir
+state fixture preflight refused; apply calls=0; state unchanged
+isolation OK: native-stale lo only; clean env/home; no Docker socket; aws/gh denied; empty workdir
+native-stale rc=1 Saved plan is stale; state unchanged f3d444115e2178c06e1c7071f35c06311d870e890d625050727da62179176372
+PASS; sandbox exited, private tmpfs discarded

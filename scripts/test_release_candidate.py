@@ -1,16 +1,15 @@
-"""Offline provider, immutable archive and workflow mutation tests."""
+"""Offline provider, immutable archive and release gate tests."""
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
-import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile, ZipInfo
 
-import check_delivery_workflows as policy
+import yaml
+
 import release_candidate as ci
 import provision_test
 from verify_test_release import ReleaseRefused
@@ -243,24 +242,26 @@ class Resolution(unittest.TestCase):
             with TemporaryDirectory() as tmp, self.assertRaisesRegex(ReleaseRefused, "changed"):
                 self.candidate.download(Path(tmp))
 
-    def test_summary_accepts_only_pr_skip_and_complete_gate_success(self):
-        doc, _ = policy.load(policy.DEFAULT_CI)
-        script = doc["jobs"]["gate-summary"]["steps"][0]["run"]
-        gates = {name: {"result": "success"} for name in ci.GATES | {"release-artifact"}}
+    def test_release_gates_match_workflow_and_require_success(self):
+        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        jobs = yaml.safe_load((workflows / "ci.yml").read_text())["jobs"]
+        terraform = yaml.safe_load((workflows / "terraform-checks.yml").read_text())["jobs"]["static"]
+        gates = set(jobs["release-artifact"]["needs"])
+        self.assertEqual(gates, ci.GATES)
+        self.assertEqual(set(jobs["gate-summary"]["needs"]), gates | {"release-artifact"})
+        names = {jobs[key]["name"] for key in gates - {"terraform-static"}}
+        self.assertEqual(names | {"terraform-static / " + terraform["name"]}, ci.GATE_NAMES)
 
-        def summary(event, needs):
-            return subprocess.run(["bash", "-c", script], capture_output=True,
-                                  env=dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME=event,
-                                           NEEDS=json.dumps(needs))).returncode
-
-        self.assertEqual(summary("push", gates), 0)
-        for name in gates:
-            incomplete = gates.copy()
-            del incomplete[name]
-            self.assertNotEqual(summary("push", incomplete), 0)
-            for result in ("failure", "skipped", "cancelled"):
-                self.assertNotEqual(summary("push", gates | {name: {"result": result}}), 0)
-        self.assertEqual(summary("pull_request", gates | {"release-artifact": {"result": "skipped"}}), 0)
+        env = self.publishing(4)
+        for gate in gates:
+            for result in (None, "skipped", "failure"):
+                needs = json.loads(env["GATES"])
+                if result is None:
+                    del needs[gate]
+                else:
+                    needs[gate]["result"] = result
+                with self.subTest(gate=gate, result=result), self.assertRaisesRegex(ReleaseRefused, "incomplete release gates"):
+                    ci.publish("inspect", env | dict(GATES=json.dumps(needs)), self.provider)
 
     def test_untrusted_archive_and_receipt_refused(self):
         p = self.provider
@@ -278,67 +279,3 @@ class Resolution(unittest.TestCase):
                 ci.publish("verify", env | dict(EXISTING="absent", UPLOADED_ID="105",
                            MANIFEST=self.digest, UPLOADED_DIGEST=p.item["digest"][7:]) | delta, p)
         self.assertFalse((self.work / "output").exists())
-
-    def test_policy_mutations(self):
-        text = policy.DEFAULT_CI.read_text()
-        for old, new in (("github.ref_protected", "github.run_attempt == '1'"), ("actions: read", "actions: write"),
-                         ("codeql, terraform-static", "codeql"), ("== 'absent'", "!= 'absent'"),
-                         ("retention-days: 90", "retention-days: 90\n          overwrite: true"),
-                         ("steps.verified.outputs.artifact_id", "steps.store.outputs.artifact-id"),
-                         ("maven_transfer.py verify", "maven_transfer.py package"),
-                         ("concurrency:", "missing-concurrency:"), ("if-no-files-found: warn", "if-no-files-found: ignore"),
-                         ('digest="$(sha256sum candidate-output/release-manifest.json)"', 'digest=""'),
-                         ("Verify stored release bundle", "Different integrity step"),
-                         ("release_candidate.py verify", "true"), ("github.run_id }}\n          path: candidate-output/",
-                          "github.run_attempt }}\n          path: candidate-output/")):
-            with self.subTest(old=old):
-                mutated = text.replace(old, new, 1)
-                report = policy.Report("mutation")
-                policy.check_ci(policy.yaml.safe_load(mutated), mutated, report)
-                self.assertTrue(any(not ok for _, ok, _ in report.rows))
-
-    def test_codeql_build_is_mandatory_and_isolated(self):
-        doc, text = policy.load(policy.DEFAULT_CI)
-
-        def failures():
-            report = policy.Report("scan")
-            policy.check_ci(doc, text, report)
-            return [name for name, ok, _ in report.rows if not ok]
-
-        self.assertEqual(failures(), [])
-        for label, change in (
-            ("missing build", lambda s: s.pop(4)),
-            ("wrong order", lambda s: s.insert(3, s.pop(4))),
-            ("skip", lambda s: s[4].update({"if": "false"})),
-            ("soft failure", lambda s: s[5].update({"continue-on-error": True})),
-            ("wrong language", lambda s: s[3]["with"].update(languages="python")),
-            ("autobuild", lambda s: s[3]["with"].update({"build-mode": "autobuild"})),
-            ("JDK", lambda s: s[2]["with"].update({"java-version": "21"})),
-            ("unpinned", lambda s: s[5].update(uses="github/codeql-action/analyze@main")),
-            ("duplicate", lambda s: s.append(s[4])),
-            ("raw Maven", lambda s: s[4].update(run="mvn clean package")),
-            ("upload", lambda s: s.append({"uses": "actions/upload-artifact@v4"})),
-        ):
-            with self.subTest(label=label):
-                doc = policy.yaml.safe_load(text)
-                change(doc["jobs"]["codeql"]["steps"])
-                self.assertIn("CodeQL requires candidate-bound Java/Kotlin compilation and analysis", failures())
-        doc = policy.yaml.safe_load(text)
-        doc["jobs"]["codeql"]["permissions"]["contents"] = "write"
-        self.assertIn("CodeQL requires candidate-bound Java/Kotlin compilation and analysis", failures())
-        for job in ("secret-scan", "release-artifact"):
-            with self.subTest(job=job):
-                doc = policy.yaml.safe_load(text)
-                doc["jobs"][job]["steps"].append({"run": "python3 -B scripts/maven_transfer.py package"})
-                self.assertIn("only the release job packages a deployable artifact", failures())
-
-    def test_promotion_rejects_wrapped_build(self):
-        doc, _ = policy.load(policy.DEFAULT_RELEASE)
-        job = next(j for j in policy.jobs(doc).values() if "gh run download" in policy.run_text(j)
-                   and j.get("environment"))
-        job["steps"].append({"run": "python3 -B scripts/maven_transfer.py package"})
-        report = policy.Report("promotion")
-        policy.check_release(doc, report)
-        failures = {name for name, ok, _ in report.rows if not ok}
-        self.assertIn("promotion never rebuilds the artifact in any job", failures)
-        self.assertIn("every deployment stage re-verifies the stored digest and rebuilds nothing", failures)

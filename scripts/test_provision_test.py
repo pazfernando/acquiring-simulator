@@ -16,13 +16,16 @@ import unittest
 from unittest.mock import MagicMock, patch
 from zipfile import ZipFile
 
-import check_delivery_workflows as delivery
+import yaml
+
 import deploy_product
 import provision_test as provision
 import stage_initial_zip
 from test_terraform_test_plan import BACKEND, enrolled, workload_fixture
 from test_terraform_root import guard_state, guard_plan, issuer_policies, ISSUER, SOURCE_DENY, check_issuer_state
 from verify_test_release import DEPENDENCIES, ReleaseRefused
+
+WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 
 ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
 ARTIFACT = {"bucket": "fixture-artifacts", "key": "releases/test/" + "b"*64 + "/lambda.zip",
@@ -497,6 +500,9 @@ class ProvisioningChecks(unittest.TestCase):
         after, view, mask = (values["rule"][0][field][0] for values in
                              (encryption["after"], planned, encryption["after_unknown"]))
         storage.changes(plan, BACKEND, True)
+        with patch.dict(plan, prior_state={"values": {"root_module": {"resources": views[:1]}}}):
+            with self.assertRaisesRegex(provision.PlanError, "create prior state"):
+                storage.changes(plan, BACKEND, True)
         for target, key, invalid in (
             (after, "kms_master_key_id", ("key", " ", "", False, 0, [], {})),
             (view, "kms_master_key_id", ("key", "", False)),
@@ -1240,6 +1246,8 @@ class StackDispatch(unittest.TestCase):
                         item["change"].update(before=item["change"]["after"].copy(), actions=["no-op"])
             elif self.state:
                 for item in changes:
+                    if getattr(self, "missing_storage", False) and item["address"].endswith(".release"):
+                        continue
                     item["change"].update(before=item["change"]["after"].copy(), actions=["no-op"])
                 if not self.noop:
                     changes[4]["change"].update(actions=["update"])
@@ -1279,13 +1287,10 @@ class StackDispatch(unittest.TestCase):
                     digest = IDS["issuer_key_sha256"]
                     plan["output_changes"]["issuer_key_sha256"].update(before=digest, after=digest)
                     plan["planned_values"]["outputs"]["issuer_key_sha256"]["value"] = digest
-            if getattr(self, "missing_storage", False):
-                plan.pop("prior_state")
-            if self.state == "storage" or self.state and hasattr(self, "missing_storage"):
-                plan["prior_state"]["values"]["root_module"]["resources"] = [
+            if self.state == "storage" or self.state and getattr(self, "missing_storage", None) is False:
+                plan["prior_state"]["values"]["root_module"]["resources"].extend(
                     dict(mode="managed", type=r["type"], address=r["address"], values=r["change"]["before"])
-                    for r in changes if r["address"].endswith(".release") or
-                    self.state != "storage" and r["address"] in ("aws_kms_key.issuer", "aws_iam_role_policy.issuer_source")]
+                    for r in changes if r["address"].endswith(".release"))
             if getattr(self, "pending", False):
                 pending_render(plan, self.planning_inputs)
                 self.damage(plan, root)
@@ -1364,8 +1369,8 @@ class StackDispatch(unittest.TestCase):
         return out.getvalue()
 
     def plan_workflow(self, config):
-        caller, _ = delivery.load(delivery.DEFAULT_TERRAFORM.with_name("deploy-product.yml"))
-        workflow, _ = delivery.load(delivery.DEFAULT_TERRAFORM)
+        caller = yaml.safe_load((WORKFLOWS / "deploy-product.yml").read_text())
+        workflow = yaml.safe_load((WORKFLOWS / "terraform.yml").read_text())
         route, job = (workflow["jobs"][name] for name in ("route", "writer"))
         self.assertNotIn("environment", route)
         self.assertEqual(job["needs"], ["route", "static"])
@@ -1390,7 +1395,7 @@ class StackDispatch(unittest.TestCase):
         context = {"${{ needs.route.outputs." + key + " }}": value
                    for key, value in resolve(route["outputs"], outputs).items()}
         defaults = {"${{ inputs." + key + " }}": item["default"]
-                    for key, item in delivery.dispatch_inputs(caller).items()}
+                    for key, item in caller[True]["workflow_dispatch"]["inputs"].items()}  # YAML parses on as True
         defaults["${{ needs.candidate.outputs.candidate }}"] = self.env["CANDIDATE"]
         inputs = resolve(caller["jobs"]["infrastructure"]["with"], defaults)
         context.update({"${{ inputs." + key + " }}": value for key, value in inputs.items()})
@@ -1443,7 +1448,7 @@ class StackDispatch(unittest.TestCase):
     def test_real_writer_and_result_with_partial_state(self):
         """Only the CLI responses are synthetic. Use the workflow's actual guard and pipes."""
         self.federated_fixture()
-        workflow, _ = delivery.load(delivery.DEFAULT_TERRAFORM)
+        workflow = yaml.safe_load((WORKFLOWS / "terraform.yml").read_text())
         writer = workflow["jobs"]["writer"]["steps"]
         steps = {s["id"]: s for s in writer if "id" in s}
         result = workflow["jobs"]["result"]["steps"][-1]["run"]
@@ -1904,7 +1909,7 @@ class StackDispatch(unittest.TestCase):
             return dict(version=version, lineage=self.lineage, serial=serial,
                         zones=workload_fixture()["availability_zones"], certs=[]) | (
                 {"resources": IDS, **getattr(self, "release_state", {})} if binding.get("release_outputs") else {}) | (
-                dict(managed_storage=True, storage_only=False) if hasattr(self, "missing_storage") else {})
+                dict(managed_storage=True, storage_only=False) if getattr(self, "missing_storage", None) is False else {})
 
         self.enterContext(patch.object(provision, "read_state", state))
         self.prior = self.enterContext(patch.object(deploy_product, "prior_installation", return_value=provision.fingerprint(None)))
@@ -2762,6 +2767,121 @@ class StackDispatch(unittest.TestCase):
             archive.symlink_to(root / "main.tf")
             with self.assertRaises(ValueError):
                 provision.root_identity(root)
+
+    def test_absent_release_with_retained_state_is_inspection_only(self):
+        self.product_route(full=True)
+        self.state, self.missing_storage = "v2", True
+        self.inspect()
+        summary = (self.work / "summary").read_text()
+        for kind in storage_fixture():
+            self.assertIn(f"`{kind}.release` | create", summary)
+        self.assertIn("APPLY blocked:** incomplete protected storage", summary)
+        self.assertNotIn("plan create prior state", summary)
+        self.assertNotIn("private diagnostic", summary)
+        self.assertIn("missing existing release storage", self.dispatch("execute", 1))
+        self.assertNotIn("apply", self.verbs)
+        self.assertFalse(self.objects)
+
+    def test_reconciled_empty_install(self):
+        self.reconciled_install(empty=True)
+
+    def test_reconciled_password_install(self):
+        self.reconciled_install(empty=False)
+
+    def test_reconciled_derived_outputs(self):
+        self.reconciled_install(empty=True, derived=True)
+
+    def reconciled_install(self, empty, derived=False):
+        import terraform_test_plan as config
+        prior = deploy_product.prior_installation
+        self.product_route(full=True)
+        self.prior.side_effect = prior
+        self.state, self.missing_storage = "v1", True
+        post = provision.read_state
+        secret = "Aa12" * 12
+        attrs = dict(id="none", result=secret, length=48, special=False)
+        password = dict(mode="managed", type="random_password", name="origin_verify",
+                        provider='provider["registry.terraform.io/hashicorp/random"]',
+                        instances=[dict(attributes=attrs)])
+        data = dict(mode="data", type="aws_region", name="current", module="module.network",
+                    provider='provider["registry.terraform.io/hashicorp/aws"]',
+                    instances=[dict(attributes=dict(name="us-east-2"))])
+        snapshot = dict(version=4, serial=2, lineage=self.lineage, outputs={}, resources=[] if empty else [data, password])
+        if derived:
+            urls = dict(console_url="https://console.test.example", issuer_url="https://auth.test.example/realms/acq-test",
+                        ws_url="wss://ws.test.example", acl_api_url="https://acl.test.example",
+                        processor_api_url="https://processor.test.example")
+            snapshot["outputs"] = {key: dict(type="string", value=url) for key, url in urls.items()}
+
+        def read(env, stage, service, action, *args, **kwargs):
+            if service == "iam" and action == "get-role-policy":
+                raise config.MissingIssuerSource("absent")
+            if stage not in ("Existing test state", "Test state read"):
+                return self.aws(env, stage, service, action, *args, **kwargs)
+            body = json.dumps(snapshot).encode()
+            head = dict(ContentLength=len(body), VersionId="v1", ServerSideEncryption="AES256")
+            if action == "get-object":
+                Path(args[-1]).write_bytes(body)
+                head["ContentRange"] = f"bytes 0-{len(body)-1}/{len(body)}"
+            return head
+
+        def render(args, **kwargs):
+            if args[0] != "terraform" or args[2] != "show":
+                return self.tool(args, **kwargs)
+            with patch.object(self, "state", None):
+                result = self.tool(args, **kwargs)
+            plan = json.loads(result.stdout)
+            plan["output_changes"]["issuer_key_sha256"].update(after=None, after_unknown=True)
+            old = plan["prior_state"]["values"]["root_module"]["resources"]
+            row = next(r for r in plan["resource_changes"] if r["type"] == "random_password")
+            if empty:
+                old.clear()
+                if derived:
+                    plan["prior_state"]["values"]["outputs"] = snapshot["outputs"]
+                    for key, url in urls.items():
+                        plan["output_changes"][key].update(before=url, after=url, actions=["no-op"])
+                        plan["planned_values"]["outputs"][key]["value"] = url
+                if fault == "tables":
+                    plan["output_changes"]["table_names"].update(actions=["update"], before={"events": "old"})
+            else:
+                old[0]["values"] = attrs
+                row["change"].update(actions=["no-op"], before=attrs, after=attrs,
+                                     before_sensitive={"result": True}, after_sensitive={"result": True})
+                if fault == "omit":
+                    plan["resource_changes"].remove(row)
+                elif fault == "tamper":
+                    row["change"].update(before=attrs | {"result": "B"*48}, after=attrs | {"result": "B"*48})
+                elif fault == "expose":
+                    row["change"]["after_sensitive"].clear()
+                elif fault == "replace":
+                    row["change"].update(actions=["delete", "create"])
+                elif fault == "projection":
+                    projected = plan["planned_values"]["root_module"]["resources"]
+                    next(r for r in projected if r["address"] == config.ORIGIN)["values"] = attrs | {"result": "Bb34"*12}
+                elif fault:
+                    row["change"].update(actions=[fault], after=None, before=attrs)
+            result.stdout = json.dumps(plan).encode()
+            return result
+
+        with (patch.object(config, "aws_json", read), patch.object(provision, "aws_json", read),
+              patch.object(provision, "read_state", lambda *a: (post if self.state == "v2" else config.read_state)(*a)),
+              patch.object(provision.subprocess, "run", render)):
+            if empty and not derived:
+                fault = "tables"
+                with self.subTest(fault=fault):
+                    self.dispatch("execute", 1, OPERATION="APPLY")
+                    self.assertNotIn("apply", self.verbs)
+            if not empty:
+                for fault in ("omit", "tamper", "expose", "forget", "replace", "projection"):
+                    with self.subTest(fault=fault):
+                        log = self.dispatch("execute", 1, OPERATION="APPLY")
+                        self.assertIn("TEST origin", log)
+                        self.assertNotIn(secret, log)
+                        self.assertNotIn("apply", self.verbs)
+            fault = None
+            self.assertNotIn(secret, self.dispatch("execute", OPERATION="APPLY"))
+        self.assertEqual(self.verbs.count("apply"), 1)
+        self.assertNotIn(secret, (self.work / "summary").read_text())
 
     def test_first_storage_and_stack_one_review(self):
         prior_installation = deploy_product.prior_installation

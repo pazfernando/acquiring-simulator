@@ -1,1 +1,0 @@
-../../../terraform/modules/identity/test/outputs.tftpl

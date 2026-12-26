@@ -1,6 +1,5 @@
 """Offline workflow, input and backend fixtures. Never invoke AWS or Terraform."""
 
-import copy
 import io
 import json
 import os
@@ -13,7 +12,8 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
-import check_delivery_workflows as delivery
+import yaml
+
 from installation import prerequisite
 import terraform_test_plan as plan
 from test_aws_binding import scope_digest
@@ -35,7 +35,8 @@ STATE_EVIDENCE = {
 BINDING = BACKEND | STATE_EVIDENCE | {"backend_region": "us-east-1"}
 
 
-STACK = delivery.REPO_ROOT / "infra/terraform/envs/stack"
+ROOT = Path(__file__).resolve().parents[1]
+STACK = ROOT / "infra/terraform/envs/stack"
 
 
 def workload_fixture():
@@ -271,7 +272,7 @@ class InputTests(unittest.TestCase):
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
-        self.doc, _ = delivery.load(delivery.DEFAULT_TERRAFORM)
+        self.doc = yaml.safe_load((ROOT / ".github/workflows/terraform.yml").read_text())
 
     def test_route_accepts_only_exact_context(self):
         script = self.doc["jobs"]["route"]["steps"][0]["run"]
@@ -295,90 +296,6 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(key=key, value=value):
                 result = subprocess.run(["bash", "-c", script], env=good | {key: value}, capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
-
-    def test_checker_rejects_workflow_shortcuts(self):
-        def job(doc, name):
-            return doc["jobs"][name]
-
-        def valid(doc):
-            with redirect_stdout(io.StringIO()):
-                report = delivery.Report("fixture")
-                delivery.check_terraform(doc, report)
-                return report.emit()
-
-        self.assertTrue(valid(self.doc))
-        for old, new in (("ready apply", "true"), ("-lock=true", "-lock=false"),
-                         ("-lock-timeout=60s", "-lock-timeout=0s"), ("export -n", "export"),
-                         ("terraform validate", "# terraform validate"), ("-json", "-no-color"),
-                         ("finish validation", "exit 0"), ('>"$work/plan.out"', "| tee /dev/stderr"),
-                         ("setsid terraform apply", "timeout -s INT -k 60 720 terraform apply"),
-                         ("setsid terraform", "terraform"), ("--default-signal=INT", ""),
-                         ('kill -INT "$child"', "true"), ('kill -KILL -- "-$child"', "true"),
-                         ('"$work/review.tfplan" 7', "-auto-approve 7")):
-            altered = copy.deepcopy(self.doc)
-            stack = job(altered, "writer")["steps"][6]
-            self.assertIn(old, stack["run"])
-            stack["run"] = stack["run"].replace(old, new)
-            self.assertFalse(valid(altered), old)
-        for mutate in (
-            lambda doc: job(doc, "writer").update({"timeout-minutes": 25}),
-            lambda doc: job(doc, "writer").update({"timeout-minutes": 59}),
-            lambda doc: delivery.on_block(doc).update(workflow_dispatch=None),
-            lambda doc: job(doc, "route")["steps"][-1]["env"].update(ACL_FQDN="${{ vars.ACL_FQDN }}"),
-            lambda doc: job(doc, "writer")["steps"][3]["env"].update(HISTORY_CURSOR="${{ secrets.HISTORY_CURSOR }}"),
-            lambda doc: doc["jobs"].update(approval={"environment": "test"}),
-            lambda doc: job(doc, "writer").update(environment="production"),
-            lambda doc: doc["jobs"].update(storage_apply=job(doc, "writer")),
-            lambda doc: next(s for s in job(doc, "writer")["steps"] if s.get("run") == "sleep 905").update(run="sleep 1"),
-            lambda doc: next(s for s in job(doc, "writer")["steps"] if s.get("id") == "terminal").update({"if": "always()"}),
-            lambda doc: job(doc, "writer").update(needs=["route"]),
-            lambda doc: job(doc, "writer").update({"if": "always()"}),
-            lambda doc: job(doc, "writer")["outputs"].pop("outcome"),
-            lambda doc: job(doc, "writer").pop("concurrency"),
-            lambda doc: job(doc, "writer")["outputs"].update(apply_ready="true"),
-            lambda doc: job(doc, "writer").update(environment="production"),
-            lambda doc: job(doc, "writer").pop("environment"),
-            lambda doc: job(doc, "writer")["steps"][3]["env"].update(OPERATION="PLAN"),
-            lambda doc: job(doc, "writer")["steps"][8].update({"if": "always()"}),
-            lambda doc: job(doc, "writer").update(needs=["static"]),
-            lambda doc: job(doc, "writer").update({"if": "${{ always() }}"}),
-            lambda doc: job(doc, "writer")["steps"].pop(0),
-            lambda doc: job(doc, "writer")["steps"][3]["env"].update(DNS_ZONE_ID="${{ vars.TF_TEST_DNS_ZONE_ID }}"),
-            lambda doc: job(doc, "writer")["steps"][3]["env"].update(
-                AWS_ROLE_ARN="${{ vars.AWS_ROLE_ARN || vars.PRODUCTION_ROLE }}"),
-            lambda doc: job(doc, "writer")["steps"][5]["with"].update(
-                {"role-to-assume": "${{ vars.AWS_ROLE_ARN }}"}),
-            lambda doc: job(doc, "writer")["steps"][5]["with"].update(
-                {"aws-region": "${{ vars.AWS_REGION }}"}),
-            lambda doc: job(doc, "writer")["steps"][5]["with"].pop("allowed-account-ids"),
-            lambda doc: job(doc, "writer")["steps"][5]["with"].update(
-                {"managed-session-policies": "${{ vars.MUTABLE_POLICY }}"}),
-            lambda doc: job(doc, "writer")["steps"][5]["with"].update(
-                {"inline-session-policy": "${{ vars.UNREVIEWED_POLICY }}"}),
-            lambda doc: job(doc, "writer")["steps"][6].update(run="terraform plan"),
-            lambda doc: job(doc, "writer")["steps"][3].update({"if": "false"}),
-            lambda doc: job(doc, "route")["steps"][3].update(run="true"),
-            lambda doc: job(doc, "writer")["steps"].append({"run": "terraform apply"}),
-            lambda doc: job(doc, "writer")["steps"].reverse(),
-        ):
-            altered = copy.deepcopy(self.doc)
-            mutate(altered)
-            self.assertFalse(valid(altered))
-
-    def test_unguarded_mutation_paths_are_detected(self):
-        for label, name in (("fixture.yml", "approval"), ("terraform.yml", "other")):
-            doc = {"jobs": {name: {"environment": "${{ inputs.target }}"}}}
-            with redirect_stdout(io.StringIO()):
-                report = delivery.Report("fixture")
-                delivery.check_environments({label: (doc, "")}, report)
-                self.assertFalse(report.emit())
-        for command in ('terraform -chdir="$work/bootstrap-sse-s3" plan', "terraform apply",
-                        "python3 -B scripts/provision_test.py  execute"):
-            doc = {"jobs": {"unguarded": {"steps": [{"run": command}]}}}
-            with self.subTest(command=command), redirect_stdout(io.StringIO()):
-                report = delivery.Report("fixture")
-                delivery.check_environments({"fixture.yml": (doc, command)}, report)
-                self.assertFalse(report.emit())
 
 
 class ReadbackTests(unittest.TestCase):
@@ -498,6 +415,40 @@ class BackendTests(unittest.TestCase):
             return reply(*args, **kwargs) if callable(reply) else reply
 
         return respond
+
+    def test_reconciled_inventory_checks_origin_minima(self):
+        snapshot = json.loads(self.body)
+        for secret in ("a"*48, "Aa1"*3 + "1"*39, "Aa"*24):
+            with self.subTest():
+                attrs = dict(id="none", length=48, special=False, result=secret,
+                             min_upper=8, min_lower=8, min_numeric=8)
+                password = dict(mode="managed", type="random_password", name="origin_verify",
+                                provider='provider["registry.terraform.io/hashicorp/random"]',
+                                instances=[dict(attributes=attrs)])
+                self.body = json.dumps(snapshot | dict(resources=[password], outputs={})).encode()
+                self.head["ContentLength"] = len(self.body)
+                with tempfile.TemporaryDirectory() as work, patch.object(plan, "aws_json", self.responses()):
+                    state = plan.read_state({}, BINDING | {"product": "fixture"}, work)
+                self.assertIsNone(state.get("initial_inventory"))
+
+    def test_partial_or_conflicting_inventory_never_qualifies_for_installation(self):
+        snapshot = json.loads(self.body)
+        password = dict(mode="managed", type="random_password", name="origin_verify",
+                        provider='provider["registry.terraform.io/hashicorp/random"]',
+                        instances=[dict(attributes=dict(id="none", length=48, special=False, result="Aa12"*12))])
+        partial = dict(mode="managed", type="aws_vpc", name="this", module="module.network",
+                       instances=[dict(attributes=dict(id="vpc-fixture"))])
+        for rows, outputs in (([], None), ([], {"acl_api_id": {"value": "old"}}),
+                              ([password, partial], {}), ([partial | {"instances": []}], {}),
+                              ([password, password], {}), ([password | {"module": "module.other"}], {}),
+                              ([password | {"provider": "unknown"}], {}),
+                              ([password | {"instances": [password["instances"][0] | {"status": "tainted"}]}], {})):
+            self.body = json.dumps(snapshot | dict(resources=rows, outputs=outputs)).encode()
+            self.head["ContentLength"] = len(self.body)
+            with tempfile.TemporaryDirectory() as work, patch.object(plan, "aws_json", self.responses()):
+                state = plan.read_state({}, BINDING | {"product": "fixture"}, work)
+            self.assertIsNone(state.get("initial_inventory"))
+            self.assertNotIn("Aa12", str(state))
 
     def test_expected_owner_version_encryption_and_exact_state_read(self):
         with (tempfile.TemporaryDirectory() as directory,

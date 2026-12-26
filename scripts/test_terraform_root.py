@@ -185,7 +185,7 @@ def materialize(destination):
         shutil.copyfile(path, target)
     root = destination / "envs/stack"
     verify_iam_template(root / "iam.tf")
-    if topology_identity(destination / "modules") != "7dc8db3cdbed15cc52eab6c06db86b9ec05a8df9bf0a8983583ce41904be18a3":
+    if topology_identity(destination / "modules") != "559b70c13181537cb5fd73bc4809588cb13a6e7e017e67545b2024069105b26c":
         raise ValueError("unreviewed TEST network or Keycloak module")
     realm = bootstrap_evidence("realm") if bootstrap_scope.get() is not None else {}
     data = json.dumps(realm, separators=(",", ":"), sort_keys=True)
