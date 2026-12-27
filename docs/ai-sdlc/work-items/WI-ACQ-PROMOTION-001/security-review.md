@@ -1141,3 +1141,56 @@ a5e62d147211acc1c084b0da88e98148e98c6d042653eed4fa56e28a85877b18  scripts/stack-
 015c04d0faa0da7df74cf153a9f9010e160a1385b907eaaa2831b3806e7709d4  scripts/stack-effects.jq
 b4a593a421aab0ae93a5a7fe5ae5e30ed9718f0a651c71a5b8b762210af97847  scripts/test-stack-delivery.sh
 ```
+
+## 2026-12-27 — TEST INSTALL first-state retest G · local FAIL
+
+**ai-sdlc-security → ai-sdlc-coordinator** · OpenClaw native collector, `gpt-6.3-astra`. Canonical /home/pazfernando/projects/acquiring-simulator, repository 1464183820; Coordinator binding fix/test-install-first-state from 03eba17b97d7a727cefb142dc90600c9d05f9580 (#50), working bytes, not a new commit. All 29 handoff pins verified. Retain F's context, draft ontology bindings, domain PASS and W/WORK_ITEM.md typed references (including FER-3:117,125,135 and G5-12 → R25). G (engineering:Review) — engineering:assesses → W/requirements.md (engineering:Specification), §9 AC04–05/10–12; G — engineering:usesEvidence → observations below (engineering:Evidence). Finding/affects documentary only. SEC-PROM-19 attribution remains NOT CLOSED under F's narrower criterion; other prior dispositions unchanged.
+
+- **SEC-PROM-28 · BLOCKER — missing history detected only after writes.** scripts/stack-checks.sh:76–88,123–132,176–217; .github/workflows/terraform.yml:729–735. With encrypted versioned state, PLAN saw current serial 1 and predecessor 0. Remove only the predecessor from the pre-APPLY listing (e.g. concurrent expiration); current bytes and metadata matched. Observed one synthetic locked APPLY before refusal at serial 2. Recovery history can be lost while authorizing more writes. Compare the exact state key's version identities before APPLY as well as afterward, excluding transient lock churn. Retest: zero APPLY on prior-version loss; retaining both versions passed the control.
+- **SEC-PROM-29 · IMPORTANT — contradictory or incomplete listings accepted.** Same workflow; scripts/stack-checks.sh:30–42,55–88. Successful `{}` plus a valid null-version state and either a historical non-null lock version or a lock delete marker contradicts never-versioned status. Enabled mode accepted a lock version missing IsLatest or a listing carrying Error. All four reached synthetic APPLY and returned success from apply_checked. This lets ambiguous backend/lock evidence authorize writes; it does not prove native lock bypass. For TEST INSTALL reject inconsistent version/delete evidence and incomplete/error results for state and lock before use. Retest all four with zero APPLY; keep ordinary versioned lock history valid.
+
+**Executed:** env -i bwrap --unshare-all --new-session --die-with-parent; loopback only, no service sockets, read-only selected files, private tmpfs. Bash 5.2.21 -n, jq 1.7, bash -eo pipefail on terraform.yml:547–716,726–733 with synthetic services and selected scripts/test-stack-delivery.sh fixtures. Empty stdout and `{}` with existing encrypted state, unchanged sole random_password.origin_verify and retained version history passed through apply_checked. Failed reads even with plausible stdout, suspended/malformed mode, missing encryption, truncated/duplicate/deleted state, active lock, changed password, bytes or mode refused before APPLY; post-write denial, lineage/mode change and stale create serial stopped verification. Fixed errors, no seeded private markers in checked logs/summaries. prior_release accepted matching success twice; preview/missing stopped updates before PLAN; failed, mismatched, duplicate, expired or changed evidence refused. Unversioned exception rejected outside TEST INSTALL. Separately ran real Terraform 1.17.2 provider-free local fixture (:37–55): saved create, stale rejection, no-op and removal passed.
+
+No real stack, Git/provider, cloud, hosted run, IAM assessment, full prior-generation/readiness rerun, PROD or teardown authorization. Incident 52140370877 cause unknown. No current DevOps scans supplied; request through Coordinator for delivery. MCP incomplete by policy. No activation or acceptance.
+
+G inputs (SHA-256; W = docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001; F prefix preserved):
+```text
+28681a2f6f019b57732595317ce6f2cafbda2a1fb9c677a60c658f3bca76c084  W/WORK_ITEM.md
+1b587f40ce65c954b2c78c9144908fa1e591f1144062a99eb4a66c941de00f64  W/security-review.md
+0cf4d79189198123a4ab23e10ea6a4db3c54b39ccef8f18c8a9b80734f249fa5  scripts/stack-checks.sh
+f4ad88f8231cb0f3634a894a014f57dae6e52e06ce5896c8614eb0afa872fa05  scripts/test-stack-delivery.sh
+7f5dc2872c77e6f78f5ecc9de4f37f99b575d6fc8e7c88f2787c571cb58922e6  .github/workflows/terraform.yml
+350cacccb136d5e0e3785ed056a036631a447a27e0b302a5651ceeb3646b7f0c  docs/test-installation.md
+8eb9ab1bc1d1fef85402e12c896c76a279c7047ad05cf88f26e2f2c9732e0f81  W/trust.md
+```
+
+## 2026-12-27 — TEST INSTALL first-state retest H · local PASS
+
+**ai-sdlc-security → ai-sdlc-coordinator** · OpenClaw native collector, gpt-6.3-astra. G's checkout, repository 1464183820 and Coordinator binding fix/test-install-first-state from 03eba17b97d7a727cefb142dc90600c9d05f9580; working bytes, not a new commit. All 29 pins verified. H (engineering:Review) — engineering:assesses → W/requirements.md (engineering:Specification) §9 AC04–05/10–12; H — engineering:usesEvidence → local observations below (engineering:Evidence). Retain G/F's typed references, draft ontology bindings, domain PASS, ADR and FER-3:117,125,135. Finding/affects documentary only. SEC-PROM-19 attribution remains NOT CLOSED under the narrower TEST criterion; unrelated dispositions unchanged.
+
+- **SEC-PROM-28 · BLOCKER · CLOSED** — scripts/stack-checks.sh:59–67,147–165,209–235; .github/workflows/terraform.yml:726–733. Remove serial 0 only at the second listing while encrypted serial 1 remains identical: PLAN, zero APPLY. Altered prior size also stopped. Retaining both with released lock history allowed one locked synthetic APPLY and serial 2; loss first seen afterward failed verification.
+- **SEC-PROM-29 · IMPORTANT · CLOSED** — same workflow; scripts/stack-checks.sh:16–112. After PLAN inject a historical lock version, lock delete marker or both into never-versioned history; separately omit lock IsLatest or return listing Error in Enabled mode. All five stopped before APPLY. Active locks, missing IDs, truncation, continuation, duplicate or deleted state also refused.
+- **Checks:** env -i bwrap --unshare-all --new-session --die-with-parent, loopback only, no service sockets, read-only sources and private tmpfs. Bash 5.2.21 -n, jq 1.7; sourced terraform.yml:547–716,726–733 with scripts/test-stack-delivery.sh:56–64,79–185 fixtures, synthetic services, fixed input/authority doubles and separate capture/apply_checked/prior_release trials. Successful empty stdout and {} with existing encrypted state, and sole unchanged random_password.origin_verify with data lookup passed without prior INSTALL. Failed calls with either output, malformed/suspended mode, missing object/encryption, short or mismatched reads, mode/byte changes and planned password change stopped before APPLY. Post-write lineage, serial, same-serial byte or password violations refused. Preview/missing INSTALL stopped updates before PLAN; matching prior_release succeeded twice, failed/duplicate/expired/changed evidence refused. No seeded private diagnostics in checked output or summaries. Unversioned exception refused for PROD and TEARDOWN. Separately ran real Terraform 1.17.2 local provider-free fixture :37–55: saved create, stale rejection, no-op and removal passed.
+- **Limits:** No historical recovery claim for never-versioned state or proof of exclusive writes. No real stack, Git/provider, AWS, hosted run, IAM audit, full prior generation/readiness rerun, release or activation. Incident 52140370877 cause unknown. MCP incomplete by policy; no current DevOps scans supplied, request through Coordinator for delivery.
+
+H inputs changed from G (SHA-256; W as above):
+```text
+64e3412f1264dadccba34a02e8a1915f2b210ca51335db7c9266e6fd49da16e6  W/security-review.md
+25c0d9827d7fc777c84adf0e4b75880f9d99e8391a31abd22fe8f6cfb12be956  scripts/stack-checks.sh
+aac90ad2fb1fd40b2e481f1c24377764ba0fe5654ed6961849dafaa540e19f6c  scripts/test-stack-delivery.sh
+```
+
+## 2026-12-27 — TEST INSTALL first-state retest I · local PASS
+
+**ai-sdlc-security → ai-sdlc-coordinator** · OpenClaw native collector, gpt-6.3-astra. H’s checkout and Coordinator binding (repository 1464183820, fix/test-install-first-state from 03eba17b97d7a727cefb142dc90600c9d05f9580), working bytes; all 29 pins verified. This engineering:Review — engineering:assesses → W/requirements.md §9 AC04–05/10–12; engineering:usesEvidence → local observations below. Retain H’s typed references, ontology bindings, ADR, domain PASS and FER-3:135. SEC-PROM-28/29 remain CLOSED; SEC-PROM-19 attribution remains NOT CLOSED under the narrower TEST criterion. Other dispositions unchanged.
+
+- **Post-APPLY delta** (scripts/stack-checks.sh:230–248; .github/workflows/terraform.yml:726–733). In both modes, changing only instance private bytes at equal serial after one locked synthetic no-op APPLY failed verification despite byte-identical show JSON. Identical raw bytes passed, including a new S3 version; greater serial with changed private bytes passed. Serial regression, stale create, changed lineage or password, lost history and uncertain mode/read stopped verification.
+- **52/52 expected outcomes** under env -i bwrap --unshare-all --new-session --die-with-parent, loopback only, no service sockets, read-only inputs and private tmpfs. Bash 5.2.21 -n, jq 1.7, bash plan/apply (terraform.yml:547–716,726–733; synthetic services, fixed authority/inputs/key and generation narrowed to prior_release). Successful empty stdout or {} with existing encrypted state passed; clean or sole unchanged random_password.origin_verify plus data required no previous INSTALL. Denials with either output, suspended/malformed mode, missing/short/unencrypted object, inconsistent history, active lock, predecessor loss, changed bytes/mode or planned password mismatch stopped before APPLY. Released versioned lock history passed. Existing generation required matching INSTALL twice; preview, absent, failed, duplicate, expired or changed evidence refused. No private marker in public output or summaries. No unversioned exception for PROD or TEARDOWN.
+- Separately ran real Terraform 1.17.2 provider-free local toy (scripts/test-stack-delivery.sh:37–55): saved create, stale rejection, no-op and removal passed. No real stack, Git/provider, AWS, IAM assessment, full generation/readiness rerun, hosted verification or activation. No historical recovery guarantee for unversioned state. Incident cause unknown. MCP incomplete by policy; current DevOps scans not supplied, request via Coordinator for delivery.
+
+I inputs changed from H (SHA-256; W as above):
+```text
+89b377835edd4eeb4c8f11681af4700ee4ac2ff928fad50583899dc3220b1aab  W/security-review.md
+6b034f2f61b8d7c7897aa3f0dbe2d5a4a0ec694a2738abec00efcd0928e9616a  scripts/stack-checks.sh
+994dbce3214fbbec8aa12c677002fa535bfb3b2fb9a88278ec72d74ac0ff5146  scripts/test-stack-delivery.sh
+```

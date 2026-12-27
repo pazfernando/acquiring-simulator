@@ -544,7 +544,7 @@ jobs:
           TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/stack-data
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           exec 3>&2 >/dev/null 2>&1
           fail() {
             trap - ERR
@@ -723,13 +723,15 @@ jobs:
           TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/stack-data
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           umask 077
           exec 3>&2 >/dev/null 2>&1
-          trap 'echo "::error::TEST INSTALL uncertain; reconcile state, locks and serving generation privately before a fresh approval." >&3; exit 1' ERR INT TERM
+          failure='State or input continuity not verified.'
+          trap 'echo "::error::TEST INSTALL: $failure Reconcile state, locks and serving generation privately before a fresh approval." >&3; exit 1' ERR INT TERM
           work="$RUNNER_TEMP/direct-bundle"
           source "$GITHUB_WORKSPACE/scripts/stack-checks.sh"
           apply_checked
+          failure='Post-apply verification failed.'
           verify_install
       - name: Clear session
         if: always()
