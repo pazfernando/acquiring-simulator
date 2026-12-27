@@ -238,9 +238,6 @@ check
   entry='source scripts/stack-checks.sh; source inspection'
   SHOW=create rc=2 bash -euo pipefail -c "$entry" >/dev/null
   for expr in \
-    '(.resource_changes[]|select(.address=="aws_lambda_function.backend[\"network\"]").change.after.environment[0].variables.ISSUER_FUNCTION)|=sub("test-issuer:test";"prod-issuer:prod")' \
-    '(.resource_changes[]|select(.address=="aws_lambda_function.backend[\"processor\"]").change.after.environment[0].variables.MASTERCARD_FUNCTION)="other"' \
-    '(.resource_changes[]|select(.address=="module.api.aws_lambda_function.console").change.after.environment[0].variables.TEST_ACL_FQDN)="other"' \
     '(.resource_changes[]|select(.address=="aws_lambda_permission.backend[\"version\"]").change.after.source_arn)|=sub(":acl/";":processor/")' \
     '(.resource_changes[]|select(.address=="aws_lambda_permission.backend[\"acl\"]").change.after.source_arn)|=sub("us-east-2";"us-east-1")' \
     '(.resource_changes[]|select(.address=="aws_s3_object.console_index").change.after.key)="other"'; do
@@ -294,7 +291,7 @@ check
       if grep -q CANARY "$GITHUB_STEP_SUMMARY"; then exit 1; fi
     }
     probe 0 '' .
-    # A computed destination needs evidence on the exact upstream field.
+    # Environment provenance is deferred; the API grant still needs an ID.
     for key in SERVICE_API_ID ISSUER_KEY_ARN EVENT_STREAM_ARN EDGE_ORIGIN_VERIFY; do
       setup=.
       case $key in
@@ -321,10 +318,14 @@ check
       for mutation in "del(origin.after_unknown.$field)" \
         "origin.after_unknown.$field=false | origin.after.$field=null" \
         "origin.after.$field=\"CANARY\""; do
-        probe 1 'Plan effects rejected by policy.' "$setup | $mutation"
+        if [[ $key == SERVICE_API_ID && $mutation != *CANARY* ]]; then
+          probe 1 'Plan effects rejected by policy.' "$setup | $mutation"
+        else
+          probe 0 '' "$setup | $mutation"
+        fi
       done
     done
-    echo 'computed Lambda source evidence passed'
+    echo 'environment deferral and independent API grant checks passed'
     # Both REST subjects and the ACL function role use mtls_acl.backend_role.
     acl_setup='def acl_role: .resource_changes[]|select(.address=="module.mtls_acl.aws_iam_role.backend")|.change;
       (.resource_changes[],.planned_values.root_module.resources[] | select(.address=="aws_iam_role.acl")).address=
@@ -346,19 +347,20 @@ check
       'acl_role.after.arn="CANARY"'; do
       probe 1 'Plan effects rejected by policy.' "$acl_setup | $mutation"
     done
-    echo 'computed ACL subject source evidence passed'
-    probe 20 'Opaque Lambda environment map; destinations unverifiable.' \
+    echo 'computed ACL function role checks passed'
+    probe 0 '' \
       'processor |= (.after.environment=[{}] | .after_unknown.environment=[{variables:true}])'
-    for expr in 'del(.output_changes)' 'processor.after.environment=[]' \
+    probe 21 'Missing or malformed plan evidence.' 'del(.output_changes)'
+    for expr in 'processor.after.environment=[]' \
       'processor.after.environment[0].variables="CANARY"' 'processor.after_unknown.environment={}' \
       'processor.after_unknown.environment+=[{}]' 'processor.after_unknown.environment[0].variables=false' \
-      'processor.after_unknown.environment[0].variables.SERVICE_API_ID="CANARY"'; do
-      probe 21 'Missing or malformed plan evidence.' "$expr"
-    done
-    for expr in 'del(.configuration)' '.configuration.root_module.resources+=[backend]' \
+      'processor.after_unknown.environment[0].variables.SERVICE_API_ID="CANARY"' \
       'del(backend.expressions.environment[0].variables.references)' \
       'backend.expressions.environment[0].variables.references="each.value.env"' \
       'backend.for_each_expression.references=[null]'; do
+      probe 0 '' "$expr"
+    done
+    for expr in 'del(.configuration)' '.configuration.root_module.resources+=[backend]'; do
       probe 22 'Missing or ambiguous configuration binding.' "$expr"
     done
     for expr in '["delete"]' '["delete","create"]' '["create","delete"]'; do
@@ -433,7 +435,7 @@ check
   done
   echo 'REST deployment and stage bindings passed'
   jq '(.configuration.root_module.resources[]|select(.type=="aws_lambda_function").expressions.environment[0].variables.references)=["other.env"]' env-computed > redirected
-  SHOW=redirected rc=2 reject bash -euo pipefail -c "$entry"
+  SHOW=redirected rc=2 bash -euo pipefail -c "$entry" >/dev/null
   jq '(.configuration.root_module.resources[]|select(.type=="aws_lambda_permission").expressions.source_arn.references)=["other.arn"]' computed > redirected
   SHOW=redirected rc=2 reject bash -euo pipefail -c "$entry"
   SHOW=create rc=0 reject bash -euo pipefail -c "$entry"
@@ -441,6 +443,14 @@ check
   SHOW=redirected rc=2 reject bash -euo pipefail -c "$entry"
   jq '{values:{root_module:{resources:[.resource_changes[]|.values=.change.before]}}}' noop > "$work/before.json"
   SHOW=noop rc=0 bash -euo pipefail -c "$entry" >/dev/null
+  for plan in noop update; do
+    jq '.resource_changes[0].change |= (.after.environment=[{}]|.after_unknown.environment=[{variables:true}])' "$plan" > pending
+    rc=0
+    if [[ $plan == update ]]; then rc=2; fi
+    SHOW=pending rc=$rc bash -euo pipefail -c "$entry" >/dev/null
+    jq '.resource_changes[0].change.after.timeout=99' pending > redirected
+    SHOW=redirected rc=$rc reject bash -euo pipefail -c "$entry"
+  done
   echo '{}' > "$work/before.json"
 )
 jq '(.resource_changes[]|select(.type=="aws_apigatewayv2_api_mapping").change)|=(del(.after.domain_name)|.after_unknown.domain_name=true) |
@@ -1102,6 +1112,9 @@ tree='def tree: {resources:map(select(.address|startswith("module.")|not)),
     map({address:("module."+(.[0].address|split(".")[1])),resources:.}))};'
 jq --slurpfile s serving "$tree"'
   {values:{root_module:($s[0]|tree),outputs:(.output_changes|with_entries(select(.value.after!=null))|map_values({value:.after}))}}' full > installed
+# An existing verified generation, with an earlier console function revision.
+jq '(.values.root_module.child_modules[].resources[]|select(.address=="module.api.aws_lambda_function.console")
+  .values.last_modified)="earlier"' installed > previous-state
 
 aws() {
   [[ -f /tmp/federated ]] || exit 1
@@ -1122,6 +1135,7 @@ aws() {
     "s3api get-object")
       if [[ $3 == --bucket ]]; then cp "/fixture/console-ui/$8" "$9"; echo '{"VersionId":"owned"}'; return; fi
       local state=/tmp/empty serial=1
+      if [[ $CASE == update ]]; then state=/tmp/previous-state; fi
       if [[ ${scenario:-} == password-versioned ]]; then state=/tmp/password; fi
       if [[ $CASE == noop || -e /tmp/applied ]]; then state=/tmp/installed; fi
       if [[ $CASE != noop && -e /tmp/applied ]]; then serial=2; fi
@@ -1145,8 +1159,24 @@ aws() {
       jq '{VersionId,ETag,ContentLength:.Size,ServerSideEncryption:"AES256"}' "/tmp/$id-row" ;;
     "acm describe-certificate") ready_aws "$@" | jq '.Certificate.KeyAlgorithm="RSA-2048"' ;;
     "lambda get-function-configuration")
+      local phase=pre
+      if [[ -e /tmp/probed ]]; then phase=post; fi
       if [[ -e /tmp/applied && $# == 4 ]]; then
-        if [[ -e /tmp/probed ]]; then echo "${4##*:}" >> /tmp/post; else echo "${4##*:}" >> /tmp/pre; fi
+        echo "${4##*:}" >> "/tmp/$phase"
+      fi
+      if [[ $CASE == update && $4 == *-console-api && ! -e /tmp/applied ]]; then
+        ready_aws "$@" | jq '.LastModified="earlier"|.RevisionId="previous"'
+        return
+      fi
+      if [[ -e /tmp/applied && $scenario == env-$phase-* ]]; then
+        case "${scenario#env-$phase-}:${4##*:}:${6:-latest}" in
+          network:*'-network':1) ready_aws "$@" | jq '.Environment.Variables.ISSUER_FUNCTION="CANARY"'; return ;;
+          processor:*'-processor':latest) ready_aws "$@" | jq '.Environment.Variables.MASTERCARD_FUNCTION="CANARY"'; return ;;
+          console:*'-console-api':latest) ready_aws "$@" | jq '.Environment.Variables.TEST_ACL_FQDN="CANARY"'; return ;;
+          missing:*'-ws-notifier':latest) ready_aws "$@" | jq 'del(.Environment.Variables.EVENT_STREAM_ARN)'; return ;;
+          error:*'-ws-authorizer':latest) ready_aws "$@" | jq '.Environment.Error={Message:"CANARY"}'; return ;;
+          unreadable:*'-issuer':latest) echo CANARY >&2; return 1 ;;
+        esac
       fi
       ready_aws "$@" ;;
     *) ready_aws "$@" ;;
@@ -1169,7 +1199,10 @@ terraform() {
       cp /tmp/proposed "$work/review.tfplan"
       [[ $CASE == noop ]] || return 2 ;;
     "show -json $work/review.tfplan") cat "$work/review.tfplan" ;;
-    "show -json "*.raw) if [[ $CASE == noop || -e /tmp/applied ]]; then cat /tmp/installed; else cat /tmp/empty; fi ;;
+    "show -json "*.raw)
+      if [[ $CASE == noop || -e /tmp/applied ]]; then cat /tmp/installed
+      elif [[ $CASE == update ]]; then cat /tmp/previous-state
+      else cat /tmp/empty; fi ;;
     "apply -json -input=false -lock=true -lock-timeout=60s $work/review.tfplan")
       echo apply >> /tmp/trace
       cmp /tmp/proposed "$work/review.tfplan" || exit 1
@@ -1185,6 +1218,10 @@ curl() {
   if [[ $asset == config.json || -f $work/assets/$asset ]]; then echo "$asset" >> /tmp/hits; fi
   if [[ -f $work/assets/$asset ]]; then cp "$work/assets/$asset" "$work/body"; echo 200
   else (cd /tmp && ready_curl "$@"); fi
+  if [[ $scenario == env-post-state && -e /tmp/probed ]]; then
+    cp /tmp/wrong-serving "$work/after.objects"
+    cp /tmp/wrong-serving /tmp/serving
+  fi
 }
 export -f review_api gh ready_aws basic_aws aws git terraform curl ready_curl
 echo '{"values":{"root_module":{"resources":[]}}}' > empty
@@ -1332,7 +1369,10 @@ awk '
 ' /src/workflows/{deploy-product,terraform}.yml > sequence
 [[ $(grep -cx '    environment: test' /src/workflows/terraform.yml) == 1 ]]
 grep -q '^    needs: admission$' /src/workflows/terraform.yml
-for trial in absent rejected unsafe stale create noop create:history create:history-loss create:empty create:password noop:unversioned \
+jq '(.[]|select(.address=="aws_lambda_function.backend[\"acl\"]").values.environment[0].variables.SERVICE_API_ID)="CANARY"' serving > wrong-serving
+cp serving correct-serving
+for trial in absent rejected unsafe stale create update noop create:history create:history-loss create:empty create:password noop:unversioned \
+  create:env-{pre,post}-{network,processor,console,missing,error,unreadable,state} \
   create:{local-swap,linked,override,auto,after-swap,seal,expired,wrong-output,bad-revision,password-opaque,password-versioned} \
   create:never-{version,marker,both} create:history-{released,preloss,id,lock,marker,error,truncated,etag,size,duplicate} \
   create:history-prior-{id,get} \
@@ -1357,8 +1397,14 @@ for trial in absent rejected unsafe stale create noop create:history create:hist
   jq "$tree"'
     def pending($k): del(.after[$k])|.after_unknown[$k]=true;
     .variables.candidate.value=("1:2:"+env.DIGEST) |
-    if env.CASE=="noop" then (.resource_changes[].change|=(.before=.after|.actions=["no-op"]|.after_unknown={})) |
-      .output_changes[].actions=["no-op"]
+    if env.CASE=="noop" or env.CASE=="update" then
+      (.resource_changes[].change|=(.before=.after|.actions=["no-op"]|.after_unknown={})) |
+      .output_changes[].actions=["no-op"] |
+      if env.CASE=="update" then
+        (.resource_changes[]|select(.address=="module.api.aws_lambda_function.console").change) |=
+          (.actions=["update"]|.before.last_modified="earlier"|pending("last_modified")|
+           .after.environment=[{}]|.after_unknown.environment=[{variables:true}])
+      else . end
     elif env.CASE=="unsafe" then .resource_changes[0].change.actions=["delete","create"]
     else
       (.resource_changes[]) |= (
@@ -1437,23 +1483,23 @@ for trial in absent rejected unsafe stale create noop create:history create:hist
              end)'
       done
       for n in network ws-authorizer; do
-        inspect_case 20 "fn(\"$n\") |= (.after.environment=[{}]|.after_unknown.environment=[{variables:true}])"
+        inspect_case 0 "fn(\"$n\") |= (.after.environment=[{}]|.after_unknown.environment=[{variables:true}])"
       done
       for change in 'fn("acl").after.environment[0].variables={}' \
         'item("module.mtls_acl.aws_api_gateway_rest_api.this").change.after.name="other"' \
-        'item("module.mtls_acl.aws_iam_role.backend").change.after_unknown.arn=false' \
         'item("aws_kms_key.issuer").change.after.arn="CANARY"' \
         'item("aws_kms_key.issuer").change |= (del(.after_unknown.arn)|.after.arn=(env.LINKS|fromjson).issuer.ISSUER_KEY_ARN)' \
-        'item("aws_kms_key.issuer").provider_name="other"' \
         'item("random_password.origin_verify").change.after_unknown.result="true"' \
         'item("module.data.aws_dynamodb_table.this[\"events\"]").change.after.stream_enabled=false' \
-        'del(item("module.mtls_processor.aws_api_gateway_rest_api.this"))' \
         'cfg.module_calls.api.expressions.edge_origin_verify.references=["random_password.other.result"]' \
         'cfg.module_calls.ws.expressions.test_live.references=["module.data.table_arns"]' \
         'cfg.module_calls.mtls_processor.module.outputs.api_id.expression.references=["aws_api_gateway_rest_api.other.id"]'; do
-        inspect_case 20 "$change"
+        inspect_case 0 "$change"
       done
       for change in 'fn("issuer").actions=["no-op"]' 'fn("issuer").actions=["update"]' \
+        'item("module.mtls_acl.aws_iam_role.backend").change.after_unknown.arn=false' \
+        'item("aws_kms_key.issuer").provider_name="other"' \
+        'del(item("module.mtls_processor.aws_api_gateway_rest_api.this"))' \
         'item("aws_route53_record.auth_a").change.after_unknown.zone_id=true' \
         'item("aws_route53_record.auth_a").change.after.allow_overwrite=true' \
         'item("aws_route53_record.auth_a").change.after.alias[0].zone_id="OTHER"' \
@@ -1470,7 +1516,7 @@ for trial in absent rejected unsafe stale create noop create:history create:hist
       done
       [[ ! -s trace && ! -e applied ]]
       rm -rf "$work"
-      echo 'individual opaque and partial maps, typed sources, ALB, role, alias and grant refusals passed'
+      echo 'deferred maps, ALB, role, alias and grant refusals passed'
     )
   fi
   swap_local() { sed -i 's/mtls_acl.api_id/mtls_processor.api_id/' "$root/lambda.tf"; }
@@ -1480,6 +1526,10 @@ for trial in absent rejected unsafe stale create noop create:history create:hist
     override) echo '{}' > "$root/override.tf.json" ;;
     auto) echo '{}' > "$root/extra.auto.tfvars.json" ;;
     bad-revision) export BAD=revision ;;
+    env-pre-state)
+      cp wrong-serving serving
+      mv installed saved
+      jq --slurpfile s serving "$tree"'.values.root_module=($s[0]|tree)' saved > installed ;;
     wrong-output) jq '.values.outputs.keycloak_alb_dns_name.value="CANARY"' installed > wrong; mv installed saved; mv wrong installed ;;
   esac
   failed=''
@@ -1509,10 +1559,18 @@ for trial in absent rejected unsafe stale create noop create:history create:hist
   fi
   [[ ! -e $work ]]
   case $scenario in
-    local-swap|linked|override|auto|after-swap|seal|password-opaque)
+    env-*)
+      [[ -n $failed && -e applied && $(cat trace) == $'plan\napply' ]]
+      grep -q 'Post-apply verification failed' step-log
+      if [[ $scenario == env-pre-* ]]; then [[ ! -e probed && ! -s post ]]
+      else [[ -e probed && $(wc -l < pre) == 7 ]]; fi
+      if [[ $scenario == env-pre-state ]]; then mv saved installed; fi
+      cp correct-serving serving
+      continue ;;
+    local-swap|linked|override|auto|after-swap|seal)
       [[ -n $failed && ! -e applied ]]
       case $scenario in
-        after-swap|seal|password-opaque) [[ $(cat trace) == plan ]] ;;
+        after-swap|seal) [[ $(cat trace) == plan ]] ;;
         *) [[ ! -s trace ]] ;;
       esac
       cp "/fixture/$root/lambda.tf" "$root/"
@@ -1523,7 +1581,7 @@ for trial in absent rejected unsafe stale create noop create:history create:hist
       [[ -n $failed && -e applied ]]
       if [[ $scenario == wrong-output ]]; then mv saved installed; [[ ! -e probed ]]; else [[ -e probed ]]; fi
       continue ;;
-    empty|password) [[ ! -s lookups && $(wc -l < absence) == 2 ]] ;;
+    empty|password|password-opaque) [[ ! -s lookups && $(wc -l < absence) == 2 ]] ;;
     unversioned) [[ $(wc -l < lookups) == 2 ]] ;;
     preview|missing) [[ -n $failed && ! -s trace && ! -e applied ]]
       grep -q 'Prior successful TEST INSTALL or immutable release missing or invalid' step-log
@@ -1541,6 +1599,7 @@ for trial in absent rejected unsafe stale create noop create:history create:hist
     never-*|history-*) [[ -n $failed && $(cat trace) == plan && ! -e applied ]]; continue ;;
   esac
   case $CASE in
+    update) [[ -z $failed && $(wc -l < lookups) == 2 ]];;&
     absent|rejected) [[ $failed == authority && ! -e federated && ! -s trace ]] ;;
     unsafe) grep -qx inspect "steps/$failed"; grep -q 'replace 1' summary; [[ $(cat trace) == plan && ! -e applied ]] ;;
     stale) [[ $failed == live_controls && $(cat trace) == plan && ! -e applied ]] ;;

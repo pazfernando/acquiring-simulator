@@ -3,6 +3,7 @@
 def resources: recurse(.child_modules[]?) | .resources[]? | select(.mode=="managed");
 def clean: length==0 or (length==1 and .[0].address=="random_password.origin_verify");
 def known: type=="string" and length>0;
+def installing: env.TARGET=="test" and env.OPERATION=="INSTALL" and $ARGS.named.remove==false;
 def stable($fields):
   .change as $c | all($fields[]; . as $k |
     $c.before[$k]!=null and $c.after[$k]==$c.before[$k] and
@@ -10,7 +11,8 @@ def stable($fields):
 def update($zip;$bucket):
   .change as $c |
   (if .type=="aws_lambda_function" then
-     stable(["function_name","arn","role","handler","runtime","architectures","environment","timeout","memory_size"]) and
+     stable(["function_name","arn","role","handler","runtime","architectures","timeout","memory_size"] +
+            (if installing then [] else ["environment"] end)) and
      $c.after.code_sha256==$zip
    elif .type=="aws_lambda_alias" then stable(["name","function_name","arn"]) and $c.after.name==env.TARGET
    elif .type=="aws_s3_object" then stable(["bucket","key","server_side_encryption"]) and
@@ -29,7 +31,6 @@ def fnaddr:
   elif .=="console-api" then "module.api.aws_lambda_function.console"
   else "module.ws.aws_lambda_function."+ltrimstr("ws-") end;
 # TEST INSTALL diagnostics are exit codes only. Never pass plan data to halt_error.
-def installing: env.TARGET=="test" and env.OPERATION=="INSTALL" and $ARGS.named.remove==false;
 def invalid: "" | halt_error(21);
 def unbound: "" | halt_error(22);
 def binding(f): if installing then try f catch unbound else f end;
@@ -74,12 +75,10 @@ def grants_ok($prefix):
     (routes[]|[$prefix+"ws-notifier","InvokeWsLifecycle-"+ltrimstr("$"),"",$ws+"/ws/"+.])]|sort);
 
 # Compare visible maps, including partially computed leaves and resolved state.
-def environment_ok($n;$prefix;$objects;$unknown;$managed):
+def environment_ok($n;$prefix;$objects;$unknown):
   # A null lookup alone cannot distinguish a computed field from absent evidence.
   def computed($address;$field):
-    $objects[$address]!=null and $objects[$address][$field]==null and
-    (if installing then any($managed[]; .address==$address and .change.after_unknown[$field]==true)
-     else true end);
+    $objects[$address]!=null and $objects[$address][$field]==null;
   ("acq-"+env.TARGET) as $realm |
   ("arn:aws:lambda:"+regional+"function:"+$prefix) as $fn |
   {ENVIRONMENT:env.TARGET} as $base |
@@ -111,10 +110,7 @@ def environment_ok($n;$prefix;$objects;$unknown;$managed):
   (($vars+$u)|keys)==($expected|keys) and
   all($expected|keys[]; . as $k |
     if $u[$k]==true then $vars[$k]==null and
-      (if $k=="ACL_SUBJECT" then
-         if installing then "module.mtls_acl.aws_iam_role.backend" as $acl |
-           $objects[$acl].name==($prefix+"acl") and computed($acl;"arn")
-         else true end
+      (if $k=="ACL_SUBJECT" then true
        elif $k=="SERVICE_API_ID" then computed(apiaddr($n);"id")
        elif $k=="ISSUER_KEY_ARN" then computed("aws_kms_key.issuer";"arn")
        elif $k=="EVENT_STREAM_ARN" then computed("module.data.aws_dynamodb_table.this[\"events\"]";"stream_arn")
@@ -122,68 +118,8 @@ def environment_ok($n;$prefix;$objects;$unknown;$managed):
        else false end)
     else ($expected[$k]|known) and $vars[$k]==$expected[$k] end);
 
-def opaque: "" | halt_error(20);
 def output_ref($call;$key;$path):
   ref({expressions: {value:$call.module.outputs[$key].expression}};"value";$path);
-
-# The reviewed checkout supplies the local expression Terraform omits.
-# Require evidence for every dynamic input, with at least one pending value.
-def opaque_sources($root;$managed;$prefix;$n):
-  def source($addr;$type;$field;identity;resolved):
-    [$managed[]|select(.address==$addr)] |
-    if length!=1 then opaque else .[0] end |
-    .change.after_unknown as $mask |
-    if .type!=$type or .provider_name!=("registry.terraform.io/hashicorp/"+($type|split("_")[0])) or
-       .change.actions!=["create"] or .change.before!=null or
-       (.change.after | with_entries(select($mask[.key]==null or $mask[.key]==false)) | identity | not) then opaque
-    elif .change.after_unknown[$field]==true and .change.after[$field]==null then true
-    elif ((.change.after_unknown|has($field)|not) or .change.after_unknown[$field]==false) and
-         (.change.after[$field]|known and resolved) then false
-    else opaque end;
-  $root.module_calls as $calls |
-  [(select($n|IN("acl","processor")) |
-     if $calls["mtls_"+$n].module.outputs.api_id!=null and
-        output_ref($calls["mtls_"+$n];"api_id";"aws_api_gateway_rest_api.this.id") and
-        output_ref($calls.mtls_acl;"backend_role";"aws_iam_role.backend.arn") then
-       source(apiaddr($n);"aws_api_gateway_rest_api";"id";
-         .name==($prefix+$n+"-mtls") and .disable_execute_api_endpoint==true;test("^[a-z0-9]+$")),
-       source("module.mtls_acl.aws_iam_role.backend";"aws_iam_role";"arn";.name==($prefix+"acl");.==role($prefix+"acl"))
-     else opaque end),
-   (select($n|IN("issuer","processor")) |
-     source("aws_kms_key.issuer";"aws_kms_key";"arn";.description=="TEST Operation A issuer decisions";
-       startswith("arn:aws:kms:"+regional+"key/"))),
-   (select($n=="console-api") |
-     if ref($calls.api;"edge_origin_verify";"random_password.origin_verify.result") then
-       source("random_password.origin_verify";"random_password";"result";.length==48 and .special==false;false)
-     else opaque end),
-   (select($n=="ws-notifier") |
-     "aws_dynamodb_table.this[\"events\"]" as $table |
-     if (refs($calls.ws.expressions.test_live.references)|index("module.data.event_stream_arn")!=null and
-         (. - ["local.live_trace","module.data.event_table","module.data","module.data.table_arns",
-               "module.data.table_arns[\"events\"]","module.data.event_stream_arn","local.connections_ttl"])==[]) and
-        (refs($calls.data.module.outputs.event_stream_arn.expression.references)|
-          index($table+".stream_arn")!=null and (. - [$table+".stream_arn",$table,"aws_dynamodb_table.this"])==[]) then
-       source("module.data."+$table;"aws_dynamodb_table";"stream_arn";
-         .name==($prefix+"events") and .stream_enabled==true and .stream_view_type=="KEYS_ONLY";false)
-     else opaque end)] | any;
-
-def environment_mask($v):
-  def block: type=="array" and length==1 and (.[0]|type=="object");
-  if installing|not then .change.after_unknown.environment[0].variables//{}
-  else
-    .change.after_unknown as $mask |
-    if ($v.environment|block|not) or
-       (($mask|has("environment")) and ($mask.environment|block|not)) then invalid
-    else ($mask.environment[0]//{}) as $env |
-      (if $env|has("variables") then $env.variables else {} end) as $u |
-      if $u==true then
-        if $v.environment[0].variables==null and .change.actions==["create"] then true else opaque end
-      elif ($u|type!="object") or ($v.environment[0].variables|type!="object") or
-           any($u[];type!="boolean") or
-           any($v.environment[0].variables[]; .!=null and type!="string") then invalid
-      else $u end
-    end
-  end;
 
 def pending($managed;$addr;$field):
   any($managed[];.address==$addr and .change.actions==["create"] and
@@ -312,20 +248,18 @@ def scoped($root;$managed;$objects;$prefix;$zip;$bucket;$remove):
       .address==($n|fnaddr) and $v.function_name==($prefix+$n) and $v.code_sha256==$zip and
       ($v.arn==("arn:aws:lambda:"+regional+"function:"+$v.function_name) or
        (.change.actions==["create"] and .change.after_unknown.arn==true and $v.arn==null)) and
-      environment_mask($v) as $u |
+      (if installing then true else
+      (.change.after_unknown.environment[0].variables//{}) as $u |
       ($v.environment|length==1) and
-      (if installing and $u==true then
-         if opaque_sources($root;$managed;$prefix;$n) then true else opaque end
-       else ($v.environment[0].variables|environment_ok($n;$prefix;$objects;$u;$managed)) end) and
+      ($v.environment[0].variables|environment_ok($n;$prefix;$objects;$u)) and
       (if ($u|any(..;.==true)) then .change.actions==["create"] and
-         (if installing and (binding($cfg.expressions.environment)|type!="array" or length!=1) then unbound
-          elif ($n|backend) then ref({expressions:$cfg.expressions.environment[0]};"variables";"each.value.env") and
+         (if ($n|backend) then ref({expressions:$cfg.expressions.environment[0]};"variables";"each.value.env") and
            refs($cfg.for_each_expression.references)==["local.backends"]
          elif $n=="console-api" then ($u==true or ($u|keys)==["EDGE_ORIGIN_VERIFY"]) and
             (refs($cfg.expressions.environment[0].variables.references)|index("var.edge_origin_verify")!=null)
          else $n=="ws-notifier" and ($u==true or ($u|keys)==["EVENT_STREAM_ARN"]) and
             (refs($cfg.expressions.environment[0].variables.references)|index("var.test_live.event_stream")!=null) end)
-       else true end) and
+       else true end) end) and
       $v.handler==("com.acquiring.simulator.adapter.aws."+($n|handler)+"Handler::handleRequest") and
       $v.runtime=="java25" and $v.architectures==["arm64"] and ($v.layers//[])==[] and
       $v.publish==($n|backend) and $v.memory_size==(if ($n|startswith("ws-")) then 512 else 1024 end) and
@@ -407,7 +341,11 @@ def effects($before;$zip;$prefix;$bucket;$remove):
     elif .mode=="managed" then
       . as $r | scoped($root;$managed;$objects;$prefix;$zip;$bucket;$remove) and
       (if .change.before!=null then any($old[]; .address==$r.address and .type==$r.type and .values.id==$r.change.before.id and (.values.id|known)) else true end) and
-      (if $remove then .change.actions==["delete"] and .change.after==null
+      # Compare all other attributes; serving checks the resolved environment.
+      (if installing and .type=="aws_lambda_function" then
+         del(.change.before.environment,.change.after.environment,.change.after_unknown.environment)
+       else . end |
+       if $remove then .change.actions==["delete"] and .change.after==null
        elif .change.actions==["create"] then .change.before==null and ($old|clean)
        elif .change.actions==["no-op"] then .change.before==.change.after and .change.before!=null
        elif .change.actions==["update"] then ($old|clean|not) and update($zip;$bucket)
@@ -424,7 +362,7 @@ def serving($prefix):
     .address==($n|fnaddr) and $v.handler==("com.acquiring.simulator.adapter.aws."+($n|handler)+"Handler::handleRequest") and
     $v.publish==($n|backend) and $v.timeout==(if ($n|backend) then 40 elif $n=="ws-authorizer" then 10 else 15 end) and
     $v.memory_size==(if ($n|startswith("ws-")) then 512 else 1024 end) and
-    ($v.environment|length==1) and ($v.environment[0].variables|environment_ok($n;$prefix;$objects;{};[]))) and
+    ($v.environment|length==1) and ($v.environment[0].variables|environment_ok($n;$prefix;$objects;{}))) and
   ([.[]|select(.type=="aws_lambda_function")]|length==7);
 
 # Default invocation always inspects a plan. The other input is a decoded

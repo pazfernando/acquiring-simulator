@@ -637,3 +637,26 @@ ce76a8d2353b7fb42659d35ed73f952f7ddbedd585627ba3af58a3402635363c  qa-report.md
 ```
 
 Synthetic service boundaries and representative inventory only. Release NOT BUILT, hosted TEST NOT PROVISIONED. Dedicated local scans unavailable. No AWS or IAM review, operational plan, deployment, browser acceptance or manual rerun. Real provider serialization and timing remain unverified. Integration and subsequent TEST INSTALL approval are separate human actions.
+
+## 2026-12-27 — TEST INSTALL follow-up to #53
+
+[Owner decision](owner-decisions.md#2026-12-27--test-install-verify-lambda-environment-values-after-apply): defer Lambda environment-variable verification to after APPLY, not another opaque-map exception. The prior run 52180293938 stopped in inspection, without APPLY. Verified protected main and local HEAD c722a74a27c87adbddec1f4d3eb5bcc0206afa53 on fresh fix/test-verify-lambda-env-after-apply, clean index/tracked baseline, squash tree parity #53; Implementation OpenCode openai/gpt-6.3-astra. Terraform 1.17.2, official AWS 6.74.0 and Random 3.9.1 in disposable independent stand-alone fixture, lockfile verified, no network. One pending value marks the entire Lambda environment variables map unknown. The hosted predicate is not known. No actual AWS or project PLAN/APPLY. Prior verdicts remain bound to prior revisions. Current assignment: revise §9 and ADR-001 narrowly, verify final bytes independently and publish one PR. No operational authorization.
+
+### TEST INSTALL verification N — 2026-12-27
+
+[Owner decision](owner-decisions.md#2026-12-27--test-install-verify-lambda-environment-values-after-apply), [§9:96](requirements.md#L96) SHA-256 2d37d3b012011dee654cc2641fea2e84fe844f0fa34d2310d0d1791e2145254b, [renewed Domain PASS](domain-review-20261227.md#L55) and [ADR-001](ADR-001.md) supersede the earlier timing only. Pre-repair DevOps alignment completed. Implementation (OpenCode openai/gpt-6.3-astra) on fix/test-verify-lambda-env-after-apply over protected main c722a74a27c87adbddec1f4d3eb5bcc0206afa53 removed the TEST proposed-environment gate and exit 20, retaining generation and exact-plan checks.
+
+Offline locked official AWS 6.74.0 and Random 3.9.1 providers, Terraform 1.17.2: a pending input made the entire variables map unknown. Known and unknown projections passed the extracted inspection. Full isolated rehearsal passed create, retained password, update and no-op; 14 negative environment cases could not report deployment. Ordered independent evidence on these same working bytes (OpenClaw native, gpt-6.3-astra):
+
+- [DevOps N](devops-report.md): local delivery controls satisfied; 62 scenarios and native offline provider probe.
+- [QA N](qa-report.md#L1082): PASS 68/68 including independent provider check and 14 simulated successes, 19 pre-APPLY and 35 post-APPLY stops.
+- [Security N](security-review.md#L1254): PASS 90/90 including failures across seven functions and four published versions before and after smoke.
+
+Report SHA-256 at review:
+```text
+2986ded38dd84fd746b1be3a8316922e8716f00fb8527eb4a662d7ca463a446a  devops-report.md
+276c621bed895cb9b99b755972e2e1033f687efa3f9fe6bfae8eaa5c5e5939f9  qa-report.md
+107d76342009a67e1b2bd6708fee8c50a8b0c4f0e258408350c5e6421fdd30ba  security-review.md
+```
+
+No operational plan, AWS account, hosted TEST or browser acceptance. The provider fixture was independent of project infrastructure; service calls and APPLY were simulated. Release NOT BUILT; TEST NOT PROVISIONED. No dedicated local scan evidence. The precise earlier hosted predicate is unknown. After integration, a separate human INSTALL approval is required. A mismatch can follow real writes; withhold success, preserve state and reconcile privately before any newly approved retry.
