@@ -59,8 +59,9 @@ jobs:
           SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         shell: bash
         run: |
-          set -euo pipefail
-          trap 'rc=$?; trap - ERR; echo "::error::Deployment admission rejected: CI artifact, manifest or protected tip verification failed." >&2; exit $rc' ERR
+          set -Eeuo pipefail
+          exec 3>&2 2>/dev/null
+          trap 'rc=$?; trap - ERR; if (( BASH_SUBSHELL == 0 )); then echo "::error::Deployment admission rejected: CI artifact, manifest or protected tip verification failed." >&3; fi; exit "$rc"' ERR
           repo="repos/$GITHUB_REPOSITORY"
           work=$(mktemp -d "$RUNNER_TEMP/selection.XXXXXXXX")
           trap 'rm -rf -- "$work"' EXIT

@@ -1,5 +1,13 @@
 # Review and promote a tested release — WI-ACQ-PROMOTION-001
 
+## TEST demo preview only (26 December 2026)
+
+**Before publication:** a merge can trigger real AWS inspection after consent. Hosted execution is not authorized here. Successful protected `main` push CI automatically starts serialized `deploy-product` admission. Check the SHA, CI attempt and candidate in Actions. In **Review deployments**, an eligible required human reviewer (including the initiator) can reject or explicitly approve `test` for inspection only. No bypass, dispatch or second approval. Pending, expired or rejected requests cannot plan.
+
+After approval the workflow rechecks protections and provenance, uses the existing role and requires existing TEST state. Terraform creates and releases the temporary S3 `.tflock`; it contains neither plan nor state. Never force unlock. On interruption or uncertain cleanup, stop and escalate. Read observed drift separately from proposed changes. Even a green Environment record or no-op proves no installation and cannot support promotion. The private plan is discarded. APPLY and PROD are disabled.
+
+## Deferred saved-plan delivery — not preview instructions
+
 **Proposed procedure, not an active release route.** No GitHub or AWS controls verified here. Do not execute until the corresponding activation stage is authorized. Use [ADR-001](ADR-001.md), [requirements](requirements.md), [access checklist](permissions.md) and [Security conditions](trust.md). These replace the conflicting manual TEST entry, early approval, preview/replan, runner-only custody and `production` naming rules, not the [installation safeguards](../../../test-installation.md) or [Operation A constraints](../../PRODUCT_CONSTRAINTS.md). The base and its PROD gaps are documented in [impact](impact.md). Confirm actual paths, settings, signals and failure behavior against the final reviewed patch before using this guide.
 
 ## Activate in stages

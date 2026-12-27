@@ -1,5 +1,7 @@
 # Operation A · TEST installation
 
+**No installation route is enabled.** The [26 December TEST preview](ai-sdlc/work-items/WI-ACQ-PROMOTION-001/operations.md#test-demo-preview-only-26-december-2026) starts automatically after successful protected `main` push CI. Human `test` approval permits inspection against existing state with a transient S3 `.tflock` only. Even a no-op leaves installation unverified. The installation, manual entry and APPLY procedures below are deferred.
+
 **Hosted validation pending.** Follow the [TEST delivery decision](aws-operation-a.md#test-delivery-decision) for initial creation, updates and no-op. Earlier first-install tracking and separate saved-plan approvals are superseded. The locked AWS provider 6.74.0 and Ohio KMS behavior have not been validated for this key. Stop on incompatibility; no fallback key or algorithm.
 
 ## Foundation and first PLAN

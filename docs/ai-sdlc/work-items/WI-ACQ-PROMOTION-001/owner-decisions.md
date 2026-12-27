@@ -29,3 +29,7 @@ Fernando Paz confirmed he wants to initiate and manually approve the demo deploy
 ## 2026-12-26 — Sole PROD release-tag creator
 
 Fernando Paz confirmed that only GitHub User pazfernando (account ID 819418) is authorized to create PROD version tags in pazfernando/acquiring-simulator (repository ID 1464183820). The identity is specific to this user, not an administrator role. This designation does not authorize moving or deleting tags, an agent creating a tag, changing hosted controls, or deploying. Creating a tag does not replace the separate manual human approval of the reviewed plan.
+
+## 2026-12-26 — TEST demo: approve a preview, never an apply
+
+Fernando Paz explicitly accepted the simpler flow ("si, avancemos..."): successful protected main CI automatically starts TEST; one native test Environment approval **before** planning; calculate the Terraform plan; show the summary. An eligible human initiator may approve. This is consent to inspect only, never to deploy, apply or promote. No new credentials, roles, permission or cloud settings changes, S3 plan or review-context storage, repeat approval or manual dispatch. APPLY and PROD remain disabled. Local preparation only; no publication, execution or activation authorization. For this preview only this decision supersedes the prior plan-first/saved-plan TEST path; it does not authorize weakening future deployment safeguards.

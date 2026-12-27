@@ -791,7 +791,7 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: exit 1
-      - name: Record the immutable candidate and manual TEST route
+      - name: Record the immutable candidate for automatic TEST preview admission
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
         env:
           ARTIFACT_ID: ${{ needs.release-artifact.outputs.artifact_id }}
@@ -799,6 +799,6 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          echo '**Test not deployed by CI.** Use the manual deploy-product workflow for TEST.' >> "$GITHUB_STEP_SUMMARY"
+          echo '**TEST not deployed.** Successful protected main CI starts preview admission automatically. Approve the test Environment only to inspect a plan; APPLY and PROD are disabled.' >> "$GITHUB_STEP_SUMMARY"
           printf 'Candidate `%s` | run `%s` | artifact ID `%s` | manifest SHA-256 `%s`\n' \
             "$GITHUB_SHA" "$GITHUB_RUN_ID" "$ARTIFACT_ID" "$MANIFEST_SHA256" >> "$GITHUB_STEP_SUMMARY"

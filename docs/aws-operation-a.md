@@ -13,19 +13,21 @@ export JAVA_HOME="$HOME/.local/opt/jdk-25"
 
 ## Infrastructure (not applied)
 
-`infra/template.yaml` defines HTTP API JWT validation, three Java 25 ARM64 Lambdas, two on-demand DynamoDB tables, scoped IAM, API throttling and seven-day log retention. JWT issuer/audience have no permissive defaults. Processor can invoke only Mastercard and cannot read issuer truth; Mastercard can invoke only Issuer. The account's operators must restrict direct function invocation because event requestContext is trusted only at the API Gateway/IAM boundary. Independent Security review remains required. The manual workflow below uses the separate [Terraform design](../infra/terraform/README.md).
+`infra/template.yaml` defines HTTP API JWT validation, three Java 25 ARM64 Lambdas, two on-demand DynamoDB tables, scoped IAM, API throttling and seven-day log retention. JWT issuer/audience have no permissive defaults. Processor can invoke only Mastercard and cannot read issuer truth; Mastercard can invoke only Issuer. The account's operators must restrict direct function invocation because event requestContext is trusted only at the API Gateway/IAM boundary. Independent Security review remains required. The TEST preview uses the separate [Terraform stack](../infra/terraform-stack/envs/stack).
 
-## Manual test Terraform
+<a id="manual-test-terraform"></a>
+
+## TEST Terraform preview
 
 ![TEST Operation A access and evidence paths](architecture/operation-a-test.png)
 
 [Editable TEST diagram](architecture/operation-a-test.mmd) · intended topology, not deployment evidence. All TEST AWS access is through protected GitHub Actions with the existing OIDC role. The direct SAM example below is a separate harness, never a TEST setup path.
 
-**Hosted release blocked.** `deploy-product.yml` is the only manual TEST entry. Select `target: test` and `operation: PLAN` (both defaults) for inspection or `operation: APPLY` for the release route. Other selections fail before entering an Environment. `terraform.yml` is reusable only. Standalone PLAN permits native locking but no provisioning, package writes or deployment. The plan stays on the runner, is discarded and cannot be promoted.
+**Hosted execution requires separate authorization.** Merging can trigger a real [TEST preview](ai-sdlc/work-items/WI-ACQ-PROMOTION-001/operations.md#test-demo-preview-only-26-december-2026) after consent. Successful protected `main` push CI starts serialized `deploy-product.yml` automatically. One required human reviewer, possibly the initiator, must explicitly approve `test` before OIDC or planning.
 
-Both operations verify the unique successful push CI run, artifact ID, archive digest, manifest and bundle for current protected `main`. CI may recover on a later attempt. It publishes only on confirmed absence, otherwise verifying and reusing the original immutable bundle and its producing attempt. A failed or in-progress CI run is ineligible. The outer release and inner TEST writer use distinct non-cancelling concurrency groups. One writer holds the TEST group through smoke.
+After review, `terraform.yml` rechecks the tip, CI attempt and bundle before using the existing role. Existing nonempty TEST state is mandatory. Native locking creates and removes a transient S3 `.tflock`. The plan stays private on the runner and is discarded. Check drift separately from proposed changes, even on no-op.
 
-PLAN ends at `inspected` after inspection and cleanup. For shared TEST and PROD promotion, follow the [post-plan review instructions](ai-sdlc/work-items/WI-ACQ-PROMOTION-001/operations.md). After inspecting the plan summary, one eligible human Required reviewer must manually approve or reject the target deployment through **Review deployments**. The reviewer may have initiated the demo run; initiation is not approval. Refuse stale, missing or mismatched evidence. Confirm required reviewers, `prevent_self_review=false`, no administrator bypass, branch protection, target ref restrictions and frozen settings before hosted use.
+**Deferred delivery reference:** the manual routes, setup, APPLY and release instructions below do not apply to this preview. No installation or promotion is proven. PROD is disabled.
 
 ### TEST delivery decision
 
