@@ -448,14 +448,15 @@ smoke() {
 
 verify_key() {
   local arn
+  local -r issuer_spec=ECC_NIST_EDWARDS25519
   arn=$(jq -er '.[]|select(.address=="aws_kms_key.issuer")|.values.arn' "$1")
   [[ $arn == arn:aws:kms:"$AWS_REGION":"$AWS_ACCOUNT_ID":key/* ]]
-  aws kms describe-key --key-id "$arn" | jq -e --arg arn "$arn" '
+  aws kms describe-key --key-id "$arn" | jq -e --arg arn "$arn" --arg spec "$issuer_spec" '
     .KeyMetadata|.Arn==$arn and .Origin=="AWS_KMS" and .KeyState=="Enabled" and .KeyUsage=="SIGN_VERIFY" and
-    .KeySpec=="ECC_NIST_EDWARDS25519" and .MultiRegion==false'
+    .KeySpec==$spec and .MultiRegion==false'
   aws kms list-grants --key-id "$arn" | jq -e '.Grants==[]'
-  aws kms get-public-key --key-id "$arn" | jq -er --arg arn "$arn" '
-    select(.KeyId==$arn and .KeyUsage=="SIGN_VERIFY" and .KeySpec=="ECC_NIST_EDWARDS25519" and
+  aws kms get-public-key --key-id "$arn" | jq -er --arg arn "$arn" --arg spec "$issuer_spec" '
+    select(.KeyId==$arn and .KeyUsage=="SIGN_VERIFY" and .KeySpec==$spec and
       (.SigningAlgorithms|index("ED25519_SHA_512")!=null))|
     .PublicKey|select(test("^MCowBQYDK2VwAyEA[A-Za-z0-9+/]{43}=$"))' |
     base64 -d | openssl pkey -pubin -inform DER -pubcheck -noout

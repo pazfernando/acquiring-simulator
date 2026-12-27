@@ -127,6 +127,7 @@ def permission($cfg;$v;$n;$objects):
   else ($objects[$dest[0]].id|known) and ($n!="ws-authorizer" or ($objects[auth].id|known)) and
     $v.source_arn==("arn:aws:execute-api:"+regional+$objects[$dest[0]].id+$dest[1]) end;
 def scoped($root;$managed;$objects;$prefix;$zip;$bucket;$remove):
+  "ECC_NIST_EDWARDS25519" as $issuer_spec |
   config($root) as $cfg |
   .type as $t | (if $remove then .change.before else .change.after end) as $v |
   ($v|type=="object") and $cfg.type==$t and
@@ -145,7 +146,7 @@ def scoped($root;$managed;$objects;$prefix;$zip;$bucket;$remove):
        ($remove==false and .address=="aws_route53_record.validation[0]" and .change.actions==["create"]))
    elif $t=="aws_acm_certificate" then $v.domain_name==("*."+env.BASE_DOMAIN)
    elif $t=="aws_kms_key" then .address=="aws_kms_key.issuer" and $v.key_usage=="SIGN_VERIFY" and
-      $v.customer_master_key_spec=="ECC_NIST_EDWARDS25519" and $v.multi_region==false
+      $v.customer_master_key_spec==$issuer_spec and $v.multi_region==false
    elif $t=="aws_dynamodb_table" then ($v.name|startswith($prefix)) and
       ($v.deletion_protection_enabled==true or $v.name==($prefix+"connections") or $v.name==($prefix+"assertion-replay"))
    elif $t=="aws_rds_cluster" then $v.cluster_identifier==($prefix+"keycloak") and $v.skip_final_snapshot==true and $v.deletion_protection==false

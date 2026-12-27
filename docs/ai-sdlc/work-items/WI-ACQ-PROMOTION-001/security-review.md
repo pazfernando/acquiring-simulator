@@ -1117,3 +1117,27 @@ a3ab2320a792b5c08b6b121367e861b7e5097fe0eabe3a22ecb3caeb7f57ce21  F/deploy-produ
 a6e2cc9a439033235d8dd0b8fda9c235929f59d934eed0f5aad7ab7026224299  scripts/stack-effects.jq
 c293994a1c255fd82869fe4ca9d185eb5aa2a2c6651ecfa78c2bed2eae37a1bf  scripts/test-stack-delivery.sh
 ```
+
+## F — 2026-12-27 · TEST INSTALL revision criterion and public enum only
+
+**ai-sdlc-security → ai-sdlc-coordinator · scoped local PASS.** OpenClaw native collector, openai/gpt-6.3-astra. All 39 handoff paths and SHA-256 pins verified at /home/pazfernando/projects/acquiring-simulator. Working bytes below, not a new commit; Implementation reports PR #50 fix/test-install-and-teardown at 6d50ae15d663f1c727db37d99026290a19dc5acc on f43d13c84653027b7fdcc3604439a3b67b7bd58a. Retain E's context, draft ontologies, W/WORK_ITEM.md §Requirements typed references including AC05/AC12, FER-3:117,125 and G5-12 → R25. F (engineering:Review) — engineering:assesses → W/requirements.md §9:94 AC04–05/11 (engineering:Specification); F — engineering:usesEvidence → local observations below (engineering:Evidence). Fernando Paz's TEST decision W/owner-decisions.md:51–53, renewed domain PASS :46–53 and ADR-001:32–34.
+
+- **SEC-PROM-19 — attribution remains NOT CLOSED.** E FAIL (original report SHA-256 0287d0b8db2f039c99ff9018a1aa5a8160dc6ca560452dedf4f3ed590ef25891) stands. A different writer's matching revision before first observation can still pass for new/updated functions. F tests the revised criterion, not authorship or a global exception. No new BLOCKER or IMPORTANT in scope. Finding/affects documentary only; unrelated prior dispositions unchanged.
+- **Observed:** scripts/stack-checks.sh:176–285,389–447 and stack-effects.jq:51–107,300–309 bind the candidate and TEST target across seven functions. Five positive readiness cases (create, alternate first read, no-op, mixed actions, all updated) each read seven latest and four published configurations before and after simulated purchase-free smoke. 64 expected refusals: missing/empty revision, wrong digest or environment per function (28); revision drift across smoke (13); prior mismatch on unchanged functions (9); wrong versions/aliases (8), grants at three scopes (3), wrong signed version response (1), wrong key metadata/public-key spec (2). Technical behavior only, not seven direct invocations or browser/payment acceptance.
+- **Enum:** reversing only the constant extraction in memory (sed | sha256sum) reproduced all three E script hashes exactly. The public ECC_NIST_EDWARDS25519 value matches envs/stack/iam.tf:4,39; strict equality remains at stack-effects.jq:149 and stack-checks.sh:456,459. Synthetic plan inspection accepted exact and rejected alternate, suffixed and null values. No scan exception or gate change: unchanged .github/workflows/ci.yml:138–377,775–784 fails closed. Implementation reports local Gitleaks 8.30.1, 20/20 files, no findings; not independently rerun. Hosted failure 52135553871 not superseded here; other scan/MCP limits :973 stand.
+- **Commands:** env -i bwrap --unshare-all --new-session --die-with-parent (loopback only, no service sockets, read-only inputs, private tmpfs); Bash 5.2.21 -n, jq 1.7, bash -euo pipefail calling inspect and verify_install with selected test-stack-delivery.sh fixtures (:56–64,79–185,359–398,416–524,531–578), synthetic assets and service doubles. Initial harness flagged expected OpenSSL stderr on wrong public-key spec; confirmed rejection on rerun. No Git/provider, hosted, AWS, IAM, Terraform execution, PROD or TEARDOWN assessment, acceptance or activation.
+
+F changed inputs vs E (SHA-256; W = docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001):
+```text
+d851289c81a5eccf77d199a42fb76b2e661cf8239ed90572deb228787749e115  docs/test-installation.md
+7829caf14cd0f3204d9a9dcfe41cbdee703bd69cc9c9c1f2c2f971bc9e7f17ca  W/WORK_ITEM.md
+3f1abb92f0c66b39dc9d16dfafbf5187d7087004561dca362e9844102e0ac7df  W/owner-decisions.md
+530e8c93a34182ca3f098aaec9dde7dbf008c1d207389c4cd95fdc38560fb09f  W/requirements.md
+bb097c363fb43a8f8f8eec9b23be4b2151f54778414c4c515c5a307cd290e421  W/ADR-001.md
+0a0af6dc69ce603faf33c65a5a0f6ae6d897be66027eb00d900f0e17c9b064d3  W/operations.md
+7d204bb83dc5fdc4b5a5a967e28d8728edd1131758cf035e6c6ffa24e74e6c0b  W/trust.md
+8b9dbf0c2716aa819c085a1bfbb63aed06cc27d0a7308863de64fe25d5fca8fa  W/domain-review-20261227.md
+a5e62d147211acc1c084b0da88e98148e98c6d042653eed4fa56e28a85877b18  scripts/stack-checks.sh
+015c04d0faa0da7df74cf153a9f9010e160a1385b907eaaa2831b3806e7709d4  scripts/stack-effects.jq
+b4a593a421aab0ae93a5a7fe5ae5e30ed9718f0a651c71a5b8b762210af97847  scripts/test-stack-delivery.sh
+```

@@ -103,6 +103,7 @@ jq -n --arg p "$prefix" '
 export LINKS="$(cat links)"
 export ASSETS
 ASSETS=$(find /fixture/console-ui -type f ! -name index.html -printf '%P\n' | jq -Rsc 'split("\n")[:-1]')
+declare -rx FIXTURE_ISSUER_SPEC=ECC_NIST_EDWARDS25519
 jq -n --arg prefix "$prefix" --arg bucket "$bucket" '
   def make($t;$n;$v): {address:($t+"."+$n),type:$t,mode:"managed",provider_name:"registry.terraform.io/hashicorp/aws",
     change:{actions:["create"],before:null,after:($v+{id:$n}),after_unknown:{arn:true}}};
@@ -153,7 +154,7 @@ jq -n --arg prefix "$prefix" --arg bucket "$bucket" '
        (["$connect","$disconnect","ready","subscribe","unsubscribe"][] as $k|
          permission("module.ws.aws_lambda_permission.lifecycle["+($k|tojson)+"]";"ws-notifier";"InvokeWsLifecycle-"+($k|ltrimstr("$"));"ws/ws/"+$k))),
      make("aws_s3_bucket";"console";{bucket:$bucket,force_destroy:false}),
-     make("aws_kms_key";"issuer";{key_usage:"SIGN_VERIFY",customer_master_key_spec:"ECC_NIST_EDWARDS25519",multi_region:false})],
+     make("aws_kms_key";"issuer";{key_usage:"SIGN_VERIFY",customer_master_key_spec:env.FIXTURE_ISSUER_SPEC,multi_region:false})],
     output_changes:{}} |
   (.resource_changes[]|select(.type=="aws_apigatewayv2_api_mapping")) |=
     (.change.after+=(if .address|startswith("module.ws.") then {api_id:"ws",stage:"ws"} else {api_id:"console",stage:"$default"} end)) |
@@ -455,10 +456,10 @@ echo 'effect filters: create, update, no-op, delete, drift, unknown, ref/state a
       "cloudfront get-distribution") jq -n '{Distribution:{Status:"Deployed",DistributionConfig:{Enabled:true,Aliases:{Items:["console."+env.BASE_DOMAIN]}}}}' ;;
       "ecs describe-services") echo '{"failures":[],"services":[{"status":"ACTIVE","runningCount":1,"desiredCount":1}]}' ;;
       "acm describe-certificate") jq -n --arg a "$4" '{Certificate:{CertificateArn:$a,DomainName:("*."+env.BASE_DOMAIN),Status:"ISSUED"}}' ;;
-      "kms describe-key") jq -n --arg a "$4" '{KeyMetadata:{Arn:$a,Origin:"AWS_KMS",KeyState:"Enabled",KeyUsage:"SIGN_VERIFY",KeySpec:"ECC_NIST_EDWARDS25519",MultiRegion:false}}' ;;
+      "kms describe-key") jq -n --arg a "$4" '{KeyMetadata:{Arn:$a,Origin:"AWS_KMS",KeyState:"Enabled",KeyUsage:"SIGN_VERIFY",KeySpec:env.FIXTURE_ISSUER_SPEC,MultiRegion:false}}' ;;
       "kms list-grants") echo '{"Grants":[]}' ;;
       "kms get-key-policy") echo '{"Policy":"{}"}' ;;
-      "kms get-public-key") jq -n --arg a "$4" '{KeyId:$a,KeyUsage:"SIGN_VERIFY",KeySpec:"ECC_NIST_EDWARDS25519",
+      "kms get-public-key") jq -n --arg a "$4" '{KeyId:$a,KeyUsage:"SIGN_VERIFY",KeySpec:env.FIXTURE_ISSUER_SPEC,
           SigningAlgorithms:["ED25519_SHA_512"],PublicKey:("MCowBQYDK2VwAyEA"+("A"*43)+"=")}' ;;
       *) exit 1 ;;
     esac
