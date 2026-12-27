@@ -222,6 +222,124 @@ check
       (.configuration.root_module.resources[]|select(.name=="backend" and .type=="aws_lambda_function"))|=
       (.expressions.environment=[{variables:{references:["each.value.env","each.value"]}}]|.for_each_expression.references=["local.backends"])' create > env-computed
   SHOW=env-computed rc=2 bash -euo pipefail -c "$entry" >/dev/null
+  (
+    # Use the actual private step's fd routing, fail function and inherited ERR trap.
+    awk '/^          exec 3>&2 >\/dev\/null 2>&1$/{p=1}
+         p{print substr($0,11)}
+         p && /^          }$/{p=0; found=1}
+         found && /^          trap .*failure.* ERR$/{print substr($0,11);exit}' \
+      /src/workflows/terraform.yml > private-step
+    grep -q '^trap .*failure.* ERR$' private-step
+    entry="source private-step; $entry; touch crossed"
+    export rc=2 SHOW=probe GITHUB_STEP_SUMMARY=/tmp/probe-summary
+    probe() {
+      local expected=$1 label=$2 expr=$3 status=0
+      jq 'def processor: .resource_changes[]|select(.change.after_unknown.environment)|.change;
+          def backend: .configuration.root_module.resources[]|select(.type=="aws_lambda_function");
+          .private="CANARY" | '"$expr" env-computed > probe
+      : > "$GITHUB_STEP_SUMMARY"
+      rm -f crossed
+      bash -Eeu -o pipefail -c "$entry" > annotation 2>&1 || status=$?
+      [[ $status == "$expected" ]]
+      if (( status )); then
+        [[ ! -e crossed ]]
+        printf '::error::TEST INSTALL: %s\n' "$label" | cmp -s - annotation
+      else
+        [[ -f crossed ]]
+        [[ ! -s annotation ]]
+      fi
+      if grep -q CANARY "$GITHUB_STEP_SUMMARY"; then exit 1; fi
+    }
+    probe 0 '' .
+    # A computed destination needs evidence on the exact upstream field.
+    for key in SERVICE_API_ID ISSUER_KEY_ARN EVENT_STREAM_ARN EDGE_ORIGIN_VERIFY; do
+      setup=.
+      case $key in
+        SERVICE_API_ID) origin=module.mtls_processor.aws_api_gateway_rest_api.this; field=id ;;
+        ISSUER_KEY_ARN) origin=aws_kms_key.issuer; field=arn ;;
+        EVENT_STREAM_ARN)
+          origin='module.data.aws_dynamodb_table.this["events"]'; field=stream_arn
+          setup='(.resource_changes[]|select(.type=="aws_lambda_event_source_mapping").change) |=
+            (del(.after.event_source_arn)|.after_unknown.event_source_arn=true) |
+            (.configuration.root_module.module_calls.ws.module.resources[]|select(.name=="notifier" and .type=="aws_lambda_function")).expressions.environment=
+              [{variables:{references:["var.test_live.event_stream"]}}]' ;;
+        EDGE_ORIGIN_VERIFY)
+          origin=random_password.origin_verify; field=result
+          setup='(.configuration.root_module.module_calls.api.module.resources[]|select(.type=="aws_lambda_function")).expressions.environment=
+            [{variables:{references:["var.edge_origin_verify"]}}]' ;;
+      esac
+      if [[ $key != SERVICE_API_ID ]]; then
+        setup+=" | (.resource_changes[]|select(.type==\"aws_lambda_function\" and .change.after.environment[0].variables.$key!=null).change) |=
+          (del(.after.environment[0].variables.$key)|.after_unknown.environment[0].variables.$key=true)"
+      fi
+      setup="def origin: .resource_changes[]|select(.address==$(jq -n --arg a "$origin" '$a'))|.change;
+        $setup | del(origin.after.$field) | origin.after_unknown.$field=true"
+      probe 0 '' "$setup"
+      for mutation in "del(origin.after_unknown.$field)" \
+        "origin.after_unknown.$field=false | origin.after.$field=null" \
+        "origin.after.$field=\"CANARY\""; do
+        probe 1 'Plan effects rejected by policy.' "$setup | $mutation"
+      done
+    done
+    echo 'computed Lambda source evidence passed'
+    # Both REST subjects and the ACL function role use mtls_acl.backend_role.
+    acl_setup='def acl_role: .resource_changes[]|select(.address=="module.mtls_acl.aws_iam_role.backend")|.change;
+      (.resource_changes[],.planned_values.root_module.resources[] | select(.address=="aws_iam_role.acl")).address=
+        "module.mtls_acl.aws_iam_role.backend" |
+      .configuration.root_module |=
+        (.module_calls.mtls_acl.module.resources+=[.resources[]|select(.type=="aws_iam_role" and .name=="acl")|.name="backend"] |
+         del(.resources[]|select(.type=="aws_iam_role" and .name=="acl"))) |
+      (.resource_changes[]|select(.type=="aws_lambda_function" and .change.after.environment[0].variables.ACL_SUBJECT!=null).change) |=
+        (del(.after.environment[0].variables.ACL_SUBJECT)|.after_unknown.environment[0].variables.ACL_SUBJECT=true) |
+      (.resource_changes[]|select(.address=="aws_lambda_function.backend[\"acl\"]").change) |=
+        (del(.after.role)|.after_unknown.role=true)'
+    probe 0 '' "$acl_setup"
+    probe 1 'Plan effects rejected by policy.' "$acl_setup |
+      (acl_role.after.name, (.resource_changes[]|select(.address==\"aws_iam_role.processor\").change.after.name)) |=
+        (if endswith(\"-acl\") then sub(\"-acl$\";\"-processor\") else sub(\"-processor$\";\"-acl\") end)"
+    for mutation in 'del(acl_role.after_unknown.arn)' \
+      'acl_role.after_unknown.arn=false | acl_role.after.arn=null' \
+      'del(acl_role.after_unknown.arn) | acl_role.after.arn="CANARY"' \
+      'acl_role.after.arn="CANARY"'; do
+      probe 1 'Plan effects rejected by policy.' "$acl_setup | $mutation"
+    done
+    echo 'computed ACL subject source evidence passed'
+    probe 20 'Opaque Lambda environment map; destinations unverifiable.' \
+      'processor |= (.after.environment=[{}] | .after_unknown.environment=[{variables:true}])'
+    for expr in 'del(.output_changes)' 'processor.after.environment=[]' \
+      'processor.after.environment[0].variables="CANARY"' 'processor.after_unknown.environment={}' \
+      'processor.after_unknown.environment+=[{}]' 'processor.after_unknown.environment[0].variables=false' \
+      'processor.after_unknown.environment[0].variables.SERVICE_API_ID="CANARY"'; do
+      probe 21 'Missing or malformed plan evidence.' "$expr"
+    done
+    for expr in 'del(.configuration)' '.configuration.root_module.resources+=[backend]' \
+      'del(backend.expressions.environment[0].variables.references)' \
+      'backend.expressions.environment[0].variables.references="each.value.env"' \
+      'backend.for_each_expression.references=[null]'; do
+      probe 22 'Missing or ambiguous configuration binding.' "$expr"
+    done
+    for expr in '["delete"]' '["delete","create"]' '["create","delete"]'; do
+      probe 1 'Plan effects rejected by policy.' ".resource_changes[0].change.actions=$expr"
+    done
+    probe 1 'Plan effects rejected by policy.' '.resource_drift=[.resource_changes[0]|.change.actions=["update"]]'
+    probe 1 'Plan effects rejected by policy.' '.variables.environment.value="CANARY"'
+    probe 1 'Plan inventory not verified.' '.planned_values.root_module.resources[0].address="CANARY"'
+    probe 5 'Internal plan evaluator failure.' '.variables="CANARY"'
+    for expr in '.output_changes=null' '.output_changes=[]'; do
+      probe 4 'Plan structure or consistency checks returned no match.' "$expr"
+    done
+    manifest="$work/bundle/lambda/artifact-manifest.json"
+    mv "$manifest" saved-manifest
+    echo '{}' > "$manifest"
+    probe 1 'Lambda manifest verification failed.' .
+    mv saved-manifest "$manifest"
+    jq '{values:{root_module:{resources:[.resource_changes[]|select(.type=="random_password")|
+      {address,type,mode,values:(.change.after+{result:"CANARY"})}]}}}' env-computed > "$work/before.json"
+    probe 1 'Prior secret continuity not verified.' \
+      '(.resource_changes[]|select(.type=="random_password").change)|=(.before=.after|.actions=["no-op"])'
+    echo '{}' > "$work/before.json"
+    echo 'private inspection statuses, annotations and canary suppression passed'
+  )
   # QA-IT-09: inspect the saved-plan representation, before any apply.
   jq 'reduce ["acl","processor"][] as $n (.;
     ("mtls_"+$n) as $m |

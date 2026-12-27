@@ -187,17 +187,38 @@ seal() {
   sha256sum "$work/review.tfplan" > "$work/seal"
 }
 inspect() {
-  sha256sum --check --strict "$work/seal"
-  local zip
-  zip=$(jq -er .sha256_b64 "$work/bundle/lambda/artifact-manifest.json")
-  jq -e --arg zip "$zip" --arg prefix "$prefix" --arg bucket "$bucket" --argjson remove "$remove" \
-    --slurpfile before "$work/before.json" -f "$GITHUB_WORKSPACE/scripts/stack-effects.jq" "$work/plan.json"
+  local zip status install=false
   if [[ $remove == false && $TARGET == test && $OPERATION == INSTALL ]]; then
+    install=true
+    failure='Plan seal verification failed.'
+  fi
+  sha256sum --check --strict "$work/seal"
+  if $install; then failure='Lambda manifest verification failed.'; fi
+  # Report a failed substitution once, in the parent step's ERR trap.
+  zip=$(jq -er .sha256_b64 "$work/bundle/lambda/artifact-manifest.json") || return "$?"
+  jq -e --arg zip "$zip" --arg prefix "$prefix" --arg bucket "$bucket" --argjson remove "$remove" \
+    --slurpfile before "$work/before.json" -f "$GITHUB_WORKSPACE/scripts/stack-effects.jq" "$work/plan.json" || {
+      status=$?
+      # The workflow ERR trap publishes only this fixed label.
+      if $install; then
+        case $status in
+          1) failure='Plan effects rejected by policy.' ;;
+          20) failure='Opaque Lambda environment map; destinations unverifiable.' ;;
+          21) failure='Missing or malformed plan evidence.' ;;
+          22) failure='Missing or ambiguous configuration binding.' ;;
+          *) failure='Internal plan evaluator failure.' ;;
+        esac
+      fi
+      return "$status"
+    }
+  if $install; then
+    failure='Prior secret continuity not verified.'
     jq -e --slurpfile old "$work/before.json" '
       .resource_changes as $changes |
       all($old[0].values.root_module.resources[]?|select(.address=="random_password.origin_verify");
         .values.result as $secret | any($changes[]; .address=="random_password.origin_verify" and
           .change.actions==["no-op"] and .change.before.result==$secret))' "$work/plan.json"
+    failure='Plan inventory not verified.'
   fi
   # Require the expanded inventory to agree across native representations.
   jq -cS '[.resource_changes[]|select(.mode=="managed")|{address,type,provider_name}]|sort_by(.address)' "$work/plan.json" > "$work/inventory"

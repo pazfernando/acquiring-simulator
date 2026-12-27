@@ -1194,3 +1194,44 @@ I inputs changed from H (SHA-256; W as above):
 6b034f2f61b8d7c7897aa3f0dbe2d5a4a0ec694a2738abec00efcd0928e9616a  scripts/stack-checks.sh
 994dbce3214fbbec8aa12c677002fa535bfb3b2fb9a88278ec72d74ac0ff5146  scripts/test-stack-delivery.sh
 ```
+
+## 2026-12-27 — K · TEST INSTALL private plan inspection · FAIL (local)
+
+**ai-sdlc-security → ai-sdlc-coordinator** · OpenClaw native `gpt-6.3-astra`. Implementation-confirmed uncommitted `fix/test-install-plan-inspection` over `d81eaa9d6fcc2a5a70fa26545ac883b8e0a17c2d`, canonical acquiring-simulator checkout. Fernando Paz, 27 Dec: local inspection correction only. Trigger: the private plan controls whether the approved runner may apply and what CI can disclose. All 32 supplied SHA-256 pins matched, including the 286775-byte prior report. [WORK_ITEM](WORK_ITEM.md) scope, §9 AC04–05/10–12, [ADR](ADR-001.md), renewed domain PASS, Operation A v0.5.1 and FER-3:117/125/135 unchanged. This engineering:Review — engineering:assesses → [requirements.md](requirements.md) (engineering:Specification) and — engineering:usesEvidence → [DevOps K](devops-report.md), [QA K PASS:1051–1059](qa-report.md#L1051) and the local observations below (engineering:Evidence).
+
+**SEC-PROM-30 · IMPORTANT · NOT CLOSED — computed ACL identity.** `scripts/stack-effects.jq:80–83,115–119,255–259` (K below) accepts an unknown `ACL_SUBJECT` without checking its source ARN. The role name check does not resolve contradictory ARN evidence. `infra/terraform-stack/envs/stack/lambda.tf:45,51` and `modules/mtls/services.tf:91–93` under that stack bind both REST functions' subject and ACL execution role to the same output. With inconsistent plan evidence the approved runner can pass inspection without verifying that identity before writes (§9:93). Not an IAM isolation assessment, proof of native occurrence, new regression, actual APPLY or explanation of hosted step 24. Related to QA J:1045 but distinct unconditional branch; its four reported source pairs passed independent K retest. Finding association is documentary, not a canonical edge.
+
+- **Reproduction.** From `env-computed`, align the ACL role address, configuration and planned inventory with `module.mtls_acl.aws_iam_role.backend`; mark ACL and processor `ACL_SUBJECT` and ACL Lambda role computed, absent in after. With matching name and computed source ARN, inspection correctly returned 0. Removing only the source ARN mask, false/null, a conflicting known ARN, or conflicting ARN with true mask **also returned 0 and crossed the post-inspect sentinel**. Repeated with all four other links computed; normalized comparisons confirmed only source evidence differed for missing and known-conflict variants. Wrong role name and a direct conflicting destination on either consumer stopped (1).
+- **Minimum correction/retest.** For this computed TEST INSTALL subject require the matching ACL role and consistent computed ARN evidence, not just its name. Preserve correct known bindings and valid creates; reject all four inconsistent cases before the sentinel, including combined unknowns, with fixed private diagnostics. Repeat affected verification on corrected bytes.
+- **Independent checks.** `env -i … bwrap --unshare-all --new-session --die-with-parent` 0.9.0; loopback only, no service sockets, read-only inputs/private tmpfs. Bash 5.2.21 `-n` both scripts, `sed -n '56,64p;79,183p;187,195p;213,223p;227,234p' /src/scripts/test-stack-delivery.sh`, jq 1.7 fixture variants, synthetic show, `bash -Eeu -o pipefail -c "$entry"` (actual ERR and terraform.yml:644–716, rc=2). API, KMS, events and origin computed controls passed; absent, false and conflicting source cases stopped. Delete, both replacement orders, drift and wrong target stopped (1); opaque maps (20), malformed evidence (21), missing/duplicate binding (22), evaluator error (5) stopped. No stdout or marker disclosure; one exact annotation per refusal, 665-byte summaries.
+- DevOps GNU grep 3.11 limited token screen only; dedicated secrets, dependency, IaC, SAST and DAST evidence unavailable. No MCP-backed verification (policy omissions), project Terraform, real services, build, provisioning, deployed verification, browser, PROD or teardown. No acceptance or release authority.
+
+K SHA-256 (W = this work-item directory):
+```text
+71bbfbfa01b44ab23d853cd4ef43aa381d8983a829cc9532bfb67ec85bec6e51  scripts/stack-effects.jq
+a668bd44cecffd6e6a6c61deb457ca5c89bd08aa5a5fe50e5de60ba4fb79ced4  scripts/stack-checks.sh
+b6ba198a617a0759b9abf60cc8fc2eb0f00551bc1c0e3aab2d6f8d19db061569  scripts/test-stack-delivery.sh
+530e8c93a34182ca3f098aaec9dde7dbf008c1d207389c4cd95fdc38560fb09f  W/requirements.md
+bb097c363fb43a8f8f8eec9b23be4b2151f54778414c4c515c5a307cd290e421  W/ADR-001.md
+3b619db651e97686c00083c411dff9c95023f3fba8dfc8698eb94474dc7da6d1  W/devops-report.md
+42b2899fff2f18128912b73c11f7e355c3dc40c94117cb9529f6e51b440c08da  W/qa-report.md
+```
+
+## 2026-12-27 — L · TEST INSTALL computed ACL identity · PASS (focused local retest)
+
+**ai-sdlc-security → ai-sdlc-coordinator** · OpenClaw native `openai/gpt-6.3-astra`. Uncommitted L supersedes K on Implementation-confirmed `fix/test-install-plan-inspection` over `d81eaa9d6fcc2a5a70fa26545ac883b8e0a17c2d`. Same checkout, Fernando Paz scope, approved inputs and typed trace as K:1198–1218; retain only unaffected K evidence. Verified all 31 supplied SHA-256 pins including the 291472-byte K prefix. This engineering:Review — engineering:assesses → [requirements.md §9 AC04–05/10–12](requirements.md#L93) (engineering:Specification); — engineering:usesEvidence → [DevOps L:126–142](devops-report.md#L126), [QA L PASS:1061–1067](qa-report.md#L1061) and the independent results below (engineering:Evidence).
+
+**SEC-PROM-30 · IMPORTANT · CLOSED on L.** In `scripts/stack-effects.jq:80–83,115–120`, a computed TEST INSTALL `ACL_SUBJECT` now requires the expected name at `module.mtls_acl.aws_iam_role.backend`, no known ARN and an explicit boolean true ARN mask at that address. Both REST consumers use this output (`infra/terraform-stack/envs/stack/lambda.tf:45–66`, `infra/terraform-stack/modules/mtls/services.tf:91–93`). Inconsistent source evidence no longer admits the approved runner past inspection in the tested cases. Finding association is documentary.
+
+- Independent **43/43**: aligned both role addresses in changes, configuration and inventory of `env-computed`. Known binding and six computed controls passed (ACL, processor or both; API unknown alone or with KMS, event stream and origin unknowns; ACL Lambda role computed). All four K cases in each combination stopped before the sentinel (24/24): missing mask, false/null, conflicting processor ARN without mask or with true mask. String masks and swapped names also stopped (12/12). Each refusal returned 1 with exactly one fixed policy error. Empty stdout, no private marker, summaries ≤665 bytes.
+- `env -i … bwrap --unshare-all --new-session --die-with-parent` 0.9.0, verified loopback only, no service sockets, read-only sources, private tmpfs. Bash 5.2.21 `-n` both scripts; `sed -n '56,64p;79,183p;187,195p;213,223p;227,234p' /src/scripts/test-stack-delivery.sh`, independent jq 1.7 mutations, synthetic show, `bash -Eeu -o pipefail -c "$entry"` (actual private ERR, terraform.yml:644–716 verified by cmp, rc=2).
+- DevOps limited GNU grep 3.11 screen only; no dedicated secrets, dependency, IaC, SAST, DAST or MCP evidence. No project PLAN/APPLY, IAM audit, services, build, deployment or acceptance. Native occurrence and hosted step 24 cause remain unverified.
+
+L SHA-256 (W = this work-item directory):
+```text
+da4e4e12e9704ffd22a26df175e5cda59f4ed3da852d0ab2abed7803b8d928f2  scripts/stack-effects.jq
+a668bd44cecffd6e6a6c61deb457ca5c89bd08aa5a5fe50e5de60ba4fb79ced4  scripts/stack-checks.sh
+a6e4fc4209f6859fc49b8d2978d5cd6f66a584db0dbdf80e6345916e68177782  scripts/test-stack-delivery.sh
+34deb5669e2ad1407f4cfd0832ff9e7f0ba12bc3e391235cb23aeced852007f2  W/devops-report.md
+bf6930effcb47eb181c83b90124e619ffb1bd11d24d20ffd57bfb83cbf66f841  W/qa-report.md
+```

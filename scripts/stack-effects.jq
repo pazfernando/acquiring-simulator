@@ -28,14 +28,24 @@ def fnaddr:
   if backend then "aws_lambda_function.backend["+tojson+"]"
   elif .=="console-api" then "module.api.aws_lambda_function.console"
   else "module.ws.aws_lambda_function."+ltrimstr("ws-") end;
+# TEST INSTALL diagnostics are exit codes only. Never pass plan data to halt_error.
+def installing: env.TARGET=="test" and env.OPERATION=="INSTALL" and $ARGS.named.remove==false;
+def invalid: "" | halt_error(21);
+def unbound: "" | halt_error(22);
+def binding(f): if installing then try f catch unbound else f end;
+def refs(f):
+  binding(f) |
+  if installing and (type!="array" or length==0 or any(.[];known|not)) then unbound else . end;
 def config($root):
   (.address|sub("\\[.*$";"")|split(".")) as $a |
-  (if $a[0]=="module" and ($a|length)==4 then $root.module_calls[$a[1]].module
-   elif ($a|length)==2 then $root else error("unreviewed module") end) |
-  [.resources[]|select(.mode=="managed" and .type==$a[-2] and .name==$a[-1])] |
-  if length==1 then .[0] else error("unbound configuration") end;
+  binding(
+    (if $a[0]=="module" and ($a|length)==4 then $root.module_calls[$a[1]].module
+     elif ($a|length)==2 then $root else error("unreviewed module") end) |
+    if installing and (.resources|type!="array") then unbound else . end |
+    [.resources[]|select(.mode=="managed" and .type==$a[-2] and .name==$a[-1])] |
+    if length==1 then .[0] else error("unbound configuration") end);
 def ref($cfg;$key;$path):
-  ($cfg.expressions[$key].references//[]) as $refs |
+  refs($cfg.expressions[$key].references//[]) as $refs |
   ($refs|index($path))!=null and all($refs[];.==$path or .==($path|split(".")|.[0:-1]|join(".")));
 def bound($cfg;$key;$expected;$path):
   if .change.after_unknown[$key]==true then
@@ -65,7 +75,12 @@ def grants_ok($prefix):
 
 # Compare the complete HCL map, including links between services. Only leaves
 # derived from a creating resource may be unknown, never a literal destination.
-def environment_ok($n;$prefix;$objects;$unknown):
+def environment_ok($n;$prefix;$objects;$unknown;$managed):
+  # A null lookup alone cannot distinguish a computed field from absent evidence.
+  def computed($address;$field):
+    $objects[$address]!=null and $objects[$address][$field]==null and
+    (if installing then any($managed[]; .address==$address and .change.after_unknown[$field]==true)
+     else true end);
   ("acq-"+env.TARGET) as $realm |
   ("arn:aws:lambda:"+regional+"function:"+$prefix) as $fn |
   {ENVIRONMENT:env.TARGET} as $base |
@@ -97,13 +112,33 @@ def environment_ok($n;$prefix;$objects;$unknown):
   (($vars+$u)|keys)==($expected|keys) and
   all($expected|keys[]; . as $k |
     if $u[$k]==true then $vars[$k]==null and
-      (if $k=="ACL_SUBJECT" then true
-       elif $k=="SERVICE_API_ID" then $objects[apiaddr($n)]!=null and $expected[$k]==null
-       elif $k=="ISSUER_KEY_ARN" then $objects["aws_kms_key.issuer"]!=null and $expected[$k]==null
-       elif $k=="EVENT_STREAM_ARN" then $objects["module.data.aws_dynamodb_table.this[\"events\"]"]!=null and $expected[$k]==null
-       elif $k=="EDGE_ORIGIN_VERIFY" then $objects["random_password.origin_verify"]!=null and $expected[$k]==null
+      (if $k=="ACL_SUBJECT" then
+         if installing then "module.mtls_acl.aws_iam_role.backend" as $acl |
+           $objects[$acl].name==($prefix+"acl") and computed($acl;"arn")
+         else true end
+       elif $k=="SERVICE_API_ID" then computed(apiaddr($n);"id")
+       elif $k=="ISSUER_KEY_ARN" then computed("aws_kms_key.issuer";"arn")
+       elif $k=="EVENT_STREAM_ARN" then computed("module.data.aws_dynamodb_table.this[\"events\"]";"stream_arn")
+       elif $k=="EDGE_ORIGIN_VERIFY" then computed("random_password.origin_verify";"result")
        else false end)
     else ($expected[$k]|known) and $vars[$k]==$expected[$k] end);
+
+def environment_mask($v):
+  def block: type=="array" and length==1 and (.[0]|type=="object");
+  if installing|not then .change.after_unknown.environment[0].variables//{}
+  else
+    .change.after_unknown as $mask |
+    if ($v.environment|block|not) or
+       (($mask|has("environment")) and ($mask.environment|block|not)) then invalid
+    else ($mask.environment[0]//{}) as $env |
+      (if $env|has("variables") then $env.variables else {} end) as $u |
+      if $u==true then "" | halt_error(20)
+      elif ($u|type!="object") or ($v.environment[0].variables|type!="object") or
+           any($u[];type!="boolean") or
+           any($v.environment[0].variables[]; .!=null and type!="string") then invalid
+      else $u end
+    end
+  end;
 
 def permission($cfg;$v;$n;$objects):
   (if ($n|backend) then
@@ -113,14 +148,14 @@ def permission($cfg;$v;$n;$objects):
    elif $n=="ws-authorizer" then [ws,"/authorizers/"+$objects[auth].id]
    else .address as $a | [routes[]|select($a==("module.ws.aws_lambda_permission.lifecycle["+tojson+"]") and
        $v.statement_id==("InvokeWsLifecycle-"+ltrimstr("$")))] |
-       if length==1 then [ws,"/ws/"+.[0]] else error("lifecycle") end end) as $dest |
+       if length==1 then [ws,"/ws/"+.[0]] elif installing then unbound else error("lifecycle") end end) as $dest |
   if .change.after_unknown.source_arn==true then
     .change.actions==["create"] and $v.source_arn==null and $objects[$dest[0]]!=null and
     (if ($n|backend) then ref($cfg;"source_arn";"each.value.source") and
-       ($cfg.for_each_expression.references|index("module.mtls_"+$n+".execution_arn")!=null and
+       (refs($cfg.for_each_expression.references)|index("module.mtls_"+$n+".execution_arn")!=null and
         all(.[];test("^module\\.mtls_(acl|processor)(\\.execution_arn)?$")))
      elif $n=="console-api" then ref($cfg;"source_arn";"aws_apigatewayv2_api.console.execution_arn")
-     else $cfg.expressions.source_arn.references as $r |
+     else refs($cfg.expressions.source_arn.references) as $r |
        (["aws_apigatewayv2_api.ws.execution_arn"]+
          (if $n=="ws-authorizer" then ["aws_apigatewayv2_authorizer.connect.id"] else ["each.key","var.stage_name"] end)) as $refs |
        ($refs-$r)==[] and ($r-$refs-["aws_apigatewayv2_api.ws","aws_apigatewayv2_authorizer.connect","each"])==[] end)
@@ -181,7 +216,8 @@ def scoped($root;$managed;$objects;$prefix;$zip;$bucket;$remove):
    elif $t=="aws_api_gateway_authorizer" then false
    elif $t=="aws_apigatewayv2_api_mapping" then
       (if .address=="module.ws.aws_apigatewayv2_api_mapping.ws" then ["ws","ws"]
-       elif .address=="module.api.aws_apigatewayv2_api_mapping.console" then ["api","console"] else error("mapping") end) as $m |
+       elif .address=="module.api.aws_apigatewayv2_api_mapping.console" then ["api","console"]
+       elif installing then unbound else error("mapping") end) as $m |
       ref($cfg;"domain_name";"aws_apigatewayv2_domain_name."+$m[1]+".id") and
       ref($cfg;"api_id";"aws_apigatewayv2_api."+$m[1]+".id") and
       bound($cfg;"api_id";$objects[if $m[0]=="ws" then ws else api end].id;"aws_apigatewayv2_api."+$m[1]+".id") and
@@ -203,17 +239,18 @@ def scoped($root;$managed;$objects;$prefix;$zip;$bucket;$remove):
       .address==($n|fnaddr) and $v.function_name==($prefix+$n) and $v.code_sha256==$zip and
       ($v.arn==("arn:aws:lambda:"+regional+"function:"+$v.function_name) or
        (.change.actions==["create"] and .change.after_unknown.arn==true and $v.arn==null)) and
-      (.change.after_unknown.environment[0].variables//{}) as $u |
+      environment_mask($v) as $u |
       ($v.environment|length==1) and
       (if ($u|any(..;.==true)) then .change.actions==["create"] and
-         (if ($n|backend) then ref({expressions:$cfg.expressions.environment[0]};"variables";"each.value.env") and
-           $cfg.for_each_expression.references==["local.backends"]
+         (if installing and (binding($cfg.expressions.environment)|type!="array" or length!=1) then unbound
+          elif ($n|backend) then ref({expressions:$cfg.expressions.environment[0]};"variables";"each.value.env") and
+           refs($cfg.for_each_expression.references)==["local.backends"]
          elif $n=="console-api" then ($u|keys)==["EDGE_ORIGIN_VERIFY"] and
-            ($cfg.expressions.environment[0].variables.references|index("var.edge_origin_verify")!=null)
+            (refs($cfg.expressions.environment[0].variables.references)|index("var.edge_origin_verify")!=null)
          else $n=="ws-notifier" and ($u|keys)==["EVENT_STREAM_ARN"] and
-            ($cfg.expressions.environment[0].variables.references|index("var.test_live.event_stream")!=null) end)
+            (refs($cfg.expressions.environment[0].variables.references)|index("var.test_live.event_stream")!=null) end)
        else true end) and
-      ($v.environment[0].variables|environment_ok($n;$prefix;$objects;$u)) and
+      ($v.environment[0].variables|environment_ok($n;$prefix;$objects;$u;$managed)) and
       $v.handler==("com.acquiring.simulator.adapter.aws."+($n|handler)+"Handler::handleRequest") and
       $v.runtime=="java25" and $v.architectures==["arm64"] and ($v.layers//[])==[] and
       $v.publish==($n|backend) and $v.memory_size==(if ($n|startswith("ws-")) then 512 else 1024 end) and
@@ -305,13 +342,17 @@ def serving($prefix):
     .address==($n|fnaddr) and $v.handler==("com.acquiring.simulator.adapter.aws."+($n|handler)+"Handler::handleRequest") and
     $v.publish==($n|backend) and $v.timeout==(if ($n|backend) then 40 elif $n=="ws-authorizer" then 10 else 15 end) and
     $v.memory_size==(if ($n|startswith("ws-")) then 512 else 1024 end) and
-    ($v.environment|length==1) and ($v.environment[0].variables|environment_ok($n;$prefix;$objects;{}))) and
+    ($v.environment|length==1) and ($v.environment[0].variables|environment_ok($n;$prefix;$objects;{};[]))) and
   ([.[]|select(.type=="aws_lambda_function")]|length==7);
 
 # Default invocation always inspects a plan. The other input is a decoded
 # state inventory, never a plan or a source of mode selection.
 $ARGS.named as $args |
 if $args.inventory==true then type=="array" and serving($args.prefix)
+elif installing and (type!="object" or (.output_changes|type!="object") or
+  (.resource_changes|type!="array") or
+  any(.resource_changes[]; .mode=="managed" and .change.actions!=["delete"] and
+    (.change.after_unknown|type!="object"))) then invalid
 else type=="object" and ($args.before|length==1) and ($args.remove|type=="boolean") and
   effects($args.before;$args.zip;$args.prefix;$args.bucket;$args.remove)
 end
