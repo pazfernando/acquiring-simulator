@@ -87,3 +87,56 @@ de6d2512d2c2dca7f369223d0e6df2387484fd23492b8a773fb9d26ac84eb0a4  scripts/releas
 02ba69228dc28ad90fd929e61d769eb0e6cc82143e8726fc00ec1eca058aabef  infra/terraform/README.md
 a02ae95e27dcb1cbc92ea93dd280b4e257eb16daabcce6113447835157d23764  AI-SDLC-promocion-terraform.md (owner attachment)
 ```
+
+## 2026-12-27 — J · TEST INSTALL private plan inspection
+
+**ai-sdlc-devops → ai-sdlc-coordinator** · OpenClaw native `gpt-6.3-astra`. Implementation verified `fix/test-install-plan-inspection` on protected main `d81eaa9d6fcc2a5a70fa26545ac883b8e0a17c2d` after #51. J is uncommitted; no YAML, HCL, API or payment change. All 31 handoff pins matched (`sha256sum -c`), including [WORK_ITEM](WORK_ITEM.md) `a572700dd9c56691cf54c05a109084ce9eedf6c286985a455de8242b82105f15`, [§9 AC04–05/10–12](requirements.md) `530e8c93a34182ca3f098aaec9dde7dbf008c1d207389c4cd95fdc38560fb09f`, [ADR-001](ADR-001.md) `bb097c363fb43a8f8f8eec9b23be4b2151f54778414c4c515c5a307cd290e421` and [domain review](domain-review-20261227.md). Preserve the work item's typed links, Operation A v0.5.1 and Linear FER-3:117/125/135 (G5-12 → R25). Changed files, SHA-256:
+
+```text
+42660201a38dcbf6b8d8719206eea9d953c91d0ea027c1108cafefe02318fef9  scripts/stack-effects.jq
+a668bd44cecffd6e6a6c61deb457ca5c89bd08aa5a5fe50e5de60ba4fb79ced4  scripts/stack-checks.sh
+11843cee476f7d79e8d5afad54dc4f1b26fe64b2dd3bee214038341dae2a5818  scripts/test-stack-delivery.sh
+```
+
+**Local execution.** `env -i`, bubblewrap 0.9.0 `--unshare-all --new-session --die-with-parent`, verified loopback only and no service sockets, private tmpfs, umask 077. Mount the harness's scripts, workflows and fixture sources read-only at /src and /fixture (enumerate source files with find instead of Git; preserve links), /tf and /lint as in lines 5–19. From /tmp, `bash /src/scripts/test-stack-delivery.sh inside` exited 0. Git, GitHub, AWS, HTTP and operational Terraform simulated. Real Terraform 1.17.2 only on disposable built-in terraform_data: saved create, stale refusal, no-op and removal. Namespace exit discarded scratch. Bash 5.2.21 `-n` and actionlint 1.7.12 on all six workflows (actionlint) and harness-selected shell code (Bash) succeeded.
+
+- jq 1.7, real private ERR routing and 25 probes (test-stack-delivery.sh:235–283): bound computed leaf accepted; opaque map 20, missing output_changes 21, missing configuration 22; deletion, both replacement orders, drift and wrong target 1. Unexpected evaluator error 5 retained a fixed generic label. Expected annotations matched; no canary in summaries. An opaque map **still stops before APPLY**. [Earlier step 24](https://github.com/pazfernando/acquiring-simulator/actions/runs/52149321421/job/161256759339#step:24:1) cause unproven.
+- Harness rejected missing/pending/rejected consent, stale SHA, replay, concurrent writer, changed seal and unsafe effects. Tested one locked apply of inspected bytes, seven-function verification, purchase-free smoke, interruption and cleanup with doubles. Separate isolated Bash/jq excerpts with positive controls rejected failed tests and missing TEST evidence (release-promotion.yml:282–304 predicates), same-size rebuilt bytes and mismatched digest (terraform.yml:332–334), PROD target and retry (:41–52). The three explicit PROD stops (:154–155, 311–312, 322–323 of release-promotion.yml) each exited 1 in isolation; later predicates are not a reachable promotion.
+- GNU grep 3.11 literal screen on the three files: no private-key headers or common AWS/GitHub token patterns. Not a full scan. Gitleaks, Trivy, CodeQL, Semgrep and ShellCheck unavailable locally; no dedicated secret, dependency, IaC or SAST scan, DAST, application suite or hosted CI run for J. TFLint 0.66.0 version only.
+
+**Authored, not hosted proof.** PR merge-result checks repeat on main; only successful protected main push CI supplies the immutable TEST bundle. One human test Environment INSTALL approval precedes federation and PLAN with existing github-oidc; serialized writer, rechecks and native locking remain. No IAM isolation or writer attribution claim. Artifact/version/digest **NOT BUILT**; hosted TEST **NOT PROVISIONED** here. Hosted enforcement, real plan shape and installation unverified. Independent QA, applicable Security and human acceptance remain separate. PROD stays blocked: verified accepted TEST bytes only, no rebuild, separate platform-enforced human approval bound to digest/evidence/target and explicit operating authority required. No deployment or rollback here. On uncertainty stop, preserve state and locks, reconcile privately; retry with fresh checks, approval and plan. Rollback only through the same controls with a verified compatible known-good artifact.
+
+## 2026-12-27 — K · TEST INSTALL computed-source evidence
+
+**ai-sdlc-devops → ai-sdlc-coordinator** · OpenClaw native `gpt-6.3-astra`. K supersedes J on Implementation-confirmed `fix/test-install-plan-inspection`, uncommitted over protected main `d81eaa9d6fcc2a5a70fa26545ac883b8e0a17c2d`. All 31 handoff SHA-256 pins matched, including [QA J](qa-report.md) `5b013a180a79b5a14f585ea8a02309c9cc6357a5ed13031ca7f4901f23a2508e`. Same J scope, approved references and typed trace above (§9 AC04–05/10–12); no workflow, HCL, API or payment changes. K SHA-256:
+
+```text
+71bbfbfa01b44ab23d853cd4ef43aa381d8983a829cc9532bfb67ec85bec6e51  scripts/stack-effects.jq
+a668bd44cecffd6e6a6c61deb457ca5c89bd08aa5a5fe50e5de60ba4fb79ced4  scripts/stack-checks.sh
+b6ba198a617a0759b9abf60cc8fc2eb0f00551bc1c0e3aab2d6f8d19db061569  scripts/test-stack-delivery.sh
+```
+
+**Local recheck succeeded.** Repeated J’s read-only `find` mount method, `env -i`, bubblewrap 0.9.0 `--unshare-all`, loopback only and no service sockets verified, private tmpfs discarded on exit. `bash /src/scripts/test-stack-delivery.sh inside` exited 0, including actionlint 1.7.12, Bash 5.2.21 syntax, jq 1.7 and synthetic delivery services. Terraform 1.17.2 real only on disposable provider-free terraform_data.
+
+- Private ERR probes (:235–319): API id, issuer arn, events stream_arn and origin result each accepted with explicit true on the matching source field. All eight missing or false/null cases and four conflicting known values stopped with 1 before the sentinel. Deletion, both replacement orders, drift and wrong target still rejected (1); opaque map (20), absent output_changes (21), missing configuration (22) and unexpected evaluator failure (5) stopped with fixed annotations; no summary canary. Opaque maps remain blocked, not resolved into destinations. Hosted step 24 cause unknown.
+- GNU grep 3.11 limited private-key and AWS/GitHub token screen on K files: no match. TFLint 0.66.0 version only. Gitleaks, Trivy, Semgrep, CodeQL, Checkov and ShellCheck unavailable on PATH. No dedicated secret, dependency, IaC, SAST or DAST scan, application suite, IAM audit, hosted execution or MCP evidence.
+
+**Artifact/version/digest NOT BUILT; hosted TEST NOT PROVISIONED.** No deployment. J’s approval, serialization, promotion and recovery rules above remain unchanged; provider enforcement unverified. One human TEST INSTALL approval before PLAN; on uncertainty stop, preserve state and locks, reconcile privately and require fresh checks, approval and plan. No automatic rollback; use only verified compatible known-good bytes through the same controls. PROD remains blocked. Independent QA and applicable Security review must use K.
+
+## 2026-12-27 — L · TEST INSTALL ACL source recheck
+
+**ai-sdlc-devops → ai-sdlc-coordinator** · OpenClaw native `gpt-6.3-astra`. L supersedes K, uncommitted on Implementation-confirmed `fix/test-install-plan-inspection` over protected main `d81eaa9d6fcc2a5a70fa26545ac883b8e0a17c2d`. All 31 pins matched (`sha256sum -c`), including [Security K:1198–1218](security-review.md#L1198) `ec73a77338b3fdd8b87ebb880685bdb0784fdd5581d0040b8dac60e5b2cbb1ec`. Retain J/K scope, typed trace, §9 AC04–05/10–12 and unaffected delivery evidence only. No YAML, HCL, API or payment changes. L SHA-256 (checks unchanged since K):
+
+```text
+da4e4e12e9704ffd22a26df175e5cda59f4ed3da852d0ab2abed7803b8d928f2  scripts/stack-effects.jq
+a668bd44cecffd6e6a6c61deb457ca5c89bd08aa5a5fe50e5de60ba4fb79ced4  scripts/stack-checks.sh
+a6e4fc4209f6859fc49b8d2978d5cd6f66a584db0dbdf80e6345916e68177782  scripts/test-stack-delivery.sh
+```
+
+**Local delivery checks succeeded.** `env -i`, bubblewrap 0.9.0 `--unshare-all --new-session --die-with-parent`, verified loopback only, no service sockets, read-only inputs and disposable private tmpfs. `bash -n` (5.2.21) on mounted scripts and actionlint 1.7.12 on terraform.yml and deploy-product.yml passed. Ran only the inspection slice (reject helper, test-stack-delivery.sh:56–64,79–342, closing subshell) with `bash -eu -o pipefail`, jq 1.7, synthetic show, actual private ERR and terraform.yml:644–716. No project Terraform or service calls.
+
+- **SEC-PROM-30:** swapped role names rejected. Extra probes using the same private entry (`bash -Eeu -o pipefail -c "$entry"`, rc=2) in fresh /tmp after correcting scratch reuse and working directory: known, computed and combined bindings crossed the sentinel (3/3). Missing ARN mask, false/null and conflicting ARN with absent or true mask stopped with 1 both with and without the extra KMS, events and origin unknowns (8/8); exact policy annotation, bounded summaries, no canary. No Security closure implied.
+- Delete, both replacement orders, drift and wrong target still stopped (1); opaque map (20), malformed evidence (21), missing binding (22) and evaluator error (5) retained private diagnostics. Hosted step 24 cause unknown.
+- GNU grep 3.11 limited token/private-key screen on L files: no match. Gitleaks, Trivy, Semgrep, CodeQL, Checkov and ShellCheck unavailable on PATH. No dedicated secrets, dependency, IaC, SAST, DAST, application, hosted or MCP verification. Full harness reported by Implementation, not repeated here.
+
+**Artifact/version/digest NOT BUILT; hosted TEST NOT PROVISIONED.** No deployment or IAM audit. Hosted controls unverified. Retain one human TEST INSTALL approval before PLAN, serialization, locking, exact-plan apply and purchase-free verification. On uncertainty preserve state and locks, reconcile privately and require fresh checks, approval and plan; rollback only verified compatible known-good bytes via the same controls. PROD remains blocked; unchanged promotion and separate manual approval rules above. Independent QA and triggered Security review must use L.
