@@ -556,6 +556,62 @@ jobs:
             fi
             fail "$status" "$operation; cause undetermined."
           }
+          plan_failure() {
+            local log="$work/plan.err" bytes hint
+            # Refresh progress can dwarf the actual error. Only consult stdout for silent stderr.
+            if [[ -f $log && ! -s $log ]]; then log="$work/plan.log"; fi
+            if bytes=$(stat -c %s "$log") && [[ $bytes =~ ^[1-9][0-9]{0,4}$ ]] &&
+                (( bytes <= 65536 )) && hint=$(head -c 65536 -- "$log" | jq -Rers --argjson bytes "$bytes" '
+              # One complete diagnostic. Only literal labels, never captures, may leave this filter.
+              select(utf8bytelength == $bytes and (test("[\\x00-\\x08\\x0b-\\x1f\\x7f\uFFFD]") | not)) |
+              split("\n") | map(sub("^[ \t]+"; "")) |
+              [keys[] as $i | select(.[$i] | startswith("Error:")) | $i] as $headers |
+              if ($headers | length) == 1 then .[$headers[0]:] | .[0] |= sub("^Error:[ \t]+"; "")
+              elif ($headers | length) == 0 and (.[0] | test("^(Error acquiring the state lock|Failed to install provider|AccessDenied(Exception)?|[Aa]ccess [Dd]enied|no space left on device)(:|\\.|[ \t]*$)"))
+              then . else empty end |
+              [
+                  "No value for required variable", "Invalid value for input variable",
+                  "Missing required argument", "Unsupported argument", "Unsupported attribute",
+                  "Invalid index", "Invalid count argument", "Invalid for_each argument",
+                  "Invalid function argument", "Invalid provider configuration",
+                  "Reference to undeclared resource", "Reference to undeclared input variable",
+                  "Reference to undeclared local value", "Reference to undeclared module"
+              ] as $configuration |
+              ($configuration + ["Failed to install provider", "Error acquiring the state lock"]) as $phrases |
+              def operation:
+                ($phrases[] as $phrase | select(startswith($phrase) and test("^" + $phrase + "([.: \t]|$)")) | $phrase),
+                (select(test("^(Resource |Module |Output )?[Pp]recondition failed\\b")) | "Precondition failed"),
+                (select(test("^(([Ee]rror )?[Rr]eading|Failed to read)\\b")) | "Provider read failed");
+              [.[0] | operation] as $operation |
+              select(all(.[1:][] | select(length > 0) | operation; [.] == $operation)) |
+              select(($operation | length) == 1 or (.[0] | test("^(AccessDenied(Exception)?|[Aa]ccess [Dd]enied|no space left on device|permission denied)\\b"))) |
+              # A bare reason, an operation error or a known provider diagnostic can refine the hint.
+              def diagnostic:
+                any(operation; true) or test("^(Error |operation error |api error |write |open |mkdir |failed to |while installing )"; "i");
+              def reason($pattern; $text):
+                ("(" + $pattern + ")\\b") as $cause |
+                select(any(.[]; test("\\b" + $cause))) |
+                if any(.[]; test("^" + $cause) or (test("(:[ \t]+|api error )" + $cause) and diagnostic))
+                then $text else null end;
+              # Configuration diagnostics describe source data, not infrastructure causes.
+              if any($configuration[]; . == $operation[0]) then $operation[0]
+              else
+                # Ignore locations, excerpts and quoted data. Ambiguous mentions veto a hint.
+                (map(select(length > 0 and (test("^(on |with |[0-9]+:|[|│])|[\"`\\x27=]") | not))) | [
+                  reason("AccessDenied(Exception)?|[Aa]ccess [Dd]enied"; "access denied"),
+                  reason("no space left on device"; "no space left on device"),
+                  reason("permission denied"; "permission denied"),
+                  reason("context deadline exceeded|i/o timeout"; "request timed out"),
+                  reason("ResourceNotFoundException|NotFound|not found"; "not found")
+                ]) as $reason |
+                select(($reason | length) <= 1) |
+                ($operation + ($reason - [null])) | select(length > 0) | join(": ")
+              end
+            '); then
+              fail 1 "Terraform plan failed (exit 1): $hint."
+            fi
+            fail 1 'Terraform plan failed (exit 1); cause undetermined.'
+          }
           failure='Could not write backend configuration.'
           trap 'fail "$?" "$failure"' ERR
           work="$RUNNER_TEMP/direct-bundle"
@@ -576,10 +632,10 @@ jobs:
             terraform_failure "$?" 'Terraform validate failed' "$work/validate.log"
           rc=0
           terraform plan -input=false -lock=true -lock-timeout=60s -detailed-exitcode \
-            -out="$work/review.tfplan" -no-color > "$work/plan.log" 2>&1 || rc=$?
+            -out="$work/review.tfplan" -no-color > "$work/plan.log" 2> "$work/plan.err" || rc=$?
           case "$rc" in
             0|2) ;;
-            1) terraform_failure "$rc" 'Terraform plan failed (exit 1)' "$work/plan.log" ;;
+            1) plan_failure ;;
             *) fail "$rc" 'Terraform plan returned an unexpected status.' ;;
           esac
           failure='Plan file is missing or empty.'
