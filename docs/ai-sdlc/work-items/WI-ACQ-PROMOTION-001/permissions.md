@@ -1,5 +1,7 @@
 # Promotion access and configuration — WI-ACQ-PROMOTION-001
 
+**TEST preview (§9, 26 December 2026):** [Inspection only](operations.md#test-demo-preview-only-26-december-2026) uses the existing `test` Environment, eight pinned `TEST_` variables and one existing OIDC role after review. Native locking needs temporary `.tflock` creation and removal beside existing state. No settings changes, live variable enumeration, new grants or plan storage. The following delivery checklist, including versioning and policy requirements for plan custody, is deferred.
+
 **Target design only; enforcement unverified.** Both targets stay disabled pending the checks below and [activation sequence](operations.md). [ADR-001](ADR-001.md), [requirements §§4–7, 9](requirements.md) and [Security conditions](trust.md) govern. Use existing protected settings and evidence. Examples show boundaries, not installable policies, new required variable names or permission to make changes. Reconcile with the exact reviewed workflow, root, provider operations and effective account policies before use.
 
 ## GitHub configuration checklist

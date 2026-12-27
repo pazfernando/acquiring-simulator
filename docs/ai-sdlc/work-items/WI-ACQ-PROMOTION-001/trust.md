@@ -1,5 +1,7 @@
 # WI-ACQ-PROMOTION-001 — Security design review: who may plan, approve and write
 
+**Scope note (26 December 2026):** [ADR-001](ADR-001.md) defers the saved-plan design reviewed below. The [TEST preview](operations.md#test-demo-preview-only-26-december-2026) gates the PLAN job itself on `test` before federation. Its private runner plan never transfers. The temporary native S3 lock is the only intended write to AWS. Neither this review nor an Environment success verifies delivery or authorizes activation.
+
 **From / to / intent:** ai-sdlc-security → ai-sdlc-coordinator, early review of Fernando Paz’s 2026-12-23 delivery amendment §§1–9, AC01–13. OpenClaw / Codex, observed `openai/gpt-6.3-astra`, 2026-12-23. Local source inspection only.
 
 **Decision:** The narrow transfer of one exact saved plan per target and attempt through private, versioned S3 is supportable under the controls below. It replaces runner-only custody, not state confidentiality. Use the existing two native Environment gates, not an approval service or a second dispatch. **Security verification / activation: BLOCKED** — no revised implementation, independent verification or hosted enforcement evidence was supplied. This is not a Security PASS for code, an exception waiver, a new gate or operational authorization. No confirmed defect in an unseen implementation is asserted.
