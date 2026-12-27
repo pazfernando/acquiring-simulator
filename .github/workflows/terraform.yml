@@ -534,8 +534,30 @@ jobs:
           TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/stack-data
         run: |
           set -euo pipefail
-          exec 3>&2 2>/dev/null
-          trap 'echo "::error::TEST preview failed or unsupported plan." >&3' ERR
+          exec 3>&2 >/dev/null 2>&1
+          fail() {
+            trap - ERR
+            printf '::error::TEST preview: %s\n' "$2" >&3
+            exit "$1"
+          }
+          terraform_failure() {
+            local status=$1 operation=$2 log=$3 diagnostic bytes
+            local -a causes=()
+            # Only classify a complete, bounded diagnostic. Never print matched text.
+            if bytes=$(stat -c %s "$log") && [[ $bytes =~ ^[1-9][0-9]{0,4}$ ]] &&
+                (( bytes <= 65536 )) && diagnostic=$(head -c 65536 -- "$log"); then
+              [[ $diagnostic == *"Error acquiring the state lock"* ]] && causes+=("state lock acquisition failed")
+              [[ $diagnostic =~ AccessDenied|Access\ Denied|access\ denied ]] && causes+=("access denied")
+              [[ $diagnostic == *"Failed to install provider"* ]] && causes+=("provider installation failed")
+              [[ $diagnostic == *"no space left on device"* ]] && causes+=("storage exhausted")
+            fi
+            if (( ${#causes[@]} == 1 )); then
+              fail "$status" "$operation: ${causes[0]}."
+            fi
+            fail "$status" "$operation; cause undetermined."
+          }
+          failure='Could not write backend configuration.'
+          trap 'fail "$?" "$failure"' ERR
           work="$RUNNER_TEMP/direct-bundle"
           trap 'rm -f -- "$work/review.tfplan" "$work/plan.json"' EXIT
           backend="$work/review-backend.tfbackend"
@@ -548,15 +570,29 @@ jobs:
             printf 'use_lockfile = true\n'
             printf 'allowed_account_ids = ["%s"]\n' "$AWS_ACCOUNT_ID"
           } > "$backend"
-          terraform init -backend-config="$backend" -lockfile=readonly -input=false -no-color > "$work/init.log" 2>&1
-          terraform validate -no-color > "$work/validate.log" 2>&1
+          terraform init -backend-config="$backend" -lockfile=readonly -input=false -no-color > "$work/init.log" 2>&1 ||
+            terraform_failure "$?" 'Terraform init failed' "$work/init.log"
+          terraform validate -no-color > "$work/validate.log" 2>&1 ||
+            terraform_failure "$?" 'Terraform validate failed' "$work/validate.log"
           rc=0
           terraform plan -input=false -lock=true -lock-timeout=60s -detailed-exitcode \
             -out="$work/review.tfplan" -no-color > "$work/plan.log" 2>&1 || rc=$?
-          [[ $rc == 0 || $rc == 2 ]]
-          [[ -s "$work/review.tfplan" && $(stat -c %s "$work/review.tfplan") -le 536870912 ]]
-          terraform show -json "$work/review.tfplan" > "$work/plan.json" 2> "$work/show.err"
-          jq -ers --argjson rc "$rc" '
+          case "$rc" in
+            0|2) ;;
+            1) terraform_failure "$rc" 'Terraform plan failed (exit 1)' "$work/plan.log" ;;
+            *) fail "$rc" 'Terraform plan returned an unexpected status.' ;;
+          esac
+          failure='Plan file is missing or empty.'
+          [[ -s "$work/review.tfplan" ]]
+          failure='Could not determine plan file size.'
+          size=$(stat -c %s "$work/review.tfplan")
+          [[ $size =~ ^[1-9][0-9]*$ ]]
+          failure='Plan file exceeds 512 MiB.'
+          (( ${#size} <= 9 && size <= 536870912 ))
+          terraform show -json "$work/review.tfplan" > "$work/plan.json" 2> "$work/show.err" ||
+            terraform_failure "$?" 'Terraform show failed' "$work/show.err"
+          failure='Could not render summary counts.'
+          if jq -ers --argjson rc "$rc" '
             def action:
               if type != "object" or has("importing") then error("invalid") else . end |
               if .actions == ["create"] then "add"
@@ -591,7 +627,16 @@ jobs:
             "- Proposed outputs: \($outputs | counts)",
             "- Proposed entries with unknown values: \($unknown)",
             "- Observed resource drift: \($drift | length) (\($drift | counts))"
-          ' "$work/plan.json" > "$work/counts"
+          ' "$work/plan.json" > "$work/counts" 2> "$work/jq.err"; then
+            [[ -s "$work/counts" ]]
+          else
+            status=$?
+            if [[ $status == 4 && ! -s "$work/jq.err" ]]; then
+              fail "$status" 'Plan structure or consistency checks returned no match.'
+            fi
+            fail "$status" 'Could not process plan JSON with jq.'
+          fi
+          failure='Could not render preview summary.'
           {
             printf '### TEST preview only — no APPLY, deployment, installation or promotion evidence\n\n'
             printf 'Commit `%s` · [CI run %s](https://github.com/%s/actions/runs/%s) · producer attempt `%s` · artifact `%s`\n\n' \
@@ -600,7 +645,12 @@ jobs:
             cat "$work/counts"
             printf '\nNo writes authorized by this result, including drift repair, deletion or replacement. Installation remains unverified even on no-op.\n'
           } > "$work/summary"
-          [[ $(stat -c %s "$work/summary") -le 4096 ]]
+          failure='Could not determine preview summary size.'
+          size=$(stat -c %s "$work/summary")
+          [[ $size =~ ^[1-9][0-9]*$ ]]
+          failure='Preview summary exceeds 4096 bytes.'
+          (( ${#size} <= 4 && size <= 4096 ))
+          failure='Could not publish preview summary.'
           cat "$work/summary" >> "$GITHUB_STEP_SUMMARY"
       - name: Detach the console assets
         if: always() && steps.assets.outcome == 'success'
