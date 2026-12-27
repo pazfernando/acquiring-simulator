@@ -620,3 +620,20 @@ Implementation (OpenCode, openai/gpt-6.3-astra), fix/test-install-plan-inspectio
 - ai-sdlc-security: [Security L](security-review.md#L1220) SHA-256 bbc8942aa4b7ad8da991be193e40aaf0dc008a06720d60cfddcceaad47e02c5e. PASS 43/43 focused checks. SEC-PROM-30 closed on L; K and earlier evidence remain historical.
 
 Dedicated scans unavailable locally. Operational inputs were synthetic. No hosted retry, AWS access, approval or deployment. Actual TEST installation remains unverified; a separate human approval is required after integration.
+
+## 2026-12-27 — TEST INSTALL: computed environment maps (M)
+
+Fernando Paz authorized a TEST-only correction and PR with a second independent end-to-end check following [run 52171550738, step 24](https://github.com/pazfernando/acquiring-simulator/actions/runs/52171550738/job/161328127390#step:24:212). PLAN passed; private inspection refused an opaque environment map (20) before APPLY. The exact hosted function and provider payload are unavailable. No change to §9, ADR-001, the approved TEST role, operational authority or acceptance.
+
+Implementation (OpenCode, openai/gpt-6.3-astra), fix/test-computed-lambda-environments over protected main c19b7a5b537aa3823da561fec406499f4d7c9b24. Pre-repair DevOps alignment completed. Native Terraform 1.17.2 provider-free probe: local assignments can differ behind identical plan references. Use protected configuration continuity plus material source bindings for computed TEST creation; distinguish computed ALB metadata from the Route53 write zone. No blanket approval of opaque maps. Script digests in DevOps M.
+
+- First pass: isolated delivery harness 47/47 expected outcomes (10 successful simulations, 37 refusals or interruptions), syntax, actionlint and diff checks passed.
+- Ordered independent review (OpenClaw, gpt-6.3-astra): [DevOps M](devops-report.md) local delivery checks passed including 13 additional checks; [QA M](qa-report.md#L1069) PASS 39/39, including 11 successful simulated installations, 23 stops before APPLY and five after, with no false technical success. Distinct resolved state, same inspected bytes applied once, all seven functions through purchase-free smoke. [Security M](security-review.md#L1239) PASS 75/75. SHA-256 at handoff:
+
+```text
+7138a489050e14a631296b2bae862075a73b0a148617faaa435bafc2db479500  devops-report.md
+ce76a8d2353b7fb42659d35ed73f952f7ddbedd585627ba3af58a3402635363c  qa-report.md
+7f4b3b82322ccdf8301790a86fde50c040e6aaccff2cc1ff43d96bd58199e43d  security-review.md
+```
+
+Synthetic service boundaries and representative inventory only. Release NOT BUILT, hosted TEST NOT PROVISIONED. Dedicated local scans unavailable. No AWS or IAM review, operational plan, deployment, browser acceptance or manual rerun. Real provider serialization and timing remain unverified. Integration and subsequent TEST INSTALL approval are separate human actions.

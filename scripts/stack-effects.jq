@@ -73,8 +73,7 @@ def grants_ok($prefix):
     [$prefix+"ws-authorizer","AllowWsAuthorizerInvoke","",$ws+"/authorizers/"+$authorizer],
     (routes[]|[$prefix+"ws-notifier","InvokeWsLifecycle-"+ltrimstr("$"),"",$ws+"/ws/"+.])]|sort);
 
-# Compare the complete HCL map, including links between services. Only leaves
-# derived from a creating resource may be unknown, never a literal destination.
+# Compare visible maps, including partially computed leaves and resolved state.
 def environment_ok($n;$prefix;$objects;$unknown;$managed):
   # A null lookup alone cannot distinguish a computed field from absent evidence.
   def computed($address;$field):
@@ -123,6 +122,51 @@ def environment_ok($n;$prefix;$objects;$unknown;$managed):
        else false end)
     else ($expected[$k]|known) and $vars[$k]==$expected[$k] end);
 
+def opaque: "" | halt_error(20);
+def output_ref($call;$key;$path):
+  ref({expressions: {value:$call.module.outputs[$key].expression}};"value";$path);
+
+# The reviewed checkout supplies the local expression Terraform omits.
+# Require evidence for every dynamic input, with at least one pending value.
+def opaque_sources($root;$managed;$prefix;$n):
+  def source($addr;$type;$field;identity;resolved):
+    [$managed[]|select(.address==$addr)] |
+    if length!=1 then opaque else .[0] end |
+    .change.after_unknown as $mask |
+    if .type!=$type or .provider_name!=("registry.terraform.io/hashicorp/"+($type|split("_")[0])) or
+       .change.actions!=["create"] or .change.before!=null or
+       (.change.after | with_entries(select($mask[.key]==null or $mask[.key]==false)) | identity | not) then opaque
+    elif .change.after_unknown[$field]==true and .change.after[$field]==null then true
+    elif ((.change.after_unknown|has($field)|not) or .change.after_unknown[$field]==false) and
+         (.change.after[$field]|known and resolved) then false
+    else opaque end;
+  $root.module_calls as $calls |
+  [(select($n|IN("acl","processor")) |
+     if $calls["mtls_"+$n].module.outputs.api_id!=null and
+        output_ref($calls["mtls_"+$n];"api_id";"aws_api_gateway_rest_api.this.id") and
+        output_ref($calls.mtls_acl;"backend_role";"aws_iam_role.backend.arn") then
+       source(apiaddr($n);"aws_api_gateway_rest_api";"id";
+         .name==($prefix+$n+"-mtls") and .disable_execute_api_endpoint==true;test("^[a-z0-9]+$")),
+       source("module.mtls_acl.aws_iam_role.backend";"aws_iam_role";"arn";.name==($prefix+"acl");.==role($prefix+"acl"))
+     else opaque end),
+   (select($n|IN("issuer","processor")) |
+     source("aws_kms_key.issuer";"aws_kms_key";"arn";.description=="TEST Operation A issuer decisions";
+       startswith("arn:aws:kms:"+regional+"key/"))),
+   (select($n=="console-api") |
+     if ref($calls.api;"edge_origin_verify";"random_password.origin_verify.result") then
+       source("random_password.origin_verify";"random_password";"result";.length==48 and .special==false;false)
+     else opaque end),
+   (select($n=="ws-notifier") |
+     "aws_dynamodb_table.this[\"events\"]" as $table |
+     if (refs($calls.ws.expressions.test_live.references)|index("module.data.event_stream_arn")!=null and
+         (. - ["local.live_trace","module.data.event_table","module.data","module.data.table_arns",
+               "module.data.table_arns[\"events\"]","module.data.event_stream_arn","local.connections_ttl"])==[]) and
+        (refs($calls.data.module.outputs.event_stream_arn.expression.references)|
+          index($table+".stream_arn")!=null and (. - [$table+".stream_arn",$table,"aws_dynamodb_table.this"])==[]) then
+       source("module.data."+$table;"aws_dynamodb_table";"stream_arn";
+         .name==($prefix+"events") and .stream_enabled==true and .stream_view_type=="KEYS_ONLY";false)
+     else opaque end)] | any;
+
 def environment_mask($v):
   def block: type=="array" and length==1 and (.[0]|type=="object");
   if installing|not then .change.after_unknown.environment[0].variables//{}
@@ -132,7 +176,8 @@ def environment_mask($v):
        (($mask|has("environment")) and ($mask.environment|block|not)) then invalid
     else ($mask.environment[0]//{}) as $env |
       (if $env|has("variables") then $env.variables else {} end) as $u |
-      if $u==true then "" | halt_error(20)
+      if $u==true then
+        if $v.environment[0].variables==null and .change.actions==["create"] then true else opaque end
       elif ($u|type!="object") or ($v.environment[0].variables|type!="object") or
            any($u[];type!="boolean") or
            any($v.environment[0].variables[]; .!=null and type!="string") then invalid
@@ -140,7 +185,15 @@ def environment_mask($v):
     end
   end;
 
-def permission($cfg;$v;$n;$objects):
+def pending($managed;$addr;$field):
+  any($managed[];.address==$addr and .change.actions==["create"] and
+    .change.after[$field]==null and .change.after_unknown[$field]==true);
+def roleaddr:
+  {acl:"module.mtls_acl.aws_iam_role.backend",processor:"module.mtls_processor.aws_iam_role.backend",
+   network:"module.mtls_processor.aws_iam_role.producer",issuer:"module.mtls_acl.aws_iam_role.producer",
+   "console-api":"module.api.aws_iam_role.console","ws-notifier":"module.ws.aws_iam_role.notifier",
+   "ws-authorizer":"module.ws.aws_iam_role.authorizer"}[.];
+def permission($root;$cfg;$v;$n;$objects;$managed):
   (if ($n|backend) then
      [apiaddr($n),(if $v.statement_id=="AllowVersionRead" then "/v1/GET/version"
        elif $n=="acl" then "/v1/POST/console/v1/authorizations" else "/v1/POST/internal/sim-iso87a/v1/authorizations" end)]
@@ -151,6 +204,14 @@ def permission($cfg;$v;$n;$objects):
        if length==1 then [ws,"/ws/"+.[0]] elif installing then unbound else error("lifecycle") end end) as $dest |
   if .change.after_unknown.source_arn==true then
     .change.actions==["create"] and $v.source_arn==null and $objects[$dest[0]]!=null and
+    (if installing then
+       pending($managed;$dest[0];"execution_arn") and
+       (($objects[$dest[0]].id|known) or pending($managed;$dest[0];"id")) and
+       (if ($n|backend) then output_ref($root.module_calls["mtls_"+$n];"execution_arn";"aws_api_gateway_rest_api.this.execution_arn")
+        elif $n=="console-api" then $objects[api].protocol_type=="HTTP"
+        else $objects[ws].protocol_type=="WEBSOCKET" and
+          ($n!="ws-authorizer" or ($objects[auth].id|known) or pending($managed;auth;"id")) end)
+     else true end) and
     (if ($n|backend) then ref($cfg;"source_arn";"each.value.source") and
        (refs($cfg.for_each_expression.references)|index("module.mtls_"+$n+".execution_arn")!=null and
         all(.[];test("^module\\.mtls_(acl|processor)(\\.execution_arn)?$")))
@@ -170,7 +231,19 @@ def scoped($root;$managed;$objects;$prefix;$zip;$bucket;$remove):
     else "registry.terraform.io/hashicorp/"+($t|split("_")[0]) end) and
   (if $remove then true else
     .change.after_unknown as $unknown |
-    all(["code_sha256","zone_id","key","deletion_protection_enabled","deletion_protection",
+    (if installing and .address=="module.keycloak.aws_lb.keycloak" and $t=="aws_lb" and $unknown.zone_id==true then
+       $root.module_calls.keycloak as $kc |
+       ([$root.resources[]|select(.mode=="managed" and .type=="aws_route53_record" and .name=="auth_a")]) as $dns |
+       $objects["aws_route53_record.auth_a"] as $record |
+       .change.actions==["create"] and $v.zone_id==null and $v.name==($prefix+"kc") and $v.load_balancer_type=="application" and
+       $record.name==("auth."+env.BASE_DOMAIN) and $record.type=="A" and
+       all($record.alias[]?; .zone_id==null and (.name==null or .name==$v.dns_name)) and
+       output_ref($kc;"alb_zone_id";"aws_lb.keycloak.zone_id") and output_ref($kc;"alb_dns_name";"aws_lb.keycloak.dns_name") and
+       ($dns|length==1) and ($dns[0].expressions.alias|length==1) and
+       ref({expressions:$dns[0].expressions.alias[0]};"zone_id";"module.keycloak.alb_zone_id") and
+       ref({expressions:$dns[0].expressions.alias[0]};"name";"module.keycloak.alb_dns_name")
+     else ([$unknown.zone_id|..|select(.==true)]|length==0) end) and
+    all(["code_sha256","key","deletion_protection_enabled","deletion_protection",
          "skip_final_snapshot","allow_overwrite","force_destroy","key_usage","customer_master_key_spec","multi_region",
          (if $t!="aws_lambda_event_source_mapping" then "function_name" else empty end),
          (if ($t|IN("aws_cloudfront_distribution","aws_apigatewayv2_api_mapping")|not) then "domain_name" else empty end)][];
@@ -241,16 +314,18 @@ def scoped($root;$managed;$objects;$prefix;$zip;$bucket;$remove):
        (.change.actions==["create"] and .change.after_unknown.arn==true and $v.arn==null)) and
       environment_mask($v) as $u |
       ($v.environment|length==1) and
+      (if installing and $u==true then
+         if opaque_sources($root;$managed;$prefix;$n) then true else opaque end
+       else ($v.environment[0].variables|environment_ok($n;$prefix;$objects;$u;$managed)) end) and
       (if ($u|any(..;.==true)) then .change.actions==["create"] and
          (if installing and (binding($cfg.expressions.environment)|type!="array" or length!=1) then unbound
           elif ($n|backend) then ref({expressions:$cfg.expressions.environment[0]};"variables";"each.value.env") and
            refs($cfg.for_each_expression.references)==["local.backends"]
-         elif $n=="console-api" then ($u|keys)==["EDGE_ORIGIN_VERIFY"] and
+         elif $n=="console-api" then ($u==true or ($u|keys)==["EDGE_ORIGIN_VERIFY"]) and
             (refs($cfg.expressions.environment[0].variables.references)|index("var.edge_origin_verify")!=null)
-         else $n=="ws-notifier" and ($u|keys)==["EVENT_STREAM_ARN"] and
+         else $n=="ws-notifier" and ($u==true or ($u|keys)==["EVENT_STREAM_ARN"]) and
             (refs($cfg.expressions.environment[0].variables.references)|index("var.test_live.event_stream")!=null) end)
        else true end) and
-      ($v.environment[0].variables|environment_ok($n;$prefix;$objects;$u;$managed)) and
       $v.handler==("com.acquiring.simulator.adapter.aws."+($n|handler)+"Handler::handleRequest") and
       $v.runtime=="java25" and $v.architectures==["arm64"] and ($v.layers//[])==[] and
       $v.publish==($n|backend) and $v.memory_size==(if ($n|startswith("ws-")) then 512 else 1024 end) and
@@ -258,6 +333,9 @@ def scoped($root;$managed;$objects;$prefix;$zip;$bucket;$remove):
       ([$managed[]|select(.type=="aws_iam_role" and
          (if $remove then .change.before else .change.after end).name==$v.function_name)]|length==1) and
       (if .change.after_unknown.role==true then .change.actions==["create"] and $v.role==null and
+        (if installing then ($n|roleaddr) as $addr |
+          $objects[$addr].name==$v.function_name and pending($managed;$addr;"arn")
+         else true end) and
         (if ($n|backend) then ref($cfg;"role";"each.value.role")
          else ref($cfg;"role";"aws_iam_role."+$cfg.name+".arn") end)
        else $v.role==("arn:aws:iam::"+env.AWS_ACCOUNT_ID+":role/"+$v.function_name) end)
@@ -265,7 +343,11 @@ def scoped($root;$managed;$objects;$prefix;$zip;$bucket;$remove):
       ($n|backend) and $v.function_name==($prefix+$n) and $v.name==env.TARGET and
       .address==("aws_lambda_alias.backend["+($n|tojson)+"]") and ($v.routing_config//[])==[] and
       ref($cfg;"function_name";"each.value.function_name") and ref($cfg;"function_version";"each.value.version") and
-      (if .change.after_unknown.function_version==true then .change.actions!=["no-op"] and $v.function_version==null
+      (if .change.after_unknown.function_version==true then .change.actions!=["no-op"] and $v.function_version==null and
+         (if installing then refs($cfg.for_each_expression.references)==["aws_lambda_function.backend"] and
+           any($managed[];.address==($n|fnaddr) and .change.after.publish==true and
+             .change.after.version==null and .change.after_unknown.version==true and .change.actions!=["no-op"])
+          else true end)
        else ($v.function_version|test("^[1-9][0-9]*$")) and any($managed[];.address==($n|fnaddr) and
          (if $remove then .change.before else .change.after end).version==$v.function_version) end)
    elif $t=="aws_lambda_permission" then $v.principal=="apigateway.amazonaws.com" and $v.action=="lambda:InvokeFunction" and
@@ -279,7 +361,7 @@ def scoped($root;$managed;$objects;$prefix;$zip;$bucket;$remove):
        else ($n|IN("acl","processor")) and .address==("aws_lambda_permission.backend["+($n|tojson)+"]") and
          $v.statement_id=="AllowBackendInvoke" end) and
       (if ($n|backend) then $v.qualifier==env.TARGET else $v.qualifier==null end) and
-      permission($cfg;$v;$n;$objects)
+      permission($root;$cfg;$v;$n;$objects;$managed)
    elif $t=="aws_iam_role" then ($v.name|startswith($prefix))
    elif $t=="aws_s3_bucket" then $v.bucket==$bucket and $v.force_destroy==false
    elif ($t|startswith("aws_s3_")) then
