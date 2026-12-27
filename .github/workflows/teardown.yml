@@ -1,0 +1,115 @@
+name: Manual stack teardown
+run-name: TEARDOWN ${{ inputs.target }} / ${{ github.ref }} / ${{ github.sha }} / complete data loss
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        type: choice
+        description: One stack only
+        options: [test, prod]
+        required: true
+      confirmation:
+        type: string
+        description: Type DELETE <target> ALL DATA NO NEW BACKUPS (lowercase target)
+        required: true
+
+concurrency:
+  group: acquiring-simulator-${{ inputs.target == 'prod' && 'prod' || 'test' }}-delivery
+  cancel-in-progress: false
+permissions:
+  contents: read
+  deployments: read
+  actions: read
+env:
+  TARGET: ${{ inputs.target }}
+  CONFIRM: ${{ inputs.confirmation }}
+  OPERATION: TEARDOWN
+  AWS_MAX_ATTEMPTS: "1"
+  TF_WORKSPACE: default
+  TF_IN_AUTOMATION: "true"
+  CHECKPOINT_DISABLE: "1"
+  AWS_ACCOUNT_ID: ${{ vars[format('{0}_AWS_ACCOUNT_ID', inputs.target)] }}
+  AWS_ROLE_ARN: ${{ vars[format('{0}_AWS_ROLE_ARN', inputs.target)] }}
+  AWS_REGION: ${{ vars[format('{0}_AWS_REGION', inputs.target)] }}
+  TF_STATE_BUCKET: ${{ vars[format('{0}_TF_STATE_BUCKET', inputs.target)] }}
+  TF_STATE_KEY: ${{ vars[format('{0}_TF_STATE_KEY', inputs.target)] }}
+  TF_STATE_REGION: ${{ vars[format('{0}_TF_STATE_REGION', inputs.target)] }}
+  BASE_DOMAIN: ${{ vars[format('{0}_BASE_DOMAIN', inputs.target)] }}
+  DNS_ZONE_ID: ${{ vars[format('{0}_DNS_ZONE_ID', inputs.target)] }}
+jobs:
+  admission:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      main: ${{ steps.check.outputs.main }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - id: check
+        name: Check confirmation, protected ref, target and release evidence without credentials
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/stack-authority.sh preflight
+          echo "main=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  remove:
+    needs: admission
+    name: TEARDOWN ${{ inputs.target }} / ${{ github.sha }} / attempt ${{ github.run_attempt }} / no new backups
+    environment: ${{ inputs.target == 'prod' && 'prod' || 'test' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      deployments: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.admission.outputs.main }}
+          persist-credentials: false
+      - name: Check human TEARDOWN approval and revalidate before federation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/direct-bundle"
+          bash scripts/stack-authority.sh
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          role-session-name: terraform-${{ env.TARGET }}-plan
+          allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
+          unset-current-credentials: true
+          mask-aws-account-id: true
+          disable-retry: true
+      - name: Inspect and remove only the selected owned stack
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/stack-remove.sh
+      - name: Clear session and verify private cleanup
+        if: always()
+        shell: bash
+        run: |
+          printf 'AWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=\nAWS_SESSION_TOKEN=\n' >> "$GITHUB_ENV"
+          dir="$RUNNER_TEMP/direct-bundle"
+          [[ ! -L "$dir" ]]
+          result=0
+          if [[ -f "$dir/infra/terraform-stack/envs/stack/errored.tfstate" ]]; then
+            recovery=$(mktemp -d "$RUNNER_TEMP/recovery.XXXXXXXX")
+            mv "$dir/infra/terraform-stack/envs/stack/errored.tfstate" "$recovery/"
+            echo "::error::Private emergency state retained on ephemeral runner. Stop and reconcile."
+            result=1
+          fi
+          rm -rf -- "$dir"
+          [[ ! -e "$dir" && ! -L "$dir" ]]
+          exit "$result"
