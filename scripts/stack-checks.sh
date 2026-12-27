@@ -218,7 +218,6 @@ inspect() {
       if $install; then
         case $status in
           1) failure='Plan effects rejected by policy.' ;;
-          20) failure='Opaque Lambda environment map; destinations unverifiable.' ;;
           21) failure='Missing or malformed plan evidence.' ;;
           22) failure='Missing or ambiguous configuration binding.' ;;
           *) failure='Internal plan evaluator failure.' ;;
