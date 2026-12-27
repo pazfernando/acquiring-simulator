@@ -128,6 +128,19 @@ snapshot() {
 }
 inputs() {
   git -C "$GITHUB_WORKSPACE" diff --exit-code HEAD -- infra console-ui scripts .github
+  if test_install; then
+    # Native configuration references stop at local.backends. Compare the
+    # effective directories (including ignored overrides) and linked bytes.
+    local reviewed dir
+    reviewed=$(mktemp -d "$work/reviewed.XXXXXXXX")
+    git -C "$GITHUB_WORKSPACE" archive "$CANDIDATE_SHA" infra/terraform-stack/{envs/stack,modules} \
+      infra/terraform/{envs/stack,modules} | tar -xf - -C "$reviewed"
+    for dir in infra/terraform-stack/{envs/stack,modules}; do
+      diff -qr --no-dereference "$reviewed/$dir" "$GITHUB_WORKSPACE/$dir"
+      diff -qr "$reviewed/$dir" "$GITHUB_WORKSPACE/$dir"
+    done
+    rm -rf -- "$reviewed"
+  fi
   find -L . ../../modules "$TF_DATA_DIR" "$work/bundle" "$work/assets" ../../../terraform/test-diagnostic/supply.json -type f \
     ! -name '*.log' ! -name '.terraform.tfstate.lock.info' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
 }
@@ -177,7 +190,9 @@ capture() {
     while read -r cert; do
       aws acm describe-certificate --certificate-arn "$cert" --region "$(cut -d: -f4 <<< "$cert")" |
         jq -e --arg cert "$cert" '.Certificate | .CertificateArn==$cert and .Status=="ISSUED" and
-          .DomainName==("*."+env.BASE_DOMAIN) and (.KeyAlgorithm|IN("RSA_2048","EC_prime256v1"))'
+          .DomainName==("*."+env.BASE_DOMAIN) and
+          ((.KeyAlgorithm|IN("RSA_2048","EC_prime256v1")) or
+           (env.TARGET=="test" and env.OPERATION=="INSTALL" and .KeyAlgorithm=="RSA-2048"))'
     done < "$work/prior-certs"
   fi
 }
@@ -454,6 +469,14 @@ verify_outputs() {
     and .processor_api_id==obj("module.mtls_processor.aws_api_gateway_rest_api.this").id
     and .acl_api_id!=.processor_api_id
     and .keycloak_service_name==($prefix+"keycloak")
+    and (if env.TARGET=="test" and env.OPERATION=="INSTALL" and
+            any($objects[0][];.address=="module.keycloak.aws_lb.keycloak") then
+      obj("module.keycloak.aws_lb.keycloak") as $lb |
+      obj("aws_route53_record.auth_a") as $dns |
+      (.keycloak_alb_dns_name|type=="string" and length>0) and .keycloak_alb_dns_name==$lb.dns_name and
+      ($lb.zone_id|type=="string" and length>0) and $dns.zone_id==env.DNS_ZONE_ID and
+      ($dns.alias|length==1) and $dns.alias[0].zone_id==$lb.zone_id and $dns.alias[0].name==$lb.dns_name
+    else true end)
     and all(["acl","processor"][]; . as $n |
       $actual[$n+"_role_arn"]==("arn:aws:iam::"+env.AWS_ACCOUNT_ID+":role/"+$prefix+$n))
     and .version_read_arn==("arn:aws:execute-api:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":"+.acl_api_id+"/v1/GET/version")
