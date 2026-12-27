@@ -10,10 +10,10 @@ data "aws_route53_zone" "public" {
     postcondition {
       condition = (
         self.zone_id == var.dns_zone_id && self.private_zone == false &&
-        lower(trimsuffix(self.name, ".")) == "cloudio.click" &&
+        lower(trimsuffix(self.name, ".")) == var.base_domain &&
         var.base_domain == "${var.environment}.acq-sim.cloudio.click"
       )
-      error_message = "The selected ID must identify the public cloudio.click zone and the base domain must be ${var.environment}.acq-sim.cloudio.click."
+      error_message = "The selected ID must identify the public hosted zone for the selected environment's base domain."
     }
   }
 }

@@ -775,3 +775,58 @@ ac6f381b377a952cd1cb702f70070fa1c90bdb814bfef5ed438911127190e79b  .github/workfl
 4a17dc4ae36cd227fbb01d11f439ed5c4c74aebeb6fdc9fca5633c5f2fe414b6  .github/workflows/terraform.yml
 7f8d8e5df007116b44d29b35b3e0d2058757565631ee0f9518e3612c6b535f4b  docs/ai-sdlc/sources/imports/agent-workspace/acquiring_simulator_functional_guide.md
 ```
+
+### 2026-12-26 — Per-environment public hosted zone · PASS (local DNS delta only)
+
+**From / To / Intent:** ai-sdlc-security → ai-sdlc-coordinator, independent security review; OpenClaw native collector 0450e0cf-5621-4666-a2da-ed08375b60e6, observed gpt-6.3-astra. No unresolved BLOCKER or IMPORTANT in this scoped change. No approval of hosted execution, publication, merge, acceptance or activation.
+
+**Binding.** acquiring-simulator, /home/pazfernando/projects/acquiring-simulator, https://github.com/pazfernando/acquiring-simulator.git (1464183820). Coordinator/OpenCode supplied ownership and ancestry: fix/dns-zone-per-environment from protected main e7e1288a99d62a4e32cc35fac5d7db06b97acd08 (#48; reported tree equivalent to fd179625cc440d071a28c3028f96a1dbfc004b3e). Local file hashes below, not a new commit or Git inspection. Fernando Paz via Coordinator, 2026-12-26: only replace the shared parent check with the exact selected environment's public child; supersedes WORK_ITEM.md:425–428 parent assumption. Keep the TEST preview decision, owner-decisions.md and ADR-001.md 2026-12-26. Product context schema 1, engineering and acquiring both 0.1.1 draft-for-human-review. No Security-specific skill declared. ai-sdlc-acquiring-domain PASS for unchanged local requirements, not implementation. Operation A v0.5.1 limited baseline only; no payment, actor isolation, API, JWT or simulation change.
+
+**References.** Preserve WORK_ITEM.md §Requirements and semantic traceability verbatim by reference. Linear P-FER-1 FER-3 2026-12-23T19:24:43.966Z (FER-3-baseline.md:117). WI-ACQ-PROMOTION-001 (engineering:WorkItem) — engineering:hasSpecification → requirements.md (engineering:Specification) — engineering:statesRequirement → §9 AC05/AC12 (engineering:Requirement); promotion (engineering:Task) — engineering:implements → requirements.md (planned); workflow (engineering:Implementation) — engineering:constrainedBy → ADR-001.md (engineering:ArchitectureDecision). WI-ACQ-OBS-001 (engineering:WorkItem) — engineering:hasSpecification → FER-3 (engineering:Specification) — engineering:statesRequirement → R25 (engineering:Requirement); G5-12 (engineering:AcceptanceScenario) — engineering:illustrates → R25. This entry (engineering:Review) — engineering:assesses → requirements.md (engineering:Specification, DNS boundary only); this entry — engineering:usesEvidence → local results below (engineering:Evidence). No execution of G5-12 asserted.
+
+**Boundary.** A mistaken or substituted zone could direct service aliases or certificate validation to the wrong namespace. In infra/terraform-stack/envs/stack/dns.tf:1–19 the runner still requests the supplied ID and public status, checks ID syntax before lookup, then requires that returned ID, explicit false privacy flag, normalized full name and exact target base all agree. Only the returned name is lowercased and stripped of one terminal dot. No parent, suffix or shared-zone fallback. Fixed diagnostic text does not interpolate provider data. variables.tf:5–15 restricts environments and types. Seven alias records still consume the checked ID; SHA-256 from first record through EOF 1c2d459f5fa855cf7c37490b6be902fe1a022521805fe7a3a6a49268c1342f4a matches this report's prior DNS evidence at :321. Same certificate.tf hash: both wildcard challenges must match, CNAME scoped to exact base and checked zone, no overwrite, both validation consumers retained.
+
+- .github/workflows/terraform.yml:49–50,219–235,248,349–350,624–630 retains protected main, separate fixed TEST ID and base checks, test Environment, artifact provenance checks and locked preview. Hosted reviewer enforcement not tested. No workflow, state, IAM, dependency or network change. Approval by an eligible human before planning permits inspection only; a hosted preview would use a temporary native lock, not exercised here. No APPLY or PROD.
+- Baseline dns.tf SHA-256 fdaf019c29bc2a050383cf0c696e1837da1e2f2d9f5b2b063856a93a82d76c95 per handoff and WI:428. Reconstructed the old comparison, not historical bytes: reversing only the expression with sed | sha256sum yields a9f8790d019a8f1dd0c6a5c819972f17a0d449a871cc0aa93a9164169e7c694b, not the prior file. Historical diff scope comes from handoff; current message and surrounding controls reviewed directly. No claim of a byte-identical reconstruction or hosted root cause.
+
+**Executed.** pwd -P, sha256sum, targeted sed/grep and Python hashlib; env -i PATH=/usr/bin:/bin bwrap --unshare-all --die-with-parent --new-session, private proc/dev and tmpfs, read-only interpreter/libraries, Terraform and three inputs, no credentials, cloud CLI or checkout mount, CHECKPOINT_DISABLE=1. Python 3.12.3 -IB - asserted only lo and empty socket tables before Terraform. Bubblewrap 0.9.0; terraform version -json: 1.17.2 linux_amd64, no providers (binary dbfef0be43ba2117481be510d3b83a2d8cdfa6ae7ec69c5aeb04b3947956ff7e); terraform fmt -check /input/dns.tf rc 0. Initial disposable harness omitted certificate.tf:1 base_domain declaration; discarded incomplete runs and repeated with all types.
+
+- terraform console -no-color -var-file=case.tfvars.json in empty scratch with provider-free fixture.tf SHA-256 2437fd7634dc3a075225f2a10a4256b1d79134bbc372b88b115d0e827eb8f7ec. Evaluated jsonencode([local.env,local.pre,local.post,local.old]) against expected vectors. Extracted validation, precondition and postcondition, substituting self.* → var.lookup.* (zone_id/name string, private_zone bool); old substitutes "cloudio.click" for the name comparator RHS only. String inputs; synthetic IDs.
+- **64/64 vectors as expected (32 per environment).** Per target: four public child cases (plain, dot, uppercase, mixed case with dot) accepted now and refused before; historical public cloudio.click. accepted before, refused now. One additional matching alternate ID accepted by both: Terraform verifies consistency, not authorization; the separate TEST workflow pin matters. Twenty postcondition refusals including that parent, intermediate parent, opposite child, sibling, extra labels/prefix/suffix, double dot, space, empty name, private true/null, wrong/null returned ID, noncanonical/null/wrong bases and a complete opposite tuple under the original environment. Six ID precondition refusals (empty, bare Z, lowercase, punctuation, overlength, null) and one environment rejection (stage) per target. These guards matter even when the postcondition alone is true.
+- Two additional null-name probes (one per target): trimsuffix emitted Invalid function argument, no true result; console rc 0 with unknown output, not a boolean rejection or proof of provider lifecycle handling. No project Terraform, init, plan, provider lookup, real state, downloads or hosted checks.
+
+**Residuals.** Owner-reported TEST public child metadata and Coordinator-reported identical configured IDs across environments are not independent AWS evidence. One returned zone name cannot match both targets. PROD ID unknown: keep PROD disabled; before any separately authorized activation establish the exact public ID/name, ownership, delegation and collision evidence for that target and reverify affected controls. No ID inferred or setting changed. Run 52045650242 step 23 not rerun; the old comparison mismatch is reproduced locally, not proof of a hosted fix.
+
+Prior findings remain documentary (no canonical Finding/affects; see :549,592,746 and their exact paths/revisions): SEC-PROM-01/-03 NOT CLOSED for wider delivery, -04/-05 PARTIAL, -02 and -06 through -17 prior scoped CLOSED only; SEC-ADM-01 ADR tradeoff. No waiver or recertification. DevOps alignment reported complete; no hosted candidate scans supplied. CI declares Gitleaks 8.30.1, Trivy action 0.36.0 and CodeQL action 3.39.4; request exact candidate secret, dependency/IaC, SAST and applicable authorized DAST results via Coordinator for delivery. No clean-scan claim. MCP incomplete by policy; no MCP-backed validation. No Git/provider, service, credential, workflow or release actions.
+
+**Verified SHA-256 inputs** (security-review.md denotes preserved 199565-byte prefix):
+
+```
+79ca3257e1d69ec9b87f81e8a4fd7347f0e73bbf8a08cc368869881f9f0d677f  /home/pazfernando/.openclaw/workspace/shared/ontology/engineering.yaml
+53d880c16a457c0370eb0b1e914c0e701f3cf31d38f626e469dc3f2a01052ed0  AGENTS.md
+4966e117fa33330e4750f880ea2a2bade9552915b0befa27e7bde81f43c44e90  docs/ai-sdlc/README.md
+4892f1b34413f96e0a96cfa756c8f97ad64269c027e0c6c1733b7ffa85ae7825  docs/ai-sdlc/PROJECT.md
+b2cda64b9c7fc18bcf78749c581091cb0849e1c5bcf147be63f8fac079cbcd8c  docs/ai-sdlc/PRODUCT_CONTEXT.md
+31b88c4297402ba4852e8b10b9cfab904a533497addbe4e9e989cae5b25d6917  docs/ai-sdlc/PRODUCT_CONSTRAINTS.md
+c36de3ff225cb407d026a73d6b80c04793c2193589a8b8a514d446f4c66f5e06  ontology/acquiring.yaml
+a43c260549a2b06268085cc5dc3022f7328569576f001ec18cb43c9073a18124  docs/aws-operation-a.md
+03398b2badd17b062f08b007266717f11fb8191361ba79c2d7bc56a95d2352cb  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/WORK_ITEM.md
+807b2e4c3fc1962ae9812a72deec16a4a0020de3c563cdfe174014ee6ae3cceb  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/owner-decisions.md
+1c38ad467a059b6d2e5579ec09078c6e6a8f7e68d7364b807f82a984fb6e49c3  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/requirements.md
+e4a2fcbf966be7d675884427989950aa9d2f0b8c6e2c376449be539484ed8635  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/ADR-001.md
+7a1ca0e9ada65cee66eec18824a81caf0de68e518eadd3a829de8bfb0f420bb9  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/domain-review-20261226.md
+d2b159ec1199cd1d8141723e67c9700ce3676a6e2a0954e17b65fe59b2f3a792  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/security-review.md
+33cc2f6b998bf2be60dee4f8a94258959fbaf6a770247ba523984fa63ae5b4f1  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/operations.md
+dff8c50a2c7ca85da0c18973ec75bd60f1f231da824dd1655bc9f79268336ab3  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/trust.md
+39e3f71e2e82b17a9884d13e0baaf885d97a6f8682905f6e7b6b01224440e914  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/permissions.md
+7f4fa297ca89a332b5665ea90b0fe103b08fe17eb88f95eb9fb0e8f6cea4bf99  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/FER-3-baseline.md
+3f24e05ce2a4b39ae4d61f821214ea06b061dfbf5d1657c429dbbf87ec5ceaab  .github/workflows/ci.yml
+a3ab2320a792b5c08b6b121367e861b7e5097fe0eabe3a22ecb3caeb7f57ce21  .github/workflows/deploy-product.yml
+ac6f381b377a952cd1cb702f70070fa1c90bdb814bfef5ed438911127190e79b  .github/workflows/release-promotion.yml
+63ff85654eb4814e2a0f0bd96881d4d8a5e9efc20de9da8f0cf7f1dc4cf002f6  .github/workflows/terraform-checks.yml
+4a17dc4ae36cd227fbb01d11f439ed5c4c74aebeb6fdc9fca5633c5f2fe414b6  .github/workflows/terraform.yml
+7f8d8e5df007116b44d29b35b3e0d2058757565631ee0f9518e3612c6b535f4b  docs/ai-sdlc/sources/imports/agent-workspace/acquiring_simulator_functional_guide.md
+8b0cd710f1baeb944cabe5380b0af6327d48e86762214e62ad0eea71c0a20f8c  infra/terraform-stack/envs/stack/dns.tf
+ee4d84595d14439b35756c6f40455f96c207ff0a7341ffbc5be0c59e986f6258  infra/terraform-stack/envs/stack/variables.tf
+061fbf40d649a468f390f2f411eab4c77f6a8672d103b694c6b97f56ee18bfdf  infra/terraform-stack/envs/stack/certificate.tf
+```
