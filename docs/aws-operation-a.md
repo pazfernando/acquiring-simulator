@@ -2,6 +2,8 @@
 
 This is a synthetic CP authorization slice, not an AWS deployment or a certified network integration. See [PROJECT.md](ai-sdlc/PROJECT.md), [PRODUCT_CONTEXT.md](ai-sdlc/PRODUCT_CONTEXT.md) and the [architecture update](ai-sdlc/work-items/WI-ACQ-AUTH-001/aws-architecture-update.md) for execution facts, source routing and the approved scope.
 
+**27 December local checks — activation blocked.** Each REST root must map to its own API and `v1` deployment. Both expose only IAM-authenticated `POST /{proxy+}`; ACL additionally exposes IAM-authenticated `GET /version`. Check the processor → network → issuer function ARNs, including region, account and target qualifier. Check the Keycloak primary rollout and the running task's service, revision and image digest. These are technical checks, not browser acceptance or a purchase. See [current limits](ai-sdlc/work-items/WI-ACQ-PROMOTION-001/operations.md#installation-and-teardown).
+
 ## Build and test
 
 ```sh
@@ -17,17 +19,19 @@ export JAVA_HOME="$HOME/.local/opt/jdk-25"
 
 <a id="manual-test-terraform"></a>
 
-## TEST Terraform preview
+## TEST installation and manual teardown (local design, 27 December)
 
 ![TEST Operation A access and evidence paths](architecture/operation-a-test.png)
 
 [Editable TEST diagram](architecture/operation-a-test.mmd) · intended topology, not deployment evidence. All TEST AWS access is through protected GitHub Actions with the existing OIDC role. The direct SAM example below is a separate harness, never a TEST setup path.
 
-**Hosted execution requires separate authorization.** Merging can trigger a real [TEST preview](ai-sdlc/work-items/WI-ACQ-PROMOTION-001/operations.md#test-demo-preview-only-26-december-2026) after consent. Successful protected `main` push CI starts serialized `deploy-product.yml` automatically. One required human reviewer, possibly the initiator, must explicitly approve `test` before OIDC or planning.
+**Hosted execution requires separate authorization.** Successful protected `main` push CI starts serialized `deploy-product.yml` automatically. One eligible human reviewer, possibly the initiator, must explicitly approve **INSTALL** in `test` before OIDC or planning. This permits real changes; never reuse preview consent.
 
-After review, `terraform.yml` rechecks the tip, CI attempt and bundle before using the existing role. Existing nonempty TEST state is mandatory. Native locking creates and removes a transient S3 `.tflock`. The plan stays private on the runner and is discarded. Check drift separately from proposed changes, even on no-op.
+TEST INSTALL uses the shared `github-oidc` role without an IAM isolation audit. Native concurrency covers cooperating jobs only. Cross-target denial and exclusive writes are unverified. PROD and teardown readiness are independent of INSTALL.
 
-**Deferred delivery reference:** the manual routes, setup, APPLY and release instructions below do not apply to this preview. No installation or promotion is proven. PROD is disabled.
+After review, `terraform.yml` rechecks protections, tip, CI attempt, bundle and TEST settings before using the existing role. Existing encrypted TEST state is mandatory. Native locking creates and removes a transient S3 `.tflock`. The approved job inspects one private locked stack plan and applies those exact bytes once, even on no-op. The direct ZIP and console assets are the installation. Readiness and purchase-free smoke, including anonymous denial and signed GET `/version`, are mandatory. `DEPLOYED` does not establish browser acceptance.
+
+**Current authority:** [Operations and blockers](ai-sdlc/work-items/WI-ACQ-PROMOTION-001/operations.md#installation-and-teardown). Teardown alone is manual and destructive, one target per approval. PROD delivery remains disabled. Earlier manual deployment, second writer, staging and plan-transfer procedures below are historical references only.
 
 ### TEST delivery decision
 

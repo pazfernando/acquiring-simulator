@@ -1,5 +1,20 @@
 # WI-ACQ-PROMOTION-001 — Security design review: who may plan, approve and write
 
+## Implementation delta, 27 December (not a Security verdict)
+
+Review documents are not runtime inputs. The [local design](operations.md#installation-and-teardown) uses native run, ref, artifact, Environment and approval records. A previous failed run qualifies as a nonwriter only with no approvals and evidence that the INSTALL job was skipped or the initial CI completion check failed before any downstream work. Success, active work, missing pages or uncertain writes block another attempt.
+
+Under [§9 AC10](requirements.md), TEST INSTALL requests one native `test` review before PLAN. The approved job uses shared `github-oidc` without requiring an IAM isolation audit, exclusive-writer proof, a production tag or teardown readiness. Concurrency serializes cooperating writers only. Cross-target denial and exclusive writes remain unverified; teardown still refuses. PROD additionally lacks an isolated zone, verified tag publisher, accepted TEST generation and enforceable separate infrastructure authorization. Neither a comment nor a token supplies them.
+
+Use versioned backend state and the previous successful INSTALL job's immutable CI artifact for prior checks. Require a nonempty `RevisionId` per function and qualifier, stable through smoke. An unchanged function must retain its pre-APPLY revision. For new or updated functions, use the first verified post-APPLY read as the baseline. No real provider, hosted approval, writer exclusion or recovery behavior has been verified.
+
+
+The prior INSTALL lookup is TEST-only. PROD has no verified native installation and acceptance binding and refuses lookup. The local grant comparisons require ten statements in TEST and five in PROD, with the live-trace lifecycle statements absent from PROD. This distinction is not proof of PROD provenance.
+
+The [TEST INSTALL decision](owner-decisions.md#2026-12-27--test-demo-lambda-verification) accepts that an intervening revision before the first read can go undetected. Matching candidate code, configuration, behavior, versions, aliases and grants for all seven functions does not identify the writer. Separate attribution is not required for this demo. [Security E](security-review.md) remains a historical FAIL for SEC-PROM-19 at `6d50ae15d663f1c727db37d99026290a19dc5acc`.
+
+Plan inspection binds each REST deployment and `v1` stage to its own module's API and the stage to that deployment. Computed create links must reference the corresponding local resource ID. Live checks after installation remain necessary. Direct `stack-remove.sh` invocation now repeats the workflow's mandatory preflight before infrastructure reads or locks. The separate review check and the stop before protection release remain in depth.
+
 **Scope note (26 December 2026):** [ADR-001](ADR-001.md) defers the saved-plan design reviewed below. The [TEST preview](operations.md#test-demo-preview-only-26-december-2026) gates the PLAN job itself on `test` before federation. Its private runner plan never transfers. The temporary native S3 lock is the only intended write to AWS. Neither this review nor an Environment success verifies delivery or authorizes activation.
 
 **From / to / intent:** ai-sdlc-security → ai-sdlc-coordinator, early review of Fernando Paz’s 2026-12-23 delivery amendment §§1–9, AC01–13. OpenClaw / Codex, observed `openai/gpt-6.3-astra`, 2026-12-23. Local source inspection only.

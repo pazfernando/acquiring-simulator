@@ -1,6 +1,32 @@
 # Review and promote a tested release — WI-ACQ-PROMOTION-001
 
+## Installation and teardown
+
+**27 December 2026 · local implementation, activation blocked.** [ADR-001](ADR-001.md) and [§9](requirements.md) supersede the preview and conflicting material below. No run is authorized. Neither a merge nor preview `52050160163` supplies approval. See [trust boundaries](trust.md) and [permissions](permissions.md).
+
+**TEST INSTALL (§9 AC10):** The approved job uses the existing shared `github-oidc` role for PLAN and APPLY. Cross-target IAM denial and exclusive writing are unverified and are not admission requirements. INSTALL does not depend on PROD or teardown readiness.
+
+**Teardown remains blocked:** the shared identity has no independently verified cross-target denial or exclusive-writer boundary. Teardown also lacks durable recovery, historical ownership of table generations and object versions, and key scheduling authority. The disposable tree includes the tracked targets of all 23 links. Matching a current `TableId` twice detects recreation during review but cannot establish historical ownership. Never use current names alone to release protection.
+
+- INSTALL: protected current-main push CI → `deploy-product` → `terraform.yml`. In Review deployments verify the exact SHA, producer attempt, release and `test` before granting one explicit human approval, including by an eligible initiator. Approval permits writes. Reject stale or ambiguous attempts. Verify TEST identity, backend, existing encrypted state and resource ownership. Empty managed inventory or only unchanged `random_password.origin_verify` permits clean creation. Otherwise prove the full prior serving generation. One private locked plan, no drift, no adoption, no replacement or deletion, restricted same-owner code/alias/asset updates only. Apply those exact bytes once, including no-op. No plan transfer or staging. Native S3 lock creation and release are writes.
+- Verify state continuity, all seven functions, aliases and grants, issuer, storage, certificates, console, OIDC and anonymous/signed GET `/version`. Technical `DEPLOYED` still needs independent same-candidate browser acceptance, redacted live trace and seven-day HTTP recovery without additional claims or dispatches. Neither workflow submits a purchase.
+- TEARDOWN: only `teardown.yml` manual dispatch. Choose `test` on current protected main **or** `prod` on the authorized immutable protected stable tag. Type `DELETE test ALL DATA NO NEW BACKUPS` or `DELETE prod ALL DATA NO NEW BACKUPS` exactly. Review the target, ref, SHA, attempt and complete loss in a distinct native Environment approval. The run shares the target writer group through verification. PROD requires independently proven publisher identity, immutable tag, accepted TEST release and separate enforceable review of the exact infrastructure plan including exceptions. None is established by a comment. Never publish plan contents or state. PROD delivery stays disabled.
+- Only a disposable, hash-checked copy relaxes the six lifecycle guards. The reviewed delete-only graph excludes the backend, state history, delegation, hosted zones, GitHub identity and role, unrelated assets and external backups. Unlock only the four owned tables and remove enumerated, verified console versions/markers. No force cleanup, backup request, state surgery or retry. Data, history, demo users and the issuer key are lost. KMS scheduling, service retention and an empty state do not prove erasure. Verify remaining resources privately before a fresh installation.
+- Failure, cancellation, expiry, missing cleanup or partial results: freeze writers. Reconcile exact state versions, locks, survivor inventory, protections, service traffic and pending key deletion privately. Preserve any emergency state outside scratch; ephemeral runner loss may make it unavailable. Never force-unlock or overwrite state. Restore protections on survivors before normal use under separate authority. Renew evidence and use a fresh run, approval and plan; never rerun failed jobs.
+
+### Correction status — local checks only
+
+Clean creation also requires two successful, complete empty console-prefix listings under the authenticated account, before planning and again before apply. The backend owner provides the canonical owner comparison. Denial, truncation, ambiguous ownership or a match stops installation. This checks current account inventory only. It does not reserve the global name, show historical absence or exclude a concurrent writer.
+
+TEST checks the two backend transitions, API grant sources, target-specific environment maps and console destinations. Readiness includes both deployed REST method sets and root mappings, IAM, the running Keycloak image and the per-function checks, even after no-op. Under [§9 AC04–05/11](requirements.md), verify each function’s code, configuration, behavior, applicable versions, aliases and grants against the candidate and target. Require nonempty revisions stable through smoke. Compare unchanged functions with their pre-APPLY revisions and new or updated functions with their first verified post-APPLY revisions. TEST INSTALL requires no separate writer attribution; an intervening revision before that first read can go undetected.
+
+PROD removal refuses before release lookup. There is no accepted, immutable installed PROD record to compare with the selected release; never use the latest TEST bundle. Both targets require the WS authorizer grant. Only TEST has five additional lifecycle grants.
+
+**Standalone risk:** these scripts are internal workflow fragments. Direct invocation does not establish admission or authority. A removal helper can perform reads and acquire a state lock before its internal refusal. The apply helper consumes private runner files and depends on the surrounding workflow’s admission. Do not run either independently.
+
 ## TEST demo preview only (26 December 2026)
+
+Historical only. Do not use this consent for INSTALL.
 
 **Before publication:** a merge can trigger real AWS inspection after consent. Hosted execution is not authorized here. Successful protected `main` push CI automatically starts serialized `deploy-product` admission. Check the SHA, CI attempt and candidate in Actions. In **Review deployments**, an eligible required human reviewer (including the initiator) can reject or explicitly approve `test` for inspection only. No bypass, dispatch or second approval. Pending, expired or rejected requests cannot plan.
 
