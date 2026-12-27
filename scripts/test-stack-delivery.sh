@@ -872,7 +872,11 @@ aws() {
       if [[ $* == *--query* ]]; then echo "$owner"; else jq -n --arg o "$owner" '{Owner:{ID:$o},Buckets:[]}'; fi ;;
     "s3api head-object") echo '{"ContentLength":100,"ServerSideEncryption":"AES256"}' ;;
     "s3api get-bucket-ownership-controls") echo '{"OwnershipControls":{"Rules":[{"ObjectOwnership":"BucketOwnerEnforced"}]}}' ;;
-    "s3api list-object-versions") jq -n '{Versions:[{Key:env.TF_STATE_KEY,IsLatest:true,VersionId:"owned"}]}' ;;
+    "s3api list-object-versions")
+      jq '{Versions:[.]}' /tmp/owned-row |
+        if [[ -e /tmp/applied && $CASE != noop ]]; then
+          jq --slurpfile new /tmp/new-row '.Versions[0].IsLatest=false | .Versions=$new+.Versions'
+        else cat; fi ;;
     "s3api get-object")
       if [[ $3 == --bucket ]]; then cp "/fixture/console-ui/$8" "$9"; echo '{"VersionId":"owned"}'; return; fi
       local state=/tmp/empty serial=1
@@ -880,7 +884,22 @@ aws() {
       if [[ $CASE != noop && -e /tmp/applied ]]; then serial=2; fi
       jq --argjson serial "$serial" '{version:4,lineage:"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",serial:$serial,
         resources:[.values.root_module.resources[]|{mode,instances:[{attributes:.values}]}]}' "$state" > "${!#}"
-      echo '{"VersionId":"owned","ServerSideEncryption":"AES256"}' ;;
+      local id=owned
+      if [[ $serial == 2 ]]; then id=new; fi
+      if [[ ${scenario:-} == versioned-* ]]; then
+        local private=YQ==
+        if [[ -e /tmp/applied ]]; then
+          id=new
+          if [[ $scenario != versioned-identical ]]; then private=Yg==; fi
+          if [[ $scenario == versioned-advance ]]; then serial=2; fi
+        fi
+        jq --arg data "$private" --argjson serial "$serial" \
+          '.resources[0].instances[0].private=$data | .serial=$serial' "${!#}" > /tmp/version-state
+        mv /tmp/version-state "${!#}"
+      fi
+      jq -n --arg id "$id" --argjson size "$(wc -c < "${!#}")" \
+        '{Key:env.TF_STATE_KEY,IsLatest:true,VersionId:$id,ETag:("\""+$id+"\""),Size:$size}' > "/tmp/$id-row"
+      jq '{VersionId,ETag,ContentLength:.Size,ServerSideEncryption:"AES256"}' "/tmp/$id-row" ;;
     "acm describe-certificate") ready_aws "$@" | jq '.Certificate.KeyAlgorithm="RSA_2048"' ;;
     *) ready_aws "$@" ;;
   esac
@@ -914,6 +933,132 @@ curl() {
 }
 export -f review_api gh ready_aws basic_aws aws git terraform curl ready_curl
 echo '{"values":{"root_module":{"resources":[]}}}' > empty
+# Exercise the same workflow with a never-versioned state bucket. Console
+# objects still use the original versioned service double.
+declare -f aws gh terraform | sed -E 's/^(aws|gh|terraform) /original_\1 /' > original-services
+source original-services
+jq '.values.root_module.resources|=map(select(.type=="random_password")) |
+  .values.root_module.resources+=[{mode:"data",address:"data.aws_region.current",values:{}}]' installed > password
+terraform() {
+  if [[ ${scenario:-} == password* && $* == "show -json "*.raw && ! -e /tmp/applied ]]; then
+    cat /tmp/password
+  else original_terraform "$@"; fi
+}
+gh() {
+  if [[ $2 == */deploy-product.yml/runs?event=* ]]; then
+    echo lookup >> /tmp/lookups
+    if [[ $scenario == missing ]]; then echo '{"workflow_runs":[]}'; return; fi
+  fi
+  if [[ $2 == */runs/9/jobs* && $scenario == preview ]]; then
+    original_gh "$@" | jq '.jobs[0].name="TEST PLAN"'
+  else original_gh "$@"; fi
+}
+aws() {
+  if [[ ${scenario:-} == standard || $1 != s3api || " $* " != *" --bucket $TF_STATE_BUCKET "* ]]; then
+    if [[ $1 == s3api && $2 == list-buckets && $3 == --prefix ]]; then echo checked >> /tmp/absence; fi
+    original_aws "$@"
+    return
+  fi
+  local state=/tmp/state-fixture
+  if [[ $scenario == versioned-* ]]; then
+    # A new version can be written even when the plan was a no-op.
+    if [[ $2 == list-object-versions ]]; then CASE=create original_aws "$@"
+    else original_aws "$@"; fi
+    return
+  fi
+  if [[ $scenario == history* ]]; then
+    if [[ $2 == get-object && $* == *'--version-id prior '* ]]; then
+      jq '.serial=0' "$work/before.raw" > "${!#}"
+      jq -n --argjson size "$(wc -c < "${!#}")" \
+        '{VersionId:"prior",ETag:"\"prior\"",ContentLength:$size,ServerSideEncryption:"AES256"} |
+          if env.scenario=="history-prior-get" then .ETag="\"wrong\"" else . end'
+    elif [[ $2 == list-object-versions ]]; then
+      original_aws "$@" | jq --arg phase "$(wc -l < /tmp/trace)" '
+        (env.TF_STATE_KEY+".tflock") as $lock |
+        if env.scenario=="history-loss" and $phase=="2" then .Versions|=map(select(.IsLatest))
+        elif env.scenario=="history" or env.scenario=="history-loss" then .
+        else
+          .Versions+=[(.Versions[-1]|.IsLatest=false|.VersionId="prior"|.ETag="\"prior\"")] |
+          if env.scenario=="history-prior-id" then del(.Versions[-1].VersionId)
+          elif $phase=="0" then . else
+            .Versions+=[{Key:$lock,IsLatest:false,VersionId:"lock",ETag:"\"lock\"",Size:100}] |
+            .DeleteMarkers=[{Key:$lock,IsLatest:true,VersionId:("released"+$phase)}] |
+            if env.scenario=="history-preloss" then del(.Versions[-2])
+            elif env.scenario=="history-id" then del(.Versions[-2].VersionId)
+            elif env.scenario=="history-lock" then del(.Versions[-1].IsLatest)
+            elif env.scenario=="history-marker" then del(.DeleteMarkers[0].VersionId)
+            elif env.scenario=="history-error" then .Error={Code:"Denied"}
+            elif env.scenario=="history-truncated" then .IsTruncated=true
+            elif env.scenario=="history-etag" then .Versions[0].ETag="\"other\""
+            elif env.scenario=="history-size" then .Versions[0].Size+=1
+            elif env.scenario=="history-duplicate" then .Versions+= [.Versions[-2]]
+            else . end
+          end
+        end'
+    else original_aws "$@"; fi
+    return
+  fi
+  case $2 in
+    get-bucket-versioning)
+      case $scenario in
+        suspended) echo '{"Status":"Suspended"}' ;;
+        unknown) echo '{"Status":"unknown"}' ;;
+        malformed) echo '{' ;;
+        multiple) echo '{} {}' ;;
+        denied) echo '{}'; echo private-error >&2; return 1 ;;
+        enabled-null) echo '{"Status":"Enabled"}' ;;
+        empty) return 0 ;;
+        switched) if [[ -s /tmp/trace ]]; then echo '{"Status":"Enabled"}'; else echo '{}'; fi ;;
+        *) echo '{}' ;;
+      esac ;;
+    head-object)
+      original_aws s3api get-object --region "$TF_STATE_REGION" "$state" >/dev/null
+      if [[ $scenario == password* && ! -e /tmp/applied ]]; then
+        jq --slurpfile p /tmp/password '.resources=[{mode:"managed",instances:[{attributes:$p[0].values.root_module.resources[0].values}]}]' \
+          "$state" > "$state.new"
+        mv "$state.new" "$state"
+      fi
+      if [[ $scenario == mutated && -s /tmp/trace || $scenario == same-serial && -e /tmp/applied ]]; then
+        echo >> "$state"
+      fi
+      jq -n --argjson size "$(wc -c < "$state")" '{ETag:"\"tag\"",ContentLength:$size,ServerSideEncryption:"AES256"}' ;;
+    get-object)
+      if [[ $scenario == enabled-null ]]; then original_aws "$@" | jq '.VersionId="null"'; return; fi
+      [[ $* == *'--if-match "tag" '* ]] || return 1
+      cp "$state" "${!#}"
+      jq -n --argjson size "$(wc -c < "$state")" '{ETag:"\"tag\"",ContentLength:$size,ServerSideEncryption:"AES256",
+        VersionId:(if env.scenario=="empty" then null else "null" end)} |
+        if env.scenario=="short" then .ContentLength+=1 elif env.scenario=="version" then .VersionId="owned" else . end' ;;
+    list-object-versions)
+      jq -n --argjson size "$(wc -c < "$state")" --argjson planned "$([[ -s /tmp/trace ]] && echo true || echo false)" '
+        {Versions:[{Key:env.TF_STATE_KEY,IsLatest:true,VersionId:"null",Size:$size,ETag:"\"tag\""}]} |
+        if env.scenario=="lock" then .Versions+=[{Key:(env.TF_STATE_KEY+".tflock"),IsLatest:true}]
+        elif (env.scenario|startswith("never-")) and $planned then
+          (env.TF_STATE_KEY+".tflock") as $lock |
+          if env.scenario!="never-marker" then .Versions+=[{Key:$lock,IsLatest:false,VersionId:"lock",ETag:"\"lock\"",Size:100}] else . end |
+          if env.scenario!="never-version" then .DeleteMarkers=[{Key:$lock,IsLatest:true,VersionId:"released"}] else . end
+        elif env.scenario=="duplicate" then .Versions+=.Versions
+        elif env.scenario=="deleted" then .DeleteMarkers=[{Key:env.TF_STATE_KEY}]
+        elif env.scenario=="truncated" then .IsTruncated=true
+        elif env.scenario=="etag" then .Versions[0].ETag="other" else . end' ;;
+    *) original_aws "$@" ;;
+  esac
+}
+export -f original_aws original_gh original_terraform aws gh terraform
+(
+  touch federated
+  mkdir "$work"
+  export CASE=create
+  for scenario in suspended unknown malformed multiple denied short version enabled-null lock duplicate deleted truncated etag; do
+    export scenario
+    reject bash -euo pipefail -c 'source scripts/stack-checks.sh; snapshot before'
+  done
+  export scenario=empty
+  TARGET=prod reject bash -euo pipefail -c 'source scripts/stack-checks.sh; snapshot before'
+  OPERATION=TEARDOWN reject bash -euo pipefail -c 'source scripts/stack-checks.sh; snapshot before'
+  rm -rf "$work" federated
+)
+echo 'state mode, read, version, lock, listing and scope refusals passed'
 mkdir steps
 awk '
   /^      - / {active=0; dir="."; key=($2~/^&/?substr($2,2):++n)
@@ -928,7 +1073,16 @@ awk '
 ' /src/workflows/{deploy-product,terraform}.yml > sequence
 [[ $(grep -cx '    environment: test' /src/workflows/terraform.yml) == 1 ]]
 grep -q '^    needs: admission$' /src/workflows/terraform.yml
-for CASE in absent rejected unsafe stale create noop; do
+for trial in absent rejected unsafe stale create noop create:history create:history-loss create:empty create:password noop:unversioned \
+  create:never-{version,marker,both} create:history-{released,preloss,id,lock,marker,error,truncated,etag,size,duplicate} \
+  create:history-prior-{id,get} \
+  noop:versioned-{identical,advance,private} \
+  noop:preview noop:missing create:denied create:mutated create:switched noop:same-serial create:password-change; do
+  CASE=${trial%%:*}
+  export scenario=standard
+  if [[ $trial == *:* ]]; then scenario=${trial#*:}; fi
+  : > lookups
+  : > absence
   export CASE REVIEW=approved
   unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN CANDIDATE ARCHIVE_SHA256 MANIFEST_SHA256 CI_RUN_ID ARTIFACT_ID PRODUCER_ATTEMPT
   [[ $CASE != absent && $CASE != rejected ]] || REVIEW=$CASE
@@ -941,6 +1095,12 @@ for CASE in absent rejected unsafe stale create noop; do
       .output_changes[].actions=["no-op"]
     elif env.CASE=="unsafe" then .resource_changes[0].change.actions=["delete","create"] else . end' \
     full > proposed
+  if [[ $scenario == password* ]]; then
+    jq '(.resource_changes[]|select(.type=="random_password").change)|=
+      (.actions=["no-op"]|.after_unknown={}|if env.scenario=="password-change" then .after.result="changed" else . end|.before=.after)' \
+      proposed > adjusted
+    mv adjusted proposed
+  fi
   failed=''
   while read -r step; do
     if [[ $step == federate ]]; then
@@ -955,10 +1115,29 @@ for CASE in absent rejected unsafe stale create noop; do
       export CANDIDATE="$(sed -n 's/^candidate=//p' output)" WORKSPACE_ID="$(sed -n 's/^identity=//p' output)"
     fi
   done < sequence
-  echo "INSTALL $CASE: ${failed:-completed}"
+  echo "INSTALL $trial: ${failed:-completed}"
   if [[ -n $failed ]]; then
     while read -r step; do bash -eo pipefail "steps/$step"; done < cleanup-steps
   fi
+  [[ ! -e $work ]]
+  case $scenario in
+    empty|password) [[ ! -s lookups && $(wc -l < absence) == 2 ]] ;;
+    unversioned) [[ $(wc -l < lookups) == 2 ]] ;;
+    preview|missing) [[ -n $failed && ! -s trace && ! -e applied ]]
+      grep -q 'Prior successful TEST INSTALL or immutable release missing or invalid' step-log
+      continue ;;
+    denied) [[ -n $failed && ! -s trace && ! -e applied ]]
+      grep -qx '::error::TEST INSTALL: S3 state or backend verification failed.' step-log
+      continue ;;
+    mutated|switched|password-change) [[ -n $failed && $(cat trace) == plan && ! -e applied ]]; continue ;;
+    same-serial|history-loss) [[ -n $failed && -e applied && ! -e probed ]]; continue ;;
+    versioned-private) [[ -n $failed && $(cat trace) == $'plan\napply' && -e applied && ! -e probed ]]
+      grep -q 'Apply or resulting state continuity not verified' step-log
+      continue ;;
+    history-released) ;;
+    history-prior-id|history-prior-get) [[ -n $failed && ! -s trace && ! -e applied ]]; continue ;;
+    never-*|history-*) [[ -n $failed && $(cat trace) == plan && ! -e applied ]]; continue ;;
+  esac
   case $CASE in
     absent|rejected) [[ $failed == authority && ! -e federated && ! -s trace ]] ;;
     unsafe) grep -qx inspect "steps/$failed"; grep -q 'replace 1' summary; [[ $(cat trace) == plan && ! -e applied ]] ;;

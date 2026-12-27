@@ -9,32 +9,120 @@ state_api() {
   shift
   aws s3api "$action" --region "$TF_STATE_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --bucket "$TF_STATE_BUCKET" "$@"
 }
+test_install() { [[ $TARGET == test && $OPERATION == INSTALL ]]; }
+
+# A null version is not a historical receipt. Bind this read to HEAD and
+# corroborate the current object against the CLI's complete paginated list.
+read_unversioned() {
+  local base="$work/$1" etag digest
+  state_api head-object --key "$TF_STATE_KEY" > "$base.head"
+  etag=$(jq -esr 'select(length==1)|.[0].ETag|strings|select(test("^\"[^\"[:cntrl:]]+\"\\z"))' "$base.head")
+  state_api get-object --key "$TF_STATE_KEY" --if-match "$etag" "$base.raw" > "$base.get"
+  digest=$(hash "$base.raw")
+  jq -esS --slurpfile head "$base.head" --arg sha "$digest" --argjson size "$(wc -c < "$base.raw")" '
+    def verified: (.VersionId==null or .VersionId=="null") and
+      (.ServerSideEncryption|IN("AES256","aws:kms")) and
+      ((has("DeleteMarker")|not) or .DeleteMarker==false) and (has("Error")|not) and
+      .ContentLength==$size and $size>0;
+    select(length==1)|.[0]|select(verified and ($head[0]|verified) and
+      .ETag==$head[0].ETag and .ServerSideEncryption==$head[0].ServerSideEncryption) |
+    .VersionId="null" | .sha256=$sha' "$base.get" > "$base.meta"
+  install_history "$1" Unversioned
+}
+install_history() {
+  local base="$work/$1"
+  state_api list-object-versions --prefix "$TF_STATE_KEY" > "$base.history"
+  jq -es --arg mode "$2" --slurpfile m "$base.meta" --argjson size "$(wc -c < "$base.raw")" '
+    def id: type=="string" and test("^[^[:space:][:cntrl:]]+\\z");
+    def tag: type=="string" and test("^\"[^\"[:cntrl:]]+\"\\z");
+    def row: (has("Error")|not) and (.Key|startswith(env.TF_STATE_KEY)) and
+      (.VersionId|id) and (.IsLatest|type=="boolean");
+    env.TF_STATE_KEY as $k | ($k+".tflock") as $lock |
+    select(length==1)|.[0] | (has("Error")|not) and
+    ((has("IsTruncated")|not) or .IsTruncated==false) and .NextToken==null and
+    .NextKeyMarker==null and .NextVersionIdMarker==null and
+    ((has("Prefix")|not) or .Prefix==$k) and ((has("Name")|not) or .Name==env.TF_STATE_BUCKET) and
+    ((has("CommonPrefixes")|not) or .CommonPrefixes==[]) and
+    (.Versions|type=="array") and
+    ((has("DeleteMarkers")|not) or (.DeleteMarkers|type=="array")) and
+    all(.DeleteMarkers[]?; row and .Key!=$k and $mode=="Enabled") and
+    all(.Versions[]; row and (.ETag|tag) and (.Size|type=="number" and .>=0 and .==floor) and
+      (if $mode=="Unversioned" then .VersionId=="null" and .IsLatest and .Key!=$lock
+       else .Key!=$lock or .IsLatest==false end)) and
+    ((.Versions + .DeleteMarkers) | group_by(.Key) |
+      all(.[]; length==(unique_by(.VersionId)|length) and (map(select(.IsLatest))|length==1))) and
+    ($m|length==1) and ($m[0]|(has("Error")|not) and
+      ((has("DeleteMarker")|not) or .DeleteMarker==false) and .ContentLength==$size and $size>0) and
+    ([.Versions[]|select(.Key==$k)] | .[0] |
+      .IsLatest==true and .VersionId==$m[0].VersionId and .ETag==$m[0].ETag and .Size==$size)' "$base.history"
+
+  # Only exact state versions are immutable evidence. PLAN and APPLY churn locks.
+  if [[ $2 == Enabled ]]; then
+    jq '[.Versions[]|select(.Key==env.TF_STATE_KEY)|{VersionId,ETag,Size}]' "$base.history" > "$base.state-versions"
+    if [[ $1 == current ]]; then
+      cmp "$work/before.state-versions" "$base.state-versions"
+    elif [[ $1 == after ]]; then
+      jq -e --slurpfile old "$work/before.state-versions" '($old[0] - .)==[]' "$base.state-versions"
+    fi
+  fi
+}
 snapshot() {
-  local out=$1
+  local out=$1 mode=Enabled failure='Target identity or zone verification failed.'
   aws sts get-caller-identity | jq -e '
     .Account==env.AWS_ACCOUNT_ID and .Arn==("arn:aws:sts::"+.Account+":assumed-role/"+(env.AWS_ROLE_ARN|split("/")|last)+"/terraform-"+env.TARGET+"-plan")'
   aws route53 get-hosted-zone --id "$DNS_ZONE_ID" | jq -e '
     .HostedZone | .Id==("/hostedzone/"+env.DNS_ZONE_ID) and .Config.PrivateZone==false
       and (.Name|ascii_downcase|rtrimstr("."))==env.BASE_DOMAIN'
+  failure='S3 state or backend verification failed.'
   state_api get-bucket-location | jq -e 'has("LocationConstraint") and (.LocationConstraint//"us-east-1")==env.TF_STATE_REGION'
   state_api get-bucket-encryption | jq -e '.ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm|IN("AES256","aws:kms")'
   state_api get-bucket-ownership-controls | jq -e '.OwnershipControls.Rules==[{ObjectOwnership:"BucketOwnerEnforced"}]'
-  state_api get-bucket-versioning | jq -e '.Status=="Enabled"'
+  if test_install; then
+    state_api get-bucket-versioning > "$work/$out.versioning"
+    if [[ ! -s $work/$out.versioning ]]; then
+      mode=Unversioned
+    else
+      mode=$(jq -esr 'select(length==1)|.[0]|
+        if .=={} then "Unversioned"
+        elif .Status=="Enabled" and (del(.Status,.MFADelete)=={}) and
+          ((has("MFADelete")|not) or (.MFADelete|IN("Enabled","Disabled"))) then "Enabled"
+        else empty end' "$work/$out.versioning")
+    fi
+    echo "$mode" > "$work/$out.mode"
+    if [[ $out != before ]]; then cmp "$work/before.mode" "$work/$out.mode"; fi
+  else
+    state_api get-bucket-versioning | jq -e '.Status=="Enabled"'
+  fi
   state_api get-public-access-block | jq -e '.PublicAccessBlockConfiguration |
     .BlockPublicAcls and .IgnorePublicAcls and .BlockPublicPolicy and .RestrictPublicBuckets'
-  state_api get-object --key "$TF_STATE_KEY" "$work/$out.raw" > "$work/$out.meta"
-  jq -e '(.VersionId|type=="string" and length>0 and .!="null") and
-    (.ServerSideEncryption|IN("AES256","aws:kms")) and .DeleteMarker!=true' "$work/$out.meta"
-  state_api list-object-versions --prefix "$TF_STATE_KEY" > "$work/$out.history"
-  jq -e --slurpfile m "$work/$out.meta" '
-    all(.Versions[]; .Key!=(env.TF_STATE_KEY+".tflock") or .IsLatest!=true) and
-    all(.DeleteMarkers[]?; .Key!=env.TF_STATE_KEY) and
-    ([.Versions[]|select(.Key==env.TF_STATE_KEY and .IsLatest)]|length==1 and .[0].VersionId==$m[0].VersionId)' "$work/$out.history"
+  if [[ $mode == Unversioned ]]; then
+    read_unversioned "$out"
+  else
+    state_api get-object --key "$TF_STATE_KEY" "$work/$out.raw" > "$work/$out.meta"
+    jq -e '(.VersionId|type=="string" and length>0 and .!="null") and
+      (.ServerSideEncryption|IN("AES256","aws:kms")) and .DeleteMarker!=true' "$work/$out.meta"
+    if test_install; then
+      install_history "$out" Enabled
+    else
+      state_api list-object-versions --prefix "$TF_STATE_KEY" > "$work/$out.history"
+      jq -e --slurpfile m "$work/$out.meta" '
+        all(.Versions[]; .Key!=(env.TF_STATE_KEY+".tflock") or .IsLatest!=true) and
+        all(.DeleteMarkers[]?; .Key!=env.TF_STATE_KEY) and
+        ([.Versions[]|select(.Key==env.TF_STATE_KEY and .IsLatest)]|length==1 and .[0].VersionId==$m[0].VersionId)' "$work/$out.history"
+    fi
+  fi
+  failure='State or managed inventory invalid.'
+  if test_install; then jq -es 'length==1' "$work/$out.raw"; fi
   jq -e '.version==4 and (.lineage|test("^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$")) and
     (.serial|type=="number" and .>=0 and .==floor) and (.resources|type=="array") and
     all(.resources[]; (.mode=="data" or .mode=="managed") and (.instances|type=="array") and
       all(.instances[]; .deposed==null and .status==null and (.attributes|type=="object")))' "$work/$out.raw"
   terraform show -json "$work/$out.raw" > "$work/$out.json"
+  if test_install; then
+    jq -es 'length==1 and (.[0]|type=="object" and
+      ((.format_version|type=="string") or (.values|type=="object")) and
+      ((has("values")|not) or (.values|type=="object")))' "$work/$out.json"
+  fi
   jq '[.values.root_module|recurse(.child_modules[]?)|.resources[]?|select(.mode=="managed")]' "$work/$out.json" > "$work/$out.objects"
   jq -e --slurpfile r "$work/$out.raw" 'length==([$r[0].resources[]|select(.mode=="managed")|.instances[]]|length)' "$work/$out.objects"
 }
@@ -52,20 +140,35 @@ console_absent() {
     jq -es --arg owner "$owner" 'length==1 and (.[0]|.Owner.ID==$owner and .Buckets==[] and
       .ContinuationToken==null and .NextToken==null and (.IsTruncated//false)==false)'
 }
+clean_start() {
+  jq -e 'length==0 or (length==1 and .[0].address=="random_password.origin_verify" and
+    (.[0].values.result|type=="string" and length>0))' "$work/before.objects"
+}
 capture() {
   snapshot before
   local previous
   previous=$(jq -r '[.Versions[]|select(.Key==env.TF_STATE_KEY and .IsLatest==false)][0].VersionId//empty' "$work/before.history")
   if [[ -n $previous ]]; then
-    state_api get-object --key "$TF_STATE_KEY" --version-id "$previous" "$work/previous.raw" |
-      jq -e --arg id "$previous" '.VersionId==$id and (.ServerSideEncryption|IN("AES256","aws:kms"))'
+    if test_install; then
+      state_api get-object --key "$TF_STATE_KEY" --version-id "$previous" "$work/previous.raw" > "$work/previous.meta"
+      jq -es --slurpfile versions "$work/before.state-versions" --argjson size "$(wc -c < "$work/previous.raw")" '
+        select(length==1)|.[0]|(has("Error")|not) and ((has("DeleteMarker")|not) or .DeleteMarker==false) and
+        (.ServerSideEncryption|IN("AES256","aws:kms")) and .ContentLength==$size and
+        {VersionId,ETag,Size:$size}==$versions[0][1]' "$work/previous.meta"
+      jq -es 'length==1 and (.[0]|.version==4 and (.serial|type=="number" and .>=0 and .==floor))' "$work/previous.raw"
+    else
+      state_api get-object --key "$TF_STATE_KEY" --version-id "$previous" "$work/previous.raw" |
+        jq -e --arg id "$previous" '.VersionId==$id and (.ServerSideEncryption|IN("AES256","aws:kms"))'
+    fi
     jq -e --slurpfile prior "$work/previous.raw" '.lineage==$prior[0].lineage and
       (.serial>$prior[0].serial or .==$prior[0])' "$work/before.raw"
   fi
   inputs > "$work/inputs"
-  if jq -e 'length==0 or (length==1 and .[0].address=="random_password.origin_verify" and
-      (.[0].values.result|type=="string" and length>0))' "$work/before.objects"; then
+  if clean_start; then
     [[ $remove == false ]]
+    if test_install; then
+      jq -e 'all(.[]; .type=="random_password" and .provider_name=="registry.terraform.io/hashicorp/random")' "$work/before.objects"
+    fi
     console_absent
   else
     generation before
@@ -89,6 +192,13 @@ inspect() {
   zip=$(jq -er .sha256_b64 "$work/bundle/lambda/artifact-manifest.json")
   jq -e --arg zip "$zip" --arg prefix "$prefix" --arg bucket "$bucket" --argjson remove "$remove" \
     --slurpfile before "$work/before.json" -f "$GITHUB_WORKSPACE/scripts/stack-effects.jq" "$work/plan.json"
+  if [[ $remove == false && $TARGET == test && $OPERATION == INSTALL ]]; then
+    jq -e --slurpfile old "$work/before.json" '
+      .resource_changes as $changes |
+      all($old[0].values.root_module.resources[]?|select(.address=="random_password.origin_verify");
+        .values.result as $secret | any($changes[]; .address=="random_password.origin_verify" and
+          .change.actions==["no-op"] and .change.before.result==$secret))' "$work/plan.json"
+  fi
   # Require the expanded inventory to agree across native representations.
   jq -cS '[.resource_changes[]|select(.mode=="managed")|{address,type,provider_name}]|sort_by(.address)' "$work/plan.json" > "$work/inventory"
   jq -e --argjson remove "$remove" --slurpfile old "$work/before.json" --slurpfile inv "$work/inventory" '
@@ -107,17 +217,32 @@ unchanged() {
 apply_checked() {
   unchanged
   if [[ $remove == false ]]; then
-    if jq -e 'length>1' "$work/before.objects"; then generation before; else console_absent; fi
+    if clean_start; then
+      console_absent
+    else
+      generation before
+    fi
     [[ $(hash "$work/bundle/release-manifest.json") == "$MANIFEST_SHA256" ]]
     [[ $(hash "$work/release.zip") == "$ARCHIVE_SHA256" ]]
   fi
   (cd "$GITHUB_WORKSPACE" && bash scripts/stack-authority.sh)
   inputs | cmp "$work/inputs" -
+  local failure='Apply or resulting state continuity not verified.'
   apply_once
   snapshot after
   jq -e --slurpfile old "$work/before.raw" --slurpfile plan "$work/plan.json" '
     .lineage==$old[0].lineage and .serial>=$old[0].serial and (.serial>$old[0].serial or
     all($plan[0].resource_changes[]; .change.actions==["no-op"]))' "$work/after.raw"
+  if test_install; then
+    jq -e --slurpfile old "$work/before.objects" '
+      . as $after | all($old[0][]|select(.address=="random_password.origin_verify");
+        .values.result as $secret | any($after[]; .address=="random_password.origin_verify" and
+          .values.result==$secret))' "$work/after.objects"
+    local advanced
+    advanced=$(jq --slurpfile old "$work/before.raw" '.serial>$old[0].serial' "$work/after.raw")
+    if [[ $advanced != true ]]; then cmp "$work/before.raw" "$work/after.raw"; fi
+    if [[ $(< "$work/before.mode") == Unversioned ]]; then return; fi
+  fi
   jq -e --slurpfile old "$work/before.history" '
     [.Versions[]|select(.Key==env.TF_STATE_KEY)|.VersionId] as $ids |
     all($old[0].Versions[]|select(.Key==env.TF_STATE_KEY); .VersionId as $v|$ids|index($v)!=null)' "$work/after.history"
@@ -198,7 +323,8 @@ generation() {
   [[ $phase != installed ]] || objects="$work/after.objects"
   if [[ $phase == before ]]; then
     # Do not use a consensus of live hashes as a release record.
-    local candidate id
+    local candidate id failure='Prior successful TEST INSTALL or immutable release missing or invalid.'
+    if test_install && [[ -f $work/current.mode ]]; then [[ -s $work/installed-release ]]; fi
     prior_release
     candidate=$(jq -er .candidate "$work/installed-release")
     id=${candidate#*:}
@@ -214,11 +340,14 @@ generation() {
     [[ $(wc -l < "$work/prior-files") == 15 && $(sort -u "$work/prior-files" | wc -l) == 15 ]]
     while read -r file; do
       [[ $file =~ ^[a-zA-Z0-9./_-]+$ && $file != *..* ]]
+      failure='Prior console asset verification failed.'
       unzip -p "$work/prior-console" "$file" | aws_asset_compare "$file" "$objects"
     done < "$work/prior-files"
+    failure='Prior successful TEST INSTALL or immutable release missing or invalid.'
     unzip -p "$work/prior.zip" lambda/lambda.zip > "$work/prior-lambda"
     [[ $(hash "$work/prior-lambda") == "$(jq -er .packages.lambda.sha256 "$work/prior")" ]]
     digest=$(openssl dgst -sha256 -binary "$work/prior-lambda" | base64 -w0)
+    failure='Prior serving generation not verified.'
   else
     digest=$(jq -er .sha256_b64 "$work/bundle/lambda/artifact-manifest.json")
   fi
