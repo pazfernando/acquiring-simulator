@@ -66,11 +66,11 @@ resource "aws_sfn_state_machine" "idle" {
       Sweeps = {
         Type = "Parallel"
         Branches = [for delay in [0, 15, 30, 45] : {
-          StartAt = delay == 0 ? "Sweep" : "Wait"
+          StartAt = delay == 0 ? "Sweep${delay}" : "Wait${delay}"
           States = merge(delay == 0 ? {} : {
-            Wait = { Type = "Wait", Seconds = delay, Next = "Sweep" }
+            "Wait${delay}" = { Type = "Wait", Seconds = delay, Next = "Sweep${delay}" }
             }, {
-            Sweep = {
+            "Sweep${delay}" = {
               Type           = "Task"
               Resource       = "arn:aws:states:::lambda:invoke"
               TimeoutSeconds = 18
@@ -79,10 +79,10 @@ resource "aws_sfn_state_machine" "idle" {
                 Payload      = { task = "idle-revocation" }
               }
               Output = true
-              Catch  = [{ ErrorEquals = ["States.ALL"], Output = false, Next = "Missed" }]
+              Catch  = [{ ErrorEquals = ["States.ALL"], Output = false, Next = "Missed${delay}" }]
               End    = true
             }
-            Missed = { Type = "Pass", End = true }
+            "Missed${delay}" = { Type = "Pass", End = true }
           })
         }]
         Next = "Check"
