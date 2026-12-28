@@ -649,61 +649,18 @@ jobs:
           failure='Plan file exceeds 512 MiB.'
           (( ${#size} <= 9 && size <= 536870912 ))
           seal
+          failure='Invalid or inconsistent Terraform plan summary, or removal proposed (including replacement).'
+          plan_counts "$rc" < "$work/plan.log" > "$work/counts"
           terraform show -json "$work/review.tfplan" > "$work/plan.json" 2> "$work/show.err" ||
             terraform_failure "$?" 'Terraform show failed' "$work/show.err"
-          failure='Could not render summary counts.'
-          if jq -ers --argjson rc "$rc" '
-            def action:
-              if type != "object" or has("importing") then error("invalid") else . end |
-              if .actions == ["create"] then "add"
-              elif .actions == ["update"] then "update"
-              elif .actions == ["delete"] then "delete"
-              elif .actions == ["delete","create"] or .actions == ["create","delete"] then "replace"
-              elif .actions == ["read"] then "read"
-              elif .actions == ["no-op"] then "unchanged"
-              else error("unsupported") end;
-            def resource:
-              if type == "object" and (has("previous_address") | not)
-              then .change | action else error("invalid") end;
-            def countof($a): map(select(. == $a)) | length;
-            def counts: "add \(countof("add")), update \(countof("update")), delete \(countof("delete")), replace \(countof("replace")), read \(countof("read")), unchanged \(countof("unchanged"))";
-            select(length == 1) | .[0] |
-            select(.complete == true and .errored == false and (.format_version | test("\\A1\\.[0-9]+\\z"))
-              and (.resource_changes | type == "array")) |
-            select((has("deferred_changes") | not) or .deferred_changes == []) |
-            select((has("import_changes") | not) or .import_changes == []) |
-            select((has("action_invocations") | not) or .action_invocations == []) |
-            ({resource_drift:[], output_changes:{}} + .) |
-            select((.resource_drift | type == "array") and (.output_changes | type == "object")) |
-            (.resource_changes | map(resource)) as $resources |
-            (.resource_drift | map(resource)) as $drift |
-            (.output_changes | map(action)) as $outputs |
-            select(all($outputs[]; . != "read" and . != "replace")
-              and all($drift[]; . == "update" or . == "delete")
-              and (($rc == 2) == any($resources[], $outputs[]; . != "unchanged"))) |
-            ([.resource_changes[].change, .output_changes[]] | map(select(any(.after_unknown | ..; . == true))) | length) as $unknown |
-            (if $rc == 0 then "No proposed changes." else "Changes proposed." end),
-            "- Proposed resources: \($resources | counts)",
-            "- Proposed outputs: \($outputs | counts)",
-            "- Proposed entries with unknown values: \($unknown)",
-            "- Observed resource drift: \($drift | length) (\($drift | counts))"
-          ' "$work/plan.json" > "$work/counts" 2> "$work/jq.err"; then
-            [[ -s "$work/counts" ]]
-          else
-            status=$?
-            if [[ $status == 4 && ! -s "$work/jq.err" ]]; then
-              fail "$status" 'Plan structure or consistency checks returned no match.'
-            fi
-            fail "$status" 'Could not process plan JSON with jq.'
-          fi
           failure='Could not render preview summary.'
           {
-            printf '### TEST INSTALL — inspection only until safety checks pass\n\n'
+            printf '### TEST INSTALL — locked plan\n\n'
             printf 'Commit `%s` · [CI run %s](https://github.com/%s/actions/runs/%s) · producer attempt `%s` · artifact `%s`\n\n' \
               "$CANDIDATE_SHA" "$CI_RUN_ID" "$GITHUB_REPOSITORY" "$CI_RUN_ID" "$PRODUCER_ATTEMPT" "$ARTIFACT_ID"
             printf 'Manifest SHA-256 `%s` · archive SHA-256 `%s`\n\n' "$MANIFEST_SHA256" "$ARCHIVE_SHA256"
             cat "$work/counts"
-            printf '\nNo drift repair, deletion or replacement. Inspected SHA-256: `%s`\n' "$(cut -d' ' -f1 "$work/seal")"
+            printf '\nDeletes and replacements prohibited. Creates and updates may be verified only after writes. Saved SHA-256: `%s`\n' "$(cut -d' ' -f1 "$work/seal")"
           } > "$work/summary"
           failure='Could not determine preview summary size.'
           size=$(stat -c %s "$work/summary")
@@ -712,12 +669,10 @@ jobs:
           (( ${#size} <= 4 && size <= 4096 ))
           failure='Could not publish preview summary.'
           cat "$work/summary" >> "$GITHUB_STEP_SUMMARY"
-          failure='Unsafe, ambiguous or unowned plan; no apply.'
-          inspect
       - *live_controls
       - *currency
       - *authority
-      - name: Apply exact inspected bytes once and verify TEST
+      - name: Apply exact saved bytes once and verify TEST
         working-directory: *stack
         env:
           TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/stack-data

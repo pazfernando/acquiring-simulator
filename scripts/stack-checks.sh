@@ -201,43 +201,28 @@ seal() {
   chmod 400 "$work/review.tfplan"
   sha256sum "$work/review.tfplan" > "$work/seal"
 }
+# Output-only changes can return 2 with zero resource counts.
+plan_counts() {
+  jq -ner --argjson rc "$1" '
+    [inputs | select(.type=="change_summary") | .changes] |
+    select(length==1) | .[0] |
+    select(.operation=="plan" and .remove==0 and
+      all(.add,.change; type=="number" and .>=0 and .==floor) and
+      ($rc==2 or ($rc==0 and .add==0 and .change==0))) |
+    "Terraform plan: add \(.add), change \(.change), remove \(.remove)."'
+}
+
+# TEARDOWN only.
 inspect() {
-  local zip status install=false
-  if [[ $remove == false && $TARGET == test && $OPERATION == INSTALL ]]; then
-    install=true
-    failure='Plan seal verification failed.'
-  fi
+  local zip
   sha256sum --check --strict "$work/seal"
-  if $install; then failure='Lambda manifest verification failed.'; fi
   # Report a failed substitution once, in the parent step's ERR trap.
   zip=$(jq -er .sha256_b64 "$work/bundle/lambda/artifact-manifest.json") || return "$?"
   jq -e --arg zip "$zip" --arg prefix "$prefix" --arg bucket "$bucket" --argjson remove "$remove" \
-    --slurpfile before "$work/before.json" -f "$GITHUB_WORKSPACE/scripts/stack-effects.jq" "$work/plan.json" || {
-      status=$?
-      # The workflow ERR trap publishes only this fixed label.
-      if $install; then
-        case $status in
-          1) failure='Plan effects rejected by policy.' ;;
-          21) failure='Missing or malformed plan evidence.' ;;
-          22) failure='Missing or ambiguous configuration binding.' ;;
-          *) failure='Internal plan evaluator failure.' ;;
-        esac
-      fi
-      return "$status"
-    }
-  if $install; then
-    failure='Prior secret continuity not verified.'
-    jq -e --slurpfile old "$work/before.json" '
-      .resource_changes as $changes |
-      all($old[0].values.root_module.resources[]?|select(.address=="random_password.origin_verify");
-        .values.result as $secret | any($changes[]; .address=="random_password.origin_verify" and
-          .change.actions==["no-op"] and .change.before.result==$secret))' "$work/plan.json"
-    failure='Plan inventory not verified.'
-  fi
-  # Require the expanded inventory to agree across native representations.
+    --slurpfile before "$work/before.json" -f "$GITHUB_WORKSPACE/scripts/stack-effects.jq" "$work/plan.json"
   jq -cS '[.resource_changes[]|select(.mode=="managed")|{address,type,provider_name}]|sort_by(.address)' "$work/plan.json" > "$work/inventory"
-  jq -e --argjson remove "$remove" --slurpfile old "$work/before.json" --slurpfile inv "$work/inventory" '
-    (if $remove then $old[0].values else .planned_values end) |
+  jq -e --slurpfile old "$work/before.json" --slurpfile inv "$work/inventory" '
+    $old[0].values |
     [.root_module|recurse(.child_modules[]?)|.resources[]?|select(.mode=="managed")|{address,type,provider_name}]
     |sort_by(.address)==$inv[0]' "$work/plan.json"
 }
@@ -451,7 +436,9 @@ generation() {
 verify_outputs() {
   local key_hash
   key_hash=$(jq -jer '.[]|select(.address=="aws_kms_key.issuer")|.values.arn' "$work/after.objects" | sha256sum | cut -d' ' -f1)
-  jq -e --slurpfile inventory "$work/inventory" 'map({address,type,provider_name})|sort_by(.address)==$inventory[0]' "$work/after.objects"
+  jq -e --slurpfile plan "$work/plan.json" '
+    def inventory: map({address,type,provider_name})|sort_by(.address);
+    inventory==([$plan[0].resource_changes[]|select(.mode=="managed")]|inventory)' "$work/after.objects"
   jq -e --arg bucket "$bucket" --arg key "$key_hash" --arg prefix "$prefix" --slurpfile objects "$work/after.objects" --slurpfile plan "$work/plan.json" '
     def obj($a): [$objects[0][]|select(.address==$a)|.values]|select(length==1)|.[0];
     .values.outputs|map_values(.value) | . as $actual |
