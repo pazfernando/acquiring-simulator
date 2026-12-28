@@ -35,7 +35,7 @@ f8f9d93e68804b9f689cbf90e19909af3140c912b3825a5ec9a5ae1e9a328598  versions.tf
 061fbf40d649a468f390f2f411eab4c77f6a8672d103b694c6b97f56ee18bfdf  certificate.tf
 dd7811b240f7ea43a67f138fa3d0f4dca683e85f246122a05502d12edc272cbe  iam.tf
 448c304257bf7c3d968f2610939e96ab699b1f36a697bf2d281d8e43e0cce48b  ../../modules/data/main.tf
-de0e13a99bc4363e2cff350cfbfe193e6a669d37e444a5de116581e22ac98342  ../../modules/console/main.tf
+1bb155829c62f7b743f179630a3d16743e83485428de6cef55db771d009eb549  ../../modules/console/main.tf
 fb9dd9303d0eeb967802204edc325d3b426c77e0ed8df0f888de988873d9747c  ../../modules/keycloak/main.tf
 PINS
 # Six literal lifecycle guards, never the normal checkout. No force_destroy.

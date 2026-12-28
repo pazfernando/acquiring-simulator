@@ -683,3 +683,45 @@ e03f32aa5d8fd7593d169fde12ca8b2fe812306b3652c4d70e7c11ea1144c832  qa-report.md
 ```
 
 Local verification only. No project PLAN/APPLY, IAM assessment, real service, browser acceptance or hosted claims. Release NOT BUILT; TEST NOT PROVISIONED. Dedicated local scans unavailable. Incorrect creates or updates may take effect before detection. Preserve evidence and reconcile privately before any fresh approval or retry. No merge or deployment authorized.
+
+### Candidate P — TEST INSTALL failure diagnostics (2026-12-27)
+
+Fernando authorized local diagnostic display only following [run 52207373283, step 28](https://github.com/pazfernando/acquiring-simulator/actions/runs/52207373283/job/161443468402#step:28:1). He retains manual AWS inspection. No recovery of the original 16 messages, inference of cause or confirmation of partial writes. Existing §9 AC06/11–12, ADR-001, Domain PASS, Candidate O and traceability above remain unchanged.
+
+On fix/test-apply-native-diagnostics over 14c50a92ac4e622cc2d9bfcab1e16d0513fd81da, Implementation (OpenCode openai/gpt-6.3-astra) added ordered TEST-only error reporting to the job summary, with failure-step fallback. At most 32 native errors are shown with excess count; only recognized information and verified locations are disclosed. Unknown text stays private. No new plan validator, retry or change to teardown. Pre-repair DevOps alignment completed. Implementation's preliminary fixture did not cover the last fallback edit; ordered independent offline checks of final bytes (OpenClaw gpt-6.3-astra) followed:
+
+- [DevOps](devops-report.md): full isolated suite, 64 expected outcomes (13 completions, 51 expected stops).
+- [QA](qa-report.md): PASS 9/9, including 16 ordered synthetic errors and fallback.
+- [Security](security-review.md): PASS 11/11, including private data and command suppression.
+
+Verified SHA-256:
+```text
+c8dd1fb5c50c651d6e0467ffd46c228c216b61c679f3d5cb390ecfed2f663f29  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/devops-report.md
+00ee0833e813307bbc4382ee600e4de407f49babe5b56ce70758c3672032697f  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/security-review.md
+26a6a2ac551c510c5a31f152a0dde0f94529ac175523ae4f1d7313507eb283c0  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/qa-report.md
+99f022dafe23276292a63c8a30a0f1f75c8827eeeb3e914648e207ed15fa9bd1  docs/test-installation.md
+6a4da08456326908f7c33450bca5038493e12dfc0f379a34612a20e6f75e6d4a  scripts/stack-checks.sh
+857c93bdea04fd762b7a808cdef00da0367ba7e8f097e9ebb081a77ac2728025  scripts/test-stack-delivery.sh
+```
+
+Local only: no AWS, hosted checks, service execution, dedicated scanners or operational Terraform. Release NOT BUILT; TEST NOT PROVISIONED by this work. No publication or activation authority. Reconcile possible writes privately before fresh validation, approval and plan.
+
+### Candidate Q — TEST corrections and operator handoff (2026-12-28)
+
+Fernando authorized one combined PR including local candidate P, Terraform corrections and manual operator materials after run 52207373283. No AWS execution, merge, retry or activation. Existing requirements §9, ADR-001, Domain PASS and typed trace above unchanged. Owner-provided CloudTrail data corroborates denied IAM creates, invalid cache query behavior, missing regional logging role and domain throttling, not a reconstruction of the 16 Terraform errors. Stage/authorizer attribution and per-domain outcomes remain unresolved.
+
+Implementation OpenCode openai/gpt-6.3-astra verified branch fix/test-apply-native-diagnostics over 14c50a92ac4e622cc2d9bfcab1e16d0513fd81da. TEST-only in-place disabled cache correction preserves API forwarding and callback handling; omit unsupported WebSocket TTL configuration. The operator [identity policy template](../../../test-operator/github-oidc-test-supplement.json) supplements PowerUserAccess. [Manual instructions](../../../test-operator/README.md) are not part of CI. Prior plan effects validator remains removed; apply diagnostics report bounded native errors without private text. No speculative delays or state exceptions.
+
+After pre-repair alignment, verified Implementation outputs and ordered independent local reviews (OpenClaw gpt-6.3-astra):
+- [DevOps](devops-report.md): 64 scenarios, 17 operator simulations, backend-disabled Terraform validation and lints. Locked provider package hashes verified offline, independent signature authentication not established.
+- [QA](qa-report.md): PASS, 22 diagnostics, 20 operator paths, 131 expanded grant mappings, four callback cases, two partial-state stops before PLAN.
+- [Security](security-review.md): PASS for reviewed local code and documentation, 8 privacy negatives. SEC-PROM-31 and SEC-PROM-32 advisory: resolve arbitrary trust and policy-content escalation risk with the human architect before any installation of the supplement. Actual privileges can exceed TEST; the attached guardrail is not a boundary. Coordinate regional CloudWatch settings with the owner; do not supersede existing roles.
+
+Report hashes at verification:
+```text
+73643dde3e126faf86b62f5c81fc43931b68056b8201e844b387a11b39ae8c5a  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/devops-report.md
+ff7f8b1e5415c0ca5b6c82b149cbe6b70af9df5b268b00fd17f84ba303d3e97c  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/qa-report.md
+f830da94ae13eb34561caad5a8a7ecd6fbc352646c2c2ccdc5d7f34342eeb507  docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/security-review.md
+```
+
+No project PLAN/APPLY, actual effective permissions, payment/browser acceptance or hosted recovery verified here. Release NOT BUILT, TEST NOT PROVISIONED by these checks. Before any new approval, privately reconcile actual writes, state, ownership, locks, history and prior-generation eligibility. A partially provisioned first install can stop before planning. No bypass; recovery decisions are separate.

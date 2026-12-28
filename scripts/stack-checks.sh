@@ -267,11 +267,115 @@ apply_checked() {
     [.Versions[]|select(.Key==env.TF_STATE_KEY)|.VersionId] as $ids |
     all($old[0].Versions[]|select(.Key==env.TF_STATE_KEY); .VersionId as $v|$ids|index($v)!=null)' "$work/after.history"
 }
+# The provider can put its whole message (including identifiers) in summary.
+# Publish only known literals and verified source coordinates, never excerpts.
+install_apply_failure() {
+  local report count incomplete text file line source target body n=0 hint
+  if ! report=$(jq -Rner '
+    def provider:
+      capture("(?:\\A|: )operation error (?<call>" +
+        "Lambda: (?:CreateFunction|UpdateFunctionCode|UpdateFunctionConfiguration|AddPermission|CreateEventSourceMapping)|" +
+        "IAM: (?:CreateRole|CreatePolicy|CreateServiceLinkedRole|PutRolePolicy|AttachRolePolicy)|DynamoDB: (?:CreateTable|UpdateTable)|" +
+        "S3: (?:CreateBucket|PutObject|PutBucketPolicy)|Route 53: ChangeResourceRecordSets|" +
+        "CloudFront: (?:CreateCachePolicy|CreateDistribution|UpdateDistribution)|EC2: (?:CreateVpc|CreateSubnet|CreateSecurityGroup)|" +
+        "(?:API Gateway|API Gateway V2|ApiGateway|ApiGatewayV2|APIGateway|APIGatewayV2): (?:CreateAuthorizer|CreateStage|UpdateStage|CreateDomainName)|" +
+        "ACM: RequestCertificate|API Gateway: (?:CreateRestApi|CreateDeployment)|Elastic Load Balancing v2: CreateLoadBalancer" +
+        "), (?:https response error StatusCode: (?<status>400|401|403|404|409|412|429|500|502|503|504), " +
+        "RequestID: [^,\\r\\n]{0,128}, (?:HostID: [^,\\r\\n]{0,256}, )?(?:api error )?(?<code>[A-Za-z0-9]+):(?<reason>[^\\r\\n]*)" +
+        "|(?<timeout>context deadline exceeded)\\z)") |
+      if .timeout then .call + " — context deadline exceeded"
+      else .call + " — HTTP " + .status + " — " +
+        (.code as $c | ["AccessDenied","AccessDeniedException","UnauthorizedOperation",
+          "ResourceConflictException","ResourceInUseException","EntityAlreadyExists",
+          "BucketAlreadyExists","BucketAlreadyOwnedByYou","InvalidChangeBatch",
+          "InvalidParameterValueException","InvalidParameterValue","InvalidArgument",
+          "ValidationException","ValidationError","ResourceNotFoundException","NoSuchEntity",
+          "BadRequestException","InvalidInput","InvalidInputException","Throttling",
+          "ThrottlingException","TooManyRequestsException","LimitExceededException",
+          "ServiceException","InternalFailure","RequestTimeout","RequestTimeoutException"] |
+          map(select(.==$c)) | .[0] // "exception withheld") +
+        (.reason as $raw | .call as $call |
+         if (.call=="IAM: CreateRole" or .call=="IAM: CreatePolicy") and
+            (.code=="AccessDenied" or .code=="AccessDeniedException") and
+            ($raw | contains("because no identity-based policy allows the iam:" + ($call | split(": ")[1]) + " action")) then
+           " — missing identity-based permission"
+         elif .call=="IAM: CreateServiceLinkedRole" and
+            (.code=="EntityAlreadyExists" or ((.code=="InvalidInput" or .code=="InvalidInputException") and
+            ($raw | test("Service role name [^\\r\\n]+ has been taken|service.linked role already exists";"i")))) then
+           " — service-linked role already exists"
+         elif .call=="CloudFront: CreateCachePolicy" and .code=="InvalidArgument" and
+            ($raw | test("QueryStringBehavior is invalid for policy with caching disabled";"i")) then
+           " — invalid query string behavior with caching disabled"
+         elif (.call | test(": (CreateStage|UpdateStage)$")) and .code=="BadRequestException" and
+            ($raw | contains("CloudWatch Logs role ARN must be set in account settings to enable logging")) then
+           " — CloudWatch Logs role ARN must be set in account settings to enable logging"
+         else "" end)
+      end;
+    def message:
+      .summary as $s |
+      (first((.summary,.detail) | strings | provider) //
+        (["Error acquiring the state lock","Failed to save state","Error saving state",
+          "Provider produced inconsistent result after apply","Plugin did not respond",
+          "Resource precondition failed","Resource postcondition failed","Output precondition failed",
+          "Invalid function argument","Invalid value for input variable","Missing required argument",
+          "Unsupported argument","Invalid index","Error in function call","context deadline exceeded"] |
+          map(select(.==$s)) | .[0]) // "Unrecognized diagnostic; text withheld");
+    def location:
+      (try (.range | .filename as $f | .start.line as $n |
+        select($f | strings | test("\\A(\\.\\./\\.\\./modules/[a-zA-Z0-9_-]{1,64}/|\\./)?[a-zA-Z0-9_-]{1,80}\\.tf\\z")) |
+        select($n | numbers | . > 0 and . <= 999999999 and . == floor) |
+        [$f, ($n | floor)])) // [];
+    reduce inputs as $raw ({count:0,incomplete:false,rows:[]};
+      ($raw | fromjson? // null) as $e |
+      if ($e | type)!="object" or ($e.type | type)!="string" then .incomplete=true
+      elif $e.type!="diagnostic" then .
+      elif ($e.diagnostic | type)!="object" then .incomplete=true
+      elif $e.diagnostic.severity=="warning" then .
+      elif $e.diagnostic.severity!="error" then .incomplete=true
+      else .count+=1 |
+        if .count<=32 then .rows+=[($e.diagnostic | [message] + location)] else . end
+      end) | [.count,.incomplete], .rows[] | @tsv
+  ' "$work/apply.ui"); then
+    printf '::error::Terraform apply failed; diagnostics unavailable. Stop and reconcile privately.\n' >&3
+    return
+  fi
+  {
+    read -r count incomplete
+    body="### TEST INSTALL — Terraform APPLY failed ($count error diagnostics)"
+    if [[ $incomplete == true || $count == 0 ]]; then
+      body+=$'\n\nDiagnostic stream incomplete or unavailable; cause undetermined for missing events.'
+    fi
+    body+=$'\n'
+    while IFS=$'\t' read -r text file line; do
+      body+=$'\n'"$((++n)). $text"
+      if [[ -n $file && -f $file ]] &&
+          source=$(git ls-files --error-unmatch --full-name -- "$file") &&
+          target=$(realpath -e --relative-to=../../../.. -- "$file") &&
+          [[ $target == "$source" || $target == "${source/terraform-stack/terraform}" ]] &&
+          git ls-files --error-unmatch -- "../../../../$target" >/dev/null; then
+        body+=" at \`$source:$line\`"
+      fi
+    done
+  } <<< "$report"
+  if (( count > n )); then body+=$'\n\n'"$((count-n)) additional errors omitted (limit 32)."; fi
+  if [[ -f ${GITHUB_STEP_SUMMARY:-} ]] &&
+      printf '\n%s\n\nStop and reconcile privately before a fresh approval.\n' "$body" >> "$GITHUB_STEP_SUMMARY"; then
+    hint='See the TEST INSTALL job summary.'
+  else
+    hint='Job summary unavailable. See sanitized errors in this step.'
+    printf '%s\n' "$body" >&3
+  fi
+  printf '::error::Terraform apply failed; error diagnostics: %d. %s Stop and reconcile privately.\n' "$count" "$hint" >&3
+}
 apply_once() {
   sha256sum --check --strict "$work/seal"
   unset GH_TOKEN
   mkdir "$work/apply-started"
   if ! terraform apply -json -input=false -lock=true -lock-timeout=60s "$work/review.tfplan" > "$work/apply.ui"; then
+    if test_install; then
+      install_apply_failure
+      return 1
+    fi
     local errors
     errors=$(jq -n 'reduce inputs as $event (0; if $event.type=="diagnostic" and $event.diagnostic.severity=="error" then .+1 else . end)' "$work/apply.ui")
     printf '::error::Terraform apply failed; error diagnostics: %d. Stop and reconcile privately.\n' "$errors" >&3

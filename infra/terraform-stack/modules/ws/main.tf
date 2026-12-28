@@ -229,8 +229,8 @@ resource "aws_apigatewayv2_authorizer" "connect" {
     "route.request.header.Origin",
   ]
 
-  # Zero cache: every handshake is re-evaluated, never inherited.
-  authorizer_result_ttl_in_seconds = 0
+  # Omit the HTTP-only Lambda authorizer TTL on TEST WebSocket connects.
+  authorizer_result_ttl_in_seconds = var.environment == "test" ? null : 0
 }
 
 resource "aws_apigatewayv2_integration" "connect_mock" {

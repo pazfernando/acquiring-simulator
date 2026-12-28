@@ -146,6 +146,14 @@ source scripts/stack-checks.sh
   work=/tmp/missing MISSING=infra/terraform/modules/data/main.tf reject bash -euo pipefail export-root
   work=/tmp/complete bash -euo pipefail export-root >/dev/null
   [[ $(find /tmp/complete/infra/terraform-stack -type l | wc -l) == 23 ]]
+  mkdir tampered
+  git archive HEAD infra/terraform-stack infra/terraform/{modules,envs/stack} | tar -x -C tampered
+  cd tampered/infra/terraform-stack/envs/stack
+  sed -n "/^sha256sum --check/,/^PINS$/p" /src/scripts/stack-remove.sh > pins
+  bash -e pins >/dev/null
+  echo '# tamper' >> ../../modules/console/main.tf
+  reject bash -e pins
+  grep -Fq '../../modules/console/main.tf: FAILED' rejected
 )
 echo '{"sha256_b64":"zip"}' > "$work/bundle/lambda/artifact-manifest.json"
 # Independent target values from envs/stack/lambda.tf, api and ws.
@@ -269,13 +277,17 @@ reject sha256sum --check --strict "$work/seal"
 terraform() {
   [[ $* == "apply -json -input=false -lock=true -lock-timeout=60s $work/review.tfplan" ]] || exit 5
   echo apply >> calls
+  if [[ -n ${EVENTS:-} ]]; then
+    cat "$EVENTS"
+    return 1
+  fi
   if [[ ${INTERRUPT:-} == yes ]]; then
     echo '{"type":"diagnostic","diagnostic":{"severity":"error","detail":"private"}}'
     return 130
   fi
 }
 export -f terraform
-writer="$(declare -f apply_once); work=$work; exec 3>&2; apply_once"
+writer="$(declare -f test_install install_apply_failure apply_once); work=$work; exec 3>&2; apply_once"
 reject bash -euc "$writer"
 [[ ! -e calls ]]
 seal
@@ -288,6 +300,126 @@ rm -d "$work/apply-started"
 bash -euc "$writer" >/dev/null
 [[ $(wc -l < calls) == 2 ]]
 grep -q "$(hash "$work/review.tfplan")" summary
+(
+  mkdir -p report/infra/terraform-stack/{envs/stack,modules/data} report/infra/terraform/modules/data
+  cd report/infra/terraform-stack/envs/stack
+  touch main.tf CANARY.tf ../../../../infra/terraform/modules/data/main.tf
+  ln -s ../../../terraform/modules/data/main.tf ../../modules/data/main.tf
+  ln -s CANARY.tf bad.tf
+  git() {
+    [[ $1 == ls-files ]] || return 1
+    case ${!#} in
+      main.tf|bad.tf) echo "infra/terraform-stack/envs/stack/${!#}" ;;
+      ../../modules/data/main.tf) echo infra/terraform-stack/modules/data/main.tf ;;
+      ../../../../infra/terraform-stack/envs/stack/main.tf|../../../../infra/terraform/modules/data/main.tf) return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+  export -f git
+  export EVENTS=$PWD/events GITHUB_STEP_SUMMARY=$PWD/report
+  jq -nc '
+    {type:"apply_errored","@message":"CANARY"},
+    {type:"diagnostic",diagnostic:{severity:"warning",summary:"Invalid index"}},
+    (range(16) as $i |
+      {type:"diagnostic",diagnostic:{severity:"error",address:"CANARY",snippet:{code:"CANARY"},
+        range:{filename:(["main.tf","../../modules/data/main.tf","CANARY.tf","bad.tf","../CANARY.tf"][$i]),start:{line:42}},
+        summary:(["Invalid function argument",
+          "creating DynamoDB Table (CANARY): operation error DynamoDB: CreateTable, https response error StatusCode: 400, RequestID: CANARY, ResourceInUseException: CANARY",
+          "updating Lambda Function (CANARY): operation error Lambda: UpdateFunctionCode, https response error StatusCode: 409, RequestID: CANARY, ResourceConflictException: CANARY",
+          "operation error Lambda: CreateFunction, context deadline exceeded",
+          "operation error S3: PutObject, https response error StatusCode: 400, RequestID: CANARY, HostID: CANARY, api error InvalidArgument: CANARY",
+          "CANARY\n::warning::[CANARY](CANARY)",
+          "operation error IAM: CreateRole, https response error StatusCode: 403, RequestID: CANARY, api error CANARY: private"][$i] // "CANARY"),
+        detail:(if $i>=7 then "operation error IAM: CreateRole, https response error StatusCode: 403, RequestID: CANARY, api error AccessDenied: CANARY" else "CANARY" end)}})' > events
+  failed_apply() {
+    rmdir "$work/apply-started"
+    reject bash -euc "$writer"
+    [[ -d $work/apply-started ]]
+    if grep -Eq 'CANARY|::warning::|bad.tf|Invalid index' rejected report; then exit 1; fi
+  }
+  : > report
+  failed_apply
+  grep -Fq 'error diagnostics: 16. See the TEST INSTALL job summary.' rejected
+  cat > expected <<'EOF'
+
+### TEST INSTALL — Terraform APPLY failed (16 error diagnostics)
+
+1. Invalid function argument at `infra/terraform-stack/envs/stack/main.tf:42`
+2. DynamoDB: CreateTable — HTTP 400 — ResourceInUseException at `infra/terraform-stack/modules/data/main.tf:42`
+3. Lambda: UpdateFunctionCode — HTTP 409 — ResourceConflictException
+4. Lambda: CreateFunction — context deadline exceeded
+5. S3: PutObject — HTTP 400 — InvalidArgument
+6. Unrecognized diagnostic; text withheld
+7. IAM: CreateRole — HTTP 403 — exception withheld
+EOF
+  printf '%s. IAM: CreateRole — HTTP 403 — AccessDenied\n' {8..16} >> expected
+  printf '\nStop and reconcile privately before a fresh approval.\n' >> expected
+  cmp expected report
+  sha256sum report
+  cp events batch
+  cat batch batch >> events
+  echo '{"type":"diagnostic","diagnostic":{"severity":"error","summary":"CANARY' >> events
+  : > report
+  failed_apply
+  grep -q '48 error diagnostics' report
+  grep -q 'stream incomplete' report
+  grep -q '16 additional errors omitted' report
+  [[ $(grep -c '^[0-9]*\. ' report) == 32 ]]
+  : > events
+  : > report
+  failed_apply
+  grep -q '0 error diagnostics' report
+  grep -q 'cause undetermined' report
+  cp batch events
+  GITHUB_STEP_SUMMARY=$PWD/absent failed_apply
+  grep -q 'error diagnostics: 16. Job summary unavailable' rejected
+  grep -Fq '16. IAM: CreateRole — HTTP 403 — AccessDenied' rejected
+  [[ ! -e absent ]]
+  chmod 400 report
+  failed_apply
+  grep -q '16. IAM: CreateRole' rejected
+  grep -q 'Job summary unavailable' rejected
+  chmod 600 report
+  OPERATION=TEARDOWN failed_apply
+  grep -q 'error diagnostics: 16. Stop and reconcile privately.' rejected
+  ! grep -q 'CreateTable' report
+  # Synthetic SDK envelopes, independent of incident counts or identifiers.
+  jq -nc '
+    def event($call;$status;$reason):
+      {type:"diagnostic",diagnostic:{severity:"error",detail:"CANARY",
+        summary:("creating resource (CANARY): operation error "+$call+
+          ", https response error StatusCode: "+$status+", RequestID: CANARY, "+$reason+" https://CANARY")}};
+    (range(7) as $i | (if $i==6 then "CreatePolicy" else "CreateRole" end) as $op |
+      event("IAM: "+$op;"403";"api error AccessDenied: User: CANARY is not authorized to perform: iam:"+$op+
+        " on resource: CANARY because no identity-based policy allows the iam:"+$op+" action")),
+    event("IAM: CreateServiceLinkedRole";"400";"InvalidInput: Service role name CANARY has been taken in this account"),
+    event("CloudFront: CreateCachePolicy";"400";"InvalidArgument: The parameter QueryStringBehavior is invalid for policy with caching disabled."),
+    event("ApiGatewayV2: CreateAuthorizer";"400";"BadRequestException: CANARY"),
+    event("ApiGatewayV2: CreateStage";"400";"BadRequestException: CANARY"),
+    event("API Gateway: UpdateStage";"400";"BadRequestException: CloudWatch Logs role ARN must be set in account settings to enable logging"),
+    event("API Gateway: CreateDomainName";"429";"TooManyRequestsException: CANARY"),
+    event("ApiGatewayV2: CreateDomainName";"400";"BadRequestException: CANARY"),
+    event("API Gateway: UpdateStage";"400";"BadRequestException: CANARY"),
+    event("IAM: CreateRole";"403";"api error AccessDenied: CANARY")' > events
+  : > report
+  failed_apply
+  grep -Fq '16 error diagnostics' report
+  printf '%s. IAM: CreateRole — HTTP 403 — AccessDenied — missing identity-based permission\n' {1..6} > expected
+  cat >> expected <<'EOF'
+7. IAM: CreatePolicy — HTTP 403 — AccessDenied — missing identity-based permission
+8. IAM: CreateServiceLinkedRole — HTTP 400 — InvalidInput — service-linked role already exists
+9. CloudFront: CreateCachePolicy — HTTP 400 — InvalidArgument — invalid query string behavior with caching disabled
+10. ApiGatewayV2: CreateAuthorizer — HTTP 400 — BadRequestException
+11. ApiGatewayV2: CreateStage — HTTP 400 — BadRequestException
+12. API Gateway: UpdateStage — HTTP 400 — BadRequestException — CloudWatch Logs role ARN must be set in account settings to enable logging
+13. API Gateway: CreateDomainName — HTTP 429 — TooManyRequestsException
+14. ApiGatewayV2: CreateDomainName — HTTP 400 — BadRequestException
+15. API Gateway: UpdateStage — HTTP 400 — BadRequestException
+16. IAM: CreateRole — HTTP 403 — AccessDenied
+EOF
+  grep -E '^[0-9]+\.' report | cmp expected -
+)
+echo 'TEST INSTALL bounded native APPLY diagnostics passed'
 echo 'teardown inventory, effects and saved-plan integrity passed'
 (
   aws() {
@@ -996,6 +1128,11 @@ terraform() {
     "apply -json -input=false -lock=true -lock-timeout=60s $work/review.tfplan")
       echo apply >> /tmp/trace
       cmp /tmp/proposed "$work/review.tfplan" || exit 1
+      if [[ $scenario == apply-error ]]; then
+        echo CANARY >&2
+        echo '{"type":"diagnostic","diagnostic":{"severity":"error","summary":"Resource postcondition failed","detail":"CANARY"}}'
+        return 1
+      fi
       touch /tmp/applied ;;
     *) exit 1 ;;
   esac
@@ -1163,7 +1300,7 @@ jq '(.[]|select(.address=="aws_lambda_function.backend[\"acl\"]").values.environ
 cp serving correct-serving
 for trial in absent rejected unsafe create:native-only stale create update noop create:history create:history-loss create:empty create:password noop:unversioned \
   create:env-{pre,post}-{network,processor,console,missing,error,unreadable,state} \
-  create:{local-swap,linked,override,auto,after-swap,seal,expired,wrong-output,bad-revision,password-opaque,password-versioned} \
+  create:{apply-error,local-swap,linked,override,auto,after-swap,seal,expired,wrong-output,bad-revision,password-opaque,password-versioned} \
   create:never-{version,marker,both} create:history-{released,preloss,id,lock,marker,error,truncated,etag,size,duplicate} \
   create:history-prior-{id,get} \
   noop:versioned-{identical,advance,private} \
@@ -1286,6 +1423,12 @@ for trial in absent rejected unsafe create:native-only stale create update noop 
   fi
   [[ ! -e $work ]]
   case $scenario in
+    apply-error)
+      [[ -n $failed && $(cat trace) == $'plan\napply' && ! -e probed ]]
+      grep -Fq '1. Resource postcondition failed' summary
+      grep -Fq 'error diagnostics: 1. See the TEST INSTALL job summary.' step-log
+      grep -Fq 'Reconcile state, locks and serving generation privately' step-log
+      continue ;;
     env-*)
       [[ -n $failed && -e applied && $(cat trace) == $'plan\napply' ]]
       grep -q 'Post-apply verification failed' step-log

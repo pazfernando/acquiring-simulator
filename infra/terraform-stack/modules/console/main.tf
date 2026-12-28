@@ -190,10 +190,12 @@ resource "aws_cloudfront_cache_policy" "api_disabled" {
       header_behavior = "none"
     }
     query_strings_config {
-      query_string_behavior = "all"
+      # TEST: an empty cache key, including on the S3 callback. Only the
+      # API origin request policy below forwards viewer query strings.
+      query_string_behavior = var.environment == "test" ? "none" : "all"
     }
-    enable_accept_encoding_brotli = true
-    enable_accept_encoding_gzip   = true
+    enable_accept_encoding_brotli = var.environment != "test"
+    enable_accept_encoding_gzip   = var.environment != "test"
   }
 }
 
