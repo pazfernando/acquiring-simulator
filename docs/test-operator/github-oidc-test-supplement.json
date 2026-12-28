@@ -1,0 +1,121 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole", "iam:TagRole", "iam:GetRole", "iam:ListRoleTags",
+        "iam:ListRolePolicies", "iam:ListAttachedRolePolicies"
+      ],
+      "Resource": [
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-acl",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-processor",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-network",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-issuer",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-console-api",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-ws-authorizer",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-ws-notifier",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-keycloak-execution",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-keycloak-task",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-vpc-flow-logs",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-ws-idle-events",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-ws-idle-states"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["iam:GetRolePolicy", "iam:PutRolePolicy"],
+      "Resource": [
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-acl",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-processor",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-network",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-issuer",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-console-api",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-ws-authorizer",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-ws-notifier",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-keycloak-execution",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-keycloak-task",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-vpc-flow-logs"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreatePolicy", "iam:TagPolicy", "iam:GetPolicy", "iam:GetPolicyVersion",
+        "iam:ListPolicyVersions", "iam:ListPolicyTags"
+      ],
+      "Resource": [
+        "arn:aws:iam::ACCOUNT_ID:policy/acq-sim-test-runtime-guardrail",
+        "arn:aws:iam::ACCOUNT_ID:policy/acq-sim-test-ws-idle-events",
+        "arn:aws:iam::ACCOUNT_ID:policy/acq-sim-test-ws-idle-states"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:AttachRolePolicy",
+      "Resource": [
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-acl",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-processor",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-network",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-issuer",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-console-api",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-ws-authorizer",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-ws-notifier"
+      ],
+      "Condition": {"ArnEquals": {"iam:PolicyARN": "arn:aws:iam::ACCOUNT_ID:policy/acq-sim-test-runtime-guardrail"}}
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:AttachRolePolicy",
+      "Resource": "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-ws-idle-events",
+      "Condition": {"ArnEquals": {"iam:PolicyARN": "arn:aws:iam::ACCOUNT_ID:policy/acq-sim-test-ws-idle-events"}}
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:AttachRolePolicy",
+      "Resource": "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-ws-idle-states",
+      "Condition": {"ArnEquals": {"iam:PolicyARN": "arn:aws:iam::ACCOUNT_ID:policy/acq-sim-test-ws-idle-states"}}
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": [
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-acl",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-processor",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-network",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-issuer",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-console-api",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-ws-authorizer",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-ws-notifier"
+      ],
+      "Condition": {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": [
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-keycloak-execution",
+        "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-keycloak-task"
+      ],
+      "Condition": {"StringEquals": {"iam:PassedToService": "ecs-tasks.amazonaws.com"}}
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-vpc-flow-logs",
+      "Condition": {"StringEquals": {"iam:PassedToService": "vpc-flow-logs.amazonaws.com"}}
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-ws-idle-events",
+      "Condition": {"StringEquals": {"iam:PassedToService": "events.amazonaws.com"}}
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::ACCOUNT_ID:role/acq-sim-test-ws-idle-states",
+      "Condition": {"StringEquals": {"iam:PassedToService": "states.amazonaws.com"}}
+    }
+  ]
+}
