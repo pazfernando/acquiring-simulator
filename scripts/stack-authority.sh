@@ -66,7 +66,6 @@ if [[ $TARGET == test ]]; then
       and .head_branch=="main" and .event=="push" and .path==".github/workflows/ci.yml"'
   fi
 else
-  get "compare/$GITHUB_SHA...$main" | jq -e '.merge_base_commit.sha==env.GITHUB_SHA'
   get "git/ref/tags/${GITHUB_REF#refs/tags/}" > "$tmp/tag"
   jq -e '.ref==env.GITHUB_REF and (.object.sha|test("^[0-9a-f]{40}$")) and
     (.object.type=="tag" or (.object.type=="commit" and .object.sha==env.GITHUB_SHA))' "$tmp/tag"
@@ -77,7 +76,7 @@ else
       all(.[]; (.ref|test("^refs/tags/v(0|[1-9][0-9]{0,8})(\\.(0|[1-9][0-9]{0,8})){2}$"))
         and (.ref|version)<=(env.GITHUB_REF|version))'
   get "commits/${GITHUB_REF#refs/tags/}" | jq -e '.sha==env.GITHUB_SHA'
-  get "compare/$GITHUB_SHA...$main" | jq -e '
+  get "compare/$GITHUB_SHA...$main" | jq -e '.merge_base_commit.sha==env.GITHUB_SHA and
     (.files|type=="array" and length<300 and all(.[];
       ([.filename,.previous_filename]|all(.==null or (test("^(infra/|console-ui/|scripts/stack-|\\.github/workflows/)")|not)))))'
   gh api "$repo/rulesets?includes_parents=true&per_page=100" --paginate --slurp |
@@ -91,7 +90,7 @@ else
       and any(.conditions.ref_name.include[];.=="~ALL" or .=="refs/tags/v*"))) |
     any(.[];any(.rules[];.type=="creation")) and
     any(.[];.bypass_actors==[] and (.rules|map(.type)|contains(["deletion","update"]) and (index("creation")==null)))' "$tmp/rules"
-  for path in .github/workflows/teardown.yml scripts/stack-{authority,checks,remove}.sh scripts/stack-effects.jq; do
+  for path in .github/workflows/teardown.yml scripts/stack-{authority,checks}.sh scripts/stack-effects.jq; do
     get "contents/$path?ref=$GITHUB_SHA" | jq -e --arg blob "$(git rev-parse "HEAD:$path")" '.sha==$blob'
   done
 fi

@@ -777,3 +777,20 @@ Ordered evidence, observed openai/gpt-6.3-astra (Implementation OpenCode; native
 - [Security PASS](security-review.md#L1352) 62d2862e-2a27-4b55-a6cc-db895609066d, 0d30722d8b09be24510e351a481f7ccc93223ce4faec5b081b5691e0cfbf2257: 16 isolated cases. SEC-PROM-22, -23 and -26 remain partial for production execution.
 
 Local scope only. No generic teardown refusal; no direct service writes outside Terraform. Production remains denied before federation without FER-3:117 evidence. Effective target and state isolation, hosted authorization, durable recovery and provider behavior remain unverified; native protection and retention may leave residuals. No dedicated scans, live project plan, AWS, hosted workflow, publication or operational acceptance.
+
+### 2026-12-28 — Direct Terraform commands and native diagnostics
+
+Fernando approved removal of stack-remove.sh without replacement scripts. This implements existing §9 AC11–12, not a new requirement. [Run 52347840532/1](https://github.com/pazfernando/acquiring-simulator/actions/runs/52347840532/job/161907956869) failed at plan, before apply; the discarded diagnostic prevents causal attribution. Reproduction against the [executed revision](https://github.com/pazfernando/acquiring-simulator/blob/46fbe40ceb36bc9abcbffb1a5cb7e8231b985d11/scripts/stack-remove.sh#L37-L38): grep counted 2/3/1 guards but basic sed matched 0/6. Corrected extended matching blanks 6/6 only in the disposable tree, preserving 580/580 source lines. Normal protections remain unchanged.
+
+Canonical refactor/direct-terraform-teardown at 46fbe40ceb36bc9abcbffb1a5cb7e8231b985d11, ancestry 0/0. OpenCode ACP openai/gpt-6.3-astra: preflight 14631d3d-30e2-4389-887f-33ad1abe9a08; implementation 4d93b02d-3ca6-44d2-9bc7-e2bc453b9673, correction 49cc2c7a-a683-441e-9a64-602b66d3e7ac. Native init, plan -destroy and saved-plan apply in the existing workflow. Shared authorization and diagnostic filtering retained. No new scripts; combined workflow and removal wrapper 232 → 203 lines. Final local scoped diff SHA-256 8702935f49508f75693052dfb96964930945e5c3a5cf8744583cbbc9a5ec910d.
+- .github/workflows/teardown.yml: 9f18fb6190b8a9c68ffef340758d82f77dfc9ee0f92beb49dbc386b7813eba9d
+- scripts/stack-authority.sh: d142d6d47f7b596bd58a5536525f685cdb892186ba553c729752cd13b1b5b08a
+- scripts/stack-checks.sh: 2057a9862646ef09a0c1f73cb4992faf7c3fdb468e81fc535c4575d5bac2146c
+- scripts/test-stack-delivery.sh: 6c641a1d9d1fdab98d517796dca874faa056d35bab4bf84e51a6f56ebebbf206
+
+Independent evidence (OpenClaw gpt-6.3-astra, same corrected candidate, historical prefixes retained):
+- [DevOps](devops-report.md) 99353519b57a64dc367cda90f2e1b3d1a43b00583924719781f68e7f7a1b27ba: pre-audit, integration and corrected retest; 19 teardown and 64 INSTALL cases, actionlint and syntax passed.
+- [QA](qa-report.md) 57ae59fe461c313e9cad21b72ff831d3b3cf727315c0d6af9cd8508e7a77ebb7: local PASS, 23 independent checks.
+- [Security](security-review.md) 8ce0abb3f31634c8c121c8beb692bcb3feff1cf02b4476c2f8a652065fec9d01: local PASS, 19 independent checks. SEC-PROM-22/23/26 remain partial for production execution.
+
+No publication, real project plan, AWS access or hosted execution. Unknown or unavailable diagnostics remain sanitized rather than guessed. Effective target isolation, provider outcomes, durable recovery and hosted approvals remain unverified; production remains denied under FER-3:117. No new operational authorization.
