@@ -4,7 +4,7 @@ variable "name_prefix" {
 }
 
 variable "enable_point_in_time_recovery" {
-  description = "Enable DynamoDB PITR on the journal, event and registry tables. No owner durability promise exists (K-2); this is a technical choice for the synthetic journal, not a recovery SLA. Rev2 Security N-07 requires the PITR decision to be recorded explicitly against NV-05: it stays a deployment/cost input (default false) while table deletion protection is unconditional."
+  description = "Enable DynamoDB PITR on the journal, event and registry tables. No owner durability promise exists (K-2); this is a technical choice for the synthetic journal, not a recovery SLA. Rev2 Security N-07 requires the PITR decision to be recorded explicitly against NV-05: it stays a deployment/cost input (default false)."
   type        = bool
   default     = false
 }

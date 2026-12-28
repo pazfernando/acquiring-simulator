@@ -67,3 +67,7 @@ Fernando Paz approved replacing the requirement for a prior successful installat
 ## 2026-12-28 — Simplify the common teardown
 
 Fernando instructed the team to remove the programmed blocks and custom safe-deletion machinery and proceed. This supersedes the bespoke historical-ownership and exhaustive inventory requirements above for teardown. Keep the single manual procedure for the selected deployment; no incident modes. The local design uses native Terraform state and a locked destroy plan rather than a second inventory or proof of prior INSTALL. Keep human approval, target and backend binding, shared/external exclusions and protected reference requirements. No change to installation, official production authorizations or normal protections. No authorization to run, publish, change permissions or delete data. Do not interpret simplification as permission to purge resources outside the selected deployment.
+
+## 2026-12-28 — Demo DynamoDB deletion protection
+
+Fernando Paz approved disabling DynamoDB table deletion protection permanently in the shared Terraform module for both test and prod (demo), accepting the increased risk of accidental deletion. In run 52363357511 the provider refused DeleteTable for events, journal, registry and issuer-truth because protection was enabled. This decision supersedes only the previous table deletion protection choice, not PITR, Terraform lifecycle settings or teardown approvals. A source edit alone cannot change existing tables. No publication, cloud operation or deletion authorized for the team.

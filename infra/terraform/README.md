@@ -188,9 +188,12 @@ inputs and credentials, and this slice is forbidden from contacting AWS.
   410/503 status and JSON bodies reach the viewer unchanged. SPA deep links are
   resolved by a viewer-request CloudFront Function scoped to non-`/api/*`
   extensionless paths.
-- Journal, event, issuer-truth and registry tables carry
-  `deletion_protection_enabled = true`; only connections and assertion-replay
-  records are disposable.
+- The shared module sets `deletion_protection_enabled = false` permanently for
+  all six demo tables in `test` and `prod`. This increases the risk of accidental
+  deletion for journal, events, issuer-truth and registry. Connections and
+  assertion-replay already had protection disabled. Editing the source does not
+  change live tables. Native destroy does not disable existing protection before
+  deletion, so protected tables can still reject the request.
 - The console role has no standalone `dynamodb:PutItem` on the event table;
   events are appended only through the atomic `TransactWriteItems`.
 - The issuer WAF inspects headers and URIs only (never request bodies), and
@@ -220,7 +223,7 @@ inputs and credentials, and this slice is forbidden from contacting AWS.
 | N-04 (SEC-I3) WS default endpoint | `disable_execute_api_endpoint = true` verified present in the pinned provider schema (hashicorp/aws 6.74.0) and set on the WebSocket API; notifier callbacks move to the custom domain (stage omitted, per the API Gateway `@connections` custom-domain rule). |
 | N-05 (SEC-I4) issuer WAF body exposure | No body-inspecting rule; the whole query string is redacted (the provider supports `query_string`, not per-argument redaction), covering OAuth `code`/`session_code`. |
 | N-06 (SEC-I5) event direct append | `dynamodb:PutItem` removed from the console role's event statement; `TransactWriteItems` added. |
-| N-07 (SEC-I6) table deletion | Deletion protection enabled on journal/events/issuer_truth/registry; PITR stays an explicit deployment/cost input recorded against NV-05. |
+| N-07 (SEC-I6) table deletion | The [2026-12-28 demo exception](../../docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001/ADR-001.md#2026-12-28--demo-table-setting) supersedes only table deletion protection. PITR stays an explicit deployment/cost input recorded against NV-05. |
 
 **Residual (N-02, not closed by configuration alone):** the dedicated custom
 domain is still publicly resolvable, so a caller that resolves `api_fqdn`

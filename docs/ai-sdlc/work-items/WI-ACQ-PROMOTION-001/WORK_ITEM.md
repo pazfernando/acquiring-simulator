@@ -794,3 +794,13 @@ Independent evidence (OpenClaw gpt-6.3-astra, same corrected candidate, historic
 - [Security](security-review.md) 8ce0abb3f31634c8c121c8beb692bcb3feff1cf02b4476c2f8a652065fec9d01: local PASS, 19 independent checks. SEC-PROM-22/23/26 remain partial for production execution.
 
 No publication, real project plan, AWS access or hosted execution. Unknown or unavailable diagnostics remain sanitized rather than guessed. Effective target isolation, provider outcomes, durable recovery and hosted approvals remain unverified; production remains denied under FER-3:117. No new operational authorization.
+
+## 2026-12-28 — Demo DynamoDB setting
+
+[Decision](owner-decisions.md#2026-12-28--demo-dynamodb-deletion-protection) and [design](ADR-001.md#2026-12-28--demo-table-setting). After PR #58, OpenCode ACP (openai/gpt-6.3-astra) synchronized protected main at dd7462b685dca7be8d4b27a929c7ed3158080ead and created fix/demo-dynamodb-deletion-protection from that base. Local module and documentation only. No workflow change, live operations or payment impact.
+
+### Local verification — demo table setting
+
+[Domain](domain-review-native-teardown.md) PASS for [§9:109–111](requirements.md#L109-L111). OpenCode ACP (openai/gpt-6.3-astra) produced unstaged module, description and README changes, scoped diff SHA-256 `5602d73caf8f25edf7cdaae9cc93ae239d264d5b0b869fadf4b7e4f9f87906cb`. Formatting, isolated module validation (AWS provider 6.74.0), structural comparison, delivery regression harness and diff checks passed. Both roots resolve one module; only journal, events, registry and issuer-truth change. No workflow edits.
+
+Ordered independent local component PASS (OpenClaw gpt-6.3-astra; SHA-256): [devops-report.md](devops-report.md) `1e7342f6d25ee893f135c6f06786a26a7868f063d4cb99915be11811c1344886`; [qa-report.md](qa-report.md) `e149e7495ba483b21a1bf95fcc475b943158d7e0bfa16cd68c59a8a9aab9dd31`; [security-review.md](security-review.md) `f2fff1ebf54104ed1fb41e9bae2f5c37dc77d354c41a5ffffd08722edcfca4b0`. No new blocking findings. Accidental deletion risk accepted for this setting only. Existing protected tables require separate operator action; neither editing the module nor a destroy plan disables protection. No cloud access, hosted execution, real plan, release, dedicated scans or recovery verification. No change to prod authorization. Human acceptance and publication pending.
