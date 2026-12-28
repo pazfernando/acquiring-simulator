@@ -14,7 +14,7 @@ case "$OPERATION:$TARGET" in
     [[ $GITHUB_EVENT_NAME == workflow_run && $GITHUB_SHA == "$CANDIDATE_SHA" ]] ;;
   TEARDOWN:test|TEARDOWN:prod)
     caller=teardown.yml
-    [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]
+    [[ $GITHUB_EVENT_NAME == workflow_dispatch && $TF_WORKSPACE == default ]]
     [[ $CONFIRM == "DELETE $TARGET ALL DATA NO NEW BACKUPS" ]] ;;
   *) false ;;
 esac
@@ -109,13 +109,11 @@ get "environments/$TARGET/deployment-branch-policies?per_page=100" |
   jq -e '.total_count==1 and (.branch_policies|length==1) and (.branch_policies[0] |
     if env.TARGET=="test" then .type=="branch" and .name=="main" else .type=="tag" and .name=="v[0-9]*.[0-9]*.[0-9]*" end)'
 if [[ $TARGET == prod ]]; then
-  reason='PROD tag creator, accepted TEST digest and separate destructive infrastructure authorization cannot be verified'
+  # The Environment review precedes PLAN. It cannot authorize that apply.
+  reason='PROD tag creator, accepted TEST digest and separate infrastructure apply authorization unverified (FER-3:117)'
   false
 fi
-if [[ ${1:-} == preflight ]]; then
-  reason='TEARDOWN lacks effective cross-target denial, exclusive writes, durable recovery and issuer key scheduling authority'
-  false
-fi
+if [[ $OPERATION == TEARDOWN && ${1:-} == preflight ]]; then exit 0; fi
 reason='missing, rejected or ineligible manual review'
 get "actions/runs/$GITHUB_RUN_ID/approvals" > "$tmp/reviews"
 reviewer=$(jq -er --slurpfile e "$tmp/env" '

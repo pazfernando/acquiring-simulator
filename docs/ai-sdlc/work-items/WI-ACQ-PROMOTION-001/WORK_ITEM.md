@@ -725,3 +725,55 @@ f830da94ae13eb34561caad5a8a7ecd6fbc352646c2c2ccdc5d7f34342eeb507  docs/ai-sdlc/w
 ```
 
 No project PLAN/APPLY, actual effective permissions, payment/browser acceptance or hosted recovery verified here. Release NOT BUILT, TEST NOT PROVISIONED by these checks. Before any new approval, privately reconcile actual writes, state, ownership, locks, history and prior-generation eligibility. A partially provisioned first install can stop before planning. No bypass; recovery decisions are separate.
+
+## 2026-12-28 — Common teardown ownership
+
+[Owner decision](owner-decisions.md#2026-12-28--common-teardown-ownership): amend §9 teardown only. Reuse the existing workflow for one selected target. Require verified ownership, not successful installation history. No change to INSTALL, payment behavior, target isolation, human approvals or protected resources. No execution or publication authorized.
+
+After Fernando merged #56, Implementation (OpenCode ACP, openai/gpt-6.3-astra, e0d88459-8f76-45b0-9260-f1c933a44f6e) repeated the fast-forward-only pull in the canonical checkout. Protected main, origin/main and the new local design/common-teardown-ownership branch matched 42f6baab7797f15357cbabf8f3970bfa3223bfbb, divergence 0/0; 27/27 inputs matched before documentation edits. Existing semantic traceability and official FER-3 revision remain unchanged. Prior §9 SHA-256 654add643641ecc186441bb6c4e86e3c7774356013626eba56f6262bad0d3368. The baseline refusal is still active; no operational readiness inferred.
+
+- Requirements (d96d13ce-3102-435d-ac18-24d777f88728, openai/gpt-6.3-astra) updated [§9](requirements.md#L98) only, SHA-256 b2eaa0347bd0aae2d2f2689c2c7d32394e4b503b9c485c57114b4a820c789e3c. [Independent domain PASS](domain-review-20261228.md) (aab8515f-ebb0-4345-84de-ea030ff05d3a, gpt-6.3-astra), SHA-256 4b0ce5c184f1ad43f8d233b7b0d9fd89299d7f68a2c09e4982f967314c7928f6. The pending review and ADR alignment noted in that immutable revision are resolved for the ownership criterion by this record and the [ADR amendment](ADR-001.md#2026-12-28--one-teardown-ownership-rule).
+- [DevOps pre-repair alignment](teardown-alignment-20261228.md), 680e233c-7d72-48c5-9b7e-4375cd5ae3df, gpt-6.3-astra, SHA-256 0e5e1fc7da5c8bbc936d0d9fd752adb617687ed0b8514094db25b02dad34b2e6: NOT ALIGNED. [Operations](operations.md#installation-and-teardown) distinguishes design from executable behavior. Inventory and ownership evidence is not a successful release lookup. No retrospective proof from current names. First verify whether existing records establish actual table generations and object versions. Missing evidence blocks removal; future evidence capture, changed permissions or new recovery mechanisms need separate approval.
+- Local documentation only. No code changes or operational verification. Both targets remain blocked. Implementation, candidate DevOps, QA and independent Security review remain outstanding before activation. No cloud, provider configuration, workflow, teardown, publication or Linear changes.
+
+### 2026-12-28 — Common teardown inventory: verified local scope only
+
+Fernando authorized local continuation and reiterated demo simplicity. One existing procedure, no new service, permissions, operator steps or incident variants. No change to installation eligibility. Implementation OpenCode ACP openai/gpt-6.3-astra on design/common-teardown-ownership, base 42f6baab7797f15357cbabf8f3970bfa3223bfbb, initial 0423a730-7429-4d67-9a09-f603fcce0bfc, corrections fd966ab8-09df-42b1-b46d-b425b07a0256 and 5cb2376e-ad52-4ba6-8405-d7b71677491c after DevOps findings. Final unstaged scripts diff SHA-256 7e6366515e6c748fd9f3c452b75741b0c43235d32f5ed582c19aa6727ca0f805. Approved §9 and ADR bindings above unchanged.
+
+```
+f97ca33de8207638504274336ebee6c9524d007bbd59895da3eca184fdb05153  scripts/stack-checks.sh
+6cd3d768b64b458e477b4276fd101bfa535bbd82d75a31a5a060cc867a033a11  scripts/stack-remove.sh
+ecf84eac1ec4d645acbe3c364a4874b1343a6a669bec3176dffe4425b73a0bb5  scripts/stack-effects.jq
+c1c47898d292821c70052b509ef73b0cef760b903be0f01b4f0bb1eff894e384  scripts/test-stack-delivery.sh
+```
+
+Ordered independent checks on that revision (OpenClaw openai/gpt-6.3-astra; historical report prefixes verified):
+- [DevOps](devops-report.md#L352) d5ed460e-3e81-4a2c-b99b-db09c593dc8b, 90ef83002a454222208c912c51673f80f75c029b74e62e65c3da1f8b6f21d25f. Retested the five remaining findings from the prior candidate on both targets.
+- [QA](qa-report.md#L1160) e6537b03-3b68-4428-90b3-9e395695d9db, 754ee3934892ec868c7a6955db5e6d4d76ba5133d7cb71b1e1496dc9e7cf361d: PASS for local inventory and refusal controls.
+- [Security](security-review.md) 1db015a2-eb4b-4724-a11d-a9fc564acf5a, 082b56e3587adea419d326bafaf3b940e720ce9c370cfd4f044f41bf2cd7830a: PASS for that bounded change only. SEC-PROM-21/22/23 and -26 remain partially open for execution.
+
+Operational teardown remains BLOCKED for both targets. No prior successful INSTALL is needed for the inventory logic. Synthetic projections and refusals do not prove live ownership. The dormant deletion path still assumes a bucket and key. Do not lift the stops. Verify retained generation and version evidence, full discovery, isolation, writer and recovery controls, planning inputs, key authority and provenance separately. No native plan, full harness, dedicated scans, AWS access or workflow execution. Not built, not provisioned, not published or accepted.
+
+### 2026-12-28 — Simplify the common teardown
+
+[Owner direction](owner-decisions.md#2026-12-28--simplify-the-common-teardown) supersedes the previous custom ownership approach, not consent to execute. Historical reviews apply only to earlier bytes. Implementation (OpenCode ACP openai/gpt-6.3-astra, 98b676fc-72f4-4a52-ae62-882229d238ca and follow-up 9aef7fdf-7750-47d4-9a96-aa0721629244) verified protected main and design/common-teardown-ownership at 42f6baab7797f15357cbabf8f3970bfa3223bfbb, 0/0, all 34 inputs matched, incoming four-script diff SHA256 7e6366515e6c748fd9f3c452b75741b0c43235d32f5ed582c19aa6727ca0f805. Existing unrelated files remain excluded. Both GitHub Environments exist with human review, administrative bypass disabled, expected branch/tag patterns and 8/8 prefixed repository variable names each. Values, effective cloud bindings, distinct zones and FER-3:117 infrastructure authorization are not established by those facts. No AWS or workflow execution.
+
+### 2026-12-28 — Native teardown · local verification
+
+[§9](requirements.md#L98) e8d8c9405aa11846f555472824fbc062716341fd8cc0d0a8b318d60b318d7d64 (Requirements 8281a1d9-dac9-4078-8597-1607df17f34f) supersedes the prior teardown validators. [Domain PASS](domain-review-native-teardown.md) 39dab9d4a8b071bff85d1f93d36eb5ab09d5cfd166ab8fb461866062726c8044; [ADR](ADR-001.md) 3f6ac733d895a27ef6a498e6b677e013ff36567c3b4b490daeb78fd522d3c68d; [pre-repair alignment](native-teardown-alignment.md) d36e63cdac766d4abaa5357f066b9625716dc41f89420628402c02285e07c893. [Operations](operations.md#installation-and-teardown) updated. Official FER-3 and typed relationships retained.
+
+Implementation ACP 071cd328-4f5f-4681-9506-86bc708ee6e3, canonical design/common-teardown-ownership at 42f6baab7797f15357cbabf8f3970bfa3223bfbb. Unstaged diff SHA-256 6f876aee795edbf34729b4b96435a37475b930d13c163d8cf3d37c5bf51a1038. Existing workflow unchanged. Five script outputs:
+```
+ad8a8c48cfc7b54d62d844e683070c7fac71a5265fa535c9926974bf2882b7fc  scripts/stack-checks.sh
+33f7cb6ed2e8a45b67a690f00852378f8bfa03a88c44555d5a4e5dd1696f42bc  scripts/stack-authority.sh
+cd5fd01f376aff582c1dadec41dde1c3730aef3d8ae853ba45914c8187fdc7cb  scripts/stack-remove.sh
+07169d0a4f4b47b304f6d63f12af6b240de6e4d5e5a08b136eaa707ebd0e6121  scripts/stack-effects.jq
+f869add62dad020a7032819b4f1ae5540f3c7d57f93a9b7458daa66bd0161bf8  scripts/test-stack-delivery.sh
+```
+
+Ordered evidence, observed openai/gpt-6.3-astra (Implementation OpenCode; native specialists OpenClaw). All prior report bytes retained.
+- [DevOps](devops-report.md) 1ecb82ac-0fec-4939-931d-edbd68dc3974, dfe5c3552af575af5de64b301cf6f77a1829b835d4d792ddcf01ff03e1b1f77a: harness, 10 teardown cases and offline Terraform 1.17.2 fixtures passed.
+- [QA PASS](qa-report.md#L1179) a9ac1d5f-d662-4f88-b1f9-a3a229bcc593, eb7fe19c0c40cd38892af56edae7968d46f57c27617be08ea42b033cfb4d700d: 11 additional cases, 64 INSTALL cases, six synthetic states.
+- [Security PASS](security-review.md#L1352) 62d2862e-2a27-4b55-a6cc-db895609066d, 0d30722d8b09be24510e351a481f7ccc93223ce4faec5b081b5691e0cfbf2257: 16 isolated cases. SEC-PROM-22, -23 and -26 remain partial for production execution.
+
+Local scope only. No generic teardown refusal; no direct service writes outside Terraform. Production remains denied before federation without FER-3:117 evidence. Effective target and state isolation, hosted authorization, durable recovery and provider behavior remain unverified; native protection and retention may leave residuals. No dedicated scans, live project plan, AWS, hosted workflow, publication or operational acceptance.

@@ -59,3 +59,11 @@ Fernando Paz approved removing custom pre-APPLY Lambda environment-variable vali
 ## 2026-12-27 — Remove the TEST INSTALL custom plan effects validator
 
 After [run 52192300642](https://github.com/pazfernando/acquiring-simulator/actions/runs/52192300642/job/161395261317#step:24:212), Fernando Paz explicitly instructed full removal of the custom proposed-effects validator and publication of a PR. For TEST INSTALL, stop re-deriving or approving resource effects. Use the existing Terraform summary for essential deletion/replacement refusal; retain native TEST approval, target and state checks, one locked plan, and apply only those sealed bytes. No replacement policy engine, toggle or exception list. This supersedes previous detailed pre-APPLY effect rules. Incorrect creates or in-place updates may be detected only after writes; retain serving verification and private reconciliation. PROD, teardown, permissions and operational execution are not authorized to change.
+
+## 2026-12-28 — Common teardown ownership
+
+Fernando Paz approved replacing the requirement for a prior successful installation with verification that each resource belongs to the selected deployment. Use the same existing manual teardown for test and prod, for complete and partial installations, without an incident-specific path. Retain human approval and existing protections. This changes teardown eligibility, not INSTALL, release provenance or the authority to execute. No cloud changes, publication or deletion authorized.
+
+## 2026-12-28 — Simplify the common teardown
+
+Fernando instructed the team to remove the programmed blocks and custom safe-deletion machinery and proceed. This supersedes the bespoke historical-ownership and exhaustive inventory requirements above for teardown. Keep the single manual procedure for the selected deployment; no incident modes. The local design uses native Terraform state and a locked destroy plan rather than a second inventory or proof of prior INSTALL. Keep human approval, target and backend binding, shared/external exclusions and protected reference requirements. No change to installation, official production authorizations or normal protections. No authorization to run, publish, change permissions or delete data. Do not interpret simplification as permission to purge resources outside the selected deployment.

@@ -295,3 +295,102 @@ eccf056586a55afedbd0cdee04fe18aa313f03c15c33e618463cceed256b04d0  docs/test-oper
 **Disposition.** No local delivery regression found. Incident messages not recovered; owner observations are not Terraform attribution. Authorizer/stage errors, throttling, individual domains and prior writes unresolved. Privately reconcile ownership, lock, state, lineage/history and prior generation first. A non-clean first install without prior success can stop before PLAN; never bypass, reset, adopt, replay or auto-rollback. Require fresh merge-result CI, protected-main immutable build, serialized human-approved TEST INSTALL, one fresh locked plan and same sealed bytes; rollback only with separate authority and compatible verified known-good bytes.
 
 No Git/provider access, AWS, hosted CI, browser or MCP verification. Gitleaks 8.30.1, Trivy action 0.36.0, CodeQL action 3.39.4 CI references only; no dedicated local secret/dependency/IaC security/SAST or DAST results. Release/digest/provenance **NOT BUILT**; hosted TEST **NOT PROVISIONED by this review**; enforcement **UNVERIFIED**. Independent Q QA then triggered Security after QA PASS; no acceptance. PROD and teardown remain blocked; no production promotion tests beyond simulated refusals. Require matching TEST evidence, unchanged digest without rebuild, separate enforced human production and infrastructure approvals and authorized health checks.
+
+## 2026-12-28 — Common teardown ownership · post-Implementation integration
+
+**ai-sdlc-devops → ai-sdlc-coordinator · OpenClaw gpt-6.3-astra.** Both targets still stop. No reachable deletion observed; isolated validators accepted inconsistent inputs. This is local delivery evidence, not acceptance or authority to activate.
+
+**Binding / inputs.** Physical root `/home/pazfernando/projects/acquiring-simulator`, acquiring-simulator / acquiring-payments schema 1. Implementation ACP 0423a730-7429-4d67-9a09-f603fcce0bfc (openai/gpt-6.3-astra) supplied repository 1464183820, design/common-teardown-ownership at protected main `42f6baab7797f15357cbabf8f3970bfa3223bfbb` (0/0), empty index, local design and unstaged scripts (diff SHA-256 `71b7b0a0c30e47f3dd147de6fe2b0d76dc2fe2229eb2a9ffaf8f8a402d4eb9c1`). `pwd -P` and Python Path.resolve/hashlib: 34/34 handoff pins matched (ordered LF manifest SHA-256 `408a4c71b2c89e5147bca76a1d58a6e06c1948e15bed0d95b4a4a7e0e89b4583`).
+
+Loaded [WORK_ITEM.md:9–23,729–737](WORK_ITEM.md#L729) `5a6d648327fbb29d64dbf5a5cb01a6bb9630fc0b90d135a0436a7cb4ba8da6a7`. Retain its Linear P-FER-1 FER-3 snapshot (2026-12-23T19:24:43.966Z, :117,135), scoped Operation A v0.5.1, and all typed **References / semantics** in [alignment:7–10](teardown-alignment-20261228.md#L7) `0e5e1fc7da5c8bbc936d0d9fd752adb617687ed0b8514094db25b02dad34b2e6` unchanged. Local §9:98–109, owner decision and Domain PASS as pinned there; candidate (engineering:Implementation) — engineering:constrainedBy → amended ADR-001.md:44–50 (engineering:ArchitectureDecision). No API/payment change. SHA-256:
+
+```text
+b2cda64b9c7fc18bcf78749c581091cb0849e1c5bcf147be63f8fac079cbcd8c  docs/ai-sdlc/PRODUCT_CONTEXT.md
+79ca3257e1d69ec9b87f81e8a4fd7347f0e73bbf8a08cc368869881f9f0d677f  /home/pazfernando/.openclaw/workspace/shared/ontology/engineering.yaml
+c36de3ff225cb407d026a73d6b80c04793c2193589a8b8a514d446f4c66f5e06  ontology/acquiring.yaml
+6545dc3d94c0a74fc6469d2efd5c6ae7ee423a1f407c402e83dea7636b586986  ADR-001.md
+30564d1328c7604ddd6ce59dc255403ab59b112d182e1e4efc21c60c017330b5  .github/workflows/teardown.yml
+70a1a5c3231cdab359303d7d3eadf983316fdec603a9cd1caf7c55c0b199a441  scripts/stack-authority.sh
+d02eb08faf90bc033b4b6e91b01e32373a434e5df83b62fdd0ad31f4861278a2  scripts/stack-checks.sh
+ce2aa7b75de773edb1e1d5f7ba39d77a6e909cd0002dfc3ea7991bd74dfac603  scripts/stack-remove.sh
+93a3e6bfa6e427edc4d10a18ab7f9d942406503bbdbfedc322d04f99e3c79e84  scripts/stack-effects.jq
+ab5d4aa00f82f48052e68ec3c5fcaa37a233cf3915d5f881e8cffb07f6309535  scripts/test-stack-delivery.sh
+```
+Both loaded namespaces engineering / acquiring: 0.1.1 draft-for-human-review. payment-behavior-review discovered; DevOps not a declared consumer.
+
+**Local reproduction.** `env -i`, bwrap 0.9.0 `--unshare-all --new-session --die-with-parent`, tmpfs /tmp, read-only tools, five scripts, workflows and console-ui only; loopback only, no service sockets, home, credentials or checkout. Bash 5.2.21, jq 1.7. In scratch: `sed -n '21,37p;127,135p;158,411p;842,939p' /src/scripts/test-stack-delivery.sh > selected; bash -n selected; source selected` with fail-fast/pipefail. Syntax, actionlint 1.7.12, non-cancelling groups, synthetic full/partial TEST and PROD projections, drift/omission, version/marker, empty/untracked, missing history, seal tamper and admission stops behaved as asserted. No cloud/Terraform spy calls at admission. Nine root hashes matched, 23 local links contained, lifecycle guards 2/3/1 retained. Additional synthetic install_history rejected truncated, paged, absent and duplicate current entries. INSTALL admission, clean_start, plan_counts and serving inventory controls behaved as expected; capture branches before prior_release only for teardown (stack-checks.sh:179–202,475–482). Not full INSTALL regression.
+
+**Component findings for Implementation.** Reused fixture/check_projection (:308–375), matching synthetic state and delete changes, running inspect separately from fail-fast ownership:
+- Both targets accepted a connections table at the events index and an issuer ARN from another account/region in inspect. TEST also accepted `module.api.aws_iam_role.console` named `acq-sim-test-notconfigured` instead of the configured console-api suffix (stack-effects.jq:103–108,191; modules/api/main.tf:13–14). Table reconciliation caught the index; other cases stopped at incomplete ownership. Separate verify_key checks ARN scope. Synthetic “full” is not the actual graph: e.g. aws_iam_role_policy is unsupported and fails closed.
+- teardown_inventory accepted foreign tags_all and raw/decoded non-ID name disagreement (checks:205–226); table evidence still stopped. Shared console_absent (:147–155) accepted a successful synthetic response carrying Error, matching owner and empty Buckets; not a demonstrated live response or new INSTALL regression. Add focused rejection cases and positive identity/error checks before relying on these components; preserve INSTALL scope.
+
+**Limits / recovery.** Authority:111–118, removal:9,123–125,154 keep execution closed; no prior successful INSTALL lookup for teardown. Unproved: complete discovery and indirect effects, attributable table generations and all bucket versions/markers, revision-bound planning package, effective isolation/exclusive writer, durable recovery, key permissions, authorized PROD settings/distinct zone, publisher/tag and accepted TEST provenance. Dormant removal still assumes bucket/key at :157,171–185. Keep blocked. Scratch discarded on exit; on actual uncertainty preserve locks/history, reconcile privately and restore survivor protections under separate authority; no automatic retry/rollback.
+
+No full harness, native Terraform, Git/provider, AWS, hosted CI, browser, dedicated security scans or MCP verification. **NOT BUILT** (no digest), **NOT PROVISIONED** here, hosted enforcement **UNVERIFIED**. No production promotion tests beyond refusals. Require fresh merge-result CI, unchanged tested digest without rebuild, independent QA then triggered Security after QA PASS, separate enforced human target/attempt and infrastructure approvals, authorized health checks and known-good rollback. No deployment or release.
+
+## 2026-12-28 — Common teardown ownership · correction retest
+
+**ai-sdlc-devops → ai-sdlc-coordinator · OpenClaw openai/gpt-6.3-astra.** Prior counterexamples now rejected on TEARDOWN. Both targets remain blocked; further isolated inconsistencies below. No activation or acceptance.
+
+**Binding.** Same actual root, product/context, loaded engineering and acquiring identities (both 0.1.1 draft-for-human-review), WORK_ITEM.md, approved §9, FER-3, v0.5.1 scope, typed references, amended ADR and unchanged workflow/authority pins as :303–313 above. `pwd -P`, `realpath -e`, `sha256sum -c`: 34/34 matched (ordered LF manifest SHA-256 `4a1231767fce08a951589e6806476dae60815df508efc6d0ecc628602a406cd2`). Implementation OpenCode ACP fd966ab8-09df-42b1-b46d-b425b07a0256 supplied design/common-teardown-ownership at main `42f6baab7797f15357cbabf8f3970bfa3223bfbb`, empty index, unstaged scripts diff SHA-256 `a2d3897480cfcdb46d2e4f077a5eab99f428cb79bd8da67171ad79dc45532941`. Superseding script SHA-256:
+
+```text
+e4ea920608c7f4306fe667b3e26478977a45b2d9229c117d63723e0d1423c5eb  scripts/stack-checks.sh
+4fce9514e5f5375afebb1facd932b24a2cf1eea7c639d7399125402accabf475  scripts/stack-remove.sh
+504aaad16a755d7a44a612edf31b5618fe0249cd155d7b8d540bcf5bd38585b8  scripts/stack-effects.jq
+7369558e01549ef8bf804bca3c0b5542c9aea9274b10caf9f9e038796ef6cd40  scripts/test-stack-delivery.sh
+```
+
+**Offline checks.** Same isolated tools/mounts as :320–321. `sed -n '21,37p;127,135p;158,478p;909,1006p' /src/scripts/test-stack-delivery.sh > selected; bash -n selected; source selected` under Bash -euo pipefail passed syntax, actionlint, writer groups, representative full/partial TEST and PROD, drift, untracked resources, versions/markers, missing history, seal and admission stops (no cloud/Terraform spy calls). Nine root pins matched; guard counts 2/3/1. Confirmed rejection of wrong table index, issuer account/region, role suffix, conflicting tags_all, raw name mismatch, missing/duplicate declarations, error-bearing, truncated and multiple replies. Separate :626–647, clean_start, plan_counts and serving positives/negatives passed. Capture returns before INSTALL generation/prior_release (:205–217,513); stricter reads are teardown-only, not an INSTALL fix.
+
+**Residuals for Implementation (§9:106–107).** Reproduced independently on both targets with :310–393 fixture helpers, fresh fail-fast Bash for inspect and ownership:
+- Connections-only: inspect accepted the matching type/name declaration with contradictory address `aws_dynamodb_table.other`, or separately the deleted row retained in planned_values.root_module.resources. S3-only: setting bucket values.arn to `arn:aws:s3:::different-bucket` in state and change.before passed inspect and reached missing history (stack-effects.jq:12–17,228–229,250–279).
+- A valid TableId plus LF produced two output lines; versions-good with nonempty KeyMarker or VersionIdMarker accepted a potentially partial listing. Each reached the historical-evidence stop instead of identity/list rejection (stack-remove.sh:55–75). Reject inconsistent projections, require strict ID end and exclude starting cursors before relying on these checks. Synthetic component observations only; no demonstrated live bypass.
+
+**Limits.** Authority:111–118 and removal:9,123–125,154 still stop execution. Operational gaps and recovery in :327–329 remain: no complete discovery, attributable generation/version history, revision-bound package, effective isolation/exclusive writer, durable recovery, key authority or target/provenance proof. Scratch discarded. No full harness, native Terraform, dedicated scans, Git/provider, AWS, hosted run or MCP verification. NOT BUILT; NOT PROVISIONED here; enforcement UNVERIFIED. Keep independent QA, triggered Security after QA PASS and separate human approvals; no deployment.
+
+## 2026-12-28 — Common teardown ownership · five residuals retested
+
+**ai-sdlc-devops → ai-sdlc-coordinator · OpenClaw gpt-6.3-astra.** All five prior synthetic counterexamples rejected on TEST and PROD. Local structural checks only; **both teardowns remain blocked**.
+
+**Binding.** Same physical root, product, schema, loaded context, engineering and acquiring (both 0.1.1 draft-for-human-review), WORK_ITEM, typed alignment references, FER-3, Operation A v0.5.1, approved §9:98–109, Domain PASS, ADR and workflow/authority as :303–313. `pwd -P`, Python Path.resolve/hashlib and YAML: 34/34 pins matched (ordered LF manifest SHA-256 `8e75a5a1a07a4d06a7fab3c7bc33f6ab95c6ccb754785fc8b43559cc077f4de7`). Implementation ACP 5cb2376e-ad52-4ba6-8405-d7b71677491c supplied design/common-teardown-ownership at main `42f6baab7797f15357cbabf8f3970bfa3223bfbb`, empty index, unstaged scripts diff SHA-256 `7e6366515e6c748fd9f3c452b75741b0c43235d32f5ed582c19aa6727ca0f805`. Reviewed SHA-256:
+
+```text
+f97ca33de8207638504274336ebee6c9524d007bbd59895da3eca184fdb05153  scripts/stack-checks.sh
+6cd3d768b64b458e477b4276fd101bfa535bbd82d75a31a5a060cc867a033a11  scripts/stack-remove.sh
+ecf84eac1ec4d645acbe3c364a4874b1343a6a669bec3176dffe4425b73a0bb5  scripts/stack-effects.jq
+c1c47898d292821c70052b509ef73b0cef760b903be0f01b4f0bb1eff894e384  scripts/test-stack-delivery.sh
+```
+
+**Reproduction.** Same offline env -i / bwrap tools and mounts as :320. Bash -euo pipefail: `sed -n '21,37p;127,135p;158,511p;659,680p;942,1039p' /src/scripts/test-stack-delivery.sh > selected; bash -n selected; source selected`. Syntax, actionlint, writer groups, representative full/partial inventories, drift, untracked assets, version/marker, seal and admission stops passed; no AWS/Terraform spy calls at admission. Nine root SHA-256 pins matched; prevent_destroy counts 2/3/1. TEST INSTALL admission, console_absent and separate clean_start, plan_counts and serving inventory positive/negative checks passed. Teardown returns before INSTALL generation and prior_release (stack-checks.sh:206–219,514).
+
+**Independent replay** with :316–400 helpers and fresh fail-fast shells: inspect rejected a conflicting declaration address and a retained managed row in planned_values; both inspect and inventory rejected the mismatched bucket ARN even with matching state and change.before. TableId plus LF and either nonempty KeyMarker or VersionIdMarker stopped at table/list validation. Matching connections-only and S3 controls passed projection and reached the missing-history stops. No live bypass demonstrated.
+
+**Limits.** Authority:111–118, removal:9,124,153 retain stops. Complete discovery, generation/version history, bound planning package, isolation/exclusive writer, durable recovery, key permissions, target settings and provenance remain unproved; recovery and approvals as :327–329. Scratch discarded. No full harness, native Terraform, scans, Git/provider, MCP, hosted or cloud verification. NOT BUILT; NOT PROVISIONED here; enforcement UNVERIFIED. No activation, deployment or acceptance.
+
+## 2026-12-28 — Native teardown: post-implementation DevOps integration
+
+**ai-sdlc-devops → ai-sdlc-coordinator · OpenClaw `gpt-6.3-astra`.** Local suite exited 0. No hosted run or activation. TEST exercised with doubles; **PROD unavailable before federation**. This section replaces earlier inventory-based conclusions for these bytes only.
+
+**Binding.** Physical root `/home/pazfernando/projects/acquiring-simulator`, acquiring-simulator / acquiring-payments. All 36 handoff SHA-256 pins matched before and after tests (including the previous report). [Work item](WORK_ITEM.md#L757) `f8badca15218887d81a0f57dfa53bd222d7ae642c96ad7696a0010bb025087a8`; [domain review and unchanged typed trace](domain-review-native-teardown.md) `39dab9d4a8b071bff85d1f93d36eb5ab09d5cfd166ab8fb461866062726c8044` for [§9](requirements.md#L98) `e8d8c9405aa11846f555472824fbc062716341fd8cc0d0a8b318d60b318d7d64`; Fernando Paz's [28 Dec decision](owner-decisions.md#L67) `c840d037c8d0e4429100cecd4bd735c8b956eff37a1182f5b6609dd82dcc3fa2` and [ADR](ADR-001.md#L52) `3f6ac733d895a27ef6a498e6b677e013ff36567c3b4b490daeb78fd522d3c68d`. Linear P-FER-1 / FER-3 snapshot :117,135 and Operation A v0.5.1 unchanged. No API or payment work.
+
+Implementation ACP `071cd328-4f5f-4681-9506-86bc708ee6e3` supplied repository 1464183820, `design/common-teardown-ownership` HEAD and protected main `42f6baab7797f15357cbabf8f3970bfa3223bfbb`, five unstaged scripts, unchanged workflow, scoped diff SHA-256 `6f876aee795edbf34729b4b96435a37475b930d13c163d8cf3d37c5bf51a1038`. No independent Git/provider operations. Independently checked file SHA-256:
+
+```
+30564d1328c7604ddd6ce59dc255403ab59b112d182e1e4efc21c60c017330b5  .github/workflows/teardown.yml
+ad8a8c48cfc7b54d62d844e683070c7fac71a5265fa535c9926974bf2882b7fc  scripts/stack-checks.sh
+33f7cb6ed2e8a45b67a690f00852378f8bfa03a88c44555d5a4e5dd1696f42bc  scripts/stack-authority.sh
+cd5fd01f376aff582c1dadec41dde1c3730aef3d8ae853ba45914c8187fdc7cb  scripts/stack-remove.sh
+07169d0a4f4b47b304f6d63f12af6b240de6e4d5e5a08b136eaa707ebd0e6121  scripts/stack-effects.jq
+f869add62dad020a7032819b4f1ae5540f3c7d57f93a9b7458daa66bd0161bf8  scripts/test-stack-delivery.sh
+```
+
+**Executed locally.** Bash 5.2.21 `bash -n` per listed shell file and actionlint 1.7.12 `actionlint .github/workflows/teardown.yml` succeeded. With jq 1.7, bubblewrap 0.9.0 `env -i … bwrap --unshare-all --new-session --die-with-parent … --tmpfs /tmp --chdir /tmp bash /src/scripts/test-stack-delivery.sh inside` ran the unchanged inner suite. No network, home or checkout mounted. Instead of the outer Git enumeration, read-only mounts used the listed scripts, six workflow YAML files and 119 local fixture paths from `find infra/terraform-stack infra/terraform/{modules,envs/stack,test-diagnostic/supply.json} console-ui` (files and links, preserving links). SHA-256 of C-sorted path lists processed by `xargs -0 sha256sum | sha256sum` (NUL-delimited): workflows `0b63c884478d89775cbcb2a87b4e474ccfcb4534741eca73736db18cd918352a`, fixtures `8e05be970cdcf7d1ec19c3ad69bc7f4de8e21662c7136ac26811d91b7a8ff914`. Scratch discarded.
+
+- Terraform 1.17.2, detached built-in `terraform_data` only: both labels, one/two objects returned 2 and applied the saved deletion plan under local locking; empty returned 0. Not provider, project-root or PROD admission evidence.
+- Git, GitHub, AWS and project Terraform **doubles**, TEST 10/10: full/partial applied identical sealed plan once; empty skipped apply; wrong SHA, corrupt archive and missing state never initialized; plan failure, revoked approval and tampering prevented apply; interruption reported one error without leaking the marker, retained synthetic emergency state outside cleanup. Writer groups, consent, account/key/workspace, review, ref, attempt, PROD refusal and INSTALL regressions also passed locally.
+- Static integration: protected main CI bundle is planning input, not proof of INSTALL. Six lifecycle guards relaxed only in disposable files. Selected identity, public zone and existing encrypted backend checked again before apply; native locking and refresh, no teardown inventory, effects validator or direct service mutation. Group serialization covers cooperating writers only.
+
+**Operational gaps.** FER-3:117 remains enforced by refusal (`stack-authority.sh:111–115`): tag publisher, accepted digest with TEST evidence and target-bound approval, separate plan review/apply authorization not established. Prior preflight reported 8/8 variable **names** per target only. Effective values, shared-role isolation, exclusive writers, absence of shared/external or other-target objects from selected state and real recovery remain unverified. Four protected tables, versioned non-force-delete console bucket and missing issuer key policy delegation for scheduling deletion may leave partial or pending effects. No erasure guarantee. On uncertainty preserve locks and private emergency state (runner retention is ephemeral), reconcile survivors privately; only a newly authorized manual attempt against remaining state. No automatic retry, state edits or data rollback. Code rollback requires reviewed reversion of these five changes and re-verification; it cannot restore deleted data. Earlier operations/trust guidance predates this change.
+
+**Coverage boundary.** NOT BUILT / NOT PROVISIONED here; no candidate digest, deployment, approval or run URL. No actual CI/merge binding, backend, cloud, promotion without rebuild, hosted negative gates, health checks or browser verification. No dedicated dependency, secret or SAST scanner run (none found on checked PATH); no authorized DAST target. MCP unavailable; not used. Authorization and destructive effects warrant independent Security review after matching QA. No acceptance or release authorization.

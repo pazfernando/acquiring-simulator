@@ -4,10 +4,18 @@ bucket="${prefix}console-$AWS_ACCOUNT_ID-$AWS_REGION"
 remove=false
 [[ $OPERATION != TEARDOWN ]] || remove=true
 hash() { sha256sum -- "$1" | cut -d' ' -f1; }
+# Single-object target and backend reads; preserve INSTALL output verbatim.
+stack_read() {
+  if [[ $remove == true ]]; then
+    aws "$@" | jq -es 'select(length==1)|.[0]|select(type=="object" and (has("Error") or has("Errors")|not))'
+  else
+    aws "$@"
+  fi
+}
 state_api() {
   local action=$1
   shift
-  aws s3api "$action" --region "$TF_STATE_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --bucket "$TF_STATE_BUCKET" "$@"
+  stack_read s3api "$action" --region "$TF_STATE_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --bucket "$TF_STATE_BUCKET" "$@"
 }
 test_install() { [[ $TARGET == test && $OPERATION == INSTALL ]]; }
 
@@ -66,17 +74,21 @@ install_history() {
     fi
   fi
 }
-snapshot() {
-  local out=$1 mode=Enabled failure='Target identity or zone verification failed.'
-  aws sts get-caller-identity | jq -e '
+verify_target() {
+  local failure='Target identity or zone verification failed.'
+  stack_read sts get-caller-identity | jq -e '
     .Account==env.AWS_ACCOUNT_ID and .Arn==("arn:aws:sts::"+.Account+":assumed-role/"+(env.AWS_ROLE_ARN|split("/")|last)+"/terraform-"+env.TARGET+"-plan")'
-  aws route53 get-hosted-zone --id "$DNS_ZONE_ID" | jq -e '
+  stack_read route53 get-hosted-zone --id "$DNS_ZONE_ID" | jq -e '
     .HostedZone | .Id==("/hostedzone/"+env.DNS_ZONE_ID) and .Config.PrivateZone==false
       and (.Name|ascii_downcase|rtrimstr("."))==env.BASE_DOMAIN'
   failure='S3 state or backend verification failed.'
   state_api get-bucket-location | jq -e 'has("LocationConstraint") and (.LocationConstraint//"us-east-1")==env.TF_STATE_REGION'
   state_api get-bucket-encryption | jq -e '.ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm|IN("AES256","aws:kms")'
   state_api get-bucket-ownership-controls | jq -e '.OwnershipControls.Rules==[{ObjectOwnership:"BucketOwnerEnforced"}]'
+}
+snapshot() {
+  local out=$1 mode=Enabled failure='S3 state or backend verification failed.'
+  verify_target
   if test_install; then
     state_api get-bucket-versioning > "$work/$out.versioning"
     if [[ ! -s $work/$out.versioning ]]; then
@@ -212,20 +224,6 @@ plan_counts() {
     "Terraform plan: add \(.add), change \(.change), remove \(.remove)."'
 }
 
-# TEARDOWN only.
-inspect() {
-  local zip
-  sha256sum --check --strict "$work/seal"
-  # Report a failed substitution once, in the parent step's ERR trap.
-  zip=$(jq -er .sha256_b64 "$work/bundle/lambda/artifact-manifest.json") || return "$?"
-  jq -e --arg zip "$zip" --arg prefix "$prefix" --arg bucket "$bucket" --argjson remove "$remove" \
-    --slurpfile before "$work/before.json" -f "$GITHUB_WORKSPACE/scripts/stack-effects.jq" "$work/plan.json"
-  jq -cS '[.resource_changes[]|select(.mode=="managed")|{address,type,provider_name}]|sort_by(.address)' "$work/plan.json" > "$work/inventory"
-  jq -e --slurpfile old "$work/before.json" --slurpfile inv "$work/inventory" '
-    $old[0].values |
-    [.root_module|recurse(.child_modules[]?)|.resources[]?|select(.mode=="managed")|{address,type,provider_name}]
-    |sort_by(.address)==$inv[0]' "$work/plan.json"
-}
 unchanged() {
   snapshot current
   cmp "$work/before.raw" "$work/current.raw"
