@@ -660,3 +660,26 @@ Report SHA-256 at review:
 ```
 
 No operational plan, AWS account, hosted TEST or browser acceptance. The provider fixture was independent of project infrastructure; service calls and APPLY were simulated. Release NOT BUILT; TEST NOT PROVISIONED. No dedicated local scan evidence. The precise earlier hosted predicate is unknown. After integration, a separate human INSTALL approval is required. A mismatch can follow real writes; withhold success, preserve state and reconcile privately before any newly approved retry.
+
+## 2026-12-27 — TEST INSTALL after #54
+
+Fernando's [explicit decision](owner-decisions.md#2026-12-27--remove-the-test-install-custom-plan-effects-validator) replaces the custom proposed-effects gate, not the independent state or post-install checks. Run 52192300642 stopped before APPLY. Implementation (OpenCode openai/gpt-6.3-astra) verified #54 merge parity and synchronized fix/remove-test-plan-effects-validator from protected main 2c52ab7488bcda9e01b9aa92ac8f8f1ace3e7b53 with clean tracked baseline. Scope: local correction, independent checks and one PR. No approval to merge or deploy.
+
+### 2026-12-27 — TEST INSTALL delivery evidence O
+
+[§9:93,95](requirements.md#L93) SHA-256 654add643641ecc186441bb6c4e86e3c7774356013626eba56f6262bad0d3368, [Domain PASS](domain-review-20261227.md#L64), ADR-001 and owner decision supersede previous INSTALL effects inspection. Pre-repair DevOps alignment completed. Implementation (OpenCode openai/gpt-6.3-astra) removed the custom proposed-effects validator without a substitute. The existing plan's native change summary provides counts: reject any removal, including either replacement order. Approval, target and state continuity, exact sealed plan, prior and post-install serving checks and separate teardown controls remain. No retrospective claim identifying the prior failed rule.
+
+On fix/remove-test-plan-effects-validator over 2c52ab7488bcda9e01b9aa92ac8f8f1ace3e7b53: isolated harness and native Terraform 1.17.2 controls passed. Pinned AWS 6.74.0 and Random 3.9.1 offline scratch plans only; lock hashes matched, no independent signature authentication. Ordered local reviews (OpenClaw native, gpt-6.3-astra):
+
+- [DevOps O](devops-report.md#L201): delivery controls satisfied; 13 simulated completions, 50 expected stops.
+- [QA O](qa-report.md#L1099): PASS, 63 scenarios and 8 independent paths, including a formerly rejected plan and serving checks.
+- [Security O](security-review.md#L1272): PASS, including invalid summaries, state inconsistencies, failed verification and teardown cases. No new findings.
+
+Report SHA-256 at verification:
+```text
+c207ad09394fdcc318394d1ca7aedb925b3d244a3b5a658bc01496b0350d07df  devops-report.md
+e03f32aa5d8fd7593d169fde12ca8b2fe812306b3652c4d70e7c11ea1144c832  qa-report.md
+0abbe6eb8b9f03fdd02e96089fdeadcc5a6d33ccc8c8821681abdcc0cb872e4d  security-review.md
+```
+
+Local verification only. No project PLAN/APPLY, IAM assessment, real service, browser acceptance or hosted claims. Release NOT BUILT; TEST NOT PROVISIONED. Dedicated local scans unavailable. Incorrect creates or updates may take effect before detection. Preserve evidence and reconcile privately before any fresh approval or retry. No merge or deployment authorized.

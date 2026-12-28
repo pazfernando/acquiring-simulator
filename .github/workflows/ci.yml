@@ -799,6 +799,6 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          echo '**TEST not deployed by CI.** Successful protected main CI requests TEST INSTALL. Approval authorizes planning and applying verified effects, including temporary state locks. PROD delivery is disabled.' >> "$GITHUB_STEP_SUMMARY"
+          echo '**TEST not deployed by CI.** Successful protected main CI requests TEST INSTALL. Approval authorizes one locked plan and apply, including temporary state locks. Deletes and replacements are prohibited. PROD delivery is disabled.' >> "$GITHUB_STEP_SUMMARY"
           printf 'Candidate `%s` | run `%s` | artifact ID `%s` | manifest SHA-256 `%s`\n' \
             "$GITHUB_SHA" "$GITHUB_RUN_ID" "$ARTIFACT_ID" "$MANIFEST_SHA256" >> "$GITHUB_STEP_SUMMARY"
