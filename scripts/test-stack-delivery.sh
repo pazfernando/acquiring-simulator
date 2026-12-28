@@ -84,6 +84,46 @@ TF
 )
 echo 'Terraform 1.17.2 native summaries: pending create, no-op, output-only, both replacements and delete passed'
 (
+  # Detached Terraform built-in data only. No workflow admission or credentials.
+  mkdir isolated
+  cd isolated
+  cat > main.tf <<'TF'
+variable "target" { type = string }
+variable "size" { default = 2 }
+resource "terraform_data" "example" {
+  count = var.size
+  input = var.target
+}
+TF
+  for target in test prod; do
+    mkdir "$target"
+    cp main.tf "$target/"
+    cd "$target"
+    export TF_VAR_target="$target"
+    /tf init -input=false > log
+    for size in 1 2 0; do
+      if ((size)); then
+        /tf plan -input=false -var="size=$size" -out=seed > log
+        /tf apply -input=false seed > log
+      fi
+      rc=0
+      /tf plan -destroy -refresh=true -input=false -json -lock=true -lock-timeout=60s \
+        -detailed-exitcode -out=destroy > log || rc=$?
+      if ((size)); then
+        [[ $rc == 2 ]]
+        /tf show -json destroy | jq -e --argjson size "$size" '
+          (.resource_changes|length)==$size and all(.resource_changes[];
+            .change.before.input==env.TF_VAR_target and .change.actions==["delete"])' >/dev/null
+        /tf apply -json -input=false -lock=true -lock-timeout=60s destroy > log
+      else
+        [[ $rc == 0 ]]
+      fi
+    done
+    cd ..
+  done
+)
+echo 'both synthetic target labels: native partial, full and empty state passed'
+(
   mkdir -p shape/child
   cd shape
   cat > child/main.tf <<'TF'
@@ -134,7 +174,7 @@ mkdir -p "$work/bundle/lambda"
 ln -s /src/scripts scripts
 source scripts/stack-checks.sh
 (
-  awk "/^stage='reviewed private root'/{p=1} /^stage='backend and live generation'/{p=0} p" scripts/stack-remove.sh > export-root
+  awk "/^stage='reviewed private root'/{p=1} /^stage='matching protected CI bundle'/{p=0} p" scripts/stack-remove.sh > export-root
   test -s export-root
   git() {
     [[ $1 == archive && $2 == HEAD ]]
@@ -256,21 +296,8 @@ jq -n --arg prefix "$prefix" --arg bucket "$bucket" '
     ["aws_api_gateway_rest_api.this.execution_arn","aws_api_gateway_rest_api.this"]) |
   .planned_values.root_module.resources=[.resource_changes[]|{address,type,provider_name,mode}]' > create
 jq '.resource_changes[] .change |= (.before=.after|.actions=["no-op"]|.after_unknown={})' create > noop
-jq '.resource_changes[].change|=(.actions=["delete"]|.after=null)' noop > destroy
 echo private > "$work/review.tfplan"
 seal
-jq '{values:{root_module:{resources:[.resource_changes[]|.values=.change.before]}}}' noop > "$work/before.json"
-(
-  export OPERATION=TEARDOWN
-  source scripts/stack-checks.sh
-  cp destroy "$work/plan.json"
-  inspect >/dev/null
-  for expr in '.resource_drift=[{}]' '.resource_changes[0].change.actions=["create","delete"]' \
-    '.resource_changes[0].change.before.handler="other"' '.resource_changes[0].provider_name="unexpected"'; do
-    jq "$expr" destroy > "$work/plan.json"
-    reject bash -euo pipefail -c "source scripts/stack-checks.sh; work=$work; inspect"
-  done
-)
 chmod 600 "$work/review.tfplan"
 echo changed >> "$work/review.tfplan"
 reject sha256sum --check --strict "$work/seal"
@@ -420,7 +447,7 @@ EOF
   grep -E '^[0-9]+\.' report | cmp expected -
 )
 echo 'TEST INSTALL bounded native APPLY diagnostics passed'
-echo 'teardown inventory, effects and saved-plan integrity passed'
+echo 'saved-plan integrity passed'
 (
   aws() {
     case "$1 $2" in
@@ -748,15 +775,15 @@ gh() {
   esac
 }
 export -f git aws terraform gh
-export REVIEW=approved CALLER=teardown.yml
+export REVIEW=approved CALLER=teardown.yml TF_WORKSPACE=default
 dir=docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001
 awk '/^          bash scripts\/stack-authority.sh preflight/{print substr($0,11)}' /src/workflows/teardown.yml > preflight
 test -s preflight
-reject bash -e preflight
-grep -q 'exclusive writes' rejected
+REVIEW=pending bash -e preflight
 bash scripts/stack-authority.sh
-reject bash scripts/stack-remove.sh
-grep -q 'target admission' rejected
+TF_WORKSPACE=other reject bash scripts/stack-remove.sh
+TF_STATE_KEY=env/production/terraform.tfstate reject bash scripts/stack-remove.sh
+AWS_ACCOUNT_ID=111111111111 reject bash scripts/stack-remove.sh
 [[ ! -e aws-called && ! -e tf-called ]]
 CONFIRM=wrong reject bash scripts/stack-remove.sh
 GITHUB_RUN_ATTEMPT=2 reject bash scripts/stack-remove.sh
@@ -802,55 +829,6 @@ GITHUB_RUN_ATTEMPT=2 reject bash -e approval
   [[ ! -e aws-called && ! -e tf-called ]]
 )
 echo 'synthetic PROD admission, duplicate zone, absent consent binding and stale acceptance passed'
-(
-  # Exercise the actual provider-side exception block with an exact-call double.
-  awk "/^stage='table protection release'/{p=1} /^stage='locked removal/{p=0} p" scripts/stack-remove.sh > exceptions
-  test -s exceptions
-  export work bucket prefix
-  objects="$work/table-objects"
-  export objects
-  sed -n '/^table_identity() {/,/^}/p' scripts/stack-remove.sh > identity
-  source identity
-  export -f table_identity
-  printf '%s\n' "$prefix"{journal,events,issuer-truth,registry} > "$work/tables"
-  jq -Rn '[inputs|{type:"aws_dynamodb_table",values:{name:.,arn:("arn:aws:dynamodb:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":table/"+.)}}]' < "$work/tables" > "$objects"
-  export TABLE_ID=12345678-1234-1234-1234-123456789abc
-  while read -r table; do echo "$TABLE_ID" > "$work/id-$table"; done < "$work/tables"
-  echo '[{"Key":"index.html","VersionId":"version1"},{"Key":"config.json","VersionId":"version2"}]' > "$work/versions"
-  aws() {
-    case "$*" in
-      "dynamodb describe-table --table-name $prefix"*)
-        local protected=true id=$TABLE_ID
-        if [[ -e unlocked ]] && grep -qx "$4" unlocked; then protected=false; fi
-        if [[ ${RECREATED:-} == "$4" ]]; then id=abcdef01-1234-1234-1234-123456789abc; fi
-        jq -n --arg n "$4" --arg id "$id" --argjson p "$protected" '{Table:{TableName:$n,TableStatus:"ACTIVE",
-          TableId:$id,TableArn:("arn:aws:dynamodb:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":table/"+$n),DeletionProtectionEnabled:$p}}' ;;
-      "dynamodb update-table --table-name $prefix"*' --no-deletion-protection-enabled')
-        echo "$4" >> unlocked
-        jq -n --arg name "$4" '{TableDescription:{TableName:$name,TableId:env.TABLE_ID,DeletionProtectionEnabled:false}}' ;;
-      "dynamodb wait table-exists --table-name $prefix"*) return 0 ;;
-      "s3api delete-object --bucket $bucket --expected-bucket-owner $AWS_ACCOUNT_ID --key "*)
-        [[ $# == 10 && $9 == --version-id ]]
-        printf '%s %s\n' "$8" "${10}" >> removed ;;
-      "s3api list-object-versions --bucket $bucket --expected-bucket-owner $AWS_ACCOUNT_ID") echo '{}' ;;
-      *) exit 1 ;;
-    esac
-  }
-  unchanged() { [[ ${CHANGED:-} != yes ]]; }
-  versions() { cat "$work/versions"; }
-  export -f aws unchanged versions
-  export OPERATION=TEARDOWN CALLER=teardown.yml GITHUB_EVENT_NAME=workflow_dispatch
-  export GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/$CALLER@$GITHUB_REF"
-  jq -n '{expired:false,expires_at:((now+600)|todate)}' > "$work/item"
-  CHANGED=yes reject bash -euo pipefail exceptions
-  [[ ! -e unlocked && ! -e removed ]]
-  RECREATED="${prefix}registry" reject bash -euo pipefail exceptions
-  [[ ! -e unlocked && ! -e removed ]]
-  bash -euo pipefail exceptions >/dev/null
-  cmp "$work/tables" unlocked
-  printf 'index.html version1\nconfig.json version2\n' | cmp removed -
-)
-echo 'bounded table and console-version exception block, changed-state refusal and backend exclusion passed'
 export GITHUB_ENV=/tmp/env WORKSPACE_ID
 WORKSPACE_ID=$(stat -c %d:%i "$work")
 awk '/Remove private bundle, backend metadata and logs/{p=1} p && /^        run: \|/{a=1;next}
@@ -1156,6 +1134,109 @@ echo '{"values":{"root_module":{"resources":[]}}}' > empty
 # objects still use the original versioned service double.
 declare -f aws gh terraform | sed -E 's/^(aws|gh|terraform) /original_\1 /' > original-services
 source original-services
+(
+  # Use the CI, review and source fixtures above. Only allow target reads;
+  # Terraform alone consumes the simulated complete or partial state.
+  export OPERATION=TEARDOWN CALLER=teardown.yml GITHUB_EVENT_NAME=workflow_dispatch
+  export GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/$CALLER@$GITHUB_REF"
+  export GITHUB_STEP_SUMMARY=/tmp/removal-summary
+  export CASE=remove
+  touch federated
+  git() {
+    case $1 in
+      rev-parse) echo "$GITHUB_SHA" ;;
+      archive) [[ $2 == HEAD ]] || exit 1; shift 2; tar -C /fixture -cf - "$@" ;;
+      *) exit 1 ;;
+    esac
+  }
+  gh() {
+    case $2 in
+      */approvals)
+        if [[ $trial == revoked && -e $work/seal ]]; then echo '[]'; return; fi ;;
+      */artifacts/2/zip)
+        if [[ $trial == corrupt ]]; then echo wrong; return; fi ;;
+      */ci.yml/runs*)
+        if [[ $trial == wrong-sha ]]; then original_gh "$@" | jq '.workflow_runs[0].head_sha="other"'; return; fi ;;
+      */deploy-product*|*/runs/9*) touch /tmp/unexpected; exit 1 ;;
+    esac
+    original_gh "$@"
+  }
+  aws() {
+    case "$1 $2" in
+      "sts get-caller-identity"|"route53 get-hosted-zone") ;;
+      "s3api get-bucket-location"|"s3api get-bucket-encryption"|"s3api get-bucket-ownership-controls"|"s3api get-public-access-block"|"s3api head-object")
+        [[ $* == *"--expected-bucket-owner $AWS_ACCOUNT_ID --bucket $TF_STATE_BUCKET"* ]] || exit 1
+        if [[ $2 == head-object ]]; then
+          [[ $* == *"--key $TF_STATE_KEY" && $trial != missing ]] || exit 1
+          if [[ $trial == tamper && -e $work/seal ]]; then
+            chmod 600 "$work/review.tfplan"
+            echo changed >> "$work/review.tfplan"
+          fi
+        fi ;;
+      *) touch /tmp/unexpected; exit 1 ;;
+    esac
+    original_aws "$@"
+  }
+  terraform() {
+    echo "$1" >> /tmp/removal-calls
+    case $1 in
+      init)
+        [[ $* == *"-backend-config=bucket=$TF_STATE_BUCKET -backend-config=key=$TF_STATE_KEY -backend-config=region=$TF_STATE_REGION -backend-config=use_lockfile=true -backend-config=encrypt=true"* ]] || exit 1 ;;
+      plan)
+        [[ $* == "plan -destroy -refresh=true -input=false -json -lock=true -lock-timeout=60s -detailed-exitcode -out=$work/review.tfplan" ]] || exit 1
+        [[ $TF_VAR_candidate == "1:2:$(sha256sum /tmp/release/release-manifest.json | cut -d' ' -f1)" ]] || exit 1
+        diff -r ../../console-assets /fixture/console-ui || exit 1
+        for file in console/console.zip lambda/lambda.zip; do cmp "../../bundle/$file" "/tmp/release/$file" || exit 1; done
+        for file in main.tf iam.tf certificate.tf; do
+          sed '/^[ ]*prevent_destroy += true$/d' "/fixture/infra/terraform-stack/envs/stack/$file" | cmp - "$file" || exit 1
+        done
+        echo CANARY
+        if [[ $trial == plan-error ]]; then return 1; fi
+        if [[ $trial == empty ]]; then return 0; fi
+        cp /tmp/remaining "$work/review.tfplan"
+        return 2 ;;
+      apply)
+        [[ $* == "apply -json -input=false -lock=true -lock-timeout=60s $work/review.tfplan" ]] || exit 1
+        cmp /tmp/remaining "$work/review.tfplan" || exit 1
+        if [[ $trial == interrupted ]]; then
+          echo '{"type":"diagnostic","diagnostic":{"severity":"error","detail":"CANARY"}}'
+          echo CANARY > errored.tfstate
+          return 130
+        fi ;;
+      *) touch /tmp/unexpected; exit 1 ;;
+    esac
+  }
+  export -f git gh aws terraform original_gh original_aws
+  for trial in full partial empty plan-error interrupted wrong-sha corrupt missing revoked tamper; do
+    export trial
+    mkdir "$work"
+    : > removal-calls
+    : > removal-summary
+    cp installed remaining
+    if [[ $trial == partial ]]; then jq '.values.root_module.resources[:1]' installed > remaining; fi
+    bash scripts/stack-authority.sh
+    rc=0
+    bash scripts/stack-remove.sh > removal-log 2>&1 || rc=$?
+    case $trial in
+      full|partial) [[ $rc == 0 && $(xargs < removal-calls) == 'init plan apply' ]]
+        grep -Fq "$(hash remaining)" removal-summary ;;
+      empty) [[ $rc == 0 && $(xargs < removal-calls) == 'init plan' ]]
+        grep -q 'No changes' removal-summary ;;
+      interrupted) [[ $rc != 0 && $(xargs < removal-calls) == 'init plan apply' ]]
+        grep -q 'error diagnostics: 1' removal-log ;;
+      plan-error|revoked|tamper) [[ $rc != 0 && $(xargs < removal-calls) == 'init plan' ]] ;;
+      *) [[ $rc != 0 && ! -s removal-calls ]] ;;
+    esac
+    if [[ $trial == interrupted ]]; then
+      reject bash -eu cleanup
+      grep -qx CANARY recovery.*/errored.tfstate
+    else bash -eu cleanup; fi
+    [[ ! -e $work && ! -e unexpected ]]
+    if grep -q CANARY removal-log removal-summary; then exit 1; fi
+    echo "native TEARDOWN $trial passed"
+  done
+  rm federated
+)
 jq 'del(.values.root_module.child_modules,.values.outputs) | .values.root_module.resources|=map(select(.type=="random_password")) |
   .values.root_module.resources+=[{mode:"data",address:"data.aws_region.current",values:{}}]' installed > password
 terraform() {
