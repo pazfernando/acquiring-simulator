@@ -282,10 +282,18 @@ terraform_diagnostics() {
     cd "$GITHUB_WORKSPACE/infra/terraform-stack/envs/stack"
   fi
   if ! report=$(jq -Rner --arg teardown "${1:-}" '
+    def definition_error:
+      select(test("\\Ainvalid Step Functions State Machine definition: " +
+        "(?:(?:ERROR|WARNING) \\([A-Z0-9_]+\\): [^\\r\\n]*\\n)*ERROR \\(DUPLICATE_STATE_NAME\\): ")) |
+      "SFN: ValidateStateMachineDefinition — DUPLICATE_STATE_NAME";
     def provider:
       capture("(?:\\A|: )operation error (?<call>" +
-        (if $teardown=="" then "" else "S3: (?:HeadObject|GetObject|DeleteBucket)|IAM: DeleteRole|Lambda: DeleteFunction|" +
+        (if $teardown=="" then "" else "S3: (?:HeadObject|GetObject|DeleteBucket)|Lambda: DeleteFunction|" +
+          "IAM: (?:DeleteRole|DeleteRolePolicy|DetachRolePolicy|DeletePolicy|DeletePolicyVersion)|" +
+          "EC2: DetachInternetGateway|(?:API Gateway|ApiGateway|APIGateway)(?: V2|V2)?: DeleteDomainName|" +
+          "(?:SFN|Step Functions): DeleteStateMachine|" +
           "DynamoDB: DeleteTable|EC2: DeleteSecurityGroup|CloudFront: DeleteDistribution|ACM: DeleteCertificate|" end) +
+        "(?:SFN|Step Functions): (?:ValidateStateMachineDefinition|CreateStateMachine|UpdateStateMachine|DescribeStateMachine)|" +
         "Lambda: (?:CreateFunction|UpdateFunctionCode|UpdateFunctionConfiguration|AddPermission|CreateEventSourceMapping)|" +
         "IAM: (?:CreateRole|CreatePolicy|CreateServiceLinkedRole|PutRolePolicy|AttachRolePolicy)|DynamoDB: (?:CreateTable|UpdateTable)|" +
         "S3: (?:CreateBucket|PutObject|PutBucketPolicy)|Route 53: ChangeResourceRecordSets|" +
@@ -298,6 +306,7 @@ terraform_diagnostics() {
       if .timeout then .call + " — context deadline exceeded"
       else .call + " — HTTP " + .status + " — " +
         (.code as $c | (if $teardown=="" then [] else ["BucketNotEmpty","DependencyViolation","DeleteConflict","ResourceInUse"] end) +
+         (if (.call | test("^(SFN|Step Functions): ")) then ["InvalidDefinition","StateMachineAlreadyExists","StateMachineDoesNotExist"] else [] end) +
          ["AccessDenied","AccessDeniedException","UnauthorizedOperation",
           "ResourceConflictException","ResourceInUseException","EntityAlreadyExists",
           "BucketAlreadyExists","BucketAlreadyOwnedByYou","InvalidChangeBatch",
@@ -308,7 +317,7 @@ terraform_diagnostics() {
           "ServiceException","InternalFailure","RequestTimeout","RequestTimeoutException"] |
           map(select(.==$c)) | .[0] // "exception withheld") +
         (.reason as $raw | .call as $call |
-         if (.call=="IAM: CreateRole" or .call=="IAM: CreatePolicy") and
+         if (.call | test("^IAM: (CreateRole|CreatePolicy|DeleteRole|DeleteRolePolicy|DetachRolePolicy|DeletePolicy|DeletePolicyVersion)$")) and
             (.code=="AccessDenied" or .code=="AccessDeniedException") and
             ($raw | contains("because no identity-based policy allows the iam:" + ($call | split(": ")[1]) + " action")) then
            " — missing identity-based permission"
@@ -326,7 +335,7 @@ terraform_diagnostics() {
       end;
     def message:
       .summary as $s |
-      (first((.summary,.detail) | strings | provider) //
+      (first((.summary,.detail) | strings | (definition_error // provider)) //
         ((if $teardown=="" then [] else ["Instance cannot be destroyed","Failed to load state","Error refreshing state",
           "Unclosed configuration block","Missing type for resource","No value for required variable","Failed to install provider",
           "Error configuring the backend","No valid credential sources found"] end) +
@@ -374,13 +383,13 @@ terraform_diagnostics() {
     done
   } <<< "$report"
   if (( count > n )); then body+=$'\n\n'"$((count-n)) additional errors omitted (limit 32)."; fi
+  printf '%s\n' "$body" >&3
   if [[ -f ${GITHUB_STEP_SUMMARY:-} ]] &&
       printf '\n%s\n\nStop and reconcile privately before a fresh approval.\n' "$body" >> "$GITHUB_STEP_SUMMARY"; then
     hint='See the TEST INSTALL job summary.'
     if (( $# )); then hint='See the TEARDOWN job summary.'; fi
   else
     hint='Job summary unavailable. See sanitized errors in this step.'
-    printf '%s\n' "$body" >&3
   fi
   printf '::error::Terraform %s failed; error diagnostics: %d. %s Stop and reconcile privately.\n' "$phase" "$count" "$hint" >&3
 }
