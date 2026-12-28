@@ -4,7 +4,7 @@
 set -euo pipefail
 if [[ ${1:-} != inside ]]; then
   mounts=()
-  for file in scripts/stack-{checks,authority,remove}.sh scripts/{stack-effects.jq,test-stack-delivery.sh}; do
+  for file in scripts/stack-{checks,authority}.sh scripts/{stack-effects.jq,test-stack-delivery.sh}; do
     mounts+=(--ro-bind "$file" "/src/$file")
   done
   while read -r file; do
@@ -26,8 +26,10 @@ for file in /src/scripts/*.sh; do bash -n "$file"; done
 for file in /src/workflows/{teardown,terraform}.yml; do
   awk '/^        run: \|$/ {n++; active=1; next} NF && !/^          / {active=0}
        active {print substr($0,11) > ("step-" n)}' "$file"
-  for step in step-*; do bash -n "$step"; done
-  rm step-*
+  for step in step-*; do
+    bash -n "$step"
+    if [[ $file == */teardown.yml ]]; then mv "$step" "teardown-${step#step-}"; else rm "$step"; fi
+  done
 done
 grep -q 'group: acquiring-simulator-test-delivery' /src/workflows/deploy-product.yml
 grep -q 'group: acquiring-simulator-prod-delivery' /src/workflows/release-promotion.yml
@@ -173,28 +175,6 @@ work=/tmp/direct-bundle
 mkdir -p "$work/bundle/lambda"
 ln -s /src/scripts scripts
 source scripts/stack-checks.sh
-(
-  awk "/^stage='reviewed private root'/{p=1} /^stage='matching protected CI bundle'/{p=0} p" scripts/stack-remove.sh > export-root
-  test -s export-root
-  git() {
-    [[ $1 == archive && $2 == HEAD ]]
-    shift 2
-    tar -C /fixture --exclude="${MISSING:-none}" -cf - "$@"
-  }
-  export -f git
-  mkdir missing complete
-  work=/tmp/missing MISSING=infra/terraform/modules/data/main.tf reject bash -euo pipefail export-root
-  work=/tmp/complete bash -euo pipefail export-root >/dev/null
-  [[ $(find /tmp/complete/infra/terraform-stack -type l | wc -l) == 23 ]]
-  mkdir tampered
-  git archive HEAD infra/terraform-stack infra/terraform/{modules,envs/stack} | tar -x -C tampered
-  cd tampered/infra/terraform-stack/envs/stack
-  sed -n "/^sha256sum --check/,/^PINS$/p" /src/scripts/stack-remove.sh > pins
-  bash -e pins >/dev/null
-  echo '# tamper' >> ../../modules/console/main.tf
-  reject bash -e pins
-  grep -Fq '../../modules/console/main.tf: FAILED' rejected
-)
 echo '{"sha256_b64":"zip"}' > "$work/bundle/lambda/artifact-manifest.json"
 # Independent target values from envs/stack/lambda.tf, api and ws.
 jq -n --arg p "$prefix" '
@@ -314,7 +294,7 @@ terraform() {
   fi
 }
 export -f terraform
-writer="$(declare -f test_install install_apply_failure apply_once); work=$work; exec 3>&2; apply_once"
+writer="$(declare -f test_install terraform_diagnostics apply_once); work=$work; exec 3>&2; apply_once"
 reject bash -euc "$writer"
 [[ ! -e calls ]]
 seal
@@ -742,7 +722,8 @@ terraform() { touch /tmp/tf-called; exit 1; }
 gh() {
   case $2 in
     */branches/main) jq -n '{protected:true,commit:{sha:env.GITHUB_SHA}}' ;;
-    */compare/*) jq -n '{merge_base_commit:{sha:env.GITHUB_SHA},files:[]}' ;;
+    */compare/*) echo compare >> /tmp/compares
+      jq -n '{merge_base_commit:{sha:env.GITHUB_SHA},files:[]}' ;;
     */git/ref/tags/*) jq -n '{ref:env.GITHUB_REF,object:{type:"commit",sha:env.GITHUB_SHA}}' ;;
     */git/matching-refs/tags/v*) jq -n '[[{ref:env.GITHUB_REF,object:{type:"commit",sha:(env.MOVED//env.GITHUB_SHA)}}]]' ;;
     */commits/v*|*/contents/*) jq -n '{sha:env.GITHUB_SHA}' ;;
@@ -777,19 +758,14 @@ gh() {
 export -f git aws terraform gh
 export REVIEW=approved CALLER=teardown.yml TF_WORKSPACE=default
 dir=docs/ai-sdlc/work-items/WI-ACQ-PROMOTION-001
-awk '/^          bash scripts\/stack-authority.sh preflight/{print substr($0,11)}' /src/workflows/teardown.yml > preflight
-test -s preflight
-REVIEW=pending bash -e preflight
+export GITHUB_OUTPUT=/tmp/output
+REVIEW=pending bash -eo pipefail teardown-1
 bash scripts/stack-authority.sh
-TF_WORKSPACE=other reject bash scripts/stack-remove.sh
-TF_STATE_KEY=env/production/terraform.tfstate reject bash scripts/stack-remove.sh
-AWS_ACCOUNT_ID=111111111111 reject bash scripts/stack-remove.sh
-[[ ! -e aws-called && ! -e tf-called ]]
-CONFIRM=wrong reject bash scripts/stack-remove.sh
-GITHUB_RUN_ATTEMPT=2 reject bash scripts/stack-remove.sh
-GITHUB_REF=refs/heads/other reject bash scripts/stack-remove.sh
-TARGET=both reject bash scripts/stack-remove.sh
-REVIEW=rejected reject bash scripts/stack-remove.sh
+for bad in TF_WORKSPACE=other TF_STATE_KEY=env/production/terraform.tfstate AWS_ACCOUNT_ID=111111111111 \
+    CONFIRM=wrong GITHUB_RUN_ATTEMPT=2 GITHUB_REF=refs/heads/other TARGET=both REVIEW=rejected; do
+  reject env "$bad" bash -eo pipefail teardown-3
+  grep -q 'Stack admission refused' rejected
+done
 [[ ! -e aws-called && ! -e tf-called ]]
 export OPERATION=INSTALL CALLER=deploy-product.yml GITHUB_EVENT_NAME=workflow_run CANDIDATE_SHA="$GITHUB_SHA"
 export GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/$CALLER@$GITHUB_REF" CI_RUN_ID=1 ARTIFACT_ID=2 GITHUB_EVENT_PATH=/tmp/event
@@ -811,21 +787,23 @@ GITHUB_RUN_ATTEMPT=2 reject bash -e approval
   export GITHUB_REF=refs/tags/v1.0.0 CONFIRM='DELETE prod ALL DATA NO NEW BACKUPS' AWS_REGION=us-east-1
   export GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/$CALLER@$GITHUB_REF"
   export TF_STATE_KEY=env/production/terraform.tfstate BASE_DOMAIN=prod.acq-sim.cloudio.click
-  reject bash -e preflight
+  reject bash -eo pipefail teardown-1
   export DNS_ZONE_ID=ZSYNTHETIC
   mkdir -p "$dir"
   printf 'Untrusted review claim\n' > "$dir/trust.md"
   export COMMENT="TEARDOWN prod $GITHUB_REF $GITHUB_SHA 42 1 $TF_VAR_candidate $(hash "$dir/trust.md")"
-  reject bash -e preflight
+  : > compares
+  reject bash -eo pipefail teardown-1
+  [[ $(wc -l < compares) == 1 ]]
   grep -q 'PROD tag creator' rejected
-  MOVED=other reject bash -e preflight
+  MOVED=other reject bash -eo pipefail teardown-1
   grep -q 'stale or unprotected' rejected
   for rule in 'v*' '*' 'main'; do
-    RULE="$rule" reject bash -e preflight
+    RULE="$rule" reject bash -eo pipefail teardown-1
     grep -q 'Environment or reviewer' rejected
   done
   reject bash scripts/stack-authority.sh
-  reject bash scripts/stack-remove.sh
+  reject bash -eo pipefail teardown-3
   [[ ! -e aws-called && ! -e tf-called ]]
 )
 echo 'synthetic PROD admission, duplicate zone, absent consent binding and stale acceptance passed'
@@ -836,7 +814,7 @@ awk '/Remove private bundle, backend metadata and logs/{p=1} p && /^        run:
 bash -eu cleanup
 [[ ! -e $work ]]
 mkdir "$work"
-awk '/Clear session and verify private cleanup/{p=1} p && /^        run: \|/{a=1;next} a{print substr($0,11)}' /src/workflows/teardown.yml > cleanup
+cp teardown-4 cleanup
 bash -eu cleanup
 [[ ! -e $work ]]
 echo 'exact apply boundary, interruption, retry rejection, diagnostic filtering and both cleanup steps passed'
@@ -1141,10 +1119,24 @@ source original-services
   export GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/$CALLER@$GITHUB_REF"
   export GITHUB_STEP_SUMMARY=/tmp/removal-summary
   export CASE=remove
+  # Capture a genuine diagnostic without using the project root or any provider.
+  mkdir required-input
+  (
+    cd required-input
+    echo 'variable "CANARY" { type = string }' > main.tf
+    TF_DATA_DIR=$PWD/data /tf init -input=false > log
+    rc=0
+    TF_DATA_DIR=$PWD/data /tf plan -destroy -json -input=false -detailed-exitcode > events || rc=$?
+    [[ $rc == 1 ]]
+    grep -q CANARY events
+  )
   touch federated
   git() {
     case $1 in
       rev-parse) echo "$GITHUB_SHA" ;;
+      ls-files) file=${!#}
+        [[ ${file##*/} == main.tf || ${file##*/} == certificate.tf ]] || return 1
+        echo "infra/terraform-stack/envs/stack/${file##*/}" ;;
       archive) [[ $2 == HEAD ]] || exit 1; shift 2; tar -C /fixture -cf - "$@" ;;
       *) exit 1 ;;
     esac
@@ -1179,8 +1171,14 @@ source original-services
   }
   terraform() {
     echo "$1" >> /tmp/removal-calls
+    echo '::warning::AWS_SECRET_ACCESS_KEY=CANARY' >&2
     case $1 in
       init)
+        [[ $2 == -json && $(find ../../envs ../../modules -type l | wc -l) == "$(find /fixture/infra/terraform-stack -type l | wc -l)" ]] || exit 1
+        if [[ $trial == init-error ]]; then
+          echo '{"type":"diagnostic","diagnostic":{"severity":"error","summary":"Failed to install provider","detail":"CANARY"}}'
+          return 1
+        fi
         [[ $* == *"-backend-config=bucket=$TF_STATE_BUCKET -backend-config=key=$TF_STATE_KEY -backend-config=region=$TF_STATE_REGION -backend-config=use_lockfile=true -backend-config=encrypt=true"* ]] || exit 1 ;;
       plan)
         [[ $* == "plan -destroy -refresh=true -input=false -json -lock=true -lock-timeout=60s -detailed-exitcode -out=$work/review.tfplan" ]] || exit 1
@@ -1188,18 +1186,27 @@ source original-services
         diff -r ../../console-assets /fixture/console-ui || exit 1
         for file in console/console.zip lambda/lambda.zip; do cmp "../../bundle/$file" "/tmp/release/$file" || exit 1; done
         for file in main.tf iam.tf certificate.tf; do
-          sed '/^[ ]*prevent_destroy += true$/d' "/fixture/infra/terraform-stack/envs/stack/$file" | cmp - "$file" || exit 1
+          awk '/^ *prevent_destroy += true$/ {$0=""} 1' "/fixture/infra/terraform-stack/envs/stack/$file" | cmp - "$file" || exit 1
         done
-        echo CANARY
-        if [[ $trial == plan-error ]]; then return 1; fi
+        case $trial in
+          plan-error) line=$(grep -n '^resource "aws_route53_record" "validation"' certificate.tf | cut -d: -f1)
+            jq -nc --argjson line "$line" '{type:"diagnostic",diagnostic:{severity:"error",summary:"Instance cannot be destroyed",
+              detail:"::error::CANARY",range:{filename:"certificate.tf",start:{line:$line}}}}'; return 1 ;;
+          required) cat /tmp/required-input/events; return 1 ;;
+          unknown) echo '{"type":"diagnostic","diagnostic":{"severity":"error","summary":"No value for required variable ::error::CANARY","range":{"filename":"CANARY.tf","start":{"line":9}}}}'; return 1 ;;
+          malformed) echo '{"type":"CANARY'; return 1 ;;
+          stderr-only) return 1 ;;
+          no-json) echo 'CANARY'; return 1 ;;
+        esac
         if [[ $trial == empty ]]; then return 0; fi
         cp /tmp/remaining "$work/review.tfplan"
         return 2 ;;
       apply)
         [[ $* == "apply -json -input=false -lock=true -lock-timeout=60s $work/review.tfplan" ]] || exit 1
         cmp /tmp/remaining "$work/review.tfplan" || exit 1
-        if [[ $trial == interrupted ]]; then
-          echo '{"type":"diagnostic","diagnostic":{"severity":"error","detail":"CANARY"}}'
+        if [[ $trial == interrupted || $trial == apply-error ]]; then
+          echo '{"type":"diagnostic","diagnostic":{"severity":"error","summary":"operation error S3: DeleteBucket, https response error StatusCode: 409, RequestID: CANARY, api error BucketNotEmpty: CANARY"}}'
+          if [[ $trial == apply-error ]]; then return 1; fi
           echo CANARY > errored.tfstate
           return 130
         fi ;;
@@ -1207,24 +1214,40 @@ source original-services
     esac
   }
   export -f git gh aws terraform original_gh original_aws
-  for trial in full partial empty plan-error interrupted wrong-sha corrupt missing revoked tamper; do
+  for trial in full partial empty init-error plan-error required stderr-only no-json malformed unknown apply-error interrupted wrong-sha corrupt missing revoked tamper missing-source changed-source; do
     export trial
-    mkdir "$work"
+    if [[ $trial == missing-source ]]; then rm infra/terraform/modules/data/main.tf; fi
+    if [[ $trial == changed-source ]]; then echo '# tamper' >> infra/terraform/modules/console/main.tf; fi
     : > removal-calls
     : > removal-summary
     cp installed remaining
     if [[ $trial == partial ]]; then jq '.values.root_module.resources[:1]' installed > remaining; fi
-    bash scripts/stack-authority.sh
     rc=0
-    bash scripts/stack-remove.sh > removal-log 2>&1 || rc=$?
+    (bash -eo pipefail teardown-2 && bash -eo pipefail teardown-3) > removal-log 2>&1 || rc=$?
     case $trial in
       full|partial) [[ $rc == 0 && $(xargs < removal-calls) == 'init plan apply' ]]
         grep -Fq "$(hash remaining)" removal-summary ;;
       empty) [[ $rc == 0 && $(xargs < removal-calls) == 'init plan' ]]
         grep -q 'No changes' removal-summary ;;
-      interrupted) [[ $rc != 0 && $(xargs < removal-calls) == 'init plan apply' ]]
-        grep -q 'error diagnostics: 1' removal-log ;;
-      plan-error|revoked|tamper) [[ $rc != 0 && $(xargs < removal-calls) == 'init plan' ]] ;;
+      init-error) [[ $rc != 0 && $(xargs < removal-calls) == init ]]
+        grep -Fq 'init (exit 1)' removal-log
+        grep -Fq 'Failed to install provider' removal-summary ;;
+      interrupted|apply-error) [[ $rc != 0 && $(xargs < removal-calls) == 'init plan apply' ]]
+        code=1; if [[ $trial == interrupted ]]; then code=130; fi
+        grep -Fq "apply (exit $code) failed; error diagnostics: 1" removal-log
+        grep -Fq 'S3: DeleteBucket — HTTP 409 — BucketNotEmpty' removal-summary ;;
+      revoked|tamper) [[ $rc != 0 && $(xargs < removal-calls) == 'init plan' ]] ;;
+      plan-error|required|stderr-only|no-json|malformed|unknown)
+        [[ $rc != 0 && $(xargs < removal-calls) == 'init plan' ]]
+        grep -Fq 'plan (exit 1)' removal-log
+        case $trial in
+          plan-error) grep -Fq 'Instance cannot be destroyed at `infra/terraform-stack/envs/stack/certificate.tf:40`' removal-summary ;;
+          required) grep -Fq 'No value for required variable' removal-summary ;;
+          unknown) grep -Fq 'Unrecognized diagnostic; text withheld' removal-summary ;;
+          *) grep -Fq 'cause undetermined' removal-summary ;;
+        esac ;;
+      missing-source|changed-source) [[ $rc != 0 && ! -s removal-calls ]]
+        cp -a /fixture/infra/terraform/modules/{data,console} infra/terraform/modules/ ;;
       *) [[ $rc != 0 && ! -s removal-calls ]] ;;
     esac
     if [[ $trial == interrupted ]]; then

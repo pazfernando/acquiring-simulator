@@ -85,6 +85,12 @@ verify_target() {
   state_api get-bucket-location | jq -e 'has("LocationConstraint") and (.LocationConstraint//"us-east-1")==env.TF_STATE_REGION'
   state_api get-bucket-encryption | jq -e '.ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm|IN("AES256","aws:kms")'
   state_api get-bucket-ownership-controls | jq -e '.OwnershipControls.Rules==[{ObjectOwnership:"BucketOwnerEnforced"}]'
+  if [[ $remove == true ]]; then
+    state_api get-public-access-block | jq -e '.PublicAccessBlockConfiguration |
+      all(.BlockPublicAcls,.IgnorePublicAcls,.BlockPublicPolicy,.RestrictPublicBuckets; .==true)'
+    state_api head-object --key "$TF_STATE_KEY" | jq -e '(.ContentLength|type=="number" and .>0)
+      and .DeleteMarker!=true and (.ServerSideEncryption|IN("AES256","aws:kms"))'
+  fi
 }
 snapshot() {
   local out=$1 mode=Enabled failure='S3 state or backend verification failed.'
@@ -267,11 +273,19 @@ apply_checked() {
 }
 # The provider can put its whole message (including identifiers) in summary.
 # Publish only known literals and verified source coordinates, never excerpts.
-install_apply_failure() {
+terraform_diagnostics() {
   local report count incomplete text file line source target body n=0 hint
-  if ! report=$(jq -Rner '
+  local title='TEST INSTALL — Terraform APPLY' phase=apply
+  if (( $# )); then
+    phase="$1 (exit $2)"
+    title="TEARDOWN — Terraform $phase"
+    cd "$GITHUB_WORKSPACE/infra/terraform-stack/envs/stack"
+  fi
+  if ! report=$(jq -Rner --arg teardown "${1:-}" '
     def provider:
       capture("(?:\\A|: )operation error (?<call>" +
+        (if $teardown=="" then "" else "S3: (?:HeadObject|GetObject|DeleteBucket)|IAM: DeleteRole|Lambda: DeleteFunction|" +
+          "DynamoDB: DeleteTable|EC2: DeleteSecurityGroup|CloudFront: DeleteDistribution|ACM: DeleteCertificate|" end) +
         "Lambda: (?:CreateFunction|UpdateFunctionCode|UpdateFunctionConfiguration|AddPermission|CreateEventSourceMapping)|" +
         "IAM: (?:CreateRole|CreatePolicy|CreateServiceLinkedRole|PutRolePolicy|AttachRolePolicy)|DynamoDB: (?:CreateTable|UpdateTable)|" +
         "S3: (?:CreateBucket|PutObject|PutBucketPolicy)|Route 53: ChangeResourceRecordSets|" +
@@ -283,7 +297,8 @@ install_apply_failure() {
         "|(?<timeout>context deadline exceeded)\\z)") |
       if .timeout then .call + " — context deadline exceeded"
       else .call + " — HTTP " + .status + " — " +
-        (.code as $c | ["AccessDenied","AccessDeniedException","UnauthorizedOperation",
+        (.code as $c | (if $teardown=="" then [] else ["BucketNotEmpty","DependencyViolation","DeleteConflict","ResourceInUse"] end) +
+         ["AccessDenied","AccessDeniedException","UnauthorizedOperation",
           "ResourceConflictException","ResourceInUseException","EntityAlreadyExists",
           "BucketAlreadyExists","BucketAlreadyOwnedByYou","InvalidChangeBatch",
           "InvalidParameterValueException","InvalidParameterValue","InvalidArgument",
@@ -312,7 +327,10 @@ install_apply_failure() {
     def message:
       .summary as $s |
       (first((.summary,.detail) | strings | provider) //
-        (["Error acquiring the state lock","Failed to save state","Error saving state",
+        ((if $teardown=="" then [] else ["Instance cannot be destroyed","Failed to load state","Error refreshing state",
+          "Unclosed configuration block","Missing type for resource","No value for required variable","Failed to install provider",
+          "Error configuring the backend","No valid credential sources found"] end) +
+         ["Error acquiring the state lock","Failed to save state","Error saving state",
           "Provider produced inconsistent result after apply","Plugin did not respond",
           "Resource precondition failed","Resource postcondition failed","Output precondition failed",
           "Invalid function argument","Invalid value for input variable","Missing required argument",
@@ -333,13 +351,13 @@ install_apply_failure() {
       else .count+=1 |
         if .count<=32 then .rows+=[($e.diagnostic | [message] + location)] else . end
       end) | [.count,.incomplete], .rows[] | @tsv
-  ' "$work/apply.ui"); then
-    printf '::error::Terraform apply failed; diagnostics unavailable. Stop and reconcile privately.\n' >&3
+  ' "$work/${1:-apply}.ui"); then
+    printf '::error::Terraform %s failed; diagnostics unavailable. Stop and reconcile privately.\n' "$phase" >&3
     return
   fi
   {
     read -r count incomplete
-    body="### TEST INSTALL — Terraform APPLY failed ($count error diagnostics)"
+    body="### $title failed ($count error diagnostics)"
     if [[ $incomplete == true || $count == 0 ]]; then
       body+=$'\n\nDiagnostic stream incomplete or unavailable; cause undetermined for missing events.'
     fi
@@ -359,11 +377,12 @@ install_apply_failure() {
   if [[ -f ${GITHUB_STEP_SUMMARY:-} ]] &&
       printf '\n%s\n\nStop and reconcile privately before a fresh approval.\n' "$body" >> "$GITHUB_STEP_SUMMARY"; then
     hint='See the TEST INSTALL job summary.'
+    if (( $# )); then hint='See the TEARDOWN job summary.'; fi
   else
     hint='Job summary unavailable. See sanitized errors in this step.'
     printf '%s\n' "$body" >&3
   fi
-  printf '::error::Terraform apply failed; error diagnostics: %d. %s Stop and reconcile privately.\n' "$count" "$hint" >&3
+  printf '::error::Terraform %s failed; error diagnostics: %d. %s Stop and reconcile privately.\n' "$phase" "$count" "$hint" >&3
 }
 apply_once() {
   sha256sum --check --strict "$work/seal"
@@ -371,7 +390,7 @@ apply_once() {
   mkdir "$work/apply-started"
   if ! terraform apply -json -input=false -lock=true -lock-timeout=60s "$work/review.tfplan" > "$work/apply.ui"; then
     if test_install; then
-      install_apply_failure
+      terraform_diagnostics
       return 1
     fi
     local errors

@@ -394,3 +394,81 @@ f869add62dad020a7032819b4f1ae5540f3c7d57f93a9b7458daa66bd0161bf8  scripts/test-s
 **Operational gaps.** FER-3:117 remains enforced by refusal (`stack-authority.sh:111–115`): tag publisher, accepted digest with TEST evidence and target-bound approval, separate plan review/apply authorization not established. Prior preflight reported 8/8 variable **names** per target only. Effective values, shared-role isolation, exclusive writers, absence of shared/external or other-target objects from selected state and real recovery remain unverified. Four protected tables, versioned non-force-delete console bucket and missing issuer key policy delegation for scheduling deletion may leave partial or pending effects. No erasure guarantee. On uncertainty preserve locks and private emergency state (runner retention is ephemeral), reconcile survivors privately; only a newly authorized manual attempt against remaining state. No automatic retry, state edits or data rollback. Code rollback requires reviewed reversion of these five changes and re-verification; it cannot restore deleted data. Earlier operations/trust guidance predates this change.
 
 **Coverage boundary.** NOT BUILT / NOT PROVISIONED here; no candidate digest, deployment, approval or run URL. No actual CI/merge binding, backend, cloud, promotion without rebuild, hosted negative gates, health checks or browser verification. No dedicated dependency, secret or SAST scanner run (none found on checked PATH); no authorized DAST target. MCP unavailable; not used. Authorization and destructive effects warrant independent Security review after matching QA. No acceptance or release authorization.
+
+## 2026-12-28 — Direct teardown · pre-repair audit
+
+**ai-sdlc-devops → ai-sdlc-coordinator · OpenClaw gpt-6.3-astra · Not aligned.** ACP 14631d3d-30e2-4389-887f-33ad1abe9a08: refactor/direct-terraform-teardown = protected main 46fbe40ceb36bc9abcbffb1a5cb7e8231b985d11, repository 1464183820. acquiring-simulator/acquiring-payments schema 1; engineering/acquiring 0.1.1 draft-for-human-review. Local `pwd -P`, `realpath -e`, `sha256sum`: canonical /home/pazfernando/projects/acquiring-simulator, 22/22 matched. [Domain PASS and typed trace](domain-review-native-teardown.md) retained for teardown (engineering:Task) — engineering:implements → requirements.md (engineering:Specification) §9:98–107 AC05–06,10–12; ADR-001:52–54; Fernando’s 28 Dec decision; Linear P-FER-1 FER-3 (2026-12-23T19:24:43.966Z):117,135, R25/G5-12 and Operation A v0.5.1 unchanged.
+
+**Static findings** (`nl -ba`, `grep -nE`, `sed -n`):
+
+- Remove scripts/stack-remove.sh; replace teardown.yml:94–98 with direct Terraform 1.17.2 steps for both targets. Update stack-authority.sh:94 tag comparison and test-stack-delivery.sh:7,177,192,784–792,828,1219. No replacement script, YAML transplant, fixed link counts or duplicate file-pin lists.
+- Retain private reviewed root, six disposable-only lifecycle exceptions, environment, account, role, region, domain, zone, state ARN/key and candidate (CI run:artifact ID:manifest SHA-256). Configuration references manifests, ZIPs and console assets (variables_inputs.tf:2; modules/lambda-package/main.tf:6–58; main.tf:333–366). Reuse verified matching bundle inputs, not INSTALL history; CI discovery (:40–83) establishes provenance, not a native Terraform requirement. Destroy-time file evaluation untested.
+- Keep consent, serialization, human/ref checks, verify_target, existing encrypted owner-bound backend/key and native locks. Init; refreshed destroy plan (0 no changes, 2 seal); revalidate authority/target/backend and digest before one saved-plan apply. PROD remains denied absent FER-3:117 evidence. Preserve INSTALL.
+- stack-remove.sh:4–6,99–110 suppresses init/stderr and hides plan.ui; stack-checks.sh:368–380 only counts teardown apply errors. Reported run 52347840532/1 job 161907956869: plan exit 1, cause unknown. Adapt INSTALL’s :312–337 allowlist to destroy operations for private JSON diagnostics; emit phase, safe category/code and validated location, bounded fallback for stderr-only failures. Never echo raw output. Preserve emergency state/locks; reconcile partial or pending effects, no automatic retry or erasure claim.
+
+Report only. No Git/provider, tests, scans, plans or workflows; NOT BUILT / NOT PROVISIONED. Hosted controls, isolation and recovery unverified. No authorization.
+
+SHA-256 (report before append):
+```
+53d880c16a457c0370eb0b1e914c0e701f3cf31d38f626e469dc3f2a01052ed0  AGENTS.md
+4892f1b34413f96e0a96cfa756c8f97ad64269c027e0c6c1733b7ffa85ae7825  docs/ai-sdlc/PROJECT.md
+b2cda64b9c7fc18bcf78749c581091cb0849e1c5bcf147be63f8fac079cbcd8c  docs/ai-sdlc/PRODUCT_CONTEXT.md
+c36de3ff225cb407d026a73d6b80c04793c2193589a8b8a514d446f4c66f5e06  ontology/acquiring.yaml
+31b88c4297402ba4852e8b10b9cfab904a533497addbe4e9e989cae5b25d6917  docs/ai-sdlc/PRODUCT_CONSTRAINTS.md
+e8d8c9405aa11846f555472824fbc062716341fd8cc0d0a8b318d60b318d7d64  requirements.md
+31d877d6ccc34f2553d4e1c8db08bac95d7da06b26dfada2e653ee88ea26bc79  WORK_ITEM.md
+3f6ac733d895a27ef6a498e6b677e013ff36567c3b4b490daeb78fd522d3c68d  ADR-001.md
+c840d037c8d0e4429100cecd4bd735c8b956eff37a1182f5b6609dd82dcc3fa2  owner-decisions.md
+39dab9d4a8b071bff85d1f93d36eb5ab09d5cfd166ab8fb461866062726c8044  domain-review-native-teardown.md
+7f4fa297ca89a332b5665ea90b0fe103b08fe17eb88f95eb9fb0e8f6cea4bf99  FER-3-baseline.md
+eba519038247e6bbb90c8433fff2f7bf5f76d0e70793c93425ef4645a47a79a7  operations.md
+d36e63cdac766d4abaa5357f066b9625716dc41f89420628402c02285e07c893  native-teardown-alignment.md
+dfe5c3552af575af5de64b301cf6f77a1829b835d4d792ddcf01ff03e1b1f77a  devops-report.md
+eb7fe19c0c40cd38892af56edae7968d46f57c27617be08ea42b033cfb4d700d  qa-report.md
+0d30722d8b09be24510e351a481f7ccc93223ce4faec5b081b5691e0cfbf2257  security-review.md
+30564d1328c7604ddd6ce59dc255403ab59b112d182e1e4efc21c60c017330b5  .github/workflows/teardown.yml
+33f7cb6ed2e8a45b67a690f00852378f8bfa03a88c44555d5a4e5dd1696f42bc  scripts/stack-authority.sh
+ad8a8c48cfc7b54d62d844e683070c7fac71a5265fa535c9926974bf2882b7fc  scripts/stack-checks.sh
+cd5fd01f376aff582c1dadec41dde1c3730aef3d8ae853ba45914c8187fdc7cb  scripts/stack-remove.sh
+07169d0a4f4b47b304f6d63f12af6b240de6e4d5e5a08b136eaa707ebd0e6121  scripts/stack-effects.jq
+f869add62dad020a7032819b4f1ae5540f3c7d57f93a9b7458daa66bd0161bf8  scripts/test-stack-delivery.sh
+79ca3257e1d69ec9b87f81e8a4fd7347f0e73bbf8a08cc368869881f9f0d677f  /home/pazfernando/.openclaw/workspace/shared/ontology/engineering.yaml
+```
+
+## 2026-12-28 — Direct Terraform teardown · local integration
+
+**ai-sdlc-devops → ai-sdlc-coordinator · OpenClaw gpt-6.3-astra.** Local checks completed; diagnostic precision gaps below. Retain the root, context, ontologies, WI, §9:98–107, FER-3:117,135 and domain PASS of the [preceding audit](devops-report.md#L398); all 21 intake pins matched before append (prior report SHA-256 `3d72f99c1340f7aee16cf782bb50d2b369729aef78728c3476ef3aaa2f3184cd`). Preserve [typed trace](domain-review-native-teardown.md#L13), including ADR-001:52–54 and unchanged R25/G5-12, not payment testing. Implementation ACP `4d93b02d-3ca6-44d2-9bc7-e2bc453b9673`: `refactor/direct-terraform-teardown` on protected main `46fbe40ceb36bc9abcbffb1a5cb7e8231b985d11`, unstaged scoped diff SHA-256 `eec7c399af736227a1f16d4a88af75e5b4f791b287d912ecccbf0910d9bc8318`. No new helper or IaC change; prior stack-remove.sh absent. Current SHA-256 overrides to audit list:
+
+```
+8731075874b53e3f911c953de74d92244fb1c382ebd300d352adbae0871fcd01  .github/workflows/teardown.yml
+3142965b877f350de86431b9868c8dc60659958d53701d7e61e0e145a5e6da2a  scripts/stack-authority.sh
+fb8073ebe665cc3cb68c2a034f021c3bd702779009da0576f51d775ab4e46dc6  scripts/stack-checks.sh
+02fa5bfc3e6d42386b74f994258626de2bc7135c6a041dc86e47b24d61ff0f47  scripts/test-stack-delivery.sh
+```
+
+**Executed.** Local suite (engineering:TestExecution) — engineering:producesEvidence → this section (engineering:Evidence). Repeated [offline recipe](devops-report.md#L388), same 119-fixture hash, six workflows aggregate SHA-256 `2110510d35287355e714a8867bc68b7bd0091735cc1e40032d6f035ebce36ca7`. Empty environment except PATH/HOME/CHECKPOINT_DISABLE, bubblewrap 0.9.0 isolated tmpfs, no network/credentials. Bash 5.2.21, jq 1.7, Terraform 1.17.2. `bash /src/scripts/test-stack-delivery.sh inside` exited 0: `bash -n`, actionlint 1.7.12, writer groups, 18/18 teardown and 64 INSTALL cases. Detached terraform_data only: both target labels × full/partial/empty. Actual workflow shell bodies with doubles, not hosted execution:
+
+- AC01–03,05–06,10–13: confirmation, ref, attempt, target, reviewer and PROD denials before access. Wrong CI SHA/archive, changed source or missing state stopped before init. TEST: owner-bound encrypted init with lockfile → locked refreshed `plan -destroy -detailed-exitcode` → 0 no apply; 2 recheck authority, target/backend and SHA-256 then locked saved-plan apply once. Revocation or tampering stopped apply. Interruption retained synthetic emergency state outside cleanup. No canary disclosure.
+- Detached `/tf init -json -input=false -lockfile=readonly`, `/tf plan -destroy -refresh=true -input=false -json -lock=true -lock-timeout=60s -detailed-exitcode -out=review.tfplan` → `terraform_diagnostics`: malformed HCL, lifecycle guard and direct missing file yielded safe categories. Required-variable omission exited 1 but “No value for required variable” became “Unrecognized diagnostic”; consider allowing that exact fixed text. Stderr-only or corrupt streams give no cause. **Location drift:** teardown.yml:159 deletes lines but stack-checks.sh reports checkout coordinates (certificate.tf:40 becomes :38). Blank the six guard lines instead of deleting them in scratch.
+
+**Simplicity.** Direct Terraform, but +88 YAML lines; :84–120 is CI discovery/verification, not destroy logic. Keep verified run:artifact:manifest digest, two package pairs and console inputs (stack variables_inputs.tf:2, modules/lambda-package/main.tf:6–58, main.tf:333–366). CI provenance is not native Terraform validation: a detached required input failed when absent, while a guarded `try` file read with resource precondition allowed destroy planning once supplied. Exact project evaluation untested. Avoid two identical compare requests (stack-authority.sh:69,80): evaluate ancestry and changed paths together. In teardown.yml:91–102 one jq selection could return validated ID, size and digest together instead of writing and rereading item twice. Do not drop provenance, substitute prior INSTALL or bypass plan sealing.
+
+**Limits.** NOT BUILT / NOT PROVISIONED. MCP omitted by policy. No real project plan, Git/provider operations, AWS, hosted CI, scans, browser, deployment or health checks. Run 52347840532/1 job 161907956869 cause unknown. Protected merge checks, effective IAM/state isolation, exclusive writers, durable recovery and live approvals unverified. PROD refused pending FER-3:117; no promotion/rebuild or superseded-candidate proof here. Independent QA then triggered Security (authority and diagnostics) still needed. Scratch discarded. On uncertainty freeze writers, preserve state/locks, reconcile residuals privately; fresh approval and plan only, never automatic retry/rollback. No execution authority.
+
+## 2026-12-28 — Direct teardown · corrected workflow retest
+
+**ai-sdlc-devops → ai-sdlc-coordinator · OpenClaw gpt-6.3-astra.** Both prior diagnostic observations resolved locally. [Audit binding and manifest](devops-report.md#L398) unchanged except the four SHA-256 replacements below, deleted `scripts/stack-remove.sh` and pre-append report `b54007a32368cacd9e5cb81ad4b57ad86114bceeb8d7e96416fe0840d367227d`. Canonical root and 21/21 pins rechecked (`pwd -P`, Python pathlib/hashlib). Implementation ACP `49cc2c7a-a683-441e-9a64-602b66d3e7ac`, `refactor/direct-terraform-teardown` over protected main `46fbe40ceb36bc9abcbffb1a5cb7e8231b985d11`; file pins supersede earlier diff evidence. No replacement script or IaC change. Retain [domain PASS and typed trace](domain-review-native-teardown.md#L13): teardown (engineering:Task) — engineering:implements → requirements.md (engineering:Specification) §9:98–107, ADR-001:52–54, FER-3:117,135 and unchanged R25/G5-12; no payment/API change.
+
+```
+9f18fb6190b8a9c68ffef340758d82f77dfc9ee0f92beb49dbc386b7813eba9d  .github/workflows/teardown.yml
+d142d6d47f7b596bd58a5536525f685cdb892186ba553c729752cd13b1b5b08a  scripts/stack-authority.sh
+2057a9862646ef09a0c1f73cb4992faf7c3fdb468e81fc535c4575d5bac2146c  scripts/stack-checks.sh
+6c641a1d9d1fdab98d517796dca874faa056d35bab4bf84e51a6f56ebebbf206  scripts/test-stack-delivery.sh
+```
+
+**Executed locally.** Retest (engineering:TestExecution) — engineering:producesEvidence → this section (engineering:Evidence). [Isolated recipe](devops-report.md#L388), same 119 fixtures; six-workflow aggregate SHA-256 `c2073172265f8427cd1f1507f5400f3872888a8c1065f1b9d0c3e472b31b2e7b`. Empty environment except PATH/HOME/CHECKPOINT_DISABLE, bubblewrap 0.9.0, tmpfs, no network or credentials. `bash /src/scripts/test-stack-delivery.sh inside` exited 0: Bash 5.2.21 syntax, actionlint 1.7.12, writer groups, 19/19 TEARDOWN and 64/64 INSTALL scenarios. Git/provider/project Terraform doubles; native Terraform 1.17.2 only on detached fixtures, including full/partial/empty under both labels.
+
+- AC05–06,10–12: actual workflow bodies rejected bad CI/source or missing state before init. TEST locked refresh and destroy: 0 skipped apply; 2 applied the sealed plan once after authority and target checks; revocation/tampering blocked apply. Plan errors stopped before apply. Unknown text withheld; stderr-only and malformed streams left cause undetermined. Interruption preserved synthetic emergency state outside cleanup. No canary leaked. PROD refused before federation per FER-3:117.
+- `teardown.yml:159` blanks all six guards in scratch; file comparisons preserve checkout lines, including certificate.tf:40. Independently, a detached synthetic required variable on line 40 after two blanked guards: `/tf init -json -input=false -lockfile=readonly` → 0; `/tf plan -destroy -refresh=true -input=false -json -lock=true -lock-timeout=60s -detailed-exitcode -out=review.tfplan` → 1, no plan. `terraform_diagnostics plan 1` (jq 1.7, simulated tracked path) reported “No value for required variable” at line 40 in both summary and fallback, not its private name. This does not identify the cause of run 52347840532/1 job 161907956869.
+
+**Limits.** NOT BUILT / NOT PROVISIONED. No live project plan, AWS, hosted runs, dedicated scans, MCP (policy omission), deployment or health checks. Provider enforcement, state isolation, durable recovery, promotion and production authorization remain unverified. Independent QA then triggered Security still required. Scratch discarded; preserve locks and reconcile partial effects privately before fresh approval and plan. No automatic rollback or execution authority.
