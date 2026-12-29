@@ -1,4 +1,5 @@
-"""Run the checked-in Bash writer with a synthetic target, never a cloud backend."""
+"""Exercise the active TEST jobs with synthetic external boundaries. No AWS or backend."""
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -6,486 +7,387 @@ import re
 import shutil
 import subprocess
 import tempfile
-import time
 import unittest
 
 import yaml
 
-from test_terraform_root import materialize
 from terraform_test_plan import valid_state_key
 
 
-# Use the real private directory, checkpoints, diagnostics and cleanup. StackDispatch
-# independently exercises the actual run/approval, custody and recovery policies.
-GUARD = r'''
-import os, sys, shutil
-from pathlib import Path
-sys.path.insert(0, os.environ["FIXTURE_SCRIPTS"])
-import provision_test as guard
+ROOT = Path(__file__).resolve().parents[1]
+STACK = Path("infra/terraform-stack/envs/stack")
+WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/terraform.yml").read_text())
+STEPS = {s["name"]: s for s in WORKFLOW["jobs"]["plan"]["steps"] if "name" in s}
+PLAN = STEPS["Inspect existing TEST stack and seal one locked plan"]["run"]
+APPLY = STEPS["Apply exact saved bytes once and verify TEST"]["run"]
+CLEAN = STEPS["Remove private bundle, backend metadata and logs"]
 
-def materialize(work):
-    root = work / "envs/stack"
-    root.mkdir(parents=True)
-    shutil.copy("source", root / "example.tf")
-    (work / "backend.tfbackend").touch()
-    (work / "inputs.tfvars.json").write_text("{}")
-    return root
 
-guard.materialize = materialize
-assert sys.argv[1:] == ["guard"]
-with guard.private_root(os.environ, {}) as (work, root):
-    sources = guard.diagnostic_sources(root)
-    guard.checkpoint(work.name)
-    applying = os.environ["OPERATION"] == "APPLY"
-    phases = ["init", "validate"] + ["plan", "show"] + (["apply", "output"] if applying else [])
-    for phase in phases:
-        if phase == "apply" and Path("refuse").exists():
-            sys.exit(1)
-        try:
-            status = guard.native_phase(work, phase, sources)
-        except guard.ReleaseRefused:
-            sys.exit(1)
-        if phase == "apply" and (root / "errored.tfstate").exists():
-            sys.exit(1)
-guard.checkpoint("complete")
+def event(summary, detail="PRIVATE", severity="error", filename="../../PRIVATE.tf", line=1):
+    return json.dumps(dict(type="diagnostic", diagnostic=dict(
+        severity=severity, summary=summary, detail=detail,
+        range=dict(filename=filename, start=dict(line=line, column=1))))) + "\n"
+
+
+# Only local fixtures. Keep the actual plan, ownership, seal, continuity, apply,
+# diagnostic and cleanup implementations. Remote admission and readiness have
+# their own service doubles in test-delivery-authority and test-foundation-readiness.
+DOUBLES = r'''
+aws() { exit 90; }
+gh() { exit 91; }
+foundation_ready() { echo ready >> "$TRACE"; [[ $FAULT != readiness ]]; }
+capture() { echo capture >> "$TRACE"; [[ $FAULT != capture ]]; }
+clean_start() { [[ $FAULT != existing ]]; }
+console_empty() { [[ $FAULT != collision ]]; }
+generation() { echo generation >> "$TRACE"; }
+verify_install() { echo verify >> "$TRACE"; [[ $FAULT != smoke ]]; }
+inputs() { cat "$work/live-inputs"; }
+snapshot() {
+  cp "$work/$1.state" "$work/$1.raw"
+  cp "$work/live-meta" "$work/$1.meta"
+  echo '[]' > "$work/$1.objects"
+}
+terraform() {
+  echo "$1" >> "$TRACE"
+  case "$1" in
+    init|validate)
+      if [[ $FAULT == "$1" ]]; then echo 'PRIVATE AccessDenied'; return 1; fi ;;
+    plan)
+      [[ " $* " == *" -lock=true -lock-timeout=60s -detailed-exitcode "* ]] || return 89
+      cp "$work/proposed" "$work/review.tfplan"
+      cat "$work/plan.fixture"
+      return "$PLAN_RC" ;;
+    show)
+      [[ $2 == -json && $3 == "$work/review.tfplan" ]] || return 88
+      cat "$3" ;;
+    apply)
+      [[ "$*" == "apply -json -input=false -lock=true -lock-timeout=60s $work/review.tfplan" ]] || return 87
+      [[ -z ${GH_TOKEN+x} ]] || return 86
+      cat "$work/apply.fixture"
+      if [[ $FAULT == interrupt ]]; then kill -TERM "$BASHPID"; fi
+      return "$APPLY_RC" ;;
+    *) return 85 ;;
+  esac
+}
 '''
 
 
-TOOL = r'''#!/usr/bin/env python3
-import os, signal, sys, time
-from pathlib import Path
-base = Path(__file__).parent
-phase = sys.argv[1]
-assert os.getpid() == os.getpgrp() == os.getsid(0)
-assert Path.cwd() == Path.home() / "envs/stack"
-assert not (set(os.environ) & {"GH_TOKEN", "GITHUB_OUTPUT", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-                               "AWS_PROFILE", "TF_CLI_ARGS", "AWS_ENDPOINT_URL"})
-assert os.environ["AWS_SESSION_TOKEN"] == "temporary"
-assert "-json" in sys.argv
-with (base / "calls").open("a") as log:
-    print(phase, file=log)
-if not (base / "use-stderr").exists():
-    print("::error::PRIVATE", file=sys.stderr)
-if phase in ("plan", "apply"):
-    assert {"-input=false", "-lock=true", "-lock-timeout=60s"} <= set(sys.argv)
-    plan = Path.home() / "review.tfplan"
-    if phase == "plan":
-        assert "-detailed-exitcode" in sys.argv and sys.argv[-1] == "-out=" + str(plan)
-        plan.write_bytes(b"exact")
-    else:
-        assert sys.argv[-1] == str(plan) and plan.read_bytes() == b"exact"
-        assert not any(a.startswith(("-var", "-auto-approve")) for a in sys.argv)
-        if (base / "emergency").exists():
-            Path("errored.tfstate").write_text("PRIVATE")
-failure, status = (base / "status").read_text().split()
-if phase == failure:
-    if status == "descendant":
-        reader, writer = os.pipe()
-        if os.fork() == 0:
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-            os.write(writer, b"1")
-            time.sleep(1)
-            (base / "escaped").touch()
-            os._exit(0)
-        os.close(writer)
-        assert os.read(reader, 1) == b"1"
-        (base / "started").touch()
-        sys.exit(1)
-    if status == "wait":
-        def stop(*args):
-            assert Path.cwd().is_dir()
-            if phase == "apply":
-                Path("errored.tfstate").write_text("PRIVATE")
-            (base / "interrupted").touch()
-            sys.exit(1)
-        signal.signal(signal.SIGINT, stop)
-        (base / "waiting").touch()
-        time.sleep(10)
-    stream = sys.stderr if (base / "use-stderr").exists() else sys.stdout
-    stream.buffer.write((base / "diagnostic").read_bytes())
-    sys.exit(int(status))
-print("{}")
-'''
-
-
-class NativeWriter(unittest.TestCase):
+class ApplicationJob(unittest.TestCase):
     def setUp(self):
-        doc = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github/workflows/terraform.yml").read_text())
-        self.script = next(s["run"] for s in doc["jobs"]["writer"]["steps"] if s.get("id") == "stack")
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.work = self.base / "direct-bundle"
+        (self.work / "bundle").mkdir(parents=True)
         (self.base / "scripts").mkdir()
-        (self.base / "scripts/provision_test.py").write_text(GUARD)
-        self.tool = self.base / "terraform"
-        self.tool.write_text(TOOL)
-        self.tool.chmod(0o700)
-        (self.base / "source").write_text('output "example" { value = "PRIVATE" }\n')
-        (self.base / "diagnostic").write_bytes(b"PRIVATE")
-        self.env = dict(PATH=f"{self.base}:{os.environ['PATH']}", RUNNER_TEMP=str(self.base),
-                        FIXTURE_SCRIPTS=str(Path(__file__).resolve().parent), AWS_ACCESS_KEY_ID="temporary",
-                        AWS_SECRET_ACCESS_KEY="temporary", AWS_SESSION_TOKEN="temporary", GH_TOKEN="PRIVATE",
-                        ACTIONS_ID_TOKEN_REQUEST_TOKEN="PRIVATE", GITHUB_OUTPUT="PRIVATE", AWS_PROFILE="PRIVATE",
-                        AWS_ENDPOINT_URL="PRIVATE", TF_CLI_ARGS="PRIVATE")
+        (self.base / STACK).mkdir(parents=True)
+        shutil.copy(ROOT / STACK / "ownership.json", self.base / STACK)
+        checks = (ROOT / "scripts/stack-checks.sh").read_text()
+        (self.base / "scripts/stack-checks.sh").write_text(checks + "\n" + DOUBLES)
+        (self.base / "scripts/stack-authority.sh").write_text(
+            'echo authority >> "$TRACE"; [[ $FAULT != denied ]]\n')
+        self.trace = self.base / "trace"
+        self.summary = self.base / "summary"
+        self.trace.touch()
+        self.summary.touch()
+        identity = self.work.stat()
+        self.env = dict(PATH=os.defpath, HOME=str(self.base), GITHUB_WORKSPACE=str(self.base),
+                        TARGET="test", OPERATION="INSTALL", DELIVERY_GROUP="application",
+                        AWS_ACCOUNT_ID="650251690024", AWS_REGION="us-east-2", TF_STATE_REGION="us-east-1",
+                        TF_STATE_BUCKET="fixture", TF_STATE_KEY="env/test/application/terraform.tfstate",
+                        RUNNER_TEMP=str(self.base), WORKSPACE_ID=f"{identity.st_dev}:{identity.st_ino}",
+                        GITHUB_STEP_SUMMARY=str(self.summary), TRACE=str(self.trace), GH_TOKEN="PRIVATE",
+                        GITHUB_REPOSITORY="example/fixture", CI_RUN_ID="1", CANDIDATE_SHA="a"*40,
+                        ARTIFACT_ID="2", PRODUCER_ATTEMPT="1", FAULT="", PLAN_RC="2", APPLY_RC="0")
+        for path, name in (("bundle/release-manifest.json", "MANIFEST_SHA256"), ("release.zip", "ARCHIVE_SHA256")):
+            (self.work / path).write_text("PRIVATE" + path)
+            self.env[name] = sha256((self.work / path).read_bytes()).hexdigest()
+        for name in ("inputs", "live-inputs", "live-meta", "before.meta"):
+            (self.work / name).write_text("PRIVATE")
+        self.state = dict(lineage="first", serial=3)
+        for path in ("before.raw", "current.state", "after.state"):
+            self.write(path, self.state | {"serial": 4 if path == "after.state" else 3})
+        (self.work / "before.mode").write_text("Unversioned")
+        (self.work / "apply.fixture").touch()
+        self.resource = dict(mode="managed", address='aws_s3_object.console_asset["index.html"]',
+                             change=dict(actions=["update"]))
+        self.write("proposed", dict(resource_changes=[self.resource]))
+        self.counts()
 
-    def writer(self, operation="PLAN", code="none 0", ok=True, script=None):
-        (self.base / "status").write_text(code)
-        calls = self.base / "calls"
-        calls.write_text("")
-        result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script or self.script],
-                                env=dict(self.env, GITHUB_JOB="writer", OPERATION=operation),
-                                cwd=self.base, capture_output=True, timeout=20, text=True)
-        self.logs = result.stdout + result.stderr
-        self.writer_status = result.returncode
+    def counts(self, **changes):
+        data = dict(operation="plan", add=0, change=1, remove=0) | changes
+        self.write("plan.fixture", dict(type="change_summary", changes=data))
+
+    def write(self, path, value):
+        (self.work / path).write_text(json.dumps(value) + "\n")
+
+    def step(self, script, success=True, **env):
+        self.trace.write_text("")
+        self.summary.write_text("")
+        proc = subprocess.run(["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", DOUBLES + "\n" + script],
+                              env=self.env | env, cwd=self.base if script == CLEAN["run"] else self.base / STACK,
+                              capture_output=True, timeout=10, text=True)
+        self.calls = self.trace.read_text().splitlines()
+        self.logs = proc.stdout + proc.stderr + self.summary.read_text()
         self.assertNotIn("PRIVATE", self.logs)
-        self.assertEqual(result.returncode == 0, ok, self.logs)
-        self.assertFalse(list(self.base.glob("test-stack-*")), self.logs)
-        return calls.read_text().splitlines()
+        self.assertEqual(proc.returncode == 0, success, (self.calls, self.logs))
+        return proc.returncode
 
-    def test_native_sequences_and_failures(self):
-        for operation in ("PLAN", "APPLY"):
-            for exit_code in (0, 2):
-                self.assertEqual(self.writer(operation=operation, code=f"plan {exit_code}"),
-                                 ["init", "validate", "plan", "show"] + (["apply", "output"] if operation == "APPLY" else []))
-                self.assertIn(f"Terraform plan: exit {exit_code}", self.logs)
-            for phase in ("init", "validate", "plan", "show"):
-                self.assertEqual(self.writer(operation=operation, code=f"{phase} 1", ok=False)[-1], phase)
-                self.assertIn(f"Terraform {phase}: exit 1", self.logs)
-        self.assertEqual(self.writer(code="show 0", ok=False)[-1], "show")  # malformed private document
-        for phase in ("apply", "output"):
-            self.assertEqual(self.writer("APPLY", f"{phase} 2", False)[-1], phase)
-        self.assertEqual(self.writer("APPLY", ),
-                         ["init", "validate", "plan", "show", "apply", "output"])
-        (self.base / "emergency").touch()
-        self.assertEqual(self.writer("APPLY", ok=False)[-1], "apply")
-        self.assertEqual(len(list(self.base.glob("test-recovery-*/errored.tfstate"))), 1)
-        (self.base / "refuse").touch()
-        self.assertEqual(self.writer("APPLY", ok=False)[-1], "show")
+    def test_plan_and_single_apply(self):
+        self.step(PLAN)
+        self.assertEqual(self.calls, ["init", "validate", "ready", "capture", "plan", "show"])
+        seal = sha256((self.work / "review.tfplan").read_bytes()).hexdigest()
+        self.assertIn(seal, self.logs)
+        self.step(APPLY, FAULT="existing")
+        self.assertEqual(self.calls, ["ready", "generation", "authority", "apply", "verify"])
+        self.assertIn(seal, self.logs)
+        self.step(APPLY, False)
+        self.assertNotIn("apply", self.calls)
 
-    def test_diagnostics_ignore_untrusted_text_and_locations(self):
-        def event(filename, line=1, column=2, severity="error"):
-            return json.dumps(dict(type="diagnostic", diagnostic=dict(severity=severity,
-                summary="::error::PRIVATE", detail="PRIVATE", address="PRIVATE",
-                range=dict(filename=filename, start=dict(line=line, column=column))))).encode()
-        path = self.base / "diagnostic"
-        path.write_bytes(b"\n".join([event("example.tf", severity="warning"), b"PRIVATE",
-                                     event("../PRIVATE"), event("example.tf")]))
-        self.writer(code="plan 1", ok=False)
-        self.assertIn("scratch envs/stack/example.tf:1:2; unknown error", self.logs)
-        path.write_bytes(b"PRIVATE\n"*600000 + event("example.tf"))
-        self.writer(operation="APPLY", code="plan 1", ok=False)
-        self.assertIn("scratch envs/stack/example.tf:1:2", self.logs)
-        self.assertIn("additional records omitted", self.logs)
-        for data in (event("example.tf", True), event("example.tf", 2), event("example.tf", 1, 1000),
-                     event("PRIVATE"), b"PRIVATE"*700000, b"", b"\xff"):
-            path.write_bytes(data)
-            self.writer(code="plan 1", ok=False)
-            self.assertIn("source unavailable", self.logs)
-            self.assertNotIn("example.tf", self.logs)
+    def test_noop_and_output_only(self):
+        self.write("proposed", dict(resource_changes=[]))
+        self.counts(change=0)
+        for rc in ("0", "2"):
+            self.step(PLAN, PLAN_RC=rc)
+            self.assertIn("add 0, change 0, remove 0", self.logs)
+        self.write("after.state", self.state)
+        self.step(APPLY)
+        self.assertIn("verify", self.calls)
 
-    def test_unclassified_apply_keeps_provider_reason_without_identifiers(self):
-        error = dict(severity="error", summary="creating IAM Role (PRIVATE)",
-                     detail="operation error IAM: CreateRole, https response error StatusCode: 400, "
-                            "RequestID: PRIVATE, api error LimitExceeded: Cannot exceed quota for Roles",
-                     snippet={"code": "PRIVATE"}, address="PRIVATE")
-        event = json.dumps(dict(type="diagnostic", diagnostic=error, **{"@message": "PRIVATE"}))
-        (self.base / "diagnostic").write_text(event + "\n" + event)
-        self.writer("APPLY", "apply 1", False)
-        self.assertEqual(self.writer_status, 1)
-        self.assertEqual(self.logs.count("::error::Terraform apply:"), 1)
-        self.assertIn("Terraform apply: source unavailable; creating IAM Role [redacted]; "
-                      "operation error IAM: CreateRole, https response error StatusCode: 400, "
-                      "api error LimitExceeded: Cannot exceed quota for Roles", self.logs)
-        error["summary"] = ("putting IAM Role Policy (PRIVATE): operation error IAM: PutRolePolicy, "
-                            "https response error StatusCode: 403, RequestID: hidden-id, "
-                            "api error AccessDenied: User: arn:aws:sts::123456789012:assumed-role/hidden "
-                            "is not authorized to perform: iam:PutRolePolicy on resource: "
-                            "arn:aws:iam::123456789012:role/hidden because of an explicit deny")
-        error["detail"] = ""
-        (self.base / "diagnostic").write_text(json.dumps(dict(type="diagnostic", diagnostic=error)))
-        self.writer("APPLY", "apply 1", False)
-        self.assertIn("operation error IAM: PutRolePolicy", self.logs)
-        self.assertIn("AccessDenied: User: [redacted] is not authorized to perform: iam:PutRolePolicy", self.logs)
-        self.assertIn("because of an explicit deny", self.logs)
-        self.assertNotRegex(self.logs, "hidden|123456789012|provider-reported")
+    def test_plan_phase_failures(self):
+        for phase in ("init", "validate", "readiness", "capture"):
+            with self.subTest(phase=phase):
+                self.step(PLAN, False, FAULT=phase)
+                self.assertNotIn("plan", self.calls)
+                if phase in ("init", "validate"):
+                    self.assertIn("access denied", self.logs)
+        for code in ("3", "124", "130", "137", "143"):
+            self.assertEqual(self.step(PLAN, False, PLAN_RC=code), int(code))
+            self.assertNotIn("show", self.calls)
 
-    def test_unclassified_reasons_in_summary_and_detail(self):
-        quota = "api error LimitExceeded: Cannot exceed quota for RolesPerAccount: 1000"
-        role = ("api error InvalidParameterValueException: The role defined for the function "
-                "cannot be assumed by Lambda.")
-        install = "Failed to install provider: no space left on device"
-        unpack = "Failed to unpack provider: no space left on device"
-        required = "A number is required."
-        cases = [
-            ("creating IAM Role (demo)", "operation error IAM: CreateRole, RequestID: sample, " + quota, quota),
-            ("creating Lambda Function (demo)", "operation error Lambda: CreateFunction, https response "
-             "error StatusCode: 400, RequestID: sample, " + role, role),
-            ("Installation failed", install, install),
-            ("Failed to install provider", unpack, unpack),
-            ("Invalid value for input variable", required, required),
-        ]
-        for stream in ("out", "err"):
-            if stream == "err":
-                (self.base / "use-stderr").touch()
-            for phase in ("apply", "validate"):
-                for label, text, expected in cases:
-                    for summary, detail in ((text, ""), (label, text)):
-                        with self.subTest(phase=phase, stream=stream, summary=summary, detail=detail):
-                            error = dict(severity="error", summary=summary, detail=detail)
-                            record = (dict(diagnostics=[error]) if phase == "validate" else
-                                      dict(type="diagnostic", diagnostic=error))
-                            (self.base / "diagnostic").write_text(json.dumps(record))
-                            self.writer("APPLY", phase + " 1", False)
-                            self.assertEqual(self.writer_status, 1)
-                            self.assertIn(expected, self.logs)
-                            if detail:
-                                self.assertIn(label.partition(" (")[0], self.logs)
-                            self.assertNotRegex(self.logs, "RequestID|sample|demo")
+    def test_plan_diagnostics(self):
+        path = self.work / "plan.fixture"
+        path.write_text(event("PRIVATE", severity="warning") + event("Unsupported argument") * 6)
+        self.step(PLAN, False, PLAN_RC="1")
+        self.assertIn("error count: 6", self.logs)
+        self.assertEqual(self.logs.count("Unsupported argument"), 3)
+        path.write_text("PRIVATE malformed\n")
+        self.step(PLAN, False, PLAN_RC="1")
+        self.assertIn("cause undetermined", self.logs)
 
-    def test_unclassified_sensitive_context_and_unquoted_values(self):
-        cases = [
-            ("Invalid value for input variable", "A number is required. Got mint-canary-demo"),
-            ("Failed to unpack provider: mint canary demo", ""),
-            ("operation error IAM: CreateRole, api error LimitExceeded: "
-             "Cannot exceed quota for RolesPerAccount: mint-canary-demo", ""),
-            ("operation error Lambda: CreateFunction, api error InvalidParameterValueException: "
-             "The role cannot be assumed by mint.", ""),
-            ("Invalid client secret", "Expected a valid string, got CanaryMint7"),
-            ("Invalid credentials", "Basic c3ludGhldGlj"),
-            ("Invalid credentials", "CanaryMint7"),
-            ("Invalid client secret", "mint"),
-            ("Error writing state: CanaryMint7", "CanaryMint7"),
-            ("Authorization : Basic c3ludGhldGlj", ""),
-            ("Error configuring provider", "Basic c3ludGhldGlj"),
-            ("Invalid passphrase: synthetic-canary", ""),
-            ("Invalid MFA passcode", "mint-canary"),
-            ("Invalid pre-shared key", "mint-canary-demo"),
-            ("Invalid encryption key", "mint-canary-demo"),
-            ("Error configuring provider", "Invalid passcode: mint-canary-demo"),
-            ("Error configuring provider", "Error writing state: mint canary demo"),
-            ("Invalid value for input variable", "Expected a valid identifier, but was mint-canary-demo"),
-            ("Invalid value for input variable", "The supplied value mint-canary-demo is not valid."),
-            ("reading S3 Bucket mint-canary-demo", "operation error S3: GetBucketPolicy"),
-            ("creating IAM Role mint canary demo", "operation error IAM: CreateRole"),
-            ("Error configuring provider", "mint-canary-demo"),
-            ("Error configuring provider", "Invalid PEM passphrase provided: qa-fake-canary"),
-            ("Expected a valid identifier, got mint-canary-demo", ""),
-            ("reading Route 53 Hosted Zone Z123FAKECANARY: operation error Route53: GetHostedZone", ""),
-        ]
-        for stream in ("out", "err"):
-            if stream == "err":
-                (self.base / "use-stderr").touch()
-            for phase in ("apply", "validate"):
-                for summary, detail in cases:
-                    with self.subTest(phase=phase, stream=stream, summary=summary, detail=detail):
-                        error = dict(severity="error", summary=summary, detail=detail)
-                        record = (dict(diagnostics=[error]) if phase == "validate" else
-                                  dict(type="diagnostic", diagnostic=error))
-                        (self.base / "diagnostic").write_text(json.dumps(record))
-                        self.writer("APPLY", phase + " 1", False)
-                        self.assertEqual(self.writer_status, 1)
-                        self.assertIn(f"::error::Terraform {phase}: source unavailable;", self.logs)
-                        self.assertNotRegex(self.logs, "(?i)canary|mint|c3ludGhldGlj|Z123FAKE")
-                        if "Route 53" in summary:
-                            self.assertIn("operation error Route53: GetHostedZone", self.logs)
-                        if detail.startswith("operation error "):
-                            self.assertIn(detail, self.logs)
+    def test_diagnostics_hide_values_but_identify_gateway_failure(self):
+        message = ("operation error ApiGatewayV2: CreateStage, https response error StatusCode: 400, "
+                   "RequestID: PRIVATE, api error BadRequestException: CloudWatch Logs role ARN must "
+                   "be set in account settings to enable logging")
+        self.step(PLAN)
+        (self.work / "apply.fixture").write_text(
+            event("PRIVATE", message) + event("PRIVATE", severity="warning") + "PRIVATE\n" +
+            event("PRIVATE", filename="::error::PRIVATE.tf") * 34)
+        self.step(APPLY, False, APPLY_RC="1")
+        self.assertIn("CloudWatch Logs role ARN must be set", self.logs)
+        self.assertIn("35 error diagnostics", self.logs)
+        self.assertIn("3 additional errors omitted", self.logs)
+        self.assertIn("stream incomplete", self.logs)
+        self.assertNotIn("verify", self.calls)
 
-    def test_unclassified_iam_policy_reason_in_summary_or_detail(self):
-        for action, resource in (("ListRoles", "*"), ("CreateRole", "role hidden")):
-            denial = (f"operation error IAM: {action}, https response error StatusCode: 403, "
-                      "RequestID: sample, api error AccessDenied: User: "
-                      "arn:aws:sts::111122223333:assumed-role/demo/fixture is not authorized to perform: "
-                      f"iam:{action} on resource: {resource} because no identity-based policy allows "
-                      f"the iam:{action} action")
-            summary, detail = (("listing IAM Roles: " + denial, "") if resource == "*" else
-                               ("creating IAM Role (demo)", denial))
-            error = dict(severity="error", summary=summary, detail=detail)
-            (self.base / "diagnostic").write_text(json.dumps(dict(type="diagnostic", diagnostic=error)))
-            self.writer("APPLY", "apply 1", False)
-            self.assertIn(f"operation error IAM: {action}", self.logs)
-            self.assertIn("AccessDenied: User: [redacted] is not authorized", self.logs)
-            self.assertIn(f"because no identity-based policy allows the iam:{action} action", self.logs)
-            self.assertNotRegex(self.logs, "sample|hidden|111122223333|demo|fixture")
+    def test_diagnostics_never_echo_untrusted_provider_or_location(self):
+        for filename, line in (("/PRIVATE.tf", 1), ("../../PRIVATE.tf", 2), ("example.tf", True),
+                               ("PRIVATE.tf", -1), ("PRIVATE.tf", 1000000000), ("../../modules/PRIVATE/a.tf", 1)):
+            with self.subTest(filename=filename, line=line):
+                event_text = event("PRIVATE", "operation error PRIVATE, https response error StatusCode: 403, "
+                                   "RequestID: PRIVATE, api error AccessDenied: PRIVATE", filename=filename, line=line)
+                (self.work / "plan.fixture").write_text(event_text)
+                self.step(PLAN, False, PLAN_RC="1")
+                self.assertIn("error count: 1", self.logs)
 
-    def test_unclassified_explicit_deny_and_state_errors(self):
-        reason = "with an explicit deny in a service control policy"
-        denial = ("operation error IAM: CreateRole, https response error StatusCode: 403, "
-                  "RequestID: sample, api error AccessDenied: User: "
-                  "arn:aws:sts::111122223333:assumed-role/demo/fixture is not authorized to perform: "
-                  "iam:CreateRole on resource: role demo " + reason)
-        for stream in ("out", "err"):
-            if stream == "err":
-                (self.base / "use-stderr").touch()
-            for phase in ("apply", "validate"):
-                for summary, detail in (("creating IAM Role (demo)", denial), (denial, "")):
-                    errors = [dict(severity="error", summary=summary, detail=detail),
-                              dict(severity="error", summary="Error writing state: read-only file system"),
-                              dict(severity="error", summary="Failed to persist state",
-                                   detail="Error writing state: input/output error")]
-                    data = (json.dumps(dict(diagnostics=errors)) if phase == "validate" else
-                            "\n".join(json.dumps(dict(type="diagnostic", diagnostic=e)) for e in errors))
-                    (self.base / "diagnostic").write_text(data)
-                    self.writer("APPLY", phase + " 1", False)
-                    self.assertEqual(self.writer_status, 1)
-                    self.assertIn("operation error IAM: CreateRole", self.logs)
-                    self.assertIn("AccessDenied: User: [redacted]", self.logs)
-                    self.assertIn("on resource: [redacted] " + reason, self.logs)
-                    self.assertNotRegex(self.logs, "sample|111122223333|demo|fixture")
-                    self.assertIn("Error writing state: read-only file system", self.logs)
-                    self.assertIn("Failed to persist state; Error writing state: input/output error", self.logs)
+    def test_interruption_after_start_never_retries(self):
+        self.step(PLAN)
+        self.step(APPLY, False, FAULT="interrupt")
+        self.assertEqual(self.calls.count("apply"), 1)
+        self.assertNotIn("verify", self.calls)
+        self.step(APPLY, False)
+        self.assertNotIn("apply", self.calls)
 
-    def test_unclassified_safe_contractions_and_filesystem_reason(self):
-        errors = [dict(severity="error", summary=summary, detail=detail) for summary, detail in (
-            ("Role can't be assumed by Lambda.", ""),
-            ("Invalid policy document", "The policy can't include a principal."),
-            ("Persistence failed", "Error writing state: no space left on device"))]
-        (self.base / "diagnostic").write_text(json.dumps(dict(diagnostics=errors)))
-        self.writer(code="validate 1", ok=False)
-        for error in errors:
-            self.assertIn(error["summary"], self.logs)
-            self.assertIn(error["detail"], self.logs)
+    def test_sensitive_cleanup_and_recovery(self):
+        self.assertIn("always()", CLEAN["if"])
+        self.step(CLEAN["run"], False, WORKSPACE_ID="wrong")
+        self.assertTrue(self.work.exists())
+        emergency = self.base / STACK / "errored.tfstate"
+        emergency.write_text("PRIVATE")
+        self.step(CLEAN["run"], False)
+        self.assertFalse(self.work.exists())
+        self.assertFalse(emergency.exists())
+        self.assertEqual([p.read_text() for p in self.base.glob("recovery.*/errored.tfstate")], ["PRIVATE"])
 
-    def test_unclassified_validate_bounds_original_prose_and_ignores_values(self):
-        summary = "Module output changed unexpectedly"
-        error = dict(severity="error", summary=summary, detail=summary,
-                     range=dict(filename="example.tf", start=dict(line=1, column=3)))
-        path = self.base / "diagnostic"
-        path.write_text(json.dumps(dict(diagnostics=[
-            error, dict(error, summary="Another unexpected constraint", detail="retry later " * 100),
-            dict(error, summary="Graph failed\r\n::warning::injected", detail="password: hidden")
-        ])))
-        self.writer(code="validate 1", ok=False)
-        self.assertIn("scratch envs/stack/example.tf:1:3; " + summary, self.logs)
-        self.assertEqual(self.logs.count(summary), 1)
-        self.assertIn("Another unexpected constraint; retry later", self.logs)
-        self.assertLess(self.logs.count("retry later"), 31)
-        self.assertIn("Graph failed", self.logs)
-        self.assertNotRegex(self.logs, "injected|hidden")
+    def test_provider_context_is_allowlisted_not_echoed(self):
+        stream = []
+        for operation, code in (("IAM: CreateRole", "AccessDenied"), ("IAM: PutRolePolicy", "MalformedPolicyDocument"),
+                                ("Lambda: CreateFunction", "LimitExceededException"),
+                                ("ApiGatewayV2: CreateAuthorizer", "BadRequestException"),
+                                ("API Gateway: UpdateStage", "BadRequestException")):
+            message = (f"operation error {operation}, https response error StatusCode: 403, "
+                       f"RequestID: PRIVATE, api error {code}: PRIVATE")
+            stream.extend([event(message), event("PRIVATE", message)])
+        for text in ("PRIVATE access denied", "PRIVATE='value'", "PRIVATE: /home/PRIVATE/secret",
+                     "operation error IAM: CreateRole, context deadline exceeded PRIVATE",
+                     "failed to read state: PRIVATE", "password=PRIVATE\n::error::PRIVATE",
+                     "PRIVATE" * 10000, "operation error S3: PRIVATE, https response error StatusCode: 403"):
+            stream.append(event(text, text))
+        (self.work / "apply.ui").write_text("".join(stream))
+        self.step('exec 3>&2; work="$RUNNER_TEMP/direct-bundle"; '
+                  'source "$GITHUB_WORKSPACE/scripts/stack-checks.sh"; terraform_diagnostics')
+        for label in ("IAM: CreateRole", "IAM: PutRolePolicy", "Lambda: CreateFunction",
+                      "ApiGatewayV2: CreateAuthorizer", "API Gateway: UpdateStage",
+                      "Unrecognized diagnostic; text withheld"):
+            self.assertIn(label, self.logs)
+        self.assertIn("18 error diagnostics", self.logs)
+        self.assertEqual(self.logs.count("::error::"), 1)
 
-    def test_unsafe_or_invalid_diagnostics_fall_back(self):
-        for summary, detail in (
-                ("::warning::hidden", "##[error]hidden"),
-                ("bad%0Ahidden", "\x1b[31mhidden"),
-                ("token hidden", "input = hidden"),
-                ("Bearer hidden", '{"state":"hidden"}'),
-                ("arn:aws:iam::123456789012:role/hidden", "https://hidden"),
-                (None, "hidden"), ("hidden", {})):
-            with self.subTest(summary=summary):
-                error = dict(severity="error", summary=summary, detail=detail)
-                (self.base / "diagnostic").write_text(json.dumps(dict(type="diagnostic", diagnostic=error)))
-                self.writer(code="plan 1", ok=False)
-                self.assertIn("no raw diagnostic retained", self.logs)
-                self.assertNotIn("hidden", self.logs)
+    def test_cleanup_on_runner_cancellation_and_secret_clear(self):
+        clear = STEPS["Clear session"]
+        self.assertEqual(clear["if"], "always()")
+        env_file = self.base / "env"
+        self.step(clear["run"], GITHUB_ENV=str(env_file))
+        self.assertEqual(env_file.read_text().splitlines(),
+                         ["AWS_ACCESS_KEY_ID=", "AWS_SECRET_ACCESS_KEY=", "AWS_SESSION_TOKEN="])
+        self.step(PLAN)
+        self.step(APPLY, False, FAULT="interrupt")
+        self.step(CLEAN["run"])
+        self.assertFalse(self.work.exists())
 
-    def test_recognized_cause_precedes_located_unknowns_before_cap(self):
-        def event(summary, **extra):
-            return json.dumps(dict(type="diagnostic", diagnostic=dict(
-                severity="error", summary=summary, detail="", **extra)))
+    def test_preapply_changes_refuse_before_any_write(self):
+        self.step(PLAN)
+        for name in ("current.state", "live-meta", "live-inputs", "review.tfplan", "seal",
+                     "release.zip", "bundle/release-manifest.json"):
+            with self.subTest(name=name):
+                path = self.work / name
+                original = path.read_bytes()
+                path.chmod(0o600)
+                path.write_bytes(original + b"PRIVATE")
+                self.step(APPLY, False)
+                self.assertNotIn("apply", self.calls)
+                self.assertFalse((self.work / "apply-started").exists())
+                path.write_bytes(original)
+        for fault in ("denied", "collision", "readiness"):
+            with self.subTest(fault=fault):
+                self.step(APPLY, False, FAULT=fault)
+                self.assertNotIn("apply", self.calls)
+        self.step(APPLY)
+        self.assertIn("verify", self.calls)
 
-        unknowns = [event("Unexpected graph cycle\n::error::injected", range=dict(
-            filename="example.tf", start=dict(line=1, column=column))) for column in (1, 5, 9)]
-        denial = ("operation error S3: HeadBucket, https response error StatusCode: 403, "
-                  "RequestID: PRIVATE, HostID: PRIVATE, api error AccessDenied: Access Denied")
-        for cause, label in ((denial, "provider-reported S3 HeadBucket 403 AccessDenied"),
-                             ("No value for required variable", "missing required input")):
-            for records in ([event(cause), *unknowns], [*unknowns, event(cause)]):
-                (self.base / "diagnostic").write_text("\n".join(records))
-                self.writer(code="plan 1", ok=False)
-                errors = [line for line in self.logs.splitlines() if line.startswith("::error::Terraform plan:")]
-                self.assertEqual(len(errors), 3)
-                self.assertIn(label, errors[0])
-                self.assertIn("example.tf:1:1; Unexpected graph cycle", errors[1])
-                self.assertIn("example.tf:1:5; Unexpected graph cycle", errors[2])
-                self.assertNotIn("::error::injected", self.logs)
-                self.assertIn("additional records omitted", self.logs)
+    def test_postapply_lineage_change_stops_success(self):
+        self.step(PLAN)
+        self.write("after.state", {"lineage": "foreign", "serial": 4})
+        self.step(APPLY, False)
+        self.assertIn("apply", self.calls)
+        self.assertNotIn("verify", self.calls)
 
-    def test_provider_context_requires_one_consistent_error_record(self):
-        path = self.base / "diagnostic"
-        denial = ("operation error S3: HeadBucket, https response error StatusCode: 403, "
-                  "RequestID: PRIVATE, HostID: PRIVATE, api error AccessDenied: Access Denied")
-        summary = "reading S3 Bucket (PRIVATE): " + denial
+    def test_postapply_write_requires_serial_advance(self):
+        self.step(PLAN)
+        self.write("after.state", self.state)
+        self.step(APPLY, False)
+        self.assertIn("apply", self.calls)
+        self.assertNotIn("verify", self.calls)
 
-        def event(text, detail="", **extra):
-            diagnostic = dict(severity="error", summary=text, detail=detail, **extra)
-            return json.dumps(dict(type="diagnostic", diagnostic=diagnostic, **{"@message": "PRIVATE"}))
+    def test_smoke_failure_is_not_success(self):
+        self.step(PLAN)
+        self.step(APPLY, False, FAULT="smoke")
+        self.assertEqual(self.calls[-2:], ["apply", "verify"])
+        self.assertIn("Post-apply verification failed", self.logs)
 
-        for record in (event(summary), event("reading S3 Bucket (PRIVATE)", denial),
-                       event(summary, range=dict(filename="example.tf", start=dict(line=1, column=1)))):
-            path.write_text(record)
-            self.writer(operation="APPLY", code="plan 1", ok=False)
-            self.assertIn("provider-reported S3 HeadBucket 403 AccessDenied", self.logs)
-            self.assertNotIn("unknown error", self.logs)
-        self.assertIn("scratch envs/stack/example.tf:1:1", self.logs)
-        other = denial.replace("HeadBucket", "ListObjectsV2")
-        forbidden = denial.replace("AccessDenied: Access Denied", "Forbidden: Forbidden")
-        for record in (event(other), event(forbidden)):
-            path.write_text(record)
-            self.writer(code="plan 1", ok=False)
-            self.assertIn("provider-reported 403 authorization failure", self.logs)
-            self.assertNotRegex(self.logs, "S3|HeadBucket|ListObjectsV2|AccessDenied|Forbidden|records omitted")
-        for record in (event(summary.replace("403", "404")), event(summary, "StatusCode: 500"),
-                       event("reading S3 Bucket (PRIVATE)", other), event(other, forbidden),
-                       event(other.replace("403", "500")), event(forbidden.replace(": Forbidden", ": NotFound")),
-                       event(other + "\n::error::PRIVATE"),
-                       event(summary.replace("HeadBucket", "HeadObject")), event(summary.split(", api")[0]),
-                       event("AccessDenied", denial), event(denial + "\n::error::PRIVATE"),
-                       event("unknown", snippet=denial)):
-            path.write_text(record)
-            self.writer(code="plan 1", ok=False)
-            self.assertNotRegex(self.logs, "provider-reported|RequestID|HostID|verify target|verify bucket")
-        for record in (event(denial, {"PRIVATE": "value"}),
-                       event(denial).replace('"diagnostic",', '"progress",'),
-                       event(denial).replace('"severity":', '"severity":"warning","severity":'),
-                       event(denial)[:-1] + ', "@level":"warn"}'):
-            path.write_text(record)
-            self.writer(code="plan 1", ok=False)
-            self.assertIn("no raw diagnostic retained", self.logs)
-            self.assertNotRegex(self.logs, "HeadBucket|403|AccessDenied")
+    def test_summary_must_be_unique_coherent_and_non_destructive(self):
+        for change in (dict(remove=1), dict(add=-1), dict(change=1.5), dict(operation="destroy"),
+                       dict(change="0"), dict(change=True)):
+            with self.subTest(change=change):
+                self.counts(**change)
+                self.step(PLAN, False)
+                self.assertNotIn("show", self.calls)
+        self.counts()
+        self.step(PLAN, False, PLAN_RC="0")
+        path = self.work / "plan.fixture"
+        path.write_text(path.read_text() * 2)
+        self.step(PLAN, False)
+        self.assertNotIn("show", self.calls)
 
-    def test_direct_commands_and_unclassified_failures(self):
-        self.assertNotRegex(self.script, r"\b(?:gnu)?timeout\b(?![=])")
-        for status in (124, 137):
-            self.assertEqual(self.writer(code=f"plan {status}", ok=False), ["init", "validate", "plan"])
-            self.assertEqual(self.writer_status, status)
-            self.assertIn(f"Terraform plan: exit {status}", self.logs)
-            self.assertNotIn("timeout", self.logs)
+    def test_both_roots_reject_every_foreign_declaration(self):
+        registry = {}
+        for name, root in (("application", "stack"), ("foundation", "foundation")):
+            file = Path("infra/terraform-stack/envs") / root / "ownership.json"
+            if name == "foundation":
+                (self.base / file).parent.mkdir(parents=True)
+                shutil.copy(ROOT / file, self.base / file)
+            addresses = json.loads((ROOT / file).read_text())[name]
+            self.assertTrue(addresses)
+            registry[name] = [self.resource | {"address": address} for address in addresses]
+        for group, other in (("application", "foundation"), ("foundation", "application")):
+            env = dict(DELIVERY_GROUP=group, OPERATION="INSTALL" if group == "application" else "FOUNDATION")
+            script = 'work="$RUNNER_TEMP/direct-bundle"; source "$GITHUB_WORKSPACE/scripts/stack-checks.sh"; owned_plan'
+            self.write("review.tfplan", dict(resource_changes=registry[group]))
+            self.step(script, **env)
+            for resource in registry[other]:
+                with self.subTest(group=group, address=resource["address"]):
+                    self.write("review.tfplan", dict(resource_changes=[resource]))
+                    self.step(script, False, **env)
 
-    def test_cleanup_stops_remaining_descendants(self):
-        self.writer(code="plan descendant", ok=False)
-        self.assertTrue((self.base / "started").exists())
-        time.sleep(1.1)  # Give an escaped descendant time to write its marker.
-        self.assertFalse((self.base / "escaped").exists())
+    def test_incomplete_unsafe_and_foreign_plans(self):
+        for changes in ({"errored": True}, {"complete": False}, {"deferred_changes": [{}]},
+                        {"resource_changes": None}):
+            self.write("proposed", dict(resource_changes=[self.resource]) | changes)
+            self.step(PLAN, False)
+            self.assertIn("show", self.calls)
+        for delta in (dict(address="module.console.aws_s3_bucket.console"),
+                      dict(address="aws_s3_bucket.unknown"), dict(previous_address="other"),
+                      dict(change=dict(actions=["create"], importing={"id": "PRIVATE"})),
+                      dict(change=dict(actions=["delete"])), dict(change=dict(actions=["delete", "create"])),
+                      dict(change=dict(actions=["create", "delete"])), dict(change=dict(actions=["forget"])),
+                      dict(mode="data", change=dict(actions=["update"]))):
+            with self.subTest(delta=delta):
+                self.write("proposed", dict(resource_changes=[self.resource, self.resource | delta]))
+                self.step(PLAN, False)
+                self.assertIn("show", self.calls)
+                self.assertNotIn("apply", self.calls)
 
-    def test_cancellation_interrupts_before_cleanup(self):
-        (self.base / "saved").write_bytes(b"exact")
-        waiting, interrupted = self.base / "waiting", self.base / "interrupted"
-        for mode, expected in (("TERM", 143), ("INT", 130)):
-            script = f"""(
-  while [[ ! -e waiting ]]; do
-    (( SECONDS < 8 )) && kill -0 $$ || exit 1
-    sleep .02
-  done
-  kill -{mode} $$
-) &
-""" + self.script
-            for phase in ("plan", "show", "apply"):
-                with self.subTest(mode=mode, phase=phase):
-                    waiting.unlink(missing_ok=True)
-                    interrupted.unlink(missing_ok=True)
-                    calls = self.writer("APPLY", f"{phase} wait", False, script)
-                    self.assertTrue(waiting.exists(), "handler never ready: " + self.logs)
-                    self.assertTrue(interrupted.exists(), "interrupt not handled: " + self.logs)
-                    self.assertEqual(self.writer_status, expected, self.logs)
-                    self.assertEqual(calls, ["init", "validate"] + ["plan", "show", "apply"][:["plan", "show", "apply"].index(phase)+1])
-                    if phase == "apply":
-                        state, = self.base.glob("test-recovery-*/errored.tfstate")
-                        self.assertEqual(state.read_text(), "PRIVATE")
-                        state.unlink()
+    @unittest.skipUnless(shutil.which("terraform"), "offline Terraform unavailable")
+    def test_real_missing_module_and_required_input(self):
+        # Only a local scratch root. No downloaded providers, backend or cloud.
+        source = self.base / "main.tf"
+        source.write_text('module "PRIVATE" { source = "./PRIVATE" }\n')
+        result = self.offline("init", "-backend=false", "-input=false", "-no-color")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Unreadable module directory", result.stderr)
+        source.write_text('variable "PRIVATE" {}\n')
+        result = self.offline("plan", "-input=false", "-json")
+        self.assertEqual(result.returncode, 1)
+        (self.work / "plan.fixture").write_text(result.stdout)
+        self.step(PLAN, False, PLAN_RC="1")
+        self.assertIn("error count: 1", self.logs)
+
+    def offline(self, *args):
+        return subprocess.run(["terraform", *args], cwd=self.base, capture_output=True, text=True,
+                              env=dict(PATH=os.environ["PATH"], HOME=str(self.base), CHECKPOINT_DISABLE="1"),
+                              timeout=30)
+
+    @unittest.skipUnless(shutil.which("terraform"), "offline Terraform unavailable")
+    def test_real_offline_json_and_saved_bytes(self):
+        source = self.base / "main.tf"
+        source.write_text('variable "enabled" { default = false }\noutput "example" {\n'
+                          '  value = "PRIVATE"\n  precondition {\n    condition = var.enabled\n'
+                          '    error_message = "::error::PRIVATE"\n  }\n}\n')
+        result = self.offline("plan", "-json", "-input=false")
+        self.assertEqual(result.returncode, 1)
+        (self.work / "plan.fixture").write_text(result.stdout)
+        self.step(PLAN, False, PLAN_RC="1")
+        self.assertIn("error count: 1", self.logs)
+        source.write_text('output "example" { value = "PRIVATE" }\n')
+        for rc in (2, 0):
+            result = self.offline("plan", "-json", "-input=false", "-detailed-exitcode", "-out=review.tfplan")
+            self.assertEqual(result.returncode, rc, result.stderr)
+            path = self.base / "review.tfplan"
+            digest = sha256(path.read_bytes()).hexdigest()
+            self.assertEqual(self.offline("apply", "-json", "-input=false", "review.tfplan").returncode, 0)
+            self.assertEqual(sha256(path.read_bytes()).hexdigest(), digest)
 
     @unittest.skipUnless(shutil.which("terraform"), "offline Terraform unavailable")
     def test_generated_identity_lock_key_boundaries(self):
-        self.tool.unlink()
-        materialize(self.base)
-        variables = (self.base / "modules/identity/variables.tf").read_text()
+        variables = (ROOT / "infra/terraform-stack/modules/identity/variables.tf").read_text()
         block = re.search(r'^variable "state_key" \{.*?^\}', variables, re.M | re.S)[0]
         self.assertNotRegex(block, r"\.test-release|reservation")
         (self.base / "main.tf").write_text(block + '\noutput "size" { value = length(var.state_key) }\n')
@@ -501,43 +403,3 @@ class NativeWriter(unittest.TestCase):
                 self.assertEqual(result.returncode, 0 if valid else 1, result.stderr)
                 if not valid:
                     self.assertIn("Invalid value for variable", result.stderr)
-
-    @unittest.skipUnless(shutil.which("terraform"), "offline Terraform unavailable")
-    def test_real_missing_module_and_required_input(self):
-        self.tool.unlink()
-        source = self.base / "source"
-        source.write_text('module "PRIVATE" { source = "./PRIVATE" }\n')
-        self.writer(ok=False)
-        self.assertIn("Terraform init: exit 1", self.logs)
-        self.assertIn("source unavailable; module directory unreadable", self.logs)
-        self.assertEqual(self.logs.count("module directory unreadable"), 1)
-        source.write_text('variable "PRIVATE" {}\n')
-        self.writer(ok=False)
-        self.assertIn("Terraform plan: exit 1", self.logs)
-        self.assertIn("scratch envs/stack/example.tf:1:1; missing required input", self.logs)
-
-    @unittest.skipUnless(shutil.which("terraform"), "offline Terraform unavailable")
-    def test_real_offline_json_and_saved_bytes(self):
-        self.tool.unlink()
-        source = self.base / "source"
-        source.write_text('output "example" {\n  value = "PRIVATE"\n  precondition {\n'
-                          '    condition = terraform.workspace != "default"\n'
-                          '    error_message = "::error::PRIVATE"\n  }\n}\n')
-        self.writer(ok=False)
-        self.assertIn("Terraform validate: exit 1", self.logs)
-        self.assertIn("scratch envs/stack/example.tf:4:", self.logs)
-        source.write_text('variable "enabled" { default = false }\noutput "example" {\n'
-                          '  value = "PRIVATE"\n  precondition {\n    condition = var.enabled\n'
-                          '    error_message = "::error::PRIVATE"\n  }\n}\n')
-        self.writer(ok=False)
-        self.assertIn("Terraform plan: exit 1", self.logs)
-        self.assertIn("Terraform plan: scratch envs/stack/example.tf:5:17; Module output value "
-                      "precondition failed", self.logs)
-        source.write_text('output "example" { value = "PRIVATE" }\n')
-        self.writer(operation="APPLY")
-        self.assertIn("Terraform plan: exit 2", self.logs)
-        self.assertIn("Terraform apply: exit 0", self.logs)
-        source.write_text("")
-        self.writer(operation="APPLY")
-        self.assertIn("Terraform apply: exit 0", self.logs)
-        self.assertIn("Terraform plan: exit 0", self.logs)

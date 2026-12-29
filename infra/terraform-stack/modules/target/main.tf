@@ -35,6 +35,16 @@ variable "dns_zone_id" { type = string }
 
 variable "state_bucket_arn" { type = string }
 
+variable "delivery_group" {
+  type = string
+  validation {
+    condition     = contains(["foundation", "application"], var.delivery_group)
+    error_message = "Expected foundation or application."
+  }
+}
+
+variable "state_region" { type = string }
+
 variable "state_key" { type = string }
 
 # Optional only for offline settings checks and child module calls. The delivery
@@ -65,6 +75,19 @@ locals {
 # Publish only the logical name, never the Environment settings.
 output "environment" {
   value = var.environment
+
+  # GitHub string comparisons ignore case. Bind the exact TEST values here.
+  precondition {
+    condition = var.environment != "test" || (
+      var.aws_account_id == "650251690024" &&
+      var.base_domain == "test.acq-sim.cloudio.click" &&
+      var.dns_zone_id == "Z04859459S1V8RXNLR90" &&
+      var.state_region == "us-east-1" &&
+      var.state_key == "env/test/${var.delivery_group}/terraform.tfstate" &&
+      var.aws_role_arn == "arn:aws:iam::650251690024:role/github-oidc-${var.delivery_group}"
+    )
+    error_message = "Wrong TEST account, domain, zone, backend region or mismatched writer and state."
+  }
 
   precondition {
     condition     = can(regex("^arn:aws:iam::${var.aws_account_id}:role/([A-Za-z0-9+=,.@_-]+/)*[A-Za-z0-9+=,.@_-]{1,64}$", var.aws_role_arn))

@@ -275,27 +275,55 @@ class WorkflowTests(unittest.TestCase):
         self.doc = yaml.safe_load((ROOT / ".github/workflows/terraform.yml").read_text())
 
     def test_route_accepts_only_exact_context(self):
-        script = self.doc["jobs"]["route"]["steps"][0]["run"]
+        jobs = self.doc["jobs"]
+        caller = jobs["admission"]["steps"][0]
+        self.assertEqual(caller, jobs["plan"]["steps"][0])
+        self.assertEqual(jobs["plan"]["env"]["OPERATION"], "INSTALL")
+        self.assertNotIn("operation", self.doc[True]["workflow_call"]["inputs"])
+        sha = "b" * 40
+        repo = "pazfernando/acquiring-simulator"
         good = {
-            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": "pazfernando/acquiring-simulator",
-            "GITHUB_REPOSITORY_ID": "1464183820", "REPOSITORY_OWNER_ID": "819418",
-            "GITHUB_REF": "refs/heads/main", "REF_PROTECTED": "true", "TARGET": "test", "GITHUB_RUN_ATTEMPT": "2", "OPERATION": "PLAN",
+            "GITHUB_REPOSITORY": repo, "GITHUB_REPOSITORY_ID": "1464183820", "GITHUB_REPOSITORY_OWNER_ID": "819418",
+            "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true", "TARGET": "test",
+            "GITHUB_WORKFLOW_REF": repo + "/.github/workflows/deploy-product.yml@refs/heads/main",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": sha, "CANDIDATE_SHA": sha,
+            "CANDIDATE": "101:105:" + "a" * 64, "TAG": "", "TAG_OBJECT": "",
         }
-        good["CANDIDATE"] = "101:105:" + "a"*64
-        for operation, candidate, status in (("PLAN", "", 1), ("PLAN", good["CANDIDATE"], 0), ("APPLY", good["CANDIDATE"], 0),
-                                             ("PLAN", "unexpected", 1), ("APPLY", "", 1)):
-            result = subprocess.run(["bash", "-c", script], env=good | {"OPERATION": operation, "CANDIDATE": candidate},
-                                    capture_output=True)
-            self.assertEqual(result.returncode, status)
-        for key, value in (
-            ("GITHUB_EVENT_NAME", "push"), ("GITHUB_REPOSITORY", "fork/acquiring-simulator"),
-            ("GITHUB_REPOSITORY_ID", "1"), ("REPOSITORY_OWNER_ID", "1"), ("GITHUB_REF", "refs/heads/Main"),
-            ("REF_PROTECTED", "false"), ("TARGET", "production"), ("TARGET", "TEST"),
-            ("OPERATION", "BOOTSTRAP_PLAN"), ("OPERATION", "FIRST_PLAN"),
-        ):
-            with self.subTest(key=key, value=value):
-                result = subprocess.run(["bash", "-c", script], env=good | {key: value}, capture_output=True)
-                self.assertNotEqual(result.returncode, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "event.json"
+            for event, payload in (
+                ("workflow_dispatch", {"inputs": {"ci_run": "101", "ci_attempt": "1"}}),
+                ("workflow_run", {"workflow_run": {"head_sha": sha, "id": 101, "run_attempt": 1}}),
+            ):
+                env = good | {"GITHUB_EVENT_PATH": str(path), "GITHUB_EVENT_NAME": event}
+
+                def check(accepted, **change):
+                    result = subprocess.run(["bash", "-c", caller["run"]], env=env | change, capture_output=True)
+                    self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
+                    if not accepted:
+                        self.assertIn(b"Promotion admission rejected", result.stderr)
+
+                path.write_text(json.dumps(payload))
+                check(True)
+                for key, value in (
+                    ("GITHUB_EVENT_NAME", "push"), ("GITHUB_REPOSITORY", "fork/acquiring-simulator"),
+                    ("GITHUB_REPOSITORY_ID", "1"), ("GITHUB_REPOSITORY_OWNER_ID", "1"),
+                    ("GITHUB_REF", "refs/heads/Main"), ("GITHUB_REF_PROTECTED", "false"),
+                    ("TARGET", "production"), ("TARGET", "TEST"), ("GITHUB_RUN_ATTEMPT", "2"),
+                    ("CANDIDATE", ""), ("CANDIDATE", "unexpected"), ("CANDIDATE", "102:105:" + "a" * 64),
+                    ("CANDIDATE_SHA", "c" * 40), ("TAG", "v1"), ("TAG_OBJECT", sha),
+                    ("GITHUB_WORKFLOW_REF", repo + "/.github/workflows/deploy-foundation.yml@refs/heads/main"),
+                ):
+                    with self.subTest(event=event, key=key, value=value):
+                        check(False, **{key: value})
+                path.write_text(json.dumps(payload) * 2)
+                check(False)
+                if event == "workflow_dispatch":
+                    payload["inputs"]["ci_attempt"] = "0"
+                else:
+                    payload["workflow_run"]["head_sha"] = "c" * 40
+                path.write_text(json.dumps(payload))
+                check(False)
 
 
 class ReadbackTests(unittest.TestCase):

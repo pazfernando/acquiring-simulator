@@ -1,5 +1,7 @@
 module "target" {
   source           = "../../modules/target"
+  delivery_group   = "foundation"
+  state_region     = "us-east-1"
   environment      = var.environment
   aws_account_id   = var.aws_account_id
   aws_role_arn     = var.aws_role_arn

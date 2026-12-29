@@ -75,7 +75,15 @@ jobs:
                 contains(toJSON(vars), format('"{0}_TF_STATE_KEY":', inputs.target)) &&
                 contains(toJSON(vars), format('"{0}_TF_STATE_REGION":', inputs.target)) &&
                 contains(toJSON(vars), format('"{0}_BASE_DOMAIN":', inputs.target)) &&
-                contains(toJSON(vars), format('"{0}_DNS_ZONE_ID":', inputs.target)) }}
+                contains(toJSON(vars), format('"{0}_DNS_ZONE_ID":', inputs.target)) &&
+                vars.TEST_AWS_ACCOUNT_ID == '650251690024' &&
+                vars.TEST_AWS_REGION == 'us-east-2' &&
+                vars.TEST_AWS_ROLE_ARN == 'arn:aws:iam::650251690024:role/github-oidc-application' &&
+                vars.TEST_TF_STATE_BUCKET == 'acq-sim-tfstate-650251690024-us-east-1-an' &&
+                vars.TEST_TF_STATE_REGION == 'us-east-1' &&
+                vars.TEST_TF_STATE_KEY == 'env/test/application/terraform.tfstate' &&
+                vars.TEST_BASE_DOMAIN == 'test.acq-sim.cloudio.click' &&
+                vars.TEST_DNS_ZONE_ID == 'Z04859459S1V8RXNLR90' }}
           FLAT_KEYS: >-
             ${{ contains(toJSON(vars), '"AWS_ACCOUNT_ID":') ||
                 contains(toJSON(vars), '"AWS_REGION":') ||
@@ -168,83 +176,6 @@ jobs:
           read_control "main branch" "$repo/branches/main" > "$work/main.json"
           jq -e '.protected == true and .commit.sha == env.CANDIDATE_SHA' "$work/main.json" > /dev/null
 
-      - &metadata
-        name: Resolve and validate target-prefixed repository metadata
-        env:
-          TARGET: ${{ inputs.target }}
-          CANDIDATE: ${{ inputs.candidate }}
-          TEST_AWS_ACCOUNT_ID: ${{ vars.TEST_AWS_ACCOUNT_ID }}
-          TEST_AWS_REGION: ${{ vars.TEST_AWS_REGION }}
-          TEST_AWS_ROLE_ARN: ${{ vars.TEST_AWS_ROLE_ARN }}
-          TEST_TF_STATE_BUCKET: ${{ vars.TEST_TF_STATE_BUCKET }}
-          TEST_TF_STATE_KEY: ${{ vars.TEST_TF_STATE_KEY }}
-          TEST_TF_STATE_REGION: ${{ vars.TEST_TF_STATE_REGION }}
-          TEST_BASE_DOMAIN: ${{ vars.TEST_BASE_DOMAIN }}
-          TEST_DNS_ZONE_ID: ${{ vars.TEST_DNS_ZONE_ID }}
-        run: |
-          set -euo pipefail
-          trap 'rc=$?; trap - ERR; echo "::error::Promotion admission rejected: target-prefixed metadata missing or invalid." >&2; exit $rc' ERR
-          case "$TARGET" in
-            test) prefix="TEST"; logical="test" ;;
-            *) exit 1 ;;
-          esac
-          get() {
-            local key="${prefix}_$1"
-            # Command substitution would otherwise discard trailing newlines.
-            [[ ${!key:-} != *$'\n'* ]] || return 1
-            printf '%s' "${!key:-}"
-          }
-          account=$(get AWS_ACCOUNT_ID)
-          region=$(get AWS_REGION)
-          role_arn=$(get AWS_ROLE_ARN)
-          state_bucket=$(get TF_STATE_BUCKET)
-          state_key=$(get TF_STATE_KEY)
-          state_region=$(get TF_STATE_REGION)
-          base_domain=$(get BASE_DOMAIN)
-          dns_zone=$(get DNS_ZONE_ID)
-          [[ $account =~ ^[0-9]{12}$ ]]
-          [[ $region =~ ^[a-z]{2}-[a-z]+-[0-9]$ ]]
-          [[ $role_arn =~ ^arn:aws:iam::${account}:role/[A-Za-z0-9+=,.@_/-]{1,128}$ ]]
-          [[ $state_bucket =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
-          if [[ $state_key == plans || $state_key == plans/* ]]; then
-            echo "::error::TF_STATE_KEY must not equal plans or use the reserved plans/ prefix." >&2
-            exit 1
-          fi
-          [[ $state_key =~ ^([A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*\.tfstate$ && $state_key != *'..'* && $state_key != *'.tflock'* ]]
-          [[ $state_region =~ ^[a-z]{2}-[a-z]+-[0-9]$ ]]
-          [[ $base_domain =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]
-          [[ $dns_zone =~ ^Z[A-Z0-9]{1,32}$ ]]
-          # Shared metadata does not establish cross-target isolation.
-          [[ $account == 650251690024 ]]
-          [[ $role_arn == arn:aws:iam::650251690024:role/github-oidc-application ]]
-          [[ $state_bucket == acq-sim-tfstate-650251690024-us-east-1-an ]]
-          [[ $state_region == us-east-1 ]]
-          [[ $dns_zone == Z04859459S1V8RXNLR90 ]]
-          [[ $region == us-east-2 ]]
-          [[ $state_key == env/test/application/terraform.tfstate ]]
-          [[ $base_domain == test.acq-sim.cloudio.click ]]
-          [[ $CANDIDATE =~ ^[1-9][0-9]*:[1-9][0-9]*:[a-f0-9]{64}$ ]]
-          {
-            printf 'LOGICAL_ENVIRONMENT=%s\n' "$logical"
-            printf 'AWS_ACCOUNT_ID=%s\n' "$account"
-            printf 'AWS_REGION=%s\n' "$region"
-            printf 'AWS_ROLE_ARN=%s\n' "$role_arn"
-            printf 'TF_STATE_BUCKET=%s\n' "$state_bucket"
-            printf 'TF_STATE_KEY=%s\n' "$state_key"
-            printf 'TF_STATE_REGION=%s\n' "$state_region"
-            printf 'BASE_DOMAIN=%s\n' "$base_domain"
-            printf 'DNS_ZONE_ID=%s\n' "$dns_zone"
-            printf 'TF_VAR_candidate=%s\n' "$CANDIDATE"
-            printf 'TF_VAR_environment=%s\n' "$logical"
-            printf 'TF_VAR_aws_account_id=%s\n' "$account"
-            printf 'TF_VAR_aws_region=%s\n' "$region"
-            printf 'TF_VAR_aws_role_arn=%s\n' "$role_arn"
-            printf 'TF_VAR_state_bucket_arn=arn:aws:s3:::%s\n' "$state_bucket"
-            printf 'TF_VAR_state_key=%s\n' "$state_key"
-            printf 'TF_VAR_base_domain=%s\n' "$base_domain"
-            printf 'TF_VAR_dns_zone_id=%s\n' "$dns_zone"
-          } >> "$GITHUB_ENV"
-
   plan:
     name: TEST INSTALL (PLAN + APPLY, temporary .tflock) / ${{ inputs.sha }} / CI attempt ${{ github.event.workflow_run.run_attempt || github.event.inputs.ci_attempt }} / ${{ inputs.candidate }}
     needs: admission
@@ -263,6 +194,27 @@ jobs:
       AWS_MAX_ATTEMPTS: "1"
       CANDIDATE: ${{ inputs.candidate }}
       CANDIDATE_SHA: ${{ inputs.sha }}
+      # Repository variables only. The provider-free target checks case-sensitive
+      # values before federation; do not interpolate settings into shell source.
+      AWS_ACCOUNT_ID: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+      AWS_REGION: ${{ vars.TEST_AWS_REGION }}
+      AWS_ROLE_ARN: ${{ vars.TEST_AWS_ROLE_ARN }}
+      TF_STATE_BUCKET: ${{ vars.TEST_TF_STATE_BUCKET }}
+      TF_STATE_KEY: ${{ vars.TEST_TF_STATE_KEY }}
+      TF_STATE_REGION: ${{ vars.TEST_TF_STATE_REGION }}
+      BASE_DOMAIN: ${{ vars.TEST_BASE_DOMAIN }}
+      DNS_ZONE_ID: ${{ vars.TEST_DNS_ZONE_ID }}
+      TF_VAR_candidate: ${{ inputs.candidate }}
+      TF_VAR_delivery_group: application
+      TF_VAR_state_region: ${{ vars.TEST_TF_STATE_REGION }}
+      TF_VAR_environment: ${{ inputs.target }}
+      TF_VAR_aws_account_id: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+      TF_VAR_aws_region: ${{ vars.TEST_AWS_REGION }}
+      TF_VAR_aws_role_arn: ${{ vars.TEST_AWS_ROLE_ARN }}
+      TF_VAR_state_bucket_arn: arn:aws:s3:::${{ vars.TEST_TF_STATE_BUCKET }}
+      TF_VAR_state_key: ${{ vars.TEST_TF_STATE_KEY }}
+      TF_VAR_base_domain: ${{ vars.TEST_BASE_DOMAIN }}
+      TF_VAR_dns_zone_id: ${{ vars.TEST_DNS_ZONE_ID }}
       TF_WORKSPACE: default
       CHECKPOINT_DISABLE: "1"
       TF_IN_AUTOMATION: "true"
@@ -270,7 +222,6 @@ jobs:
     steps:
       - *caller
       - *live_controls
-      - *metadata
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha }}
@@ -490,7 +441,7 @@ jobs:
         with:
           aws-region: ${{ env.AWS_REGION }}
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
-          role-session-name: terraform-${{ env.LOGICAL_ENVIRONMENT }}-plan
+          role-session-name: terraform-${{ env.TARGET }}-plan
           allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
           disable-retry: true
           unset-current-credentials: true

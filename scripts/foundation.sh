@@ -8,9 +8,7 @@ trap 'echo "::error::TEST Foundation: $failure Reconcile privately before retryi
 work="$RUNNER_TEMP/direct-bundle"
 source scripts/stack-checks.sh
 bash scripts/stack-authority.sh
-export TF_DATA_DIR="$work/data" TF_VAR_environment="$TARGET" TF_VAR_base_domain="$BASE_DOMAIN" TF_VAR_dns_zone_id="$DNS_ZONE_ID"
-export TF_VAR_aws_region="$AWS_REGION" TF_VAR_aws_account_id="$AWS_ACCOUNT_ID" TF_VAR_aws_role_arn="$AWS_ROLE_ARN"
-export TF_VAR_state_bucket_arn="arn:aws:s3:::$TF_STATE_BUCKET" TF_VAR_state_key="$TF_STATE_KEY"
+export TF_DATA_DIR="$work/data"
 TF_VAR_foundation_sha256=$(bash scripts/delivery-scope.sh digest)
 export TF_VAR_foundation_sha256
 verify_target

@@ -5,6 +5,7 @@ from copy import deepcopy
 from hashlib import sha256
 from io import StringIO
 import json
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -58,10 +59,54 @@ class Installation(unittest.TestCase):
                 with patch.object(Path, "read_bytes", lambda p: json.dumps(altered).encode()
                                   if p.name == "supply.json" else original(p)), self.assertRaises(ReleaseRefused):
                     config.keycloak_image()
-            with patch.object(Path, "read_bytes", lambda p: original(p).replace(
-                    b"referenced_security_group_id = aws_security_group.alb.id", b'cidr_ipv4 = "0.0.0.0/0"')), \
-                    self.assertRaisesRegex(ValueError, "unreviewed TEST network"):
-                config.materialize(Path(tmp))
+            # Foundation replaces the retired terraform-test materializer.
+            # Measure real Git trees, then require the active Application gate to
+            # reject the previous contract even for a well-formed new digest.
+            repo = Path(__file__).resolve().parents[1]
+            fixture = Path(tmp)
+            network = Path("infra/terraform-stack/modules/network/main.tf")
+            rule = "referenced_security_group_id = aws_security_group.alb.id"
+            source = (repo / network).read_text()
+            self.assertEqual(source.count(rule), 1)
+            (fixture / network).parent.mkdir(parents=True)
+
+            def run(*args, **options):
+                options.setdefault("env", {"HOME": tmp, "GIT_CONFIG_NOSYSTEM": "1"})
+                return subprocess.run(args, cwd=fixture, text=True, capture_output=True, **options)
+
+            run("git", "init", "-q", check=True)
+
+            def measure(content):
+                (fixture / network).write_text(content)
+                run("git", "add", str(network), check=True)
+                run("git", "-c", "user.name=Fixture", "-c", "user.email=qa@example.invalid",
+                    "commit", "-qm", "Synthetic topology", check=True)
+                digest = run("bash", repo / "scripts/delivery-scope.sh", "digest", check=True).stdout.strip()
+                self.assertRegex(digest, r"^[a-f0-9]{64}$")
+                return digest
+
+            approved = measure(source)
+            altered = measure(source.replace(rule, 'cidr_ipv4 = "0.0.0.0/0"'))
+            self.assertNotEqual(approved, altered)
+            account, region = "650251690024", "us-east-2"
+            prefix = "arn:aws:"
+            table_prefix = f"{prefix}dynamodb:{region}:{account}:table/"
+            tables = {k: "acq-sim-test-" + k.replace("_", "-") for k in
+                      ("journal", "events", "issuer_truth", "registry", "connections", "assertion_replay")}
+            contract = dict(version=1, digest=approved, account=account, region=region, zone="ZFIXTURE",
+                            issuer="https://auth.test.example/realms/acq-test", task="task", ready="ok",
+                            distribution="cf", bucket=f"acq-sim-test-console-{account}-{region}",
+                            certificate=f"{prefix}acm:{region}:{account}:certificate/mock",
+                            viewer=f"{prefix}acm:us-east-1:{account}:certificate/mock",
+                            guardrail=f"{prefix}iam::{account}:policy/acq-sim-test-runtime-guardrail",
+                            data=dict(table_names=tables, table_arns={k: table_prefix + v for k, v in tables.items()}))
+            (fixture / "contract.json").write_text(json.dumps(contract))
+            for digest, expected in ((approved, 0), (altered, 1)):
+                env = dict(TARGET="test", OPERATION="INSTALL", AWS_ACCOUNT_ID=account, AWS_REGION=region,
+                           BASE_DOMAIN="test.example", DNS_ZONE_ID="ZFIXTURE", TF_VAR_foundation_sha256=digest)
+                result = run("bash", "-ec", 'source "$1"; validate_contract contract.json', "qa",
+                             repo / "scripts/stack-checks.sh", env=env)
+                self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_release_discovers_running_task_without_prior_records(self):
         target = installation.scope(BACKEND, "test.example", "ZFIXTURE")

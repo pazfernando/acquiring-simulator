@@ -43,6 +43,7 @@ for mutation in 'null' '.version=2' '.digest="stale"' '.zone=""' '.region="us-ea
 done
 echo '10 contract cases passed'
 for group in foundation application; do
+  export TF_VAR_delivery_group=$group TF_VAR_state_region=us-east-1
   export TF_VAR_environment=test TF_VAR_aws_region=$AWS_REGION TF_VAR_aws_account_id=$AWS_ACCOUNT_ID
   export TF_VAR_base_domain=$BASE_DOMAIN TF_VAR_dns_zone_id=$DNS_ZONE_ID
   export TF_VAR_state_bucket_arn=arn:aws:s3:::acq-sim-tfstate-650251690024-us-east-1-an
@@ -53,6 +54,19 @@ done
 if TF_VAR_state_key=env/test/terraform.tfstate terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color > "$tmp/out" 2>&1; then exit 1; fi
 grep -q 'scoped TEST key' "$tmp/out"
 echo '2 target plans and legacy key rejection passed'
+# The loop above ends on Application. Reject the Foundation key or role in
+# isolation, including differences Actions expressions compare case-insensitively.
+for bad in TF_VAR_state_region=US-EAST-1 TF_VAR_state_key=env/test/foundation/terraform.tfstate TF_VAR_aws_region=us-east-1 \
+    TF_VAR_aws_role_arn=arn:aws:iam::650251690024:role/github-oidc-foundation TF_VAR_dns_zone_id=ZOTHER \
+    TF_VAR_aws_role_arn=arn:aws:iam::650251690024:role/github-oidc-Application; do
+  if env "$bad" terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color > "$tmp/out" 2>&1; then exit 1; fi
+  grep -Eq 'Wrong TEST account|Expected us-east-2' "$tmp/out"
+done
+if TF_VAR_state_key=env/test/foundation/terraform.tfstate \
+    TF_VAR_aws_role_arn=arn:aws:iam::650251690024:role/github-oidc-foundation \
+    terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color > "$tmp/out" 2>&1; then exit 1; fi
+grep -q 'Wrong TEST account' "$tmp/out"
+echo '7 wrong-target plans rejected'
 # Synthetic AWS CLI receipts only; no AWS calls, backend or providers.
 mkdir "$tmp/proof"
 proof=$tmp/proof
@@ -160,7 +174,6 @@ ref=repo+"/.github/workflows/deploy-product.yml@refs/heads/main"
 candidate="2:3:"+"a"*64
 entry=shell(product,"Require successful protected main CI push completion")
 caller=shell(writer,"Require the validated delivery caller and target")
-metadata=shell(writer,"Resolve and validate target-prefixed repository metadata")
 n=guard(entry,dict(TRUSTED="true",WORKFLOW_REF=ref,EVENT_NAME="workflow_run",
         SOURCE_EVENT="push",SOURCE_BRANCH="main",SOURCE_STATUS="completed",SOURCE_CONCLUSION="success",
         SOURCE_PATH=".github/workflows/ci.yml",SOURCE_REPO="1464183820",SOURCE_HEAD_REPO="1464183820",
@@ -170,7 +183,6 @@ n=guard(entry,dict(TRUSTED="true",WORKFLOW_REF=ref,EVENT_NAME="workflow_run",
 n+=guard(entry,dict(TRUSTED="true",WORKFLOW_REF=ref,EVENT_NAME="workflow_dispatch"),TRUSTED="false")
 with tempfile.TemporaryDirectory() as tmp:
     event=Path(tmp)/"event"
-    output=Path(tmp)/"environment"
     for name,payload in [("workflow_run",{"workflow_run":{"head_sha":sha,"id":2,"run_attempt":1}}),
                          ("workflow_dispatch",{"inputs":{"ci_run":"2","ci_attempt":"1"}})]:
         event.write_text(json.dumps(payload))
@@ -180,24 +192,34 @@ with tempfile.TemporaryDirectory() as tmp:
             GITHUB_REF="refs/heads/main",GITHUB_REF_PROTECTED="true",GITHUB_WORKFLOW_REF=ref,TAG="",TAG_OBJECT=""),
             TARGET="prod",GITHUB_SHA="2"*40,GITHUB_RUN_ATTEMPT="2",GITHUB_REF_PROTECTED="false",
             CANDIDATE="9:3:"+"a"*64,GITHUB_WORKFLOW_REF=ref.replace("deploy-product","deploy-foundation"))
-    n+=guard(metadata,dict(TARGET="test",CANDIDATE=candidate,GITHUB_ENV=str(output),
-        TEST_AWS_ACCOUNT_ID="650251690024",TEST_AWS_REGION="us-east-2",
-        TEST_AWS_ROLE_ARN="arn:aws:iam::650251690024:role/github-oidc-application",
-        TEST_TF_STATE_BUCKET="acq-sim-tfstate-650251690024-us-east-1-an",TEST_TF_STATE_REGION="us-east-1",
-        TEST_TF_STATE_KEY="env/test/application/terraform.tfstate",
-        TEST_BASE_DOMAIN="test.acq-sim.cloudio.click",TEST_DNS_ZONE_ID="Z04859459S1V8RXNLR90"),
-        TEST_TF_STATE_KEY="env/test/foundation/terraform.tfstate",TEST_AWS_REGION="us-east-1",
-        TEST_AWS_ROLE_ARN="arn:aws:iam::650251690024:role/github-oidc-foundation",TEST_DNS_ZONE_ID="ZOTHER")
-    exported=output.read_text().splitlines()
-    assert exported.count("TF_VAR_state_key=env/test/application/terraform.tfstate")==1
-    assert exported.count("TF_VAR_candidate="+candidate)==1
+# Do not reimplement expression evaluation. Assert every binding and run
+# the provider-free module with wrong target values above.
+plan = writer.split("\n  plan:\n", 1)[1]
+for key in ("AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "AWS_REGION", "BASE_DOMAIN",
+            "DNS_ZONE_ID", "TF_STATE_BUCKET", "TF_STATE_REGION", "TF_STATE_KEY"):
+    expression = "${{ vars.TEST_" + key + " }}"
+    assert plan.count("      " + key + ": " + expression + "\n") == 1, key
+    name = {"TF_STATE_REGION": "state_region", "TF_STATE_BUCKET": "state_bucket_arn", "TF_STATE_KEY": "state_key"}.get(key, key.lower())
+    prefix = "arn:aws:s3:::" if key == "TF_STATE_BUCKET" else ""
+    assert plan.count("      TF_VAR_" + name + ": " + prefix + expression + "\n") == 1, name
+    foundation_key = "FOUNDATION_" + key if key in {"AWS_ROLE_ARN", "TF_STATE_KEY"} else key
+    binding = "${{ vars.TEST_" + foundation_key + " }}"
+    assert foundation.count("      TF_VAR_" + name + ": " + prefix + binding + "\n") == 1, name
+assert "TF_VAR_environment: test" in foundation
+assert "TF_VAR_delivery_group: foundation" in foundation
+assert foundation.index("Validate Foundation settings") < foundation.index("aws-actions/configure-aws-credentials@")
+assert "TF_VAR_delivery_group: application" in plan
+assert "TF_VAR_candidate: ${{ inputs.candidate }}" in plan
+assert "TF_VAR_environment: ${{ inputs.target }}" in plan
+assert plan.index("Validate target settings") < plan.index("aws-actions/configure-aws-credentials@")
+assert "TF_VAR_state_key=%s" not in writer
 assert "continue-on-error:" not in product+writer
 assert "needs: candidate\n    if: needs.candidate.outputs.candidate != ''" in product
 assert "uses: ./.github/workflows/terraform.yml\n    with:\n      target: test" in product
 assert writer.index("    needs: static")<writer.index("    needs: admission")<writer.index("          verify_install")
 assert writer.index("          verify_install")<writer.index("Remove private bundle")<writer.index("Report technical success")
 assert "if:" not in writer.split("Report technical success",1)[1]
-print(f"{n} protected caller and metadata cases passed")
+print(f"{n} protected caller cases and declarative metadata bindings passed")
 PY
 export GITHUB_WORKSPACE=$PWD
 work=$tmp
