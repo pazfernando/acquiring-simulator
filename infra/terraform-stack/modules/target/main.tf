@@ -63,7 +63,7 @@ locals {
   caller = try(jsondecode(file(var.caller_file)), null)
 
   proof = {
-    for key in ["gateway", "location", "owner", "acl", "enc", "pab", "own", "head"] :
+    for key in ["zone", "gateway", "location", "owner", "acl", "enc", "pab", "own", "head"] :
     key => try(jsondecode(file("${var.backend_receipts}/${key}.json")), null)
   }
   encryption = try(local.proof.enc.ServerSideEncryptionConfiguration.Rules, [])
@@ -137,6 +137,16 @@ output "environment" {
       false
     )
     error_message = "Unexpected STS account, role or session. No backend access permitted."
+  }
+
+  precondition {
+    condition = var.backend_receipts == null || try(
+      local.proof.zone.id == "/hostedzone/${var.dns_zone_id}" &&
+      local.proof.zone.private == false &&
+      lower(trimsuffix(local.proof.zone.name, ".")) == var.base_domain,
+      false
+    )
+    error_message = "Expected the public TEST hosted zone with its exact ID and base domain."
   }
 
   precondition {

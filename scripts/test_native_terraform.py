@@ -51,6 +51,11 @@ terraform() {
   echo "$1" >> "$TRACE"
   case "$1" in
     init|validate)
+      if [[ $1 == init ]]; then
+        [[ "$*" == *"-backend-config=bucket=$TF_STATE_BUCKET -backend-config=key=$TF_STATE_KEY "* &&
+           "$*" == *"-backend-config=region=$TF_STATE_REGION -backend-config=use_lockfile=true -backend-config=encrypt=true "* &&
+           "$*" == *"-backend-config=allowed_account_ids=[\"$AWS_ACCOUNT_ID\"]" ]] || return 84
+      fi
       if [[ $FAULT == "$1" ]]; then echo 'PRIVATE AccessDenied'; return 1; fi ;;
     plan)
       [[ " $* " == *" -lock=true -lock-timeout=60s -detailed-exitcode "* ]] || return 89

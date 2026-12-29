@@ -73,6 +73,7 @@ proof=$tmp/proof
 cat > "$proof/caller.json" <<'JSON'
 {"Account":"650251690024","Arn":"arn:aws:sts::650251690024:assumed-role/github-oidc-application/terraform-test-plan"}
 JSON
+jq -n '{id:("/hostedzone/"+env.DNS_ZONE_ID),name:(env.BASE_DOMAIN+"."),private:false}' > "$proof/zone.json"
 echo '{"cloudwatchRoleArn":"arn:aws:iam::650251690024:role/demo-logs"}' > "$proof/gateway.json"
 echo '{"LocationConstraint":null}' > "$proof/location.json"
 jq -n '{id:("a"*64)}' > "$proof/owner.json"
@@ -86,7 +87,8 @@ verify_receipts() {
     -var="caller_file=$proof/caller.json" -var="backend_receipts=$proof" > "$tmp/proof.log" 2>&1
 }
 verify_receipts
-for change in 'caller:.Arn="other"' 'gateway:del(.cloudwatchRoleArn)' 'location:{}' 'acl:.id="other"' \
+for change in 'zone:.private=true' 'zone:.name="other.example."' 'zone:.id="/hostedzone/ZOTHER"' 'zone:del(.private)' \
+    'caller:.Arn="other"' 'gateway:del(.cloudwatchRoleArn)' 'location:{}' 'acl:.id="other"' \
     'enc:.ServerSideEncryptionConfiguration.Rules=[]' 'pab:.PublicAccessBlockConfiguration.BlockPublicPolicy=false' \
     'own:.OwnershipControls.Rules=[]' 'head:.ContentLength=0' 'head:.DeleteMarker=true' 'head:.ServerSideEncryption=null'; do
   file="$proof/${change%%:*}.json"
@@ -96,7 +98,7 @@ for change in 'caller:.Arn="other"' 'gateway:del(.cloudwatchRoleArn)' 'location:
   grep -q 'Module output value precondition failed' "$tmp/proof.log"
   mv "$tmp/clean" "$file"
 done
-echo '11 isolated AWS receipt cases passed'
+echo '15 isolated AWS receipt cases passed'
 python3 - <<'PY'
 from pathlib import Path
 import re
@@ -195,6 +197,7 @@ with tempfile.TemporaryDirectory() as tmp:
 # Do not reimplement expression evaluation. Assert every binding and run
 # the provider-free module with wrong target values above.
 plan = writer.split("\n  plan:\n", 1)[1]
+teardown = (workflows / "teardown.yml").read_text()
 for key in ("AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "AWS_REGION", "BASE_DOMAIN",
             "DNS_ZONE_ID", "TF_STATE_BUCKET", "TF_STATE_REGION", "TF_STATE_KEY"):
     expression = "${{ vars.TEST_" + key + " }}"
@@ -205,6 +208,14 @@ for key in ("AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "AWS_REGION", "BASE_DOMAIN",
     foundation_key = "FOUNDATION_" + key if key in {"AWS_ROLE_ARN", "TF_STATE_KEY"} else key
     binding = "${{ vars.TEST_" + foundation_key + " }}"
     assert foundation.count("      TF_VAR_" + name + ": " + prefix + binding + "\n") == 1, name
+    target = next(line.split(": ", 1)[1] for line in teardown.splitlines() if line.startswith("  " + key + ": "))
+    assert teardown.count("      TF_VAR_" + name + ": " + prefix + target + "\n") == 1, name
+assert "TF_VAR_environment: ${{ inputs.target }}" in teardown
+assert "TF_VAR_delivery_group: ${{ inputs.group }}" in teardown
+assert teardown.index("Validate teardown group") < teardown.index("aws-actions/configure-aws-credentials@")
+assert "export TF_VAR_environment=" not in teardown
+assert plan.index("aws route53 get-hosted-zone") < plan.index("-var=\"backend_receipts=") < plan.index("terraform init -lockfile=readonly")
+assert "review-backend.tfbackend" not in plan
 assert "TF_VAR_environment: test" in foundation
 assert "TF_VAR_delivery_group: foundation" in foundation
 assert foundation.index("Validate Foundation settings") < foundation.index("aws-actions/configure-aws-credentials@")

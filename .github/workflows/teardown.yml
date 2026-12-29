@@ -73,6 +73,17 @@ jobs:
       deployments: read
       actions: read
       id-token: write
+    env:
+      TF_VAR_environment: ${{ inputs.target }}
+      TF_VAR_delivery_group: ${{ inputs.group }}
+      TF_VAR_aws_account_id: ${{ vars[format('{0}_AWS_ACCOUNT_ID', inputs.target)] }}
+      TF_VAR_aws_role_arn: ${{ vars[inputs.group == 'foundation' && 'TEST_FOUNDATION_AWS_ROLE_ARN' || 'TEST_AWS_ROLE_ARN'] }}
+      TF_VAR_aws_region: ${{ vars[format('{0}_AWS_REGION', inputs.target)] }}
+      TF_VAR_state_bucket_arn: arn:aws:s3:::${{ vars[format('{0}_TF_STATE_BUCKET', inputs.target)] }}
+      TF_VAR_state_key: ${{ vars[inputs.group == 'foundation' && 'TEST_FOUNDATION_TF_STATE_KEY' || 'TEST_TF_STATE_KEY'] }}
+      TF_VAR_state_region: ${{ vars[format('{0}_TF_STATE_REGION', inputs.target)] }}
+      TF_VAR_base_domain: ${{ vars[format('{0}_BASE_DOMAIN', inputs.target)] }}
+      TF_VAR_dns_zone_id: ${{ vars[format('{0}_DNS_ZONE_ID', inputs.target)] }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -130,6 +141,11 @@ jobs:
         with:
           terraform_version: 1.17.2
           terraform_wrapper: false
+      - name: Validate teardown group and TEST state before federation
+        working-directory: infra/terraform-stack/modules/target
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
+        run: terraform plan -input=false -no-color > /dev/null 2>&1
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
         with:
           aws-region: ${{ env.AWS_REGION }}
@@ -180,9 +196,6 @@ jobs:
             sed -Ei 's/^ *prevent_destroy += true$//' certificate.tf
             sed -i '/lifecycle { prevent_destroy = true }/d' contract.tf
           fi
-          export TF_VAR_environment="$TARGET" TF_VAR_base_domain="$BASE_DOMAIN" TF_VAR_dns_zone_id="$DNS_ZONE_ID"
-          export TF_VAR_aws_region="$AWS_REGION" TF_VAR_aws_account_id="$AWS_ACCOUNT_ID" TF_VAR_aws_role_arn="$AWS_ROLE_ARN"
-          export TF_VAR_state_bucket_arn="arn:aws:s3:::$TF_STATE_BUCKET" TF_VAR_state_key="$TF_STATE_KEY"
           verify_target
           terraform init -json -input=false -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET" \
             -backend-config="key=$TF_STATE_KEY" -backend-config="region=$TF_STATE_REGION" -backend-config=use_lockfile=true \

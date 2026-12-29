@@ -451,6 +451,8 @@ jobs:
       - name: Verify the authenticated target caller before backend access
         working-directory: infra/terraform-stack/modules/target
         run: terraform plan -input=false -no-color -var="caller_file=$RUNNER_TEMP/direct-bundle/caller.json" > "$RUNNER_TEMP/direct-bundle/identity.log" 2>&1
+      - name: Read the public hosted zone before initializing the backend
+        run: aws route53 get-hosted-zone --id "$DNS_ZONE_ID" --query 'HostedZone.{id:Id,name:Name,private:Config.PrivateZone}' --output json > "$RUNNER_TEMP/direct-bundle/zone.json" 2>/dev/null
       - name: Read regional API Gateway logging settings
         run: aws apigateway get-account --region "$AWS_REGION" --output json > "$RUNNER_TEMP/direct-bundle/gateway.json" 2>/dev/null
       - name: Read state bucket region
@@ -572,20 +574,15 @@ jobs:
             fi
             fail 1 'Terraform plan failed (exit 1); cause undetermined.'
           }
-          failure='Could not write backend configuration.'
+          failure='Could not initialize the reviewed backend.'
           trap 'fail "$?" "$failure"' ERR
           work="$RUNNER_TEMP/direct-bundle"
-          backend="$work/review-backend.tfbackend"
           umask 077
-          {
-            printf 'bucket = "%s"\n' "$TF_STATE_BUCKET"
-            printf 'key = "%s"\n' "$TF_STATE_KEY"
-            printf 'region = "%s"\n' "$TF_STATE_REGION"
-            printf 'encrypt = true\n'
-            printf 'use_lockfile = true\n'
-            printf 'allowed_account_ids = ["%s"]\n' "$AWS_ACCOUNT_ID"
-          } > "$backend"
-          terraform init -backend-config="$backend" -lockfile=readonly -input=false -no-color > "$work/init.log" 2>&1 ||
+          terraform init -lockfile=readonly -input=false -no-color \
+            -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=$TF_STATE_KEY" \
+            -backend-config="region=$TF_STATE_REGION" -backend-config=use_lockfile=true \
+            -backend-config=encrypt=true -backend-config="allowed_account_ids=[\"$AWS_ACCOUNT_ID\"]" \
+            > "$work/init.log" 2>&1 ||
             terraform_failure "$?" 'Terraform init failed' "$work/init.log"
           terraform validate -no-color > "$work/validate.log" 2>&1 ||
             terraform_failure "$?" 'Terraform validate failed' "$work/validate.log"
