@@ -28,7 +28,7 @@ Verify the displayed operator identity privately. Use only your own authorized s
 
 ## 1. Supplement the existing deployment role
 
-Keep AWS-managed PowerUserAccess intact. Its `Allow` with `NotAction` omits IAM operations from that grant; it is not an explicit deny. The [identity policy](github-oidc-test-supplement.json) adds initial provisioning and readback only for named TEST resources. It does not replace trust, grant policy-version changes or authorize removal. No request-tag assumptions were verified. Other policies, boundaries, sessions and organization controls still apply.
+Keep AWS-managed PowerUserAccess intact. Its `Allow` with `NotAction` omits IAM operations from that grant; it is not an explicit deny. The [identity policy](github-oidc-test-supplement.json) adds initial provisioning and readback only for named TEST resources. It does not replace trust, grant policy-version changes or authorize removal. This supplement covers initial installation only. It does not prove that Terraform-reported native teardown succeeded or that the role has teardown permissions; Fernando’s reported native teardown result is separate evidence and is not established by this supplement. Do not update the JSON to grant more permissions without first reconciling effective-policy differences and CloudTrail events, affected resources and conditions, the KMS policy and any pending deletions. Do not invent permissions or change production. No request-tag assumptions were verified. Other policies, boundaries, sessions and organization controls still apply.
 
 **Review the risk before installing:** role creation can choose initial trust, `PutRolePolicy` can write arbitrary inline content (including replacing it), and `CreatePolicy` can supply arbitrary managed policy content. Passing those roles can confer substantial privileges. The runtime guardrail is an attachment, not a permissions boundary. Any principal able to use this shared role may gain the supplement. This is neither proof of isolation nor proof that all provider calls will succeed.
 
@@ -64,7 +64,7 @@ Review the template and existing permissions. The block substitutes `ACCOUNT_ID`
 
 ## 2. Regional API Gateway logging
 
-This account setting is **shared by APIs in us-east-2**, beyond this stack. Coordinate with the regional owner first. An existing service-linked role is not this logging role. Inspect privately:
+This account setting is **shared by APIs in us-east-2**, beyond this stack. Coordinate with the regional owner first. An existing service-linked role is not this logging role. Before deployment, verify the regional role is set and readable afterwards; never replace an existing shared role. Inspect privately and re-read the setting after any authorized change:
 
 ```bash
 check_operator && demo apigateway get-account | jq '{cloudwatchRoleArn}'
@@ -106,5 +106,9 @@ If already set, stop and have the owner verify the existing role. Only if unset 
   demo apigateway get-account | jq -e --arg a "$arn" '.cloudwatchRoleArn==$a'
 )
 ```
+
+## 3. JWT authorizer and HTTP API failures
+
+A failure to create the JWT authorizer during APPLY is different from a `401` or `403` at first access. Do not infer the cause from either symptom. For first-access rejection, diagnose Keycloak availability, discovery/JWKS reachability and contents, issuer, the `acq-test-console` audience, the `console-demo` client and the `console.demo` scope before proposing any change. Use an authenticated access check that performs no purchase and never records tokens in logs. Do not assume a cause or that Keycloak is available after teardown.
 
 After reconciliation, follow the [TEST installation procedure](../test-installation.md) with fresh validation, approval and a fresh locked plan. The commands above do not establish deployment readiness.

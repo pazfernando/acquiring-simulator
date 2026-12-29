@@ -31,24 +31,6 @@ variable "keycloak_task_cpu_architecture" {
   default     = "X86_64"
 }
 
-variable "aurora_engine_version" {
-  description = "Aurora PostgreSQL engine version (major pin by default)."
-  type        = string
-  default     = "17"
-}
-
-variable "db_min_acu" {
-  description = "Aurora Serverless v2 minimum ACU (technical proposal)."
-  type        = number
-  default     = 0.5
-}
-
-variable "db_max_acu" {
-  description = "Aurora Serverless v2 maximum ACU (technical proposal)."
-  type        = number
-  default     = 2
-}
-
 variable "enable_point_in_time_recovery" {
   description = "DynamoDB PITR on journal/event/registry. Technical choice; not an owner durability promise."
   type        = bool

@@ -86,28 +86,10 @@ variable "task_cpu_architecture" {
   }
 }
 
-variable "aurora_engine_version" {
-  description = "Aurora PostgreSQL engine version. Major pin by default; a minor pin is a deployment input for reproducibility."
-  type        = string
-  default     = "17"
-}
-
 variable "db_name" {
   description = "Keycloak database name."
   type        = string
   default     = "keycloak"
-}
-
-variable "db_min_acu" {
-  description = "Aurora Serverless v2 minimum ACU (technical proposal; confirm in the cost statement)."
-  type        = number
-  default     = 0.5
-}
-
-variable "db_max_acu" {
-  description = "Aurora Serverless v2 maximum ACU (technical proposal; confirm in the cost statement)."
-  type        = number
-  default     = 2
 }
 
 variable "db_backup_retention_days" {

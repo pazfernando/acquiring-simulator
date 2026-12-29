@@ -571,10 +571,35 @@ jobs:
             local report count summary file line source target hint=''
             # Stream the JSON UI one event at a time. Count all errors; retain only three examples.
             if report=$(jq -Rner '
+              def safe_codes:
+                ["AccessDenied","AccessDeniedException","UnauthorizedOperation",
+                 "ResourceConflictException","ResourceInUseException","EntityAlreadyExists",
+                 "BucketAlreadyExists","BucketAlreadyOwnedByYou","InvalidChangeBatch",
+                 "InvalidParameterValueException","InvalidParameterValue","InvalidArgument",
+                 "ValidationException","ValidationError","ResourceNotFoundException","NoSuchEntity",
+                 "BadRequestException","InvalidInput","InvalidInputException","Throttling",
+                 "ThrottlingException","TooManyRequestsException","LimitExceededException",
+                 "ServiceException","InternalFailure","RequestTimeout","RequestTimeoutException",
+                 "ConflictException","NotFoundException","UnauthorizedException",
+                 "KMSInvalidStateException","DisabledException","MalformedPolicyDocumentException",
+                 "InvalidArnException","DependencyTimeoutException","KMSInternalException",
+                 "AlreadyExistsException"];
+              def provider_context:
+                capture("(?:\\A|: )operation error (?<call>" +
+                  "(?:(?:API Gateway V2|ApiGatewayV2|APIGatewayV2): (?:CreateAuthorizer|UpdateAuthorizer)|" +
+                  "(?:API Gateway|ApiGateway|APIGateway): UpdateStage|" +
+                  "IAM: (?:CreateRole|CreatePolicy|CreateServiceLinkedRole|PutRolePolicy|AttachRolePolicy)|" +
+                  "KMS: (?:CreateKey|PutKeyPolicy|TagResource|UntagResource|EnableKey|EnableKeyRotation|UpdateKeyDescription|GetKeyPolicy|DescribeKey|ListResourceTags)))" +
+                  ", (?:https response error StatusCode: (?<status>[1-5][0-9]{2}), " +
+                  "RequestID: [^,\\r\\n]{0,128}, (?:HostID: [^,\\r\\n]{0,256}, )?(?:api error )?(?<code>[A-Za-z0-9]{1,64}):[^\\r\\n]*" +
+                  "|(?<timeout>context deadline exceeded)\\z)") |
+                if .timeout then .call + " — context deadline exceeded"
+                else .call + " — HTTP " + .status + " — " +
+                  (.code as $c | safe_codes | map(select(.==$c)) | .[0] // "exception withheld")
+                end;
               def safe_summary:
-                .summary as $s |
-                [
-                  "Error acquiring the state lock", "Failed to install provider",
+                . as $d |
+                (([ "Error acquiring the state lock", "Failed to install provider",
                   "Resource precondition failed", "Output precondition failed",
                   "Error in function call", "Invalid reference", "Invalid expression",
                   "No value for required variable", "Invalid value for input variable",
@@ -583,20 +608,22 @@ jobs:
                   "Invalid function argument", "Invalid provider configuration",
                   "Reference to undeclared resource", "Reference to undeclared input variable",
                   "Reference to undeclared local value", "Reference to undeclared module"
-                ] | map(select(. == $s)) | .[0] // "Summary withheld";
+                ] | map(select(. == $d.summary)) | .[0]) //
+                 ("Summary withheld" +
+                  (first(($d.summary, $d.detail) | strings | provider_context) // "" |
+                   if . == "" then "" else " — " + . end)));
               def location:
                 (try (.range | .filename as $f | .start.line as $n |
                   select($f | strings | test("\\A(\\.\\./\\.\\./modules/[a-zA-Z0-9_-]{1,64}/|\\./)?[a-zA-Z0-9_-]{1,80}\\.tf\\z")) |
                   select($n | numbers | . > 0 and . <= 999999999 and . == floor) |
                   [$f, ($n | floor)])) // [];
-              reduce (inputs | fromjson | select(.type == "diagnostic") | .diagnostic |
+              reduce (inputs | (try fromjson catch empty) | select(.type == "diagnostic") | .diagnostic |
                 select(.severity == "error")) as $d ({count:0, examples:[]};
                 .count += 1 |
                 if .count <= 3 then .examples += [($d | [safe_summary] + location)] else . end) |
               select(.count > 0) | .count, (.examples[] | @tsv)
             ' "$work/plan.log"); then
-              {
-                read -r count
+              if read -r count <<< "$report" && [[ $count =~ ^[1-9][0-9]*$ ]]; then
                 while IFS=$'\t' read -r summary file line; do
                   hint+="; $summary"
                   # Only tracked stack/module sources or their matching shared HCL targets.
@@ -607,9 +634,9 @@ jobs:
                       git ls-files --error-unmatch -- "../../../../$target" >/dev/null; then
                     hint+=" at $source:$line"
                   fi
-                done
-              } <<< "$report"
-              fail 1 "Terraform plan failed (exit 1); error count: $count$hint."
+                done <<< "$(tail -n +2 <<< "$report")"
+                fail 1 "Terraform plan failed (exit 1); error count: $count$hint."
+              fi
             fi
             fail 1 'Terraform plan failed (exit 1); cause undetermined.'
           }

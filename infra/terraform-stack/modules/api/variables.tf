@@ -22,6 +22,12 @@ variable "issuer_url" {
   type        = string
 }
 
+variable "oidc_ready_id" {
+  description = "Identifier of the terraform_data resource that waits for OIDC discovery and JWKS verification before the JWT authorizer is created."
+  type        = string
+  nullable    = false
+}
+
 variable "api_fqdn" {
   description = "Dedicated regional custom-domain FQDN for the console HTTP API. Deployment input; the CloudFront /api/* origin is this domain, not execute-api."
   type        = string

@@ -33,7 +33,7 @@ output "task_definition_family" {
 }
 
 output "database_endpoint" {
-  value     = aws_rds_cluster.keycloak.endpoint
+  value     = local.db_host
   sensitive = true
 }
 

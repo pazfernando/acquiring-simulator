@@ -1,11 +1,11 @@
 locals {
   realm_url  = "https://${var.auth_fqdn}/realms/${var.realm_name}"
   realm_json = var.realm_json
-  db_host    = aws_rds_cluster.keycloak.endpoint
+  db_host    = aws_db_instance.keycloak.address
 }
 
 ############################################################
-# Aurora PostgreSQL Serverless v2 (single writer, disposable)
+# RDS PostgreSQL (single instance, disposable)
 ############################################################
 
 resource "aws_db_subnet_group" "keycloak" {
@@ -15,12 +15,20 @@ resource "aws_db_subnet_group" "keycloak" {
   tags = merge(var.tags, { "Name" = "${var.name_prefix}-keycloak" })
 }
 
-resource "aws_rds_cluster" "keycloak" {
-  cluster_identifier = "${var.name_prefix}-keycloak"
-  engine             = "aurora-postgresql"
-  engine_version     = var.aurora_engine_version
-  database_name      = var.db_name
-  master_username    = "keycloak"
+resource "aws_db_instance" "keycloak" {
+  identifier     = "${var.name_prefix}-keycloak"
+  engine         = "postgres"
+  engine_version = "17"
+  instance_class = "db.t3.micro"
+
+  allocated_storage = 20
+  storage_type      = "gp3"
+  storage_encrypted = true
+
+  db_name             = var.db_name
+  username            = "keycloak"
+  multi_az            = false
+  publicly_accessible = false
 
   # The password is generated and held by Secrets Manager; no secret value is
   # authored, planned or stored in Terraform state.
@@ -30,31 +38,12 @@ resource "aws_rds_cluster" "keycloak" {
   db_subnet_group_name   = aws_db_subnet_group.keycloak.name
   vpc_security_group_ids = [var.db_security_group_id]
 
-  storage_encrypted = true
-
-  serverlessv2_scaling_configuration {
-    min_capacity = var.db_min_acu
-    max_capacity = var.db_max_acu
-  }
-
   backup_retention_period = var.db_backup_retention_days
   copy_tags_to_snapshot   = true
   deletion_protection     = false
   skip_final_snapshot     = true
 
   tags = merge(var.tags, { "Name" = "${var.name_prefix}-keycloak" })
-}
-
-resource "aws_rds_cluster_instance" "keycloak" {
-  publicly_accessible = false
-
-  identifier         = "${var.name_prefix}-keycloak-1"
-  cluster_identifier = aws_rds_cluster.keycloak.id
-  instance_class     = "db.serverless"
-  engine             = aws_rds_cluster.keycloak.engine
-  engine_version     = aws_rds_cluster.keycloak.engine_version
-
-  tags = merge(var.tags, { "Name" = "${var.name_prefix}-keycloak-1" })
 }
 
 ############################################################
@@ -103,7 +92,7 @@ data "aws_iam_policy_document" "execution_secrets" {
     sid       = "ReadKeycloakDatabaseSecret"
     effect    = "Allow"
     actions   = ["secretsmanager:GetSecretValue"]
-    resources = [aws_rds_cluster.keycloak.master_user_secret[0].secret_arn]
+    resources = [aws_db_instance.keycloak.master_user_secret[0].secret_arn]
   }
 
   dynamic "statement" {
@@ -228,8 +217,8 @@ resource "aws_ecs_task_definition" "keycloak" {
 
       secrets = concat(
         [
-          { name = "KC_DB_USERNAME", valueFrom = "${aws_rds_cluster.keycloak.master_user_secret[0].secret_arn}:username::" },
-          { name = "KC_DB_PASSWORD", valueFrom = "${aws_rds_cluster.keycloak.master_user_secret[0].secret_arn}:password::" },
+          { name = "KC_DB_USERNAME", valueFrom = "${aws_db_instance.keycloak.master_user_secret[0].secret_arn}:username::" },
+          { name = "KC_DB_PASSWORD", valueFrom = "${aws_db_instance.keycloak.master_user_secret[0].secret_arn}:password::" },
         ],
         var.bootstrap_admin_secret_arn == null ? [] : [
           { name = "KC_BOOTSTRAP_ADMIN_USERNAME", valueFrom = "${var.bootstrap_admin_secret_arn}:username::" },
@@ -348,7 +337,7 @@ resource "aws_lb_listener_rule" "allowlisted_paths" {
 resource "aws_ecs_service" "keycloak" {
   depends_on = [
     aws_lb_listener_rule.allowlisted_paths,
-    aws_rds_cluster_instance.keycloak,
+    aws_db_instance.keycloak,
     aws_iam_role_policy.execution_secrets,
   ]
 

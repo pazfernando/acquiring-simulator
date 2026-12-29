@@ -176,6 +176,13 @@ resource "aws_apigatewayv2_authorizer" "jwt" {
     audience = [var.api_audience]
     issuer   = var.issuer_url
   }
+
+  lifecycle {
+    precondition {
+      condition     = length(trimspace(var.oidc_ready_id)) > 0
+      error_message = "The OIDC discovery and JWKS verification must complete before creating the JWT authorizer."
+    }
+  }
 }
 
 resource "aws_apigatewayv2_integration" "console" {
