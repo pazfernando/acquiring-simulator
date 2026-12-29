@@ -1,5 +1,7 @@
 # TEST recovery · Fernando only
 
+> **Current TEST delivery:** [Foundation and Application](../delivery-groups.md). This supersedes single-state, shared-writer, trigger and teardown instructions below. Historical diagnostics remain context, not activation authority.
+
 These are separate, manual account changes. Neither CI nor Terraform runs these commands. A code review or merge does not authorize them, a new INSTALL, or PROD. Use a private terminal, an independently privileged **Demos2024** session and a coordinated window with no other writers. Never let `github-oidc` grant itself access. Keep all identifiers, policies, errors and evidence private.
 
 ## Before any write

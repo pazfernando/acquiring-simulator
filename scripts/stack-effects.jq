@@ -49,11 +49,11 @@ def environment_ok($n;$prefix;$objects):
      elif $n=="ws-notifier" then
        {CONNECTIONS_TABLE:($prefix+"connections"),WS_MANAGEMENT_ENDPOINT:("https://ws."+env.BASE_DOMAIN)}+
        (if env.TARGET=="test" then $demo+$oidc+{CONNECTIONS_TTL_ATTRIBUTE:"expiresAt",SUBPROTOCOL_NAME:"bearer",
-         EVENT_TABLE:($prefix+"events"),EVENT_STREAM_ARN:$objects["module.data.aws_dynamodb_table.this[\"events\"]"].stream_arn} else {} end)
+         EVENT_TABLE:($prefix+"events"),EVENT_STREAM_ARN:$contract[0].data.event_stream_arn} else {} end)
      else $oidc+$demo+{WS_API_AUDIENCE:($realm+"-observation"),OAUTH_AUDIENCE_CONSOLE:($realm+"-console")}+
        (if $n=="ws-authorizer" then {ALLOWED_ORIGIN:("https://console."+env.BASE_DOMAIN),SUBPROTOCOL_NAME:"bearer"}
         else $tables+{TEST_ACL_FQDN:("acl."+env.BASE_DOMAIN),REGISTRY_CACHE_TTL_SECONDS:"30",HISTORY_TTL_DAYS:"7",
-          EDGE_ORIGIN_VERIFY:$objects["random_password.origin_verify"].result}+
+          EDGE_ORIGIN_VERIFY:($header|rtrimstr("\n"))}+
           (if env.TARGET=="test" then {TEST_ACL_ENABLED:"true"} else {} end) end)
      end)) as $expected |
   . as $vars |

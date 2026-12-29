@@ -38,9 +38,9 @@ locals {
     TEST_ACCOUNT = var.aws_account_id
   }
   rest_env = merge(local.common_service_env, {
-    REGISTRY_TABLE  = module.data.registry_table
-    JOURNAL_TABLE   = module.data.journal_table
-    EVENT_TABLE     = module.data.event_table
+    REGISTRY_TABLE  = local.foundation.data.table_names["registry"]
+    JOURNAL_TABLE   = local.foundation.data.table_names["journal"]
+    EVENT_TABLE     = local.foundation.data.table_names["events"]
     CONSOLE_SUBJECT = "arn:aws:iam::${var.aws_account_id}:role/${local.name_prefix}-console-api"
     ACL_SUBJECT     = module.mtls_acl.backend_role
     OIDC_ISSUER_URL = local.issuer_url
@@ -83,7 +83,7 @@ locals {
       role    = module.mtls_acl.producer_role
       env = merge(local.common_service_env, {
         ISSUER_KEY_ARN     = aws_kms_key.issuer.arn
-        ISSUER_TRUTH_TABLE = module.data.table_names["issuer_truth"]
+        ISSUER_TRUTH_TABLE = local.foundation.data.table_names["issuer_truth"]
       })
     }
   }

@@ -162,18 +162,12 @@ inputs() {
   find -L . ../../modules "$TF_DATA_DIR" "$work/bundle" "$work/assets" ../../../terraform/test-diagnostic/supply.json -type f \
     ! -name '*.log' ! -name '.terraform.tfstate.lock.info' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
 }
-console_absent() {
-  # A successful, complete account listing, not a HEAD error. Bind its
-  # canonical owner to the independently owner-checked backend.
-  local owner
-  owner=$(state_api get-bucket-acl | jq -er '.Owner.ID|select(test("^[a-f0-9]{64}$"))')
-  aws s3api list-buckets --prefix "$bucket" --max-buckets 1000 --no-paginate |
-    jq -es --arg owner "$owner" 'length==1 and (.[0]|.Owner.ID==$owner and .Buckets==[] and
-      .ContinuationToken==null and .NextToken==null and (.IsTruncated//false)==false)'
+console_empty() {
+  aws s3api list-objects-v2 --bucket "$bucket" --expected-bucket-owner "$AWS_ACCOUNT_ID" --no-paginate |
+    jq -es 'length==1 and (.[0]|.IsTruncated==false and .KeyCount==0 and (.Contents//[])==[])'
 }
 clean_start() {
-  jq -e 'length==0 or (length==1 and .[0].address=="random_password.origin_verify" and
-    (.[0].values.result|type=="string" and length>0))' "$work/before.objects"
+  jq -e 'length==0' "$work/before.objects"
 }
 capture() {
   snapshot before
@@ -200,18 +194,10 @@ capture() {
     if test_install; then
       jq -e 'all(.[]; .type=="random_password" and .provider_name=="registry.terraform.io/hashicorp/random")' "$work/before.objects"
     fi
-    console_absent
+    console_empty
   else
     generation before
     verify_key "$work/before.objects"
-    jq -er '[.[]|select(.type=="aws_acm_certificate")|.values.arn]|select(length==2)[]' "$work/before.objects" > "$work/prior-certs"
-    while read -r cert; do
-      aws acm describe-certificate --certificate-arn "$cert" --region "$(cut -d: -f4 <<< "$cert")" |
-        jq -e --arg cert "$cert" '.Certificate | .CertificateArn==$cert and .Status=="ISSUED" and
-          .DomainName==("*."+env.BASE_DOMAIN) and
-          ((.KeyAlgorithm|IN("RSA_2048","EC_prime256v1")) or
-           (env.TARGET=="test" and env.OPERATION=="INSTALL" and .KeyAlgorithm=="RSA-2048"))'
-    done < "$work/prior-certs"
   fi
 }
 seal() {
@@ -242,7 +228,7 @@ apply_checked() {
   unchanged
   if [[ $remove == false ]]; then
     if clean_start; then
-      console_absent
+      console_empty
     else
       generation before
     fi
@@ -258,10 +244,6 @@ apply_checked() {
     .lineage==$old[0].lineage and .serial>=$old[0].serial and (.serial>$old[0].serial or
     all($plan[0].resource_changes[]; .change.actions==["no-op"]))' "$work/after.raw"
   if test_install; then
-    jq -e --slurpfile old "$work/before.objects" '
-      . as $after | all($old[0][]|select(.address=="random_password.origin_verify");
-        .values.result as $secret | any($after[]; .address=="random_password.origin_verify" and
-          .values.result==$secret))' "$work/after.objects"
     local advanced
     advanced=$(jq --slurpfile old "$work/before.raw" '.serial>$old[0].serial' "$work/after.raw")
     if [[ $advanced != true ]]; then cmp "$work/before.raw" "$work/after.raw"; fi
@@ -437,10 +419,23 @@ prior_release() {
   # success (even at the same commit) is never PROD installation evidence.
   [[ $TARGET == test ]] || return 1
   local api="repos/$GITHUB_REPOSITORY/actions" run sha candidate ci artifact
-  gh api "$api/workflows/deploy-product.yml/runs?event=workflow_run&status=success&per_page=1" |
-    jq -e '.workflow_runs|select(length==1)|.[0]|select(.path==".github/workflows/deploy-product.yml"
-      and .repository.id==1464183820 and .head_repository.id==1464183820 and .run_attempt==1
-      and .event=="workflow_run" and .conclusion=="success" and .head_branch=="main")' > "$work/installed"
+  # Successful no-op admissions (docs/infra/mixed) are not installations.
+  gh api "$api/workflows/deploy-product.yml/runs?branch=main&status=success&per_page=100" |
+    jq -ec '.workflow_runs[]|select(.path==".github/workflows/deploy-product.yml" and
+      .repository.id==1464183820 and .head_repository.id==1464183820 and .run_attempt==1 and
+      (.event|IN("workflow_run","workflow_dispatch")) and .conclusion=="success" and .head_branch=="main")' > "$work/successes"
+  local record
+  : > "$work/installed"
+  while read -r record; do
+    run=$(jq -er '.id|numbers' <<< "$record")
+    gh api "$api/runs/$run/jobs?per_page=100" > "$work/jobs"
+    jq -e '.total_count==(.jobs|length)' "$work/jobs"
+    if jq -e 'any(.jobs[];.conclusion=="success" and (.name|contains("TEST INSTALL (PLAN + APPLY")))' "$work/jobs"; then
+      echo "$record" > "$work/installed"
+      break
+    fi
+  done < "$work/successes"
+  [[ -s $work/installed ]]
   run=$(jq -er '.id|numbers' "$work/installed")
   sha=$(jq -er '.head_sha|select(test("^[a-f0-9]{40}$"))' "$work/installed")
   candidate=$(gh api "$api/runs/$run/jobs?per_page=100" | jq -er --arg sha "$sha" '
@@ -521,7 +516,7 @@ generation() {
   else
     digest=$(jq -er .sha256_b64 "$work/bundle/lambda/artifact-manifest.json")
   fi
-  jq -e --argjson inventory true --arg prefix "$prefix" -f "$GITHUB_WORKSPACE/scripts/stack-effects.jq" "$objects"
+  jq -e --slurpfile contract "$work/contract" --rawfile header "$work/header" --argjson inventory true --arg prefix "$prefix" -f "$GITHUB_WORKSPACE/scripts/stack-effects.jq" "$objects"
   for name in acl processor network issuer console-api ws-authorizer ws-notifier; do
     arn="arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:$prefix$name"
     jq -e --arg arn "$arn" --arg digest "$digest" '
@@ -589,7 +584,7 @@ verify_outputs() {
   jq -e --slurpfile plan "$work/plan.json" '
     def inventory: map({address,type,provider_name})|sort_by(.address);
     inventory==([$plan[0].resource_changes[]|select(.mode=="managed")]|inventory)' "$work/after.objects"
-  jq -e --arg bucket "$bucket" --arg key "$key_hash" --arg prefix "$prefix" --slurpfile objects "$work/after.objects" --slurpfile plan "$work/plan.json" '
+  jq -e --arg bucket "$bucket" --slurpfile contract "$work/contract" --arg key "$key_hash" --arg prefix "$prefix" --slurpfile objects "$work/after.objects" --slurpfile plan "$work/plan.json" '
     def obj($a): [$objects[0][]|select(.address==$a)|.values]|select(length==1)|.[0];
     .values.outputs|map_values(.value) | . as $actual |
     (keys==([$plan[0].output_changes|to_entries[]|select(.value.after!=null or .value.after_unknown==true)|.key]|sort))
@@ -600,19 +595,10 @@ verify_outputs() {
     and .console_bucket_name==$bucket and .issuer_key_sha256==$key and .deploy_role_arn==null
     and .table_names==(["journal","events","issuer_truth","registry","connections","assertion_replay"]|
       map({key:.,value:($prefix+gsub("_";"-"))})|from_entries)
-    and .console_distribution_id==obj("module.console.aws_cloudfront_distribution.console").id
+    and .console_distribution_id==$contract[0].distribution
     and .acl_api_id==obj("module.mtls_acl.aws_api_gateway_rest_api.this").id
     and .processor_api_id==obj("module.mtls_processor.aws_api_gateway_rest_api.this").id
     and .acl_api_id!=.processor_api_id
-    and .keycloak_service_name==($prefix+"keycloak")
-    and (if env.TARGET=="test" and env.OPERATION=="INSTALL" and
-            any($objects[0][];.address=="module.keycloak.aws_lb.keycloak") then
-      obj("module.keycloak.aws_lb.keycloak") as $lb |
-      obj("aws_route53_record.auth_a") as $dns |
-      (.keycloak_alb_dns_name|type=="string" and length>0) and .keycloak_alb_dns_name==$lb.dns_name and
-      ($lb.zone_id|type=="string" and length>0) and $dns.zone_id==env.DNS_ZONE_ID and
-      ($dns.alias|length==1) and $dns.alias[0].zone_id==$lb.zone_id and $dns.alias[0].name==$lb.dns_name
-    else true end)
     and all(["acl","processor"][]; . as $n |
       $actual[$n+"_role_arn"]==("arn:aws:iam::"+env.AWS_ACCOUNT_ID+":role/"+$prefix+$n))
     and .version_read_arn==("arn:aws:execute-api:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":"+.acl_api_id+"/v1/GET/version")
@@ -676,8 +662,7 @@ routes() {
 keycloak_ready() {
   local name="${prefix}keycloak" ecs="arn:aws:ecs:$AWS_REGION:$AWS_ACCOUNT_ID" definition task
   local digest=sha256:95de2c5998d1992acdaea863aa4c71054cce7ee2e07db80936c8785564308c4e
-  definition=$(jq -er '[.[]|select(.address=="module.keycloak.aws_ecs_task_definition.keycloak").values.arn]|
-    select(length==1)|.[0]' "$work/after.objects")
+  definition=$(jq -er .task "$work/contract")
   [[ $definition == "$ecs:task-definition/$name:"* && ${definition##*:} =~ ^[1-9][0-9]*$ ]]
   aws ecs describe-services --cluster "$name" --services "$name" |
     jq -e --arg cluster "$ecs:cluster/$name" --arg name "$name" --arg d "$definition" '
@@ -700,20 +685,7 @@ verify_install() {
   verify_outputs
   generation installed
   routes
-  aws s3api get-bucket-versioning --bucket "$bucket" --expected-bucket-owner "$AWS_ACCOUNT_ID" | jq -e '.Status=="Enabled"'
-  aws s3api get-public-access-block --bucket "$bucket" --expected-bucket-owner "$AWS_ACCOUNT_ID" |
-    jq -e '.PublicAccessBlockConfiguration|.BlockPublicAcls and .IgnorePublicAcls and .BlockPublicPolicy and .RestrictPublicBuckets'
-  aws s3api get-bucket-encryption --bucket "$bucket" --expected-bucket-owner "$AWS_ACCOUNT_ID" |
-    jq -e '.ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm=="AES256"'
-  aws cloudfront get-distribution --id "$(jq -er .values.outputs.console_distribution_id.value "$work/after.json")" |
-    jq -e '.Distribution|.Status=="Deployed" and .DistributionConfig.Enabled==true and
-      .DistributionConfig.Aliases.Items==["console."+env.BASE_DOMAIN]'
-  keycloak_ready
-  jq -er '[.[]|select(.type=="aws_acm_certificate")|.values.arn]|select(length==2)[]' "$work/after.objects" > "$work/certs"
-  while read -r arn; do
-    aws acm describe-certificate --certificate-arn "$arn" --region "$(cut -d: -f4 <<< "$arn")" |
-      jq -e --arg arn "$arn" '.Certificate|.CertificateArn==$arn and .DomainName==("*."+env.BASE_DOMAIN) and .Status=="ISSUED"'
-  done < "$work/certs"
+  foundation_ready
   verify_key "$work/after.objects"
   smoke
   generation after
@@ -771,4 +743,127 @@ verify_key() {
     base64 -d | openssl pkey -pubin -inform DER -pubcheck -noout
   aws kms get-key-policy --key-id "$arn" --policy-name default |
     jq -e --slurpfile objects "$1" '(.Policy|fromjson)==($objects[0][]|select(.address=="aws_kms_key.issuer")|.values.policy|fromjson)'
+}
+
+# Regional singleton shared outside this product. Do not take over its IAM role.
+gateway_logging() {
+  aws apigateway get-account --region "$AWS_REGION" |
+    jq -e '.cloudwatchRoleArn | strings | test("^arn:aws:iam::"+env.AWS_ACCOUNT_ID+":role/[A-Za-z0-9+=,.@_/-]+$")'
+}
+
+validate_contract() {
+  jq -es --arg prefix "$prefix" --arg bucket "$bucket" '
+    length==1 and (.[0] |
+    .version==1 and (.digest|test("^[a-f0-9]{64}$")) and .digest==env.TF_VAR_foundation_sha256 and
+    .region==env.AWS_REGION and .account==env.AWS_ACCOUNT_ID and .zone==env.DNS_ZONE_ID and
+    .issuer==("https://auth."+env.BASE_DOMAIN+"/realms/acq-test") and .bucket==$bucket and
+    (.certificate|startswith("arn:aws:acm:us-east-2:"+env.AWS_ACCOUNT_ID+":certificate/")) and
+    (.viewer|startswith("arn:aws:acm:us-east-1:"+env.AWS_ACCOUNT_ID+":certificate/")) and
+    (.guardrail==("arn:aws:iam::"+env.AWS_ACCOUNT_ID+":policy/"+$prefix+"runtime-guardrail")) and
+    all(.ready,.distribution,.task; type=="string" and length>0) and
+    .data.table_names==(["journal","events","issuer_truth","registry","connections","assertion_replay"]|
+      map({key:.,value:($prefix+gsub("_";"-"))})|from_entries) and
+    .data as $d | ($d.table_names|keys)==($d.table_arns|keys) and all($d.table_names|keys[]; . as $k |
+      $d.table_arns[$k]==("arn:aws:dynamodb:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":table/"+$d.table_names[$k])))' "$1"
+}
+
+foundation_ready() {
+  local table cert
+  gateway_logging
+  aws ssm get-parameter --name /acq-sim/test/foundation/v1 |
+    jq -e '.Parameter|select(.Type=="String")|.Value|fromjson' > "$work/contract.new"
+  validate_contract "$work/contract.new"
+  if [[ -f $work/contract ]]; then cmp "$work/contract" "$work/contract.new"; else cp "$work/contract.new" "$work/contract"; fi
+  aws ssm get-parameter --name /acq-sim/test/foundation/origin --with-decryption |
+    jq -er '.Parameter|select(.Type=="SecureString")|.Value|select(test("^[a-zA-Z0-9]{48}$"))' > "$work/header.new"
+  if [[ -f $work/header ]]; then cmp "$work/header" "$work/header.new"; else cp "$work/header.new" "$work/header"; fi
+  jq -er '.certificate,.viewer' "$work/contract" > "$work/certs"
+  while read -r cert; do
+    aws acm describe-certificate --certificate-arn "$cert" --region "$(cut -d: -f4 <<< "$cert")" |
+      jq -e --arg arn "$cert" '.Certificate|.CertificateArn==$arn and .DomainName==("*."+env.BASE_DOMAIN)
+        and .Status=="ISSUED" and (.KeyAlgorithm|IN("RSA_2048","RSA-2048","EC_prime256v1"))'
+  done < "$work/certs"
+  jq -er '.data.table_names[]' "$work/contract" > "$work/tables"
+  while read -r table; do
+    aws dynamodb describe-table --table-name "$table" |
+      jq -e --arg name "$table" --slurpfile c "$work/contract" '.Table|.TableStatus=="ACTIVE" and .TableName==$name
+        and (.TableName!=$c[0].data.table_names.events or
+          (.StreamSpecification.StreamEnabled==true and (.LatestStreamArn|type=="string" and length>0)
+           and .LatestStreamArn==$c[0].data.event_stream_arn))'
+  done < "$work/tables"
+  aws s3api head-bucket --bucket "$bucket" --expected-bucket-owner "$AWS_ACCOUNT_ID"
+  aws s3api get-bucket-versioning --bucket "$bucket" --expected-bucket-owner "$AWS_ACCOUNT_ID" |
+    jq -e '.Status=="Enabled"'
+  aws s3api get-public-access-block --bucket "$bucket" --expected-bucket-owner "$AWS_ACCOUNT_ID" |
+    jq -e '.PublicAccessBlockConfiguration | all(.BlockPublicAcls,.IgnorePublicAcls,.BlockPublicPolicy,.RestrictPublicBuckets; .==true)'
+  aws s3api get-bucket-encryption --bucket "$bucket" --expected-bucket-owner "$AWS_ACCOUNT_ID" |
+    jq -e '.ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm=="AES256"'
+  aws cloudfront get-distribution --id "$(jq -er .distribution "$work/contract")" |
+    jq -e '.Distribution|.Status=="Deployed" and .DistributionConfig.Enabled==true and .DistributionConfig.Aliases.Items==["console."+env.BASE_DOMAIN]'
+  keycloak_ready
+  local issuer="https://auth.$BASE_DOMAIN/realms/acq-test"
+  oidc_document "$issuer/.well-known/openid-configuration" |
+    jq -es --arg i "$issuer" 'length==1 and (.[0]|.issuer==$i and .jwks_uri==($i+"/protocol/openid-connect/certs"))'
+  oidc_document "$issuer/protocol/openid-connect/certs" |
+    jq -es '
+      def b64url: type=="string" and test("^[A-Za-z0-9_-]+$") and (length%4!=1);
+      length==1 and (.[0].keys|type=="array" and any(.[];
+        .kty=="RSA" and .use=="sig" and .alg=="RS256" and
+        (.kid|type=="string" and test("\\S")) and
+        (.n|b64url and length>=342) and (.e|b64url and length>=2)))'
+}
+
+oidc_document() {
+  local response
+  response=$(curl -q --silent --proto '=https' --max-redirs 0 --connect-timeout 5 \
+    --max-time 15 --write-out $'\n%{http_code}' "$1") || return 1
+  [[ ${response##*$'\n'} == 200 ]] || return 1
+  printf '%s' "${response%$'\n'*}"
+}
+
+# Read-only exception for the Foundation teardown reviewer; never grant this
+# permission in the opposite direction. No cross-state Terraform data source.
+require_empty_application() {
+  local key=env/test/application/terraform.tfstate
+  state_api list-objects-v2 --prefix "$key" |
+    jq -es --arg key "$key" 'length==1 and (.[0] | (.IsTruncated//false)==false and
+      .NextToken==null and [.Contents[].Key]==[$key])'
+  state_api get-object --key "$key" "$work/application.raw" |
+    jq -e '.ServerSideEncryption|IN("AES256","aws:kms")'
+  jq -es 'length==1 and (.[0] | .version==4 and (.lineage|type=="string" and length>0)
+    and (.serial|type=="number" and .>=0) and (.resources|type=="array")
+    and all(.resources[];.mode=="data" or (.mode=="managed" and .instances==[])))' "$work/application.raw"
+  rm -f "$work/application.raw"
+}
+
+# Only Foundation may create a bucket, and never adopt an existing one.
+console_absent() {
+  local owner
+  owner=$(state_api get-bucket-acl | jq -er '.Owner.ID|select(test("^[a-f0-9]{64}$"))')
+  aws s3api list-buckets --prefix "$bucket" --max-buckets 1000 --no-paginate |
+    jq -es --arg owner "$owner" 'length==1 and (.[0]|.Owner.ID==$owner and .Buckets==[] and
+      .ContinuationToken==null and .NextToken==null and (.IsTruncated//false)==false)'
+}
+
+# The same registry governs migration, refresh, INSTALL and TEARDOWN.
+owned_plan() {
+  local root
+  case "$DELIVERY_GROUP" in
+    application) root=stack ;;
+    foundation) root=foundation ;;
+    *) return 1 ;;
+  esac
+  terraform show -json "$work/review.tfplan" > "$work/plan.json" || return 1
+  jq -e --slurpfile registry "$GITHUB_WORKSPACE/infra/terraform-stack/envs/$root/ownership.json" '
+    $registry[0][env.DELIVERY_GROUP] as $addresses |
+    ($addresses|type=="array" and length>0) and
+    (.resource_changes|type=="array") and
+    .errored!=true and .complete!=false and
+    ((.deferred_changes//[])==[]) and
+    all(.resource_changes[]?;
+      (.mode=="data" and (.change.actions|IN(["read"],["no-op"]))) or
+      (.mode=="managed" and .previous_address==null and .change.importing==null and
+       ((.address|split("[")[0]) as $a | ($addresses|index($a))!=null) and
+       (if env.OPERATION=="TEARDOWN" then .change.actions|IN(["delete"],["no-op"])
+        else .change.actions|IN(["create"],["update"],["no-op"]) end)))' "$work/plan.json"
 }

@@ -71,7 +71,7 @@ output "environment" {
   }
 
   precondition {
-    condition = var.environment == "test" ? var.state_key == "env/test/terraform.tfstate" : (
+    condition = var.environment == "test" ? contains(["env/test/foundation/terraform.tfstate", "env/test/application/terraform.tfstate"], var.state_key) : (
       length("${var.state_key}.tflock") <= 1024 &&
       alltrue([
         for segment in split("/", var.state_key) :
@@ -79,6 +79,6 @@ output "environment" {
         !contains([".", "..", "test"], lower(segment)) && !endswith(lower(segment), ".tflock")
       ])
     )
-    error_message = "Expected the retained TEST key or a distinct state key outside the TEST namespace, not a lock path."
+    error_message = "Expected the scoped TEST key or a distinct state key outside the TEST namespace, not a lock path."
   }
 }

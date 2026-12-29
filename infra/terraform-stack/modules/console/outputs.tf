@@ -1,1 +1,15 @@
-../../../terraform/modules/console/outputs.tf
+output "distribution_id" {
+  value = aws_cloudfront_distribution.console.id
+}
+
+output "distribution_domain_name" {
+  value = aws_cloudfront_distribution.console.domain_name
+}
+
+output "console_bucket_name" {
+  value = aws_s3_bucket.console.id
+}
+
+output "web_acl_arn" {
+  value = aws_wafv2_web_acl.console.arn
+}

@@ -1,0 +1,4 @@
+# Use only for an exact TF_STATE_BUCKET match. Supply the validated Environment's
+# TF_STATE_KEY separately; do not override the bucket or region.
+bucket = "acq-sim-tfstate-650251690024-us-east-1-an"
+region = "us-east-1"

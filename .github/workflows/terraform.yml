@@ -45,15 +45,17 @@ jobs:
           [[ $TARGET == test ]]
           [[ $CANDIDATE =~ ^[1-9][0-9]*:[1-9][0-9]*:[a-f0-9]{64}$ ]]
           [[ $CANDIDATE_SHA =~ ^[a-f0-9]{40}$ ]]
-          [[ $GITHUB_EVENT_NAME == workflow_run ]]
+          [[ $GITHUB_EVENT_NAME == workflow_run || $GITHUB_EVENT_NAME == workflow_dispatch ]]
           [[ $GITHUB_RUN_ATTEMPT == 1 && $GITHUB_SHA == "$CANDIDATE_SHA" ]]
           [[ $GITHUB_REF == refs/heads/main && $GITHUB_REF_PROTECTED == true ]]
           [[ $GITHUB_WORKFLOW_REF == "$GITHUB_REPOSITORY/.github/workflows/deploy-product.yml@refs/heads/main" ]]
           [[ -z $TAG && -z $TAG_OBJECT ]]
           jq -es --arg sha "$CANDIDATE_SHA" --arg run "${CANDIDATE%%:*}" '
-            length == 1 and (.[0].workflow_run |
+            length == 1 and (if env.GITHUB_EVENT_NAME=="workflow_dispatch" then
+              .[0].inputs.ci_run==$run and (.[0].inputs.ci_attempt|test("^[1-9][0-9]*$"))
+            else (.[0].workflow_run |
               .head_sha == $sha and (.id | tostring) == $run and
-              (.run_attempt | type == "number" and . > 0 and . == floor))
+              (.run_attempt | type == "number" and . > 0 and . == floor)) end)
           ' "$GITHUB_EVENT_PATH" >/dev/null 2>&1
 
       - &live_controls
@@ -214,12 +216,12 @@ jobs:
           [[ $dns_zone =~ ^Z[A-Z0-9]{1,32}$ ]]
           # Shared metadata does not establish cross-target isolation.
           [[ $account == 650251690024 ]]
-          [[ $role_arn == arn:aws:iam::650251690024:role/github-oidc ]]
+          [[ $role_arn == arn:aws:iam::650251690024:role/github-oidc-application ]]
           [[ $state_bucket == acq-sim-tfstate-650251690024-us-east-1-an ]]
           [[ $state_region == us-east-1 ]]
           [[ $dns_zone == Z04859459S1V8RXNLR90 ]]
           [[ $region == us-east-2 ]]
-          [[ $state_key == env/test/terraform.tfstate ]]
+          [[ $state_key == env/test/application/terraform.tfstate ]]
           [[ $base_domain == test.acq-sim.cloudio.click ]]
           [[ $CANDIDATE =~ ^[1-9][0-9]*:[1-9][0-9]*:[a-f0-9]{64}$ ]]
           {
@@ -244,7 +246,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
   plan:
-    name: TEST INSTALL (PLAN + APPLY, temporary .tflock) / ${{ inputs.sha }} / CI attempt ${{ github.event.workflow_run.run_attempt }} / ${{ inputs.candidate }}
+    name: TEST INSTALL (PLAN + APPLY, temporary .tflock) / ${{ inputs.sha }} / CI attempt ${{ github.event.workflow_run.run_attempt || github.event.inputs.ci_attempt }} / ${{ inputs.candidate }}
     needs: admission
     environment: test
     runs-on: ubuntu-latest
@@ -257,6 +259,7 @@ jobs:
     env:
       TARGET: ${{ inputs.target }}
       OPERATION: INSTALL
+      DELIVERY_GROUP: application
       AWS_MAX_ATTEMPTS: "1"
       CANDIDATE: ${{ inputs.candidate }}
       CANDIDATE_SHA: ${{ inputs.sha }}
@@ -272,6 +275,10 @@ jobs:
         with:
           ref: ${{ inputs.sha }}
           persist-credentials: false
+      - name: Bind the Foundation source contract
+        run: |
+          digest=$(bash scripts/delivery-scope.sh digest)
+          echo "TF_VAR_foundation_sha256=$digest" >> "$GITHUB_ENV"
       - name: Verify reviewed protected main revision
         env:
           GH_TOKEN: ${{ github.token }}
@@ -304,7 +311,7 @@ jobs:
           wid=$(jq -er '.id' ci-workflow.json)
           gh api "$repo/actions/runs/$run" | jq -es --slurpfile event "$GITHUB_EVENT_PATH" --arg sha "$CANDIDATE_SHA" --argjson wid "$wid" '
             select(length == 1) | .[0] |
-            .id == $event[0].workflow_run.id and .run_attempt == $event[0].workflow_run.run_attempt and
+            .id == ($event[0].workflow_run.id // ($event[0].inputs.ci_run|tonumber)) and .run_attempt == ($event[0].workflow_run.run_attempt // ($event[0].inputs.ci_attempt|tonumber)) and
             .path == ".github/workflows/ci.yml" and .event == "push" and .head_branch == "main"
             and .head_sha == $sha and .status == "completed" and .conclusion == "success"
             and .workflow_id == $wid and (.run_attempt | numbers | . > 0)
@@ -345,7 +352,7 @@ jobs:
                   and (.[0] | store and (.started_at | fromdate) <= $created and $created <= (.completed_at | fromdate)))
               | .run_attempt | numbers | select(. > 0 and . == floor)')
           [[ $producer =~ ^[1-9][0-9]*$ ]]
-          jq -e --argjson producer "$producer" '.workflow_run.run_attempt >= $producer' "$GITHUB_EVENT_PATH" >/dev/null
+          jq -e --argjson producer "$producer" '(.workflow_run.run_attempt // (.inputs.ci_attempt|tonumber)) >= $producer' "$GITHUB_EVENT_PATH" >/dev/null
           unzip -p release.zip release-manifest.json > manifest 2> unzip.log
           jq -se --arg run "$run" --arg producer "$producer" --arg sha "$CANDIDATE_SHA" 'length == 1 and (.[0] |
             .workflow_run_attempt == $producer and .workflow_run_id == $run
@@ -464,8 +471,8 @@ jobs:
           gh api "$repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$CANDIDATE_SHA" |
             jq -es --slurpfile event "$GITHUB_EVENT_PATH" --slurpfile wf "$RUNNER_TEMP/direct-bundle/ci-workflow.json" '
               length == 1 and (.[0] | .total_count == 1 and (.workflow_runs | length == 1)
-                and (.workflow_runs[0] | .id == $event[0].workflow_run.id and .workflow_id == $wf[0].id
-                  and .run_attempt == $event[0].workflow_run.run_attempt and .head_sha == env.CANDIDATE_SHA
+                and (.workflow_runs[0] | .id == ($event[0].workflow_run.id // ($event[0].inputs.ci_run|tonumber)) and .workflow_id == $wf[0].id
+                  and .run_attempt == ($event[0].workflow_run.run_attempt // ($event[0].inputs.ci_attempt|tonumber)) and .head_sha == env.CANDIDATE_SHA
                   and .event == "push" and .head_branch == "main" and .path == ".github/workflows/ci.yml"
                   and .repository.id == 1464183820 and .head_repository.id == 1464183820
                   and .status == "completed" and .conclusion == "success"))' >/dev/null
@@ -480,7 +487,7 @@ jobs:
         run: |
           test -n "$ACTIONS_ID_TOKEN_REQUEST_URL"
           test -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
-      - name: Assume the existing shared github-oidc role for TEST
+      - name: Assume the Application role for TEST
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           aws-region: ${{ env.AWS_REGION }}
@@ -584,8 +591,7 @@ jobs:
                  "KMSInvalidStateException","DisabledException","MalformedPolicyDocumentException",
                  "InvalidArnException","DependencyTimeoutException","KMSInternalException",
                  "AlreadyExistsException"];
-              def provider_context:
-                capture("(?:\\A|: )operation error (?<call>" +
+              def provider_context: capture("(?:\\A|: )operation error (?<call>" +
                   "(?:(?:API Gateway V2|ApiGatewayV2|APIGatewayV2): (?:CreateAuthorizer|UpdateAuthorizer)|" +
                   "(?:API Gateway|ApiGateway|APIGateway): UpdateStage|" +
                   "IAM: (?:CreateRole|CreatePolicy|CreateServiceLinkedRole|PutRolePolicy|AttachRolePolicy)|" +
@@ -659,6 +665,9 @@ jobs:
             terraform_failure "$?" 'Terraform validate failed' "$work/validate.log"
           failure='Pre-refresh state, ownership or prior generation not verified.'
           source "$GITHUB_WORKSPACE/scripts/stack-checks.sh"
+          failure='Required TEST Foundation contract, API Gateway logging role or running dependencies unavailable or incompatible.'
+          foundation_ready
+          failure='Application state or prior serving generation not verified.'
           capture
           rc=0
           terraform plan -json -input=false -lock=true -lock-timeout=60s -detailed-exitcode \
@@ -678,8 +687,8 @@ jobs:
           seal
           failure='Invalid or inconsistent Terraform plan summary, or removal proposed (including replacement).'
           plan_counts "$rc" < "$work/plan.log" > "$work/counts"
-          terraform show -json "$work/review.tfplan" > "$work/plan.json" 2> "$work/show.err" ||
-            terraform_failure "$?" 'Terraform show failed' "$work/show.err"
+          failure='Application plan crosses resource ownership or proposes a destructive change.'
+          owned_plan
           failure='Could not render preview summary.'
           {
             printf '### TEST INSTALL — locked plan\n\n'
@@ -712,6 +721,7 @@ jobs:
           trap 'echo "::error::TEST INSTALL: $failure Reconcile state, locks and serving generation privately before a fresh approval." >&3; exit 1' ERR INT TERM
           work="$RUNNER_TEMP/direct-bundle"
           source "$GITHUB_WORKSPACE/scripts/stack-checks.sh"
+          foundation_ready
           apply_checked
           failure='Post-apply verification failed.'
           verify_install

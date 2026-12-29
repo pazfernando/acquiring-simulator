@@ -1,6 +1,16 @@
 name: deploy-product
 
 on:
+  workflow_dispatch:
+    inputs:
+      ci_run:
+        description: Successful main push CI run to resume at the current protected tip
+        required: true
+        type: string
+      ci_attempt:
+        description: Current successful CI attempt
+        required: true
+        type: string
   workflow_run:
     workflows: ["ci"]
     types: [completed]
@@ -43,6 +53,7 @@ jobs:
           trap 'rc=$?; trap - ERR; echo "::error::Deployment admission rejected: caller or CI completion invalid." >&2; exit $rc' ERR
           [[ $TRUSTED == true ]]
           [[ $WORKFLOW_REF == pazfernando/acquiring-simulator/.github/workflows/deploy-product.yml@refs/heads/main ]]
+          if [[ $EVENT_NAME == workflow_dispatch ]]; then exit 0; fi
           [[ $EVENT_NAME == workflow_run ]]
           [[ $SOURCE_EVENT == push && $SOURCE_BRANCH == main ]]
           [[ $SOURCE_STATUS == completed && $SOURCE_CONCLUSION == success ]]
@@ -54,9 +65,9 @@ jobs:
         name: Resolve verified CI run, artifact ID and manifest SHA-256
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
-          SOURCE_RUN: ${{ github.event.workflow_run.id }}
-          SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          SOURCE_RUN: ${{ github.event.workflow_run.id || inputs.ci_run }}
+          SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt || inputs.ci_attempt }}
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -86,6 +97,21 @@ jobs:
           run=$(jq -er '.id | numbers | select(. > 0 and . == floor)' ci)
           test "$run" = "$SOURCE_RUN"
           test "$(jq -er '.run_attempt' ci)" = "$SOURCE_ATTEMPT"
+          gh api "$repo/actions/runs/$run/jobs?filter=latest&per_page=100" > jobs
+          scope=$(jq -er '
+            select(.total_count==(.jobs|length)) |
+            [.jobs[]|select(.name=="Delivery scope" and .head_sha==env.SOURCE_SHA and .conclusion=="success")] |
+            select(length==1)|.[0].steps |
+            def flag($n): [.[]|select(.name==$n)|.conclusion]|select(length==1)|.[0]|select(IN("success","skipped"));
+            [flag("Application changed"),flag("Foundation changed")]|select(length==2)|join(":")' jobs)
+          if [[ $scope == skipped:* ]]; then
+            echo 'No Application changes.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ $scope == success:success && $GITHUB_EVENT_NAME == workflow_run ]]; then
+            echo "Mixed change: deploy Foundation manually first, then dispatch deploy-product with CI $run attempt $SOURCE_ATTEMPT." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           name="bundle-$sha-$run"
           bundle() {
             gh api "$repo/actions/runs/$run/artifacts?name=$name" |
@@ -135,6 +161,7 @@ jobs:
 
   infrastructure:
     needs: candidate
+    if: needs.candidate.outputs.candidate != ''
     permissions:
       contents: read
       actions: read

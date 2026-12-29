@@ -1,5 +1,7 @@
 # Operation A: AWS implementation and local verification
 
+> **Current TEST delivery:** [Foundation and Application](delivery-groups.md). This supersedes single-state, shared-writer, trigger and teardown instructions below. Historical diagnostics remain context, not activation authority.
+
 This is a synthetic CP authorization slice, not an AWS deployment or a certified network integration. See [PROJECT.md](ai-sdlc/PROJECT.md), [PRODUCT_CONTEXT.md](ai-sdlc/PRODUCT_CONTEXT.md) and the [architecture update](ai-sdlc/work-items/WI-ACQ-AUTH-001/aws-architecture-update.md) for execution facts, source routing and the approved scope.
 
 **27 December local checks — activation blocked.** Each REST root must map to its own API and `v1` deployment. Both expose only IAM-authenticated `POST /{proxy+}`; ACL additionally exposes IAM-authenticated `GET /version`. Check the processor → network → issuer function ARNs, including region, account and target qualifier. Check the Keycloak primary rollout and the running task's service, revision and image digest. These are technical checks, not browser acceptance or a purchase. See [current limits](ai-sdlc/work-items/WI-ACQ-PROMOTION-001/operations.md#installation-and-teardown).
