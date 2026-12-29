@@ -145,6 +145,7 @@ module "api" {
   registry_table_arn  = module.data.table_arns["registry"]
   test_ws_audience    = local.ws_audience
   test_acl_fqdn       = local.hosts.acl
+  oidc_ready_id       = terraform_data.keycloak_oidc_ready.id
 
   guardrail_policy_arn = module.identity.runtime_guardrail_policy_arn
   log_retention_days   = var.log_retention_days
@@ -238,15 +239,86 @@ module "keycloak" {
   keycloak_cpu               = var.keycloak_cpu
   keycloak_memory            = var.keycloak_memory
   task_cpu_architecture      = var.keycloak_task_cpu_architecture
-  aurora_engine_version      = var.aurora_engine_version
-  db_min_acu                 = var.db_min_acu
-  db_max_acu                 = var.db_max_acu
   bootstrap_admin_secret_arn = var.bootstrap_admin_secret_arn
   enable_container_insights  = var.enable_container_insights
   waf_rate_limit             = var.waf_login_rate_limit
   create_waf                 = true
   log_retention_days         = var.log_retention_days
   tags                       = local.common_tags
+}
+
+resource "terraform_data" "keycloak_oidc_ready" {
+  depends_on = [module.keycloak, aws_route53_record.auth_a]
+
+  provisioner "local-exec" {
+    interpreter = ["bash", "-c"]
+    quiet       = true
+    command     = <<-EOT
+      set -u
+      deadline=$((SECONDS + 540))
+      expected_jwks="$ISSUER/protocol/openid-connect/certs"
+
+      fetch_200() {
+        local url="$1"
+        local response
+        response=$(curl -q --silent --proto '=https' --max-redirs 0 \
+          --connect-timeout 5 --max-time 10 \
+          --write-out $'\n%%{http_code}' "$url" 2>/dev/null) || return 1
+        local status
+        status=$${response##*$'\n'}
+        [ "$status" = "200" ] || return 1
+        printf '%s' "$${response%$'\n'*}"
+      }
+
+      valid_discovery() {
+        printf '%s' "$1" | jq -e --arg issuer "$ISSUER" --arg jwks "$expected_jwks" '
+          type == "object" and
+          .issuer == $issuer and
+          .jwks_uri == $jwks
+        ' >/dev/null 2>&1
+      }
+
+      valid_jwks() {
+        printf '%s' "$1" | jq -e '
+          def nonempty:
+            if type == "string" then (length > 0 and test("\\S")) else false end;
+          def b64url:
+            if type == "string" then
+              (length > 0 and test("^[A-Za-z0-9_-]+$") and ((length % 4) != 1))
+            else false end;
+          type == "object" and
+          (.keys | type == "array" and length > 0) and
+          any(.keys[];
+            type == "object" and
+            .kty == "RSA" and
+            .use == "sig" and
+            .alg == "RS256" and
+            (.kid | nonempty) and
+            (.n | if b64url then length >= 342 else false end) and
+            (.e | if b64url then length >= 2 else false end)
+          )
+        ' >/dev/null 2>&1
+      }
+
+      while [ "$SECONDS" -lt "$deadline" ]; do
+        discovery=$(fetch_200 "$ISSUER/.well-known/openid-configuration") || discovery=""
+        if [ -n "$discovery" ] && valid_discovery "$discovery"; then
+          jwks=$(fetch_200 "$expected_jwks") || jwks=""
+          if [ -n "$jwks" ] && valid_jwks "$jwks"; then
+            printf 'Keycloak OIDC readiness verified.\n'
+            exit 0
+          fi
+        fi
+        sleep 5
+      done
+      printf 'Keycloak OIDC readiness timed out.\n' >&2
+      exit 1
+    EOT
+
+    environment = {
+      ISSUER = local.issuer_url
+    }
+  }
 }
 
 module "mtls_acl" {

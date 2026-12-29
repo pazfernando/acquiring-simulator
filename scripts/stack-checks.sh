@@ -286,20 +286,36 @@ terraform_diagnostics() {
       select(test("\\Ainvalid Step Functions State Machine definition: " +
         "(?:(?:ERROR|WARNING) \\([A-Z0-9_]+\\): [^\\r\\n]*\\n)*ERROR \\(DUPLICATE_STATE_NAME\\): ")) |
       "SFN: ValidateStateMachineDefinition — DUPLICATE_STATE_NAME";
+    def safe_codes:
+      ["AccessDenied","AccessDeniedException","UnauthorizedOperation",
+       "ResourceConflictException","ResourceInUseException","EntityAlreadyExists",
+       "BucketAlreadyExists","BucketAlreadyOwnedByYou","InvalidChangeBatch",
+       "InvalidParameterValueException","InvalidParameterValue","InvalidArgument",
+       "ValidationException","ValidationError","ResourceNotFoundException","NoSuchEntity",
+       "BadRequestException","InvalidInput","InvalidInputException","Throttling",
+       "ThrottlingException","TooManyRequestsException","LimitExceededException",
+       "ServiceException","InternalFailure","RequestTimeout","RequestTimeoutException",
+       "ConflictException","NotFoundException","UnauthorizedException",
+       "KMSInvalidStateException","DisabledException","MalformedPolicyDocumentException",
+       "InvalidArnException","DependencyTimeoutException","KMSInternalException",
+       "AlreadyExistsException"];
     def provider:
       capture("(?:\\A|: )operation error (?<call>" +
         (if $teardown=="" then "" else "S3: (?:HeadObject|GetObject|DeleteBucket)|Lambda: DeleteFunction|" +
-          "IAM: (?:DeleteRole|DeleteRolePolicy|DetachRolePolicy|DeletePolicy|DeletePolicyVersion)|" +
+          "IAM: (?:DeleteRole|DeleteRolePolicy|DetachRolePolicy|DeletePolicy|DeletePolicyVersion|DeleteServiceLinkedRole)|" +
+          "KMS: (?:ScheduleKeyDeletion|CancelKeyDeletion|DisableKey|DeleteAlias)|" +
           "EC2: DetachInternetGateway|(?:API Gateway|ApiGateway|APIGateway)(?: V2|V2)?: DeleteDomainName|" +
           "(?:SFN|Step Functions): DeleteStateMachine|" +
           "DynamoDB: DeleteTable|EC2: DeleteSecurityGroup|CloudFront: DeleteDistribution|ACM: DeleteCertificate|" end) +
         "(?:SFN|Step Functions): (?:ValidateStateMachineDefinition|CreateStateMachine|UpdateStateMachine|DescribeStateMachine)|" +
         "Lambda: (?:CreateFunction|UpdateFunctionCode|UpdateFunctionConfiguration|AddPermission|CreateEventSourceMapping)|" +
         "IAM: (?:CreateRole|CreatePolicy|CreateServiceLinkedRole|PutRolePolicy|AttachRolePolicy)|DynamoDB: (?:CreateTable|UpdateTable)|" +
+        "KMS: (?:CreateKey|PutKeyPolicy|TagResource|UntagResource|EnableKey|EnableKeyRotation|UpdateKeyDescription|GetKeyPolicy|DescribeKey|ListResourceTags)|" +
         "S3: (?:CreateBucket|PutObject|PutBucketPolicy)|Route 53: ChangeResourceRecordSets|" +
         "CloudFront: (?:CreateCachePolicy|CreateDistribution|UpdateDistribution)|EC2: (?:CreateVpc|CreateSubnet|CreateSecurityGroup)|" +
-        "(?:API Gateway|API Gateway V2|ApiGateway|ApiGatewayV2|APIGateway|APIGatewayV2): (?:CreateAuthorizer|CreateStage|UpdateStage|CreateDomainName)|" +
-        "ACM: RequestCertificate|API Gateway: (?:CreateRestApi|CreateDeployment)|Elastic Load Balancing v2: CreateLoadBalancer" +
+        "(?:API Gateway V2|ApiGatewayV2|APIGatewayV2): (?:CreateAuthorizer|UpdateAuthorizer|CreateStage|UpdateStage|CreateDomainName)|" +
+        "(?:API Gateway|ApiGateway|APIGateway): (?:CreateStage|UpdateStage|CreateDomainName|CreateRestApi|CreateDeployment)|" +
+        "ACM: RequestCertificate|Elastic Load Balancing v2: CreateLoadBalancer" +
         "), (?:https response error StatusCode: (?<status>400|401|403|404|409|412|429|500|502|503|504), " +
         "RequestID: [^,\\r\\n]{0,128}, (?:HostID: [^,\\r\\n]{0,256}, )?(?:api error )?(?<code>[A-Za-z0-9]+):(?<reason>[^\\r\\n]*)" +
         "|(?<timeout>context deadline exceeded)\\z)") |
@@ -307,17 +323,10 @@ terraform_diagnostics() {
       else .call + " — HTTP " + .status + " — " +
         (.code as $c | (if $teardown=="" then [] else ["BucketNotEmpty","DependencyViolation","DeleteConflict","ResourceInUse"] end) +
          (if (.call | test("^(SFN|Step Functions): ")) then ["InvalidDefinition","StateMachineAlreadyExists","StateMachineDoesNotExist"] else [] end) +
-         ["AccessDenied","AccessDeniedException","UnauthorizedOperation",
-          "ResourceConflictException","ResourceInUseException","EntityAlreadyExists",
-          "BucketAlreadyExists","BucketAlreadyOwnedByYou","InvalidChangeBatch",
-          "InvalidParameterValueException","InvalidParameterValue","InvalidArgument",
-          "ValidationException","ValidationError","ResourceNotFoundException","NoSuchEntity",
-          "BadRequestException","InvalidInput","InvalidInputException","Throttling",
-          "ThrottlingException","TooManyRequestsException","LimitExceededException",
-          "ServiceException","InternalFailure","RequestTimeout","RequestTimeoutException"] |
+         safe_codes |
           map(select(.==$c)) | .[0] // "exception withheld") +
         (.reason as $raw | .call as $call |
-         if (.call | test("^IAM: (CreateRole|CreatePolicy|DeleteRole|DeleteRolePolicy|DetachRolePolicy|DeletePolicy|DeletePolicyVersion)$")) and
+         if (.call | test("^IAM: (CreateRole|CreatePolicy|DeleteRole|DeleteRolePolicy|DetachRolePolicy|DeletePolicy|DeletePolicyVersion|DeleteServiceLinkedRole)$")) and
             (.code=="AccessDenied" or .code=="AccessDeniedException") and
             ($raw | contains("because no identity-based policy allows the iam:" + ($call | split(": ")[1]) + " action")) then
            " — missing identity-based permission"
@@ -333,6 +342,15 @@ terraform_diagnostics() {
            " — CloudWatch Logs role ARN must be set in account settings to enable logging"
          else "" end)
       end;
+    def provider_context:
+      capture("(?:\\A|: )operation error [^,\\r\\n]{1,200}, " +
+        "(?:https response error StatusCode: (?<status>400|401|403|404|409|412|429|500|502|503|504), " +
+        "RequestID: [^,\\r\\n]{0,128}, (?:HostID: [^,\\r\\n]{0,256}, )?(?:api error )?(?<code>[A-Za-z0-9]{1,64}):[^\\r\\n]*" +
+        "|(?<timeout>context deadline exceeded)\\z)") |
+      if .timeout then " — context deadline exceeded"
+      else " — HTTP " + .status + " — " +
+        (.code as $c | safe_codes | map(select(.==$c)) | .[0] // "exception withheld")
+      end;
     def message:
       .summary as $s |
       (first((.summary,.detail) | strings | (definition_error // provider)) //
@@ -344,7 +362,9 @@ terraform_diagnostics() {
           "Resource precondition failed","Resource postcondition failed","Output precondition failed",
           "Invalid function argument","Invalid value for input variable","Missing required argument",
           "Unsupported argument","Invalid index","Error in function call","context deadline exceeded"] |
-          map(select(.==$s)) | .[0]) // "Unrecognized diagnostic; text withheld");
+          map(select(.==$s)) | .[0]) //
+        ("Unrecognized diagnostic; text withheld" +
+         (first((.summary,.detail) | strings | provider_context) // "")));
     def location:
       (try (.range | .filename as $f | .start.line as $n |
         select($f | strings | test("\\A(\\.\\./\\.\\./modules/[a-zA-Z0-9_-]{1,64}/|\\./)?[a-zA-Z0-9_-]{1,80}\\.tf\\z")) |
