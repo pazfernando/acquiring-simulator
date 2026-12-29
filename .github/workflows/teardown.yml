@@ -144,7 +144,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -u
+          set -Eu
           umask 077
           work="$RUNNER_TEMP/direct-bundle"
           [[ $OPERATION == TEARDOWN && -d $work && ! -L $work ]]
@@ -199,7 +199,10 @@ jobs:
           (cd "$GITHUB_WORKSPACE" && bash scripts/stack-authority.sh)
           unset GH_TOKEN
           verify_target
-          if [[ $DELIVERY_GROUP == foundation ]]; then require_empty_application; fi
+          if [[ $DELIVERY_GROUP == foundation ]]; then
+            require_empty_application
+            require_empty_console
+          fi
           echo 'Changes may be partial. Protected objects or pending key deletions may remain. No erasure guarantee.' >> "$GITHUB_STEP_SUMMARY"
           sha256sum --check --strict "$work/seal"
           mkdir "$work/apply-started"

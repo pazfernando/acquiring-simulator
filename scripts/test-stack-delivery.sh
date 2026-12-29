@@ -167,8 +167,8 @@ TF
 )
 echo 'provider-free local indirection, child references and collection masks passed'
 export TARGET=test OPERATION=INSTALL AWS_REGION=us-east-2 AWS_ACCOUNT_ID=650251690024
-export TF_STATE_KEY=env/test/terraform.tfstate TF_STATE_REGION=us-east-1 TF_STATE_BUCKET=acq-sim-tfstate-650251690024-us-east-1-an
-export AWS_ROLE_ARN=arn:aws:iam::650251690024:role/github-oidc DNS_ZONE_ID=Z04859459S1V8RXNLR90 BASE_DOMAIN=test.acq-sim.cloudio.click
+export TF_STATE_KEY=env/test/application/terraform.tfstate TF_STATE_REGION=us-east-1 TF_STATE_BUCKET=acq-sim-tfstate-650251690024-us-east-1-an
+export AWS_ROLE_ARN=arn:aws:iam::650251690024:role/github-oidc-application DNS_ZONE_ID=Z04859459S1V8RXNLR90 BASE_DOMAIN=test.acq-sim.cloudio.click
 export TF_VAR_candidate="1:2:$(printf '%064d' 1)"
 export GITHUB_WORKSPACE=/tmp RUNNER_TEMP=/tmp GITHUB_STEP_SUMMARY=/tmp/summary
 work=/tmp/direct-bundle
@@ -187,18 +187,18 @@ jq -n --arg p "$prefix" '
   ($demo+{WS_API_AUDIENCE:"acq-test-observation",OAUTH_AUDIENCE_CONSOLE:"acq-test-console"}) as $client |
   ($common+$demo+$tables+{ACL_SUBJECT:($role+"acl"),CONSOLE_SUBJECT:($role+"console-api")}) as $rest |
   {acl:($rest+{BOUNDARY:($p+"acl"),BOOT_INSTANCE_ID:($p+"acl"),SERVICE_DOMAIN:("acl."+env.BASE_DOMAIN),SERVICE_API_ID:"acl",
-      VERSION_READER:("arn:aws:sts::"+env.AWS_ACCOUNT_ID+":assumed-role/github-oidc/terraform-test-plan"),
+      VERSION_READER:("arn:aws:sts::"+env.AWS_ACCOUNT_ID+":assumed-role/github-oidc-application/terraform-test-plan"),
       TEST_ACL_FQDN:("processor."+env.BASE_DOMAIN),ENABLE_LIVE_TRACE:"true"}),
    processor:($rest+{BOUNDARY:($p+"processor"),BOOT_INSTANCE_ID:($p+"processor"),SERVICE_DOMAIN:("processor."+env.BASE_DOMAIN),
       SERVICE_API_ID:"processor",MASTERCARD_FUNCTION:($fn+"network:test"),ISSUER_KEY_ARN:$key}),
    network:($common+{ISSUER_FUNCTION:($fn+"issuer:test")}),
    issuer:($common+{ISSUER_TRUTH_TABLE:($p+"issuer-truth"),ISSUER_KEY_ARN:$key}),
    "console-api":($client+$tables+{TEST_ACL_ENABLED:"true",TEST_ACL_FQDN:("acl."+env.BASE_DOMAIN),
-       REGISTRY_CACHE_TTL_SECONDS:"30",HISTORY_TTL_DAYS:"7",EDGE_ORIGIN_VERIFY:"local"}),
+       REGISTRY_CACHE_TTL_SECONDS:"30",HISTORY_TTL_DAYS:"7",EDGE_ORIGIN_VERIFY:("x"*48)}),
    "ws-authorizer":($client+{ALLOWED_ORIGIN:("https://console."+env.BASE_DOMAIN),SUBPROTOCOL_NAME:"bearer"}),
    "ws-notifier":($demo+{CONNECTIONS_TABLE:($p+"connections"),WS_MANAGEMENT_ENDPOINT:("https://ws."+env.BASE_DOMAIN),
        CONNECTIONS_TTL_ATTRIBUTE:"expiresAt",SUBPROTOCOL_NAME:"bearer",EVENT_TABLE:($p+"events"),
-       EVENT_STREAM_ARN:("arn:aws:dynamodb:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":table/"+$p+"events/stream/now")})}' > links
+       EVENT_STREAM_ARN:("arn:aws:dynamodb:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":table/"+$p+"events/stream/fixture")})}' > links
 export LINKS="$(cat links)"
 export ASSETS
 ASSETS=$(find /fixture/console-ui -type f ! -name index.html -printf '%P\n' | jq -Rsc 'split("\n")[:-1]')
@@ -226,7 +226,7 @@ jq -n --arg prefix "$prefix" --arg bucket "$bucket" '
        .address="module.console."+.address|.change.after_unknown.domain_name=true),
      (["api","ws"][] as $m | make("aws_apigatewayv2_api_mapping";(if $m=="api" then "console" else "ws" end);{domain_name:($m+"."+env.BASE_DOMAIN)})|
        .address="module."+$m+"."+.address),
-     (make("aws_lambda_event_source_mapping";"events";{event_source_arn:("arn:aws:dynamodb:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":table/"+$prefix+"events/stream/now"),
+     (make("aws_lambda_event_source_mapping";"events";{event_source_arn:("arn:aws:dynamodb:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":table/"+$prefix+"events/stream/fixture"),
        function_name:("arn:aws:lambda:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":function:"+$prefix+"ws-notifier")}) |
        .address="module.ws."+.address+"[0]"),
      (["journal","events","issuer-truth","registry","connections","assertion-replay"][]|
@@ -455,6 +455,12 @@ echo 'saved-plan integrity passed'
 # post-smoke revision comparison. Only the external service calls are doubles.
 (
   export work prefix bucket
+  export TF_VAR_foundation_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  # The package test and installed generation must agree on the SSM v1 contract.
+  fixture=/fixture/infra/terraform-stack/envs/stack/tests/direct-bundle.tftest.hcl
+  sed -n '/<<-JSON$/,/^    JSON$/{/<<-JSON$/d;/^    JSON$/d;p;}' "$fixture" | jq -e . > "$work/contract"
+  validate_contract "$work/contract" >/dev/null
+  jq -nr '"x"*48' > "$work/header"
   export AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local AWS_SESSION_TOKEN=local
   mkdir -p "$work/assets/auth"
   echo home > "$work/assets/index.html"
@@ -466,7 +472,7 @@ echo 'saved-plan integrity passed'
       principal:"apigateway.amazonaws.com",action:"lambda:InvokeFunction",source_arn:("arn:aws:execute-api:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":"+$path),
       qualifier:(if $n=="acl" or $n=="processor" then "test" else null end)}};
     [(.resource_changes[]|.values=.change.before),
-      obj("module.keycloak.aws_ecs_task_definition.keycloak";{arn:("arn:aws:ecs:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":task-definition/"+$prefix+"keycloak:1")}),
+      # Only Application owns the installed generation. Shared dependencies come from SSM.
       obj("module.console.aws_s3_object.config";{content:($config[0]|tojson)}),
       (["acl","processor"][] as $n|obj("module.mtls_"+$n+".aws_api_gateway_rest_api.this";{id:$n}),
         obj("module.mtls_"+$n+".aws_api_gateway_deployment.this";{id:"deploy"})),
@@ -476,8 +482,8 @@ echo 'saved-plan integrity passed'
       grant("processor";"AllowBackendInvoke";"processor/v1/POST/internal/sim-iso87a/v1/authorizations"),
       grant("acl";"AllowVersionRead";"acl/v1/GET/version"),grant("console-api";"AllowConsoleApiInvoke";"console/*/*"),
       grant("ws-authorizer";"AllowWsAuthorizerInvoke";"ws/authorizers/auth"),
-      (["$connect","$disconnect","ready","subscribe","unsubscribe"][]|grant("ws-notifier";"InvokeWsLifecycle-"+ltrimstr("$");"ws/ws/"+.)),
-      (["one","two"][]|{type:"aws_acm_certificate",values:{arn:("arn:aws:acm:us-east-2:"+env.AWS_ACCOUNT_ID+":certificate/"+.)}})] |
+      (["$connect","$disconnect","ready","subscribe","unsubscribe"][]|grant("ws-notifier";"InvokeWsLifecycle-"+ltrimstr("$");"ws/ws/"+.))] |
+      map(select(.type|IN("aws_cloudfront_distribution","aws_dynamodb_table","random_password")|not)) |
       map(select(.address==null or (.type|IN("aws_s3_object","aws_lambda_permission","aws_api_gateway_rest_api","aws_apigatewayv2_api","aws_apigatewayv2_authorizer")|not))) |
       (.[]|select((.address//"")|endswith(".aws_api_gateway_deployment.this")))|=
         (.values.rest_api_id=(.address|split(".")[1]|ltrimstr("mtls_"))) |
@@ -505,18 +511,18 @@ echo 'saved-plan integrity passed'
     # also requires an installed release, which PROD cannot currently prove.
     sed '/^def serving(/,$d' /src/scripts/stack-effects.jq > grants.jq
     echo 'grants_ok("acq-sim-prod-")' >> grants.jq
-    grants=(jq -e -f grants.jq)
+    grants=(jq -e --slurpfile contract "$work/contract" --rawfile header "$work/header" -f grants.jq)
     "${grants[@]}" prod >/dev/null
     reject "${grants[@]}" extra-prod
     reject "${grants[@]}" missing-prod
   )
   key=$(printf 'arn:aws:kms:%s:%s:key/local' "$AWS_REGION" "$AWS_ACCOUNT_ID" | sha256sum | cut -d' ' -f1)
   jq -n --arg k "$key" '{values:{outputs:({console_api_endpoint_disabled:true,console_url:("https://console."+env.BASE_DOMAIN),
-    keycloak_service_name:(env.prefix+"keycloak"),acl_role_arn:("arn:aws:iam::"+env.AWS_ACCOUNT_ID+":role/"+env.prefix+"acl"),
+    acl_role_arn:("arn:aws:iam::"+env.AWS_ACCOUNT_ID+":role/"+env.prefix+"acl"),
     processor_role_arn:("arn:aws:iam::"+env.AWS_ACCOUNT_ID+":role/"+env.prefix+"processor"),
     acl_api_url:("https://acl."+env.BASE_DOMAIN),processor_api_url:("https://processor."+env.BASE_DOMAIN),ws_url:("wss://ws."+env.BASE_DOMAIN),
     issuer_url:("https://auth."+env.BASE_DOMAIN+"/realms/acq-test"),console_api_origin:("api."+env.BASE_DOMAIN),console_bucket_name:env.bucket,
-    issuer_key_sha256:$k,console_distribution_id:"console",acl_api_id:"acl",processor_api_id:"processor",
+    issuer_key_sha256:$k,console_distribution_id:"MOCK",acl_api_id:"acl",processor_api_id:"processor",
     version_read_arn:("arn:aws:execute-api:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":acl/v1/GET/version"),
     table_names:(["journal","events","issuer_truth","registry","connections","assertion_replay"]|map({key:.,value:(env.prefix+gsub("_";"-"))})|from_entries)}
     |map_values({value:.}))}}' > after
@@ -526,6 +532,17 @@ echo 'saved-plan integrity passed'
     .resource_changes=[$objects[0][]|{address,type,provider_name,mode:"managed",change:{actions:["create"],after:.values}}]' create > "$work/plan.json"
   aws() {
     case "$1 $2" in
+      "apigateway get-account") jq -n '{cloudwatchRoleArn:("arn:aws:iam::"+env.AWS_ACCOUNT_ID+":role/mock")}' ;;
+      "ssm get-parameter")
+        case "$4" in
+          /acq-sim/test/foundation/v1) jq '{Parameter:{Type:"String",Value:tojson}}' "$work/contract" ;;
+          /acq-sim/test/foundation/origin) [[ $5 == --with-decryption ]]; jq -n '{Parameter:{Type:"SecureString",Value:("x"*48)}}' ;;
+          *) exit 1 ;;
+        esac ;;
+      "dynamodb describe-table")
+        jq -n --arg t "$4" '{Table:{TableName:$t,TableStatus:"ACTIVE",StreamSpecification:{StreamEnabled:true},
+          LatestStreamArn:("arn:aws:dynamodb:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":table/"+$t+"/stream/fixture")}}' ;;
+      "s3api head-bucket") [[ $4 == "$bucket" && $6 == "$AWS_ACCOUNT_ID" ]] ;;
       "s3api get-object") cp "previous/$8" "$9"; echo '{"VersionId":"owned"}' ;;
       "lambda list-aliases") jq --arg arn "$4" '{Aliases:[.[]|select(.type=="aws_lambda_function" and .values.arn==$arn and .values.publish)|
          {Name:"test",FunctionVersion:"1"} + (if .values.function_name|endswith("acl") then
@@ -561,7 +578,7 @@ echo 'saved-plan integrity passed'
       "s3api get-bucket-encryption") echo '{"ServerSideEncryptionConfiguration":{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}}' ;;
       "cloudfront get-distribution") jq -n '{Distribution:{Status:"Deployed",DistributionConfig:{Enabled:true,Aliases:{Items:["console."+env.BASE_DOMAIN]}}}}' ;;
       "ecs describe-services") echo '{"failures":[],"services":[{"status":"ACTIVE","runningCount":1,"desiredCount":1}]}' ;;
-      "acm describe-certificate") jq -n --arg a "$4" '{Certificate:{CertificateArn:$a,DomainName:("*."+env.BASE_DOMAIN),Status:"ISSUED"}}' ;;
+      "acm describe-certificate") jq -n --arg a "$4" '{Certificate:{CertificateArn:$a,DomainName:("*."+env.BASE_DOMAIN),Status:"ISSUED",KeyAlgorithm:"RSA_2048"}}' ;;
       "kms describe-key") jq -n --arg a "$4" '{KeyMetadata:{Arn:$a,Origin:"AWS_KMS",KeyState:"Enabled",KeyUsage:"SIGN_VERIFY",KeySpec:env.FIXTURE_ISSUER_SPEC,MultiRegion:false}}' ;;
       "kms list-grants") echo '{"Grants":[]}' ;;
       "kms get-key-policy") echo '{"Policy":"{}"}' ;;
@@ -582,6 +599,8 @@ echo 'saved-plan integrity passed'
       */|*/index.html) cat "$work/assets/index.html" ;;
       *) exit 1 ;;
     esac 4>&1 > "$work/body"
+    # OIDC probes capture the document on stdout; smoke downloads use --output.
+    if [[ $* != *--output* ]]; then cat "$work/body"; fi
     echo 200
   }
   export -f aws curl
@@ -995,7 +1014,7 @@ aws() {
   [[ -f /tmp/federated ]] || exit 1
   local owner=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   case "$1 $2" in
-    "sts get-caller-identity") jq -n '{Account:env.AWS_ACCOUNT_ID,Arn:("arn:aws:sts::"+env.AWS_ACCOUNT_ID+":assumed-role/github-oidc/terraform-test-plan")}' ;;
+    "sts get-caller-identity") jq -n '{Account:env.AWS_ACCOUNT_ID,Arn:("arn:aws:sts::"+env.AWS_ACCOUNT_ID+":assumed-role/github-oidc-application/terraform-test-plan")}' ;;
     "route53 get-hosted-zone") jq -n '{HostedZone:{Id:("/hostedzone/"+env.DNS_ZONE_ID),Name:env.BASE_DOMAIN,Config:{PrivateZone:false}}}' ;;
     "s3api get-bucket-location") if [[ $* == *--query* ]]; then echo None; else echo '{"LocationConstraint":null}'; fi ;;
     "s3api get-bucket-acl"|"s3api list-buckets")

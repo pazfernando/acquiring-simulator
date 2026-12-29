@@ -37,6 +37,31 @@ variable "state_bucket_arn" { type = string }
 
 variable "state_key" { type = string }
 
+# Optional only for offline settings checks and child module calls. The delivery
+# workflow passes private AWS CLI JSON receipts to this provider-free module.
+variable "caller_file" {
+  type    = string
+  default = null
+}
+
+variable "backend_receipts" {
+  type    = string
+  default = null
+}
+
+locals {
+  caller = try(jsondecode(file(var.caller_file)), null)
+
+  proof = {
+    for key in ["gateway", "location", "owner", "acl", "enc", "pab", "own", "head"] :
+    key => try(jsondecode(file("${var.backend_receipts}/${key}.json")), null)
+  }
+  encryption = try(local.proof.enc.ServerSideEncryptionConfiguration.Rules, [])
+  ownership  = try(local.proof.own.OwnershipControls.Rules, [])
+  blocks     = try(local.proof.pab.PublicAccessBlockConfiguration, null)
+  head       = local.proof.head
+}
+
 # Publish only the logical name, never the Environment settings.
 output "environment" {
   value = var.environment
@@ -80,5 +105,43 @@ output "environment" {
       ])
     )
     error_message = "Expected the scoped TEST key or a distinct state key outside the TEST namespace, not a lock path."
+  }
+
+  precondition {
+    condition = var.caller_file == null ? var.backend_receipts == null : try(
+      local.caller.Account == var.aws_account_id &&
+      local.caller.Arn == "arn:aws:sts::${var.aws_account_id}:assumed-role/${basename(var.aws_role_arn)}/terraform-${var.environment}-plan",
+      false
+    )
+    error_message = "Unexpected STS account, role or session. No backend access permitted."
+  }
+
+  precondition {
+    condition = var.backend_receipts == null || try(
+      can(regex("^arn:aws:iam::${var.aws_account_id}:role/[A-Za-z0-9+=,.@_/-]+$", local.proof.gateway.cloudwatchRoleArn)),
+      false
+    )
+    error_message = "Missing or invalid regional API Gateway CloudWatch Logs role."
+  }
+
+  precondition {
+    condition = var.backend_receipts == null || try(
+      local.proof.location.LocationConstraint == null &&
+      can(regex("^[a-f0-9]{64}$", local.proof.owner.id)) &&
+      local.proof.owner.id == local.proof.acl.id &&
+      can(local.encryption[0]) && alltrue([
+        for rule in local.encryption : contains(["AES256", "aws:kms"], rule.ApplyServerSideEncryptionByDefault.SSEAlgorithm)
+      ]) &&
+      can(local.ownership[0]) && alltrue([
+        for rule in local.ownership : rule.ObjectOwnership == "BucketOwnerEnforced"
+      ]) &&
+      local.blocks.BlockPublicAcls == true && local.blocks.IgnorePublicAcls == true &&
+      local.blocks.BlockPublicPolicy == true && local.blocks.RestrictPublicBuckets == true &&
+      local.head.ContentLength > 0 && local.head.ContentLength == floor(local.head.ContentLength) &&
+      contains(["AES256", "aws:kms"], local.head.ServerSideEncryption) &&
+      try(local.head.DeleteMarker == false, true) && !can(local.head.Error),
+      false
+    )
+    error_message = "Expected private, owner-enforced encrypted TEST storage in us-east-1 and a nonempty encrypted state."
   }
 }

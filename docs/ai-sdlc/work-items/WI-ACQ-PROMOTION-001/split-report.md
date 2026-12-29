@@ -44,3 +44,46 @@ This supersedes the earlier provider availability blocker only. On feat/foundati
 The network-isolated CLI used a private filesystem mirror of hashicorp/aws 6.74.0 and hashicorp/random 3.9.1. ZIP SHA-256 values matched the reviewed lockfile entries before use; the local mirror reported unauthenticated, not publisher signature verification. No remote backend, AWS API calls, plan, apply, state migration or production activation. Provider validation does not replace integration or live deployment evidence.
 
 Semantic pins verified against WORK_ITEM.md: engineering 0.1.1 /home/pazfernando/.openclaw/workspace/shared/ontology/engineering.yaml (79ca3257e1d69ec9b87f81e8a4fd7347f0e73bbf8a08cc368869881f9f0d677f); acquiring 0.1.1 ontology/acquiring.yaml (c36de3ff225cb407d026a73d6b80c04793c2193589a8b8a514d446f4c66f5e06). Both are draft references, not approvals.
+
+## Post-commit verification — 2026-12-29
+
+Base commit b03d18b on feat/foundation-application, parent 75192dc (fetched origin/main).
+The following evidence supersedes the direct-bundle warning and the missing contract in the installed-generation rehearsal, not the full regression limitations.
+
+- Replaced the removed Keycloak module override and obsolete input names with Application's TEST writer, key, public zone and mocked SSM v1 and origin reads. The original direct_bundle run and all its ZIP assertions are unchanged. Both roots passed Terraform 1.17.2 init (backend disabled, lockfile read-only) and validate without validation warnings. This does **not** run terraform test or provision resources.
+- The actual shell contract validator accepted the synthetic SSM document and rejected a mismatched digest. Ran the installed-generation block of scripts/test-stack-delivery.sh with its fixture setup, adjusting only mount paths for the isolated test runner. Seven-function checks, prior release and revision continuity, grant scopes, outputs, OIDC/JWKS and HTTP smoke doubles passed after saving. Not a full execution of the historical script: downstream single-group teardown and combined-plan fixtures still require migration.
+- actionlint passed. The real readiness and authority scripts passed 15 and 35 synthetic cases respectively. Node console: 44 passed, none skipped.
+- Python discovery in this sandbox: 249 tests; 141 failures, 112 errors, four skips (no Terraform executable in the general test sandbox). Counts include subtests; the different skip count is not evidence of improvement. Of 253 failure/error entries, 230 came from test_provision_test and 15 from test_native_terraform. The remaining four modules reproduced eight errors in 82 tests: five missing legacy root lockfiles, two obsolete job lookups (route/result) and a three-step candidate assumption. No legacy writer, third root or access exception was added.
+- Offline Maven verify reproduced Testcontainers' "Could not find a valid Docker environment". The sandbox does not expose a Docker socket. Repeat the non-isolated CI step with JDK 25 and a usable Docker daemon in a trusted environment:
+
+```bash
+docker info --format '{{.ServerVersion}}' &&
+mvn -B -ntp -Daether.transport.http.retryHandler.count=0 -Daether.connector.http.retryHandler.count=0 \
+  '-Dtest=!ConsoleHistoryRouteDynamoIntegrationTest,!ConsolePurchaseBrowserIT,!WsNotifierHandlerIT' verify
+```
+
+This command does not cover the separate isolated browser and integration jobs. TEST rollout remains gated. No live AWS, backend or GitHub deployment evidence was collected.
+
+## Independent delivery and teardown rehearsal — 2026-12-29
+
+Follow-up on b03d18b, local only. No permissions, live resources or backends were changed. The two workflow gates use the existing TEST Environment. No PROD route was enabled.
+
+- Added 18 scenarios in test-delivery-authority.sh running the actual teardown command and cleanup blocks with Git, AWS, Terraform and GitHub doubles. Both groups accept a sealed, scoped delete exactly once or a no-op. Neither accepts another group's plan, replacement or a modified seal. Foundation refuses Application locks, existing instances and a late change before apply. Partial Foundation without a planned console bucket deletion needs no bucket scan. A denied, truncated or nonempty version/marker listing now stops Foundation before apply, not after other deletions. This needs s3:ListBucketVersions only on the named console bucket. No version purging or forced deletion. A read is not an atomic cross-state lock: keep all other writers frozen.
+- Added 29 caller/metadata checks in test-delivery-groups.sh using extracted shell from deploy-product.yml and terraform.yml. Also reran 9 path, 10 contract, 8 plan-boundary and 7 candidate decisions. Inventories remain disjoint (85 and 101 declarations). The Terraform CLI plan portions were not rerun in this sandbox.
+- Repeated 35 authority cases, 15 readiness cases, 7 synthetic reverse-dependency checks, actionlint, Bash syntax and 44 Node tests. Extracted historical diagnostic and saved-plan checks passed. No full pass claimed for test-stack-delivery.sh.
+- Separate disposable rehearsals (not CI jobs): scripts/foundation.sh without a bundle accepted simulated initial and update paths and refused state drift, an existing console bucket on initial creation, cross-group ownership and missing regional logging. The Application teardown archive step accepted a synthetic CI bundle and rejected modified bytes. No real provider execution, AWS calls, state access, browser or payment acceptance.
+- Python discovery repeated: 249 tests, 141 failures, 112 errors, 4 skips. Of 253 failure/error records including subtests: StackDispatch 230, NativeWriter 15, Installation 3, ProductGate 3, WorkflowTests 1, PreviewChecks 1. The retired route/writer/result jobs and missing legacy materializer are confirmed examples, not proof that all failures are harmless. The additional checks above do not establish one-to-one coverage. Keep historical tests visible pending reviewed migration of their remaining guarantees. Do not restore the old deployment path or waive mandatory checks. Docker-dependent acceptance remains outstanding.
+
+## Native-delivery transition — QA only, 2026-12-29
+
+Six migrated regression cases passed against the tracked Terraform roots and declarative workflow graph: TEST Fargate/RDS dependencies, federated realm and service grants, two-region certificate and secret boundaries, Application Lambda ownership, protected candidate routing and terminal job/cleanup ordering. Five independent disposable mutations were rejected (EC2, larger database, registration enabled, DNS overwrite and misplaced Lambda permission). Graph checks do not attest to the actual GitHub environment or runtime approval.
+
+Full Python discovery still fails: 249 tests, 141 failures, 106 errors, four skips. Records including subtests: StackDispatch 230, NativeWriter 15, WorkflowTests 1, Installation 1. No tests were removed from discovery. Replace the remaining retired execution contracts only against verified native equivalents. The existing script-based deployment and teardown do not satisfy the updated ADR. No remote changes or release approval.
+
+## Native delivery — TEST preflight and Keycloak
+
+Application now runs offline init and validate separately. The provider-free target module retains the pinned bucket check. Before backend initialization, direct AWS CLI commands collect only identity and configuration evidence in the private runner directory. Terraform checks the STS account and exact assumed-role session before storage reads. A second provider-free check requires the same identity, the regional API Gateway logging role, bucket location and owner, enforced ownership, encryption, all public access protections and a nonempty encrypted state object. No state body is read by these steps. A syntactically valid logging ARN does not prove the role's trust or write permissions.
+
+The TEST ALB target now requires HTTP 200 at the realm discovery path instead of accepting 3xx from the root. ECS waits for a steady service with a 180-second startup grace period. Neither check verifies public TLS, DNS, issuer identity, JWKS URI or signing keys. Retain the strict external checks pending an equivalent native implementation. The reviewed hashicorp/http implementation follows redirects and does not retry HTTP 404; it was not added. No new action or provider pin was introduced.
+
+Both roots passed backend-disabled Terraform 1.17.2 validation. Actionlint, six migrated Python cases, 44 Node cases, the existing offline admission, readiness and teardown simulations passed. Eleven new synthetic receipt plans are pending CI; validate alone does not execute their assertions. The historical regression and Docker limitations above remain. The workflows are not script-free: artifact custody, protected-run verification, fingerprinting, locked operations, external probes, teardown and realm staging remain open. No publication, live operations or activation.

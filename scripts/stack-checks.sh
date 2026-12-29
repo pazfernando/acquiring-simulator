@@ -825,8 +825,8 @@ oidc_document() {
 # permission in the opposite direction. No cross-state Terraform data source.
 require_empty_application() {
   local key=env/test/application/terraform.tfstate
-  state_api list-objects-v2 --prefix "$key" |
-    jq -es --arg key "$key" 'length==1 and (.[0] | (.IsTruncated//false)==false and
+  state_api list-objects-v2 --prefix "$key" --no-paginate |
+    jq -es --arg key "$key" 'length==1 and (.[0] | .IsTruncated==false and
       .NextToken==null and [.Contents[].Key]==[$key])'
   state_api get-object --key "$key" "$work/application.raw" |
     jq -e '.ServerSideEncryption|IN("AES256","aws:kms")'
@@ -834,6 +834,27 @@ require_empty_application() {
     and (.serial|type=="number" and .>=0) and (.resources|type=="array")
     and all(.resources[];.mode=="data" or (.mode=="managed" and .instances==[])))' "$work/application.raw"
   rm -f "$work/application.raw"
+}
+
+# Do not start partial Foundation destruction when S3 would reject DeleteBucket.
+# Check only a planned deletion: an unprovisioned bucket needs no read permission.
+require_empty_console() {
+  local action
+  [[ $OPERATION == TEARDOWN && $DELIVERY_GROUP == foundation ]]
+  action=$(jq -er --arg bucket "$bucket" '
+    [.resource_changes[] | select(.mode=="managed" and .address=="module.console.aws_s3_bucket.console"
+      and .change.actions==["delete"])] |
+    if length==0 then "skip"
+    elif length==1 and .[0].change.before.bucket==$bucket then "check"
+    else error("Unexpected console bucket") end' "$work/plan.json")
+  if [[ $action == skip ]]; then return 0; fi
+  [[ $action == check ]]
+  # First page only. Fail closed on truncation, missing evidence or any history.
+  stack_read s3api list-object-versions --bucket "$bucket" --expected-bucket-owner "$AWS_ACCOUNT_ID" --no-paginate |
+    jq -es --arg bucket "$bucket" 'length==1 and (.[0] | .Name==$bucket and .IsTruncated==false and
+      .NextToken==null and .NextKeyMarker==null and .NextVersionIdMarker==null and
+      all(.Versions,.DeleteMarkers,.CommonPrefixes; .==null or .==[]))' ||
+    { echo "Foundation stopped: cannot prove the console bucket has no versions or delete markers. Reconcile privately." >&3; return 1; }
 }
 
 # Only Foundation may create a bucket, and never adopt an existing one.

@@ -78,3 +78,133 @@ for path in foundation:FOUNDATION application:INSTALL foundation:TEARDOWN applic
   fi
 done
 echo '35 admission cases passed (manual, automatic, same CI and both teardown groups)'
+
+# Exercise the actual teardown shell, with service, archive and Terraform doubles.
+# A native plan is never run. Use private temporary files and no live credentials.
+export GITHUB_WORKSPACE=$PWD GITHUB_ENV="$RUNNER_TEMP/github-env"
+extract() {
+  awk -v step="$1" '
+    index($0, "      - name: " step)==1 {found=1}
+    found && /^        run: \|$/ {body=1; next}
+    body && NF && !/^          / {exit}
+    body {print substr($0,11)}' .github/workflows/teardown.yml > "$RUNNER_TEMP/$2"
+  test -s "$RUNNER_TEMP/$2"
+  bash -n "$RUNNER_TEMP/$2"
+}
+extract 'Check human TEARDOWN approval' authorize
+extract 'Plan destroy and apply' destroy
+extract 'Clear session' cleanup
+git() {
+  case "$1" in
+    rev-parse) [[ $2 == HEAD ]] && echo "$GITHUB_SHA" ;;
+    ls-tree) printf 'mock source\0' ;;
+    archive) [[ $2 == HEAD ]] && tar -cf - -- "${@:3}" ;;
+    *) return 1 ;;
+  esac
+}
+aws() {
+  local app=env/test/application/terraform.tfstate
+  case "$1 $2" in
+    'sts get-caller-identity')
+      jq -n '{Account:env.AWS_ACCOUNT_ID,Arn:("arn:aws:sts::"+env.AWS_ACCOUNT_ID+":assumed-role/github-oidc-"+env.DELIVERY_GROUP+"/terraform-test-plan")}' ;;
+    'route53 get-hosted-zone')
+      jq -n '{HostedZone:{Id:("/hostedzone/"+env.DNS_ZONE_ID),Config:{PrivateZone:false},Name:env.BASE_DOMAIN}}' ;;
+    's3api get-bucket-location') echo '{"LocationConstraint":null}' ;;
+    's3api get-bucket-encryption') echo '{"ServerSideEncryptionConfiguration":{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}}' ;;
+    's3api get-bucket-ownership-controls') echo '{"OwnershipControls":{"Rules":[{"ObjectOwnership":"BucketOwnerEnforced"}]}}' ;;
+    's3api get-public-access-block') echo '{"PublicAccessBlockConfiguration":{"BlockPublicAcls":true,"IgnorePublicAcls":true,"BlockPublicPolicy":true,"RestrictPublicBuckets":true}}' ;;
+    's3api head-object')
+      [[ ${!#} == "$TF_STATE_KEY" ]] || return 1
+      echo '{"ContentLength":200,"ServerSideEncryption":"AES256"}' ;;
+    's3api list-objects-v2')
+      [[ $DELIVERY_GROUP == foundation && $* == *"--prefix $app --no-paginate" ]] || return 1
+      jq -n --arg k "$app" '{IsTruncated:false,Contents:([{Key:$k}]+(if env.fault=="lock" then [{Key:($k+".tflock")}] else [] end))}' ;;
+    's3api list-object-versions')
+      [[ $DELIVERY_GROUP == foundation && $4 == acq-sim-test-console-650251690024-us-east-2 &&
+        $6 == "$AWS_ACCOUNT_ID" && $7 == --no-paginate && $fault != denied && $fault != partial ]] || return 1
+      jq -n --arg b "$4" '{Name:$b,IsTruncated:(env.fault=="page"),
+        Versions:(if env.fault=="version" then [{}] else [] end),
+        DeleteMarkers:(if env.fault=="marker" then [{}] else [] end)}' ;;
+    's3api get-object')
+      [[ $DELIVERY_GROUP == foundation && $* == *"--key $app "* ]] || return 1
+      local live=false
+      if [[ $fault == populated || ( $fault == late && -e $RUNNER_TEMP/planned ) ]]; then live=true; fi
+      jq -n --argjson live "$live" '{version:4,lineage:"12345678-1234-1234-1234-123456789abc",serial:2,
+        resources:(if $live then [{mode:"managed",instances:[{}]}] else [] end)}' > "${!#}"
+      echo '{"ServerSideEncryption":"AES256"}' ;;
+    *) return 1 ;;
+  esac
+}
+terraform() {
+  local plan="$RUNNER_TEMP/direct-bundle/review.tfplan"
+  case "$1" in
+    init)
+      [[ $PWD == "$RUNNER_TEMP/direct-bundle/infra/terraform-stack/envs/$ROOT_NAME" ]] || return 1
+      [[ $* == *"-backend-config=key=$TF_STATE_KEY "* && $* == *use_lockfile=true* && $* == *encrypt=true* ]] || return 1
+      if grep -q 'prevent_destroy *= *true' ./*.tf; then return 1; fi ;;
+    plan)
+      [[ $2 == -destroy && $* == *-lock=true* && ${!#} == "-out=$plan" ]] || return 1
+      touch "$RUNNER_TEMP/planned"
+      if [[ $fault == noop ]]; then return 0; fi
+      echo sealed > "$plan"
+      return 2 ;;
+    show)
+      [[ $2 == -json && $3 == "$plan" ]] || return 1
+      jq -n '{complete:true,errored:false,resource_changes:[{mode:"managed",
+        address:(if env.fault=="partial" then "aws_ssm_parameter.contract"
+                 elif (env.DELIVERY_GROUP=="foundation") != (env.fault=="cross")
+                 then "module.console.aws_s3_bucket.console" else "aws_kms_key.issuer" end),
+        change:{before:{bucket:"acq-sim-test-console-650251690024-us-east-2"},actions:(if env.fault=="replace" then ["delete","create"] else ["delete"] end)}}]}'
+      if [[ $fault == tamper ]]; then chmod 600 "$plan"; echo changed >> "$plan"; fi ;;
+    apply)
+      echo apply >> "$RUNNER_TEMP/writes"
+      [[ ${!#} == "$plan" && $* == *-lock=true* && $(cat "$plan") == sealed ]] ;;
+    *) return 1 ;;
+  esac
+}
+export -f git aws terraform
+export OPERATION=TEARDOWN GITHUB_EVENT_NAME=workflow_dispatch caller=teardown.yml
+export GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/$caller@$GITHUB_REF"
+rm -r "$work"
+for DELIVERY_GROUP in application foundation; do
+  export DELIVERY_GROUP CONFIRM="DELETE test $DELIVERY_GROUP ALL DATA NO NEW BACKUPS"
+  export AWS_ROLE_ARN="arn:aws:iam::$AWS_ACCOUNT_ID:role/github-oidc-$DELIVERY_GROUP"
+  export TF_STATE_KEY="env/test/$DELIVERY_GROUP/terraform.tfstate"
+  faults=(none cross replace tamper noop)
+  if [[ $DELIVERY_GROUP == foundation ]]; then
+    export ROOT_NAME=foundation
+    faults+=(partial lock populated late denied page version marker)
+  else
+    export ROOT_NAME=stack
+  fi
+  for fault in "${faults[@]}"; do
+    rm -f "$RUNNER_TEMP/"{planned,writes}
+    if [[ $DELIVERY_GROUP == foundation ]]; then
+      bash -eo pipefail "$RUNNER_TEMP/authorize"
+      [[ ! -e $work/bundle && ! -e $work/candidate ]]
+    else
+      # Supply the already admitted candidate; this block tests destruction, not archive download.
+      mkdir -p "$work/bundle"
+      printf '2:3:%064d\n' 1 > "$work/candidate"
+    fi
+    rc=0
+    bash -eo pipefail "$RUNNER_TEMP/destroy" 2>"$RUNNER_TEMP/err" || rc=$?
+    case $fault in
+      none|partial) [[ $rc == 0 && $(cat "$RUNNER_TEMP/writes") == apply ]] ;;
+      noop) [[ $rc == 0 && -f $RUNNER_TEMP/planned && ! -e $RUNNER_TEMP/writes ]] ;;
+      *) [[ $rc != 0 && ! -e $RUNNER_TEMP/writes ]]
+         grep -q 'TEARDOWN stopped' "$RUNNER_TEMP/err"
+         case $fault in
+           denied|page|version|marker) grep -q 'cannot prove the console bucket' "$RUNNER_TEMP/err" ;;
+         esac
+         if [[ $fault == lock || $fault == populated ]]; then
+           [[ ! -e $RUNNER_TEMP/planned ]]
+         else
+           [[ -f $RUNNER_TEMP/planned ]]
+         fi ;;
+    esac
+    bash -eo pipefail "$RUNNER_TEMP/cleanup"
+    [[ ! -e $work ]]
+  done
+done
+echo '18 teardown shell scenarios passed'

@@ -53,6 +53,36 @@ done
 if TF_VAR_state_key=env/test/terraform.tfstate terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color > "$tmp/out" 2>&1; then exit 1; fi
 grep -q 'scoped TEST key' "$tmp/out"
 echo '2 target plans and legacy key rejection passed'
+# Synthetic AWS CLI receipts only; no AWS calls, backend or providers.
+mkdir "$tmp/proof"
+proof=$tmp/proof
+cat > "$proof/caller.json" <<'JSON'
+{"Account":"650251690024","Arn":"arn:aws:sts::650251690024:assumed-role/github-oidc-application/terraform-test-plan"}
+JSON
+echo '{"cloudwatchRoleArn":"arn:aws:iam::650251690024:role/demo-logs"}' > "$proof/gateway.json"
+echo '{"LocationConstraint":null}' > "$proof/location.json"
+jq -n '{id:("a"*64)}' > "$proof/owner.json"
+cp "$proof/owner.json" "$proof/acl.json"
+echo '{"ServerSideEncryptionConfiguration":{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}}' > "$proof/enc.json"
+echo '{"PublicAccessBlockConfiguration":{"BlockPublicAcls":true,"IgnorePublicAcls":true,"BlockPublicPolicy":true,"RestrictPublicBuckets":true}}' > "$proof/pab.json"
+echo '{"OwnershipControls":{"Rules":[{"ObjectOwnership":"BucketOwnerEnforced"}]}}' > "$proof/own.json"
+echo '{"ContentLength":42,"ServerSideEncryption":"AES256"}' > "$proof/head.json"
+verify_receipts() {
+  terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color \
+    -var="caller_file=$proof/caller.json" -var="backend_receipts=$proof" > "$tmp/proof.log" 2>&1
+}
+verify_receipts
+for change in 'caller:.Arn="other"' 'gateway:del(.cloudwatchRoleArn)' 'location:{}' 'acl:.id="other"' \
+    'enc:.ServerSideEncryptionConfiguration.Rules=[]' 'pab:.PublicAccessBlockConfiguration.BlockPublicPolicy=false' \
+    'own:.OwnershipControls.Rules=[]' 'head:.ContentLength=0' 'head:.DeleteMarker=true' 'head:.ServerSideEncryption=null'; do
+  file="$proof/${change%%:*}.json"
+  cp "$file" "$tmp/clean"
+  jq "${change#*:}" "$tmp/clean" > "$file"
+  if verify_receipts; then echo "Accepted invalid receipt: $change"; exit 1; fi
+  grep -q 'Module output value precondition failed' "$tmp/proof.log"
+  mv "$tmp/clean" "$file"
+done
+echo '11 isolated AWS receipt cases passed'
 python3 - <<'PY'
 from pathlib import Path
 import re
@@ -108,6 +138,66 @@ assert writer.index('foundation_ready')<writer.index('          capture')<writer
 assert 'MANIFEST_SHA256' in writer and 'ARCHIVE_SHA256' in writer
 assert (workflows/'teardown.yml').read_text().count('require_empty_application')==2
 print('Workflow and ownership invariants passed')
+# Run the current guard scripts, not the retired route/writer/result graph.
+import json, subprocess, tempfile, textwrap
+def shell(workflow, step):
+    block=workflow.split("name: "+step+"\n")
+    assert len(block)==2,step
+    body=block[1].split("        run: |\n",1)[1]
+    return textwrap.dedent(re.split(r"(?m)^(?= {0,9}\S)",body,1)[0])
+
+def guard(script, env, **invalid):
+    result=subprocess.run(["bash","-eo","pipefail","-c",script],env=env,capture_output=True)
+    assert result.returncode==0,result.stderr
+    for key,value in invalid.items():
+        result=subprocess.run(["bash","-eo","pipefail","-c",script],env={**env,key:value},capture_output=True)
+        assert result.returncode==1 and b"admission rejected:" in result.stderr,key
+    return 1+len(invalid)
+
+sha="1"*40
+repo="pazfernando/acquiring-simulator"
+ref=repo+"/.github/workflows/deploy-product.yml@refs/heads/main"
+candidate="2:3:"+"a"*64
+entry=shell(product,"Require successful protected main CI push completion")
+caller=shell(writer,"Require the validated delivery caller and target")
+metadata=shell(writer,"Resolve and validate target-prefixed repository metadata")
+n=guard(entry,dict(TRUSTED="true",WORKFLOW_REF=ref,EVENT_NAME="workflow_run",
+        SOURCE_EVENT="push",SOURCE_BRANCH="main",SOURCE_STATUS="completed",SOURCE_CONCLUSION="success",
+        SOURCE_PATH=".github/workflows/ci.yml",SOURCE_REPO="1464183820",SOURCE_HEAD_REPO="1464183820",
+        SOURCE_RUN="2",SOURCE_ATTEMPT="1",SOURCE_SHA=sha),
+        TRUSTED="false",SOURCE_CONCLUSION="failure",SOURCE_EVENT="pull_request",SOURCE_HEAD_REPO="1",
+        SOURCE_PATH=".github/workflows/deploy-foundation.yml",SOURCE_BRANCH="other",SOURCE_ATTEMPT="0")
+n+=guard(entry,dict(TRUSTED="true",WORKFLOW_REF=ref,EVENT_NAME="workflow_dispatch"),TRUSTED="false")
+with tempfile.TemporaryDirectory() as tmp:
+    event=Path(tmp)/"event"
+    output=Path(tmp)/"environment"
+    for name,payload in [("workflow_run",{"workflow_run":{"head_sha":sha,"id":2,"run_attempt":1}}),
+                         ("workflow_dispatch",{"inputs":{"ci_run":"2","ci_attempt":"1"}})]:
+        event.write_text(json.dumps(payload))
+        n+=guard(caller,dict(GITHUB_REPOSITORY=repo,GITHUB_REPOSITORY_ID="1464183820",
+            GITHUB_REPOSITORY_OWNER_ID="819418",TARGET="test",CANDIDATE=candidate,CANDIDATE_SHA=sha,
+            GITHUB_EVENT_NAME=name,GITHUB_EVENT_PATH=str(event),GITHUB_RUN_ATTEMPT="1",GITHUB_SHA=sha,
+            GITHUB_REF="refs/heads/main",GITHUB_REF_PROTECTED="true",GITHUB_WORKFLOW_REF=ref,TAG="",TAG_OBJECT=""),
+            TARGET="prod",GITHUB_SHA="2"*40,GITHUB_RUN_ATTEMPT="2",GITHUB_REF_PROTECTED="false",
+            CANDIDATE="9:3:"+"a"*64,GITHUB_WORKFLOW_REF=ref.replace("deploy-product","deploy-foundation"))
+    n+=guard(metadata,dict(TARGET="test",CANDIDATE=candidate,GITHUB_ENV=str(output),
+        TEST_AWS_ACCOUNT_ID="650251690024",TEST_AWS_REGION="us-east-2",
+        TEST_AWS_ROLE_ARN="arn:aws:iam::650251690024:role/github-oidc-application",
+        TEST_TF_STATE_BUCKET="acq-sim-tfstate-650251690024-us-east-1-an",TEST_TF_STATE_REGION="us-east-1",
+        TEST_TF_STATE_KEY="env/test/application/terraform.tfstate",
+        TEST_BASE_DOMAIN="test.acq-sim.cloudio.click",TEST_DNS_ZONE_ID="Z04859459S1V8RXNLR90"),
+        TEST_TF_STATE_KEY="env/test/foundation/terraform.tfstate",TEST_AWS_REGION="us-east-1",
+        TEST_AWS_ROLE_ARN="arn:aws:iam::650251690024:role/github-oidc-foundation",TEST_DNS_ZONE_ID="ZOTHER")
+    exported=output.read_text().splitlines()
+    assert exported.count("TF_VAR_state_key=env/test/application/terraform.tfstate")==1
+    assert exported.count("TF_VAR_candidate="+candidate)==1
+assert "continue-on-error:" not in product+writer
+assert "needs: candidate\n    if: needs.candidate.outputs.candidate != ''" in product
+assert "uses: ./.github/workflows/terraform.yml\n    with:\n      target: test" in product
+assert writer.index("    needs: static")<writer.index("    needs: admission")<writer.index("          verify_install")
+assert writer.index("          verify_install")<writer.index("Remove private bundle")<writer.index("Report technical success")
+assert "if:" not in writer.split("Report technical success",1)[1]
+print(f"{n} protected caller and metadata cases passed")
 PY
 export GITHUB_WORKSPACE=$PWD
 work=$tmp

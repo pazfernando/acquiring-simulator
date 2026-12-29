@@ -264,9 +264,10 @@ resource "aws_lb_target_group" "keycloak" {
   target_type = "ip"
 
   health_check {
+    # A redirect from / does not prove the TEST realm was imported.
     enabled             = true
-    path                = "/"
-    matcher             = "200-399"
+    path                = var.realm_name == "acq-test" ? "/realms/${var.realm_name}/.well-known/openid-configuration" : "/"
+    matcher             = var.realm_name == "acq-test" ? "200" : "200-399"
     interval            = 30
     timeout             = 5
     healthy_threshold   = 2
@@ -349,7 +350,8 @@ resource "aws_ecs_service" "keycloak" {
 
   platform_version                  = "LATEST"
   enable_execute_command            = true
-  health_check_grace_period_seconds = 60
+  health_check_grace_period_seconds = var.realm_name == "acq-test" ? 180 : 60
+  wait_for_steady_state             = var.realm_name == "acq-test"
 
   network_configuration {
     # The public task exception is TEST-only. No production egress is provisioned.
