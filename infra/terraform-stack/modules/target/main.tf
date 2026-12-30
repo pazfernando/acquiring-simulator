@@ -175,18 +175,17 @@ output "environment" {
         can(regex("^[a-f0-9]{64}$", local.proof.owner.id)) &&
         local.proof.owner.id == local.proof.acl.id
       )) &&
-      can(local.encryption[0]) && alltrue([
-        for rule in local.encryption : contains(["AES256", "aws:kms"], rule.ApplyServerSideEncryptionByDefault.SSEAlgorithm)
-      ]) &&
+      length(local.encryption) == 1 &&
+      local.encryption[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm == "AES256" &&
       local.ownership == [{ ObjectOwnership = "BucketOwnerEnforced" }] &&
       local.blocks.BlockPublicAcls == true && local.blocks.IgnorePublicAcls == true &&
       local.blocks.BlockPublicPolicy == true && local.blocks.RestrictPublicBuckets == true &&
       local.head.ContentLength > 0 && local.head.ContentLength == floor(local.head.ContentLength) &&
-      contains(["AES256", "aws:kms"], local.head.ServerSideEncryption) &&
+      local.head.ServerSideEncryption == "AES256" &&
       (!can(local.head.DeleteMarker) || try(local.head.DeleteMarker == false, false)) && !can(local.head.Error),
       false
     )
-    error_message = "Expected private, owner-enforced encrypted TEST storage in us-east-1, a nonempty encrypted state and versioning for Foundation."
+    error_message = "Expected private, owner-enforced SSE-S3 (AES256) TEST storage in us-east-1, a nonempty SSE-S3 state and versioning for Foundation."
   }
 }
 
@@ -283,7 +282,7 @@ output "verified_receipts" {
       local.review.user.type == "User" &&
       local.review.user.id > 0 && local.review.user.id == floor(local.review.user.id) &&
       can(regex("^[A-Za-z0-9-]+$", local.review.user.login)) &&
-      length([for member in local.rule.reviewers : member if (
+      length([for member in local.rule.reviewers : member if(
         member.type == "User" && member.reviewer.type == "User" &&
         member.reviewer.id == local.review.user.id && member.reviewer.login == local.review.user.login
       )]) == 1, false

@@ -29,7 +29,7 @@ read_unversioned() {
   digest=$(hash "$base.raw")
   jq -esS --slurpfile head "$base.head" --arg sha "$digest" --argjson size "$(wc -c < "$base.raw")" '
     def verified: (.VersionId==null or .VersionId=="null") and
-      (.ServerSideEncryption|IN("AES256","aws:kms")) and
+      (.ServerSideEncryption=="AES256") and
       ((has("DeleteMarker")|not) or .DeleteMarker==false) and (has("Error")|not) and
       .ContentLength==$size and $size>0;
     select(length==1)|.[0]|select(verified and ($head[0]|verified) and
@@ -83,13 +83,13 @@ verify_target() {
       and (.Name|ascii_downcase|rtrimstr("."))==env.BASE_DOMAIN'
   failure='S3 state or backend verification failed.'
   state_api get-bucket-location | jq -e 'has("LocationConstraint") and (.LocationConstraint//"us-east-1")==env.TF_STATE_REGION'
-  state_api get-bucket-encryption | jq -e '.ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm|IN("AES256","aws:kms")'
+  state_api get-bucket-encryption | jq -e '.ServerSideEncryptionConfiguration.Rules | length==1 and .[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm=="AES256"'
   state_api get-bucket-ownership-controls | jq -e '.OwnershipControls.Rules==[{ObjectOwnership:"BucketOwnerEnforced"}]'
   if [[ $remove == true ]]; then
     state_api get-public-access-block | jq -e '.PublicAccessBlockConfiguration |
       all(.BlockPublicAcls,.IgnorePublicAcls,.BlockPublicPolicy,.RestrictPublicBuckets; .==true)'
     state_api head-object --key "$TF_STATE_KEY" | jq -e '(.ContentLength|type=="number" and .>0)
-      and .DeleteMarker!=true and (.ServerSideEncryption|IN("AES256","aws:kms"))'
+      and .DeleteMarker!=true and (.ServerSideEncryption=="AES256")'
   fi
 }
 snapshot() {
@@ -118,7 +118,7 @@ snapshot() {
   else
     state_api get-object --key "$TF_STATE_KEY" "$work/$out.raw" > "$work/$out.meta"
     jq -e '(.VersionId|type=="string" and length>0 and .!="null") and
-      (.ServerSideEncryption|IN("AES256","aws:kms")) and .DeleteMarker!=true' "$work/$out.meta"
+      (.ServerSideEncryption=="AES256") and .DeleteMarker!=true' "$work/$out.meta"
     if test_install; then
       install_history "$out" Enabled
     else
@@ -178,12 +178,12 @@ capture() {
       state_api get-object --key "$TF_STATE_KEY" --version-id "$previous" "$work/previous.raw" > "$work/previous.meta"
       jq -es --slurpfile versions "$work/before.state-versions" --argjson size "$(wc -c < "$work/previous.raw")" '
         select(length==1)|.[0]|(has("Error")|not) and ((has("DeleteMarker")|not) or .DeleteMarker==false) and
-        (.ServerSideEncryption|IN("AES256","aws:kms")) and .ContentLength==$size and
+        (.ServerSideEncryption=="AES256") and .ContentLength==$size and
         {VersionId,ETag,Size:$size}==$versions[0][1]' "$work/previous.meta"
       jq -es 'length==1 and (.[0]|.version==4 and (.serial|type=="number" and .>=0 and .==floor))' "$work/previous.raw"
     else
       state_api get-object --key "$TF_STATE_KEY" --version-id "$previous" "$work/previous.raw" |
-        jq -e --arg id "$previous" '.VersionId==$id and (.ServerSideEncryption|IN("AES256","aws:kms"))'
+        jq -e --arg id "$previous" '.VersionId==$id and (.ServerSideEncryption=="AES256")'
     fi
     jq -e --slurpfile prior "$work/previous.raw" '.lineage==$prior[0].lineage and
       (.serial>$prior[0].serial or .==$prior[0])' "$work/before.raw"
@@ -753,7 +753,7 @@ gateway_logging() {
 
 validate_contract() {
   jq -es --arg prefix "$prefix" --arg bucket "$bucket" '
-    length==1 and (.[0] |
+    length==1 and (.[0] | .data as $d |
     .version==1 and (.digest|test("^[a-f0-9]{64}$")) and .digest==env.TF_VAR_foundation_sha256 and
     .region==env.AWS_REGION and .account==env.AWS_ACCOUNT_ID and .zone==env.DNS_ZONE_ID and
     .issuer==("https://auth."+env.BASE_DOMAIN+"/realms/acq-test") and .bucket==$bucket and
@@ -761,9 +761,9 @@ validate_contract() {
     (.viewer|startswith("arn:aws:acm:us-east-1:"+env.AWS_ACCOUNT_ID+":certificate/")) and
     (.guardrail==("arn:aws:iam::"+env.AWS_ACCOUNT_ID+":policy/"+$prefix+"runtime-guardrail")) and
     all(.ready,.distribution,.task; type=="string" and length>0) and
-    .data.table_names==(["journal","events","issuer_truth","registry","connections","assertion_replay"]|
+    $d.table_names==(["journal","events","issuer_truth","registry","connections","assertion_replay"]|
       map({key:.,value:($prefix+gsub("_";"-"))})|from_entries) and
-    .data as $d | ($d.table_names|keys)==($d.table_arns|keys) and all($d.table_names|keys[]; . as $k |
+    ($d.table_names|keys)==($d.table_arns|keys) and all($d.table_names|keys[]; . as $k |
       $d.table_arns[$k]==("arn:aws:dynamodb:"+env.AWS_REGION+":"+env.AWS_ACCOUNT_ID+":table/"+$d.table_names[$k])))' "$1"
 }
 
@@ -812,7 +812,7 @@ require_empty_application() {
     jq -es --arg key "$key" 'length==1 and (.[0] | .IsTruncated==false and
       .NextToken==null and [.Contents[].Key]==[$key])'
   state_api get-object --key "$key" "$work/application.raw" |
-    jq -e '.ServerSideEncryption|IN("AES256","aws:kms")'
+    jq -e '.ServerSideEncryption=="AES256"'
   jq -es 'length==1 and (.[0] | .version==4 and (.lineage|type=="string" and length>0)
     and (.serial|type=="number" and .>=0) and (.resources|type=="array")
     and all(.resources[];.mode=="data" or (.mode=="managed" and .instances==[])))' "$work/application.raw"

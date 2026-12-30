@@ -6,6 +6,9 @@
 
 ## Before activation (external administration, separate authorization)
 
+Every demo bucket must use [SSE-S3 (AES256), ADR 003](ai-sdlc/work-items/WI-ACQ-PROMOTION-001/ADR-003.md).
+Verify both the external backend default and the state objects. If either uses KMS, stop for separate recovery review; do not change existing keys or state.
+
 Keep the existing account, public zone and environment pins (TEST_AWS_ACCOUNT_ID, TEST_AWS_REGION us-east-2, TEST_BASE_DOMAIN, TEST_DNS_ZONE_ID, TEST_TF_STATE_BUCKET and TEST_TF_STATE_REGION us-east-1). Preserve default workspace, owner-enforced private S3, encryption, version history, native .tflock, no lifecycle expiry of state or locks. Require versioning for Foundation and teardown. Both encrypted state objects must exist, including separately initialized empty states with distinct UUID lineages for a clean environment. Do not assume a reported teardown proves either AWS or state is empty.
 
 | Repository variable | Required value in the pinned account |

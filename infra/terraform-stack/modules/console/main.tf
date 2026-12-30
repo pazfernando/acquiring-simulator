@@ -74,6 +74,8 @@ resource "aws_s3_bucket_versioning" "console" {
   }
 }
 
+# ADR-003 (WI-ACQ-PROMOTION-001): SSE-S3 is the demo standard, not a customer KMS key.
+#trivy:ignore:AVD-AWS-0132
 resource "aws_s3_bucket_server_side_encryption_configuration" "console" {
   bucket = aws_s3_bucket.console.id
 

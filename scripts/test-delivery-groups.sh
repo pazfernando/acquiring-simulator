@@ -199,6 +199,19 @@ for change in 'versioning:{}' 'versioning:.Status="Suspended"' 'own:.OwnershipCo
   mv "$tmp/clean" "$file"
 done
 echo '10 Foundation storage plans passed'
+# The shared backend contract requires exactly one SSE-S3 default and an
+# independently verified AES256 state object. Never infer one from the other.
+for change in 'enc:.ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm="aws:kms"' \
+    'enc:.ServerSideEncryptionConfiguration.Rules+=.ServerSideEncryptionConfiguration.Rules' \
+    'head:.ServerSideEncryption="aws:kms"' 'head:del(.ServerSideEncryption)'; do
+  file="$proof/${change%%:*}.json"
+  cp "$file" "$tmp/clean"
+  jq "${change#*:}" "$tmp/clean" > "$file"
+  if foundation_gate "-var=backend_receipts=$proof"; then echo "Accepted non-SSE-S3 receipt: $change"; exit 1; fi
+  grep -q 'Expected private, owner-enforced SSE-S3' "$tmp/proof.log"
+  mv "$tmp/clean" "$file"
+done
+echo '4 SSE-S3 negative plans passed'
 python3 - <<'PY'
 from pathlib import Path
 import re

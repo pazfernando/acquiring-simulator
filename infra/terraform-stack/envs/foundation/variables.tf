@@ -10,6 +10,11 @@ variable "environment" {
     condition     = contains(["test", "prod"], var.environment)
     error_message = "Expected test or prod."
   }
+
+  validation {
+    condition     = var.teardown_confirmation == "" || var.environment == "test"
+    error_message = "Foundation teardown is restricted to TEST."
+  }
 }
 
 variable "dns_zone_id" { type = string }

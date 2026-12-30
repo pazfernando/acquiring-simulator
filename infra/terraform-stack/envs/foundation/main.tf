@@ -101,7 +101,8 @@ module "network" {
 }
 
 module "data" {
-  source = "../../modules/data"
+  # Scan and load the canonical module, not a directory of symlinked files.
+  source = "../../../terraform/modules/data"
 
   name_prefix                   = local.name_prefix
   enable_point_in_time_recovery = var.enable_point_in_time_recovery

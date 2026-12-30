@@ -40,7 +40,7 @@ resource "aws_kms_key" "issuer" {
   multi_region             = false
   enable_key_rotation      = false
   tags                     = local.common_tags
-  policy                   = jsonencode({
+  policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
       {
