@@ -144,6 +144,15 @@ jobs:
       - uses: ./.github/actions/authority
         with:
           initial: 'yes'
+          flat_keys: &flat_keys |-
+            ${{ contains(toJSON(vars), '"AWS_ACCOUNT_ID":') ||
+                contains(toJSON(vars), '"AWS_REGION":') ||
+                contains(toJSON(vars), '"AWS_ROLE_ARN":') ||
+                contains(toJSON(vars), '"TF_STATE_BUCKET":') ||
+                contains(toJSON(vars), '"TF_STATE_KEY":') ||
+                contains(toJSON(vars), '"TF_STATE_REGION":') ||
+                contains(toJSON(vars), '"BASE_DOMAIN":') ||
+                contains(toJSON(vars), '"DNS_ZONE_ID":') }}
       - name: Bind protected Foundation tree
         shell: bash
         run: git ls-tree -rz HEAD -- infra/terraform-stack/envs/foundation infra/terraform/modules/target infra/terraform/modules/console infra/terraform/modules/network infra/terraform/modules/data infra/terraform/modules/identity infra/terraform/modules/keycloak infra/terraform/modules/shared-alarms infra/terraform-stack/modules/target infra/terraform-stack/modules/console infra/terraform-stack/modules/network infra/terraform-stack/modules/data infra/terraform-stack/modules/identity infra/terraform-stack/modules/keycloak infra/terraform-stack/modules/shared-alarms infra/terraform/envs/stack/versions.tf infra/terraform/envs/stack/backend.tf infra/terraform/test-diagnostic/supply.json > "$RUNNER_TEMP/direct-bundle/foundation.tree"
@@ -284,6 +293,7 @@ jobs:
       - uses: ./.github/actions/authority
         with:
           initial: 'no'
+          flat_keys: *flat_keys
       - name: Reject checkout edits
         shell: bash
         run: git diff --exit-code --quiet HEAD -- infra console-ui .github
