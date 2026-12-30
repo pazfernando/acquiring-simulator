@@ -68,6 +68,30 @@ resources. Never use the historical permission supplement as a bootstrap.
 
 ### One-time regional logging setup
 
+If backend preflight fails, inspect the fixed `initialization_cause` label.
+An STS rejection requires checking the approved session; an invalid role
+or malformed response requires private inspection, not replacement.
+For an unset role, verify the setting privately before requesting setup:
+
+```bash
+aws apigateway get-account --profile Demos2024 --region us-east-2 --output json |
+  jq '(.cloudwatchRoleArn // "") != ""'
+```
+
+Only a successful read returning `false` warrants considering setup. Do not
+reuse a SHA with a previous writer approval. To reserve a **fresh** SHA:
+
+1. Before merging a change that selects Foundation, set the repository
+   Actions variable `TEST_HOLD_FOR_GATEWAY_SETUP=true`. This optional hold
+   only skips the automatic Foundation writer, before TEST approval. A mixed
+   run cannot advance to Product without Foundation's verified SHA. The hold
+   does not grant permission, change AWS or affect Application-only runs.
+2. Wait for the new main CI and the automatic deploy-test run to finish.
+   Confirm Foundation was held with no writer approval. Use the new main
+   CI run ID and attempt (not the deploy run ID) for the manual dispatch below.
+3. Remove the hold once the regional assignment is verified. An absent
+   variable preserves normal automatic delivery. Never repeat a partial setup.
+
 API Gateway logging is shared by **all APIs in this account in us-east-2**.
 Coordinate an exclusive change window with the regional owner. Only when
 the regional setting is unset and the account owner approves, select

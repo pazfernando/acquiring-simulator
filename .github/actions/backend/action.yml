@@ -14,10 +14,15 @@ runs:
       run: aws apigateway get-account --region "$AWS_REGION" --output json > "$RUNNER_TEMP/direct-bundle/gateway.json" 2>/dev/null
       shell: bash
     - name: Verify target
+      id: preflight
       shell: bash
       run: terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color -var="caller_file=$RUNNER_TEMP/direct-bundle/caller.json" -var="gateway_file=$RUNNER_TEMP/direct-bundle/gateway.json" > "$RUNNER_TEMP/direct-bundle/target.log" 2>&1
+    - name: Explain rejected STS or API Gateway prerequisite without exposing AWS receipts
+      if: failure() && steps.preflight.outcome == 'failure'
+      shell: bash
       env:
-        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_initialization_log: ${{ runner.temp }}/direct-bundle/target.log
+      run: terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color
     - name: Read the public hosted zone before initializing the backend
       run: aws route53 get-hosted-zone --id "$DNS_ZONE_ID" --query 'HostedZone.{id:Id,name:Name,private:Config.PrivateZone}' --output json > "$RUNNER_TEMP/direct-bundle/zone.json" 2>/dev/null
       shell: bash

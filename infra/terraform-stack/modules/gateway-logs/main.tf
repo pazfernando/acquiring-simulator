@@ -29,10 +29,12 @@ locals {
 
   # Only an authentic-looking GetAccount response can establish absence.
   # Reject alternate spellings and partial or malformed responses.
+  # contains([null, ""], null) is unknown at plan time in Terraform 1.17.2.
+  regional_role = try(local.gateway.cloudwatchRoleArn, null)
   regional = try(local.gateway.throttleSettings.rateLimit >= 0 && local.gateway.throttleSettings.burstLimit >= 0 &&
     !can(local.gateway.Error) && !can(local.gateway.cloudWatchRoleArn) &&
-    (var.phase == "verify" ? local.gateway.cloudwatchRoleArn == local.arn :
-  contains([null, ""], try(local.gateway.cloudwatchRoleArn, null))), false)
+    (var.phase == "verify" ? local.regional_role == local.arn :
+  (local.regional_role == null || local.regional_role == "")), false)
 
   same_role = try(local.created.Arn == local.arn && local.created.RoleName == local.name &&
     length(local.created.RoleId) > 0 && local.created.RoleId == local.current.RoleId &&
