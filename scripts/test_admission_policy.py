@@ -19,6 +19,29 @@ READS = ["run", "workflow", "environment", "collaborators", "policies", "rules",
 
 
 class AdmissionPolicy(unittest.TestCase):
+    def test_authority_uses_workflow_variable_context(self):
+        # The runner rejects vars in composite metadata before any step runs.
+        for path in (ROOT / ".github/actions").glob("*/action.yml"):
+            self.assertNotRegex(path.read_text(), r"(?is)\$\{\{(?:(?!\}\}).)*?\bvars\b", str(path))
+
+        action = yaml.safe_load((ROOT / ".github/actions/authority/action.yml").read_text())
+        self.assertTrue(action["inputs"]["flat_keys"]["required"])
+        self.assertNotIn("default", action["inputs"]["flat_keys"])
+        gate, = [s for s in action["runs"]["steps"] if s.get("name") == "Verify admission"]
+        self.assertEqual(gate["env"]["TF_VAR_flat_keys"], "${{ inputs.flat_keys }}")
+
+        keys = ("AWS_ACCOUNT_ID", "AWS_REGION", "AWS_ROLE_ARN", "TF_STATE_BUCKET",
+                "TF_STATE_KEY", "TF_STATE_REGION", "BASE_DOMAIN", "DNS_ZONE_ID")
+        expected = "${{ " + " || ".join(f"""contains(toJSON(vars), '"{key}":')""" for key in keys) + " }}"
+        for workflow, job in (("deploy-foundation", "foundation"), ("terraform", "plan"), ("teardown", "remove")):
+            with self.subTest(workflow=workflow):
+                source = yaml.safe_load((ROOT / f".github/workflows/{workflow}.yml").read_text())
+                calls = [s["with"] for s in source["jobs"][job]["steps"]
+                         if s.get("uses") == "./.github/actions/authority"]
+                self.assertEqual([c["initial"] for c in calls], ["yes", "no"])
+                for call in calls:
+                    self.assertEqual(" ".join(call["flat_keys"].split()), expected)
+
     def test_direct_reads_and_order(self):
         for job in ("admission","plan"):
             steps = JOBS[job]["steps"]

@@ -127,7 +127,7 @@ jobs:
                 vars.TEST_TF_STATE_KEY == 'env/test/terraform.tfstate' &&
                 vars.TEST_BASE_DOMAIN == 'test.acq-sim.cloudio.click' &&
                 vars.TEST_DNS_ZONE_ID == 'Z04859459S1V8RXNLR90' }}
-          TF_VAR_flat_keys: |-
+          TF_VAR_flat_keys: &flat_keys |-
             ${{ contains(toJSON(vars), '"AWS_ACCOUNT_ID":') ||
                 contains(toJSON(vars), '"AWS_REGION":') ||
                 contains(toJSON(vars), '"AWS_ROLE_ARN":') ||
@@ -262,6 +262,7 @@ jobs:
       - uses: ./.github/actions/authority
         with:
           initial: 'yes'
+          flat_keys: *flat_keys
       - name: Read TEST discovery for oidc
         run: curl -q --silent --fail --proto '=https' --max-redirs 0 --connect-timeout 5 --max-time 10 --max-filesize 1048576 --output "$RUNNER_TEMP/direct-bundle/discovery.json" --write-out '%{response_code}' 'https://auth.test.acq-sim.cloudio.click/realms/acq-test/.well-known/openid-configuration' > "$RUNNER_TEMP/direct-bundle/discovery.status" 2>/dev/null
         shell: bash
@@ -465,6 +466,7 @@ jobs:
       - uses: ./.github/actions/authority
         with:
           initial: 'no'
+          flat_keys: *flat_keys
       - name: Reject checkout edits
         shell: bash
         run: git diff --exit-code --quiet HEAD -- infra console-ui .github

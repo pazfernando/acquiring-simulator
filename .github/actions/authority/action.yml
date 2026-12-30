@@ -4,6 +4,9 @@ inputs:
   initial:
     description: initial
     required: true
+  flat_keys:
+    description: Whether the calling workflow found any unprefixed delivery variable
+    required: true
 runs:
   using: composite
   steps:
@@ -59,15 +62,7 @@ runs:
       env:
         TF_VAR_receipts: ${{ runner.temp }}
         TF_VAR_selected_keys: ${{ github.repository == 'pazfernando/acquiring-simulator' && github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 }}
-        TF_VAR_flat_keys: |-
-          ${{ contains(toJSON(vars), '"AWS_ACCOUNT_ID":') ||
-              contains(toJSON(vars), '"AWS_REGION":') ||
-              contains(toJSON(vars), '"AWS_ROLE_ARN":') ||
-              contains(toJSON(vars), '"TF_STATE_BUCKET":') ||
-              contains(toJSON(vars), '"TF_STATE_KEY":') ||
-              contains(toJSON(vars), '"TF_STATE_REGION":') ||
-              contains(toJSON(vars), '"BASE_DOMAIN":') ||
-              contains(toJSON(vars), '"DNS_ZONE_ID":') }}
+        TF_VAR_flat_keys: ${{ inputs.flat_keys }}
       shell: bash
       run: terraform -chdir=infra/terraform-stack/modules/admission plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/admission.log" 2>&1
     - name: Read review baseline
