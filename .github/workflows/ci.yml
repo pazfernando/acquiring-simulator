@@ -754,7 +754,19 @@ jobs:
           fi
           [[ $EXISTING =~ ^[1-9][0-9]*$ && $DIGEST =~ ^sha256:[a-f0-9]{64}$ ]]
           ulimit -f 524288
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$EXISTING/zip" > release.zip
+          # A newly finalized artifact can briefly return 404. Retry only that
+          # read, never the upload, an older artifact, or an integrity failure.
+          for delay in 5 10 15 stop; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$EXISTING/zip" > release.zip 2> download.err; then
+              break
+            fi
+            if [[ -z $MANIFEST || $delay == stop ]] || ! grep -Fq '(HTTP 404)' download.err; then
+              cat download.err >&2
+              exit 1
+            fi
+            echo "::warning::New artifact $EXISTING returned 404; retrying in ${delay}s"
+            sleep "$delay"
+          done
           echo "${DIGEST#sha256:}  release.zip" | sha256sum --strict --check
           files=(console/{artifact-manifest.json,console.zip} lambda/{artifact-manifest.json,lambda.zip} release-manifest.json)
           printf '%s\n' "${files[@]}" > members
