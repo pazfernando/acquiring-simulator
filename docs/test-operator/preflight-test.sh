@@ -42,12 +42,17 @@ echo account=EXPECTED
 report zone '.HostedZone | if .Name=="test.acq-sim.cloudio.click." and .Config.PrivateZone==false then "PUBLIC_EXPECTED" else "CHECK" end' route53 get-hosted-zone --id Z04859459S1V8RXNLR90
 report gateway 'if (.cloudwatchRoleArn//"")=="" then "UNSET" elif (.cloudwatchRoleArn|startswith("arn:aws:iam::650251690024:role/")) then "SET" else "CHECK" end' apigateway get-account
 report oidc 'if (.ClientIDList|index("sts.amazonaws.com"))!=null then "AUDIENCE_PRESENT" else "CHECK" end' iam get-open-id-connect-provider --open-id-connect-provider-arn "arn:aws:iam::$account:oidc-provider/$issuer"
-for group in foundation application; do
-  role=github-oidc-$group
-  report "$group.role" 'if .Role.Arn==("arn:aws:iam::650251690024:role/"+.Role.RoleName) then "PRESENT" else "CHECK_PATH" end' iam get-role --role-name "$role"
-  report "$group.managed_policies" '.AttachedPolicies|arrays|length' iam list-attached-role-policies --role-name "$role"
-  report "$group.inline_policies" '.PolicyNames|arrays|length' iam list-role-policies --role-name "$role"
-done
+role=github-oidc
+report shared.role 'if .Role.Arn=="arn:aws:iam::650251690024:role/github-oidc" then "PRESENT" else "CHECK_PATH" end' iam get-role --role-name "$role"
+report shared.trust '[
+  .Role.AssumeRolePolicyDocument.Statement[]|select(.Effect=="Allow")|
+  select(.Principal.Federated=="arn:aws:iam::650251690024:oidc-provider/token.actions.githubusercontent.com" and
+    .Action=="sts:AssumeRoleWithWebIdentity" and
+    .Condition.StringEquals["token.actions.githubusercontent.com:aud"]=="sts.amazonaws.com" and
+    .Condition.StringEquals["token.actions.githubusercontent.com:sub"]=="repo:pazfernando@819418/acquiring-simulator@1464183820:environment:test")
+  ]|if length==1 then "TEST_MATCH" else "REVIEW" end' iam get-role --role-name "$role"
+report shared.managed_policies '.AttachedPolicies|arrays|{count:length,broad:any(.[];.PolicyName=="PowerUserAccess" or .PolicyName=="AdministratorAccess")}' iam list-attached-role-policies --role-name "$role"
+report shared.inline_policies '.PolicyNames|arrays|length' iam list-role-policies --role-name "$role"
 for region in us-east-2 us-east-1; do
   report "$region.tagged_test_resources" '.ResourceTagMappingList|arrays|length' resourcegroupstaggingapi get-resources --tag-filters Key=environment,Values=test Key=app,Values=acquiring-simulator
 done
@@ -59,9 +64,9 @@ report backend.sse 'if [.ServerSideEncryptionConfiguration.Rules[].ApplyServerSi
 report backend.private '.PublicAccessBlockConfiguration|if .BlockPublicAcls and .BlockPublicPolicy and .IgnorePublicAcls and .RestrictPublicBuckets then "BLOCKED" else "CHECK" end' s3api get-public-access-block "${s3[@]}"
 report backend.owner 'if [.OwnershipControls.Rules[].ObjectOwnership]==["BucketOwnerEnforced"] then "ENFORCED" else "CHECK" end' s3api get-bucket-ownership-controls "${s3[@]}"
 report backend.lifecycle '.Rules|arrays|length' s3api get-bucket-lifecycle-configuration "${s3[@]}"
-report backend.principal_filter '[.Policy|fromjson|.Statement[]|select(.Sid=="DenyPrincipalsOutsideTheApprovedSet")|.Condition.StringNotEquals["aws:PrincipalArn"]]|if length==1 and (.[0]|type)=="array" then .[0]|{foundation:(index("arn:aws:iam::650251690024:role/github-oidc-foundation")!=null),application:(index("arn:aws:iam::650251690024:role/github-oidc-application")!=null)} else "REVIEW" end' s3api get-bucket-policy "${s3[@]}"
+report backend.principal_filter '[.Policy|fromjson|.Statement[]|select(.Sid=="DenyPrincipalsOutsideTheApprovedSet")|.Condition.StringNotEquals["aws:PrincipalArn"]]|if length==1 and (.[0]|type)=="array" then .[0]|{shared:(index("arn:aws:iam::650251690024:role/github-oidc")!=null)} else "REVIEW" end' s3api get-bucket-policy "${s3[@]}"
 for group in legacy foundation application; do
-  key="env/test/$group/terraform.tfstate"
+  key="env/test/terraform.tfstate-$group"
   if [[ $group == legacy ]]; then key=env/test/terraform.tfstate; fi
   summary=$(read_json s3api list-object-versions "${s3[@]}" --prefix "$key" --no-paginate |
     jq -ce --arg k "$key" '

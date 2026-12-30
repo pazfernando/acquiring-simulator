@@ -54,8 +54,8 @@ jobs:
       TF_STATE_REGION: ${{ vars.TEST_TF_STATE_REGION }}
       BASE_DOMAIN: ${{ vars.TEST_BASE_DOMAIN }}
       DNS_ZONE_ID: ${{ vars.TEST_DNS_ZONE_ID }}
-      AWS_ROLE_ARN: ${{ (inputs.group == 'foundation') && vars.TEST_FOUNDATION_AWS_ROLE_ARN || vars.TEST_AWS_ROLE_ARN }}
-      TF_STATE_KEY: ${{ (inputs.group == 'foundation') && vars.TEST_FOUNDATION_TF_STATE_KEY || vars.TEST_TF_STATE_KEY }}
+      AWS_ROLE_ARN: ${{ vars.TEST_AWS_ROLE_ARN }}
+      TF_STATE_KEY: ${{ vars.TEST_TF_STATE_KEY }}-${{ inputs.group }}
       DELIVERY_GROUP: ${{ inputs.group }}
       OPERATION: teardown
       TARGET: test
@@ -67,7 +67,7 @@ jobs:
       AWS_DEFAULT_OUTPUT: json
       ROOT_NAME: ${{ (inputs.group == 'foundation') && 'foundation' || 'stack' }}
       TF_VAR_aws_account_id: ${{ vars.TEST_AWS_ACCOUNT_ID }}
-      TF_VAR_aws_role_arn: ${{ (inputs.group == 'foundation') && vars.TEST_FOUNDATION_AWS_ROLE_ARN || vars.TEST_AWS_ROLE_ARN }}
+      TF_VAR_aws_role_arn: ${{ vars.TEST_AWS_ROLE_ARN }}
       TF_VAR_aws_region: ${{ vars.TEST_AWS_REGION }}
       TF_VAR_base_domain: ${{ vars.TEST_BASE_DOMAIN }}
       TF_VAR_dns_zone_id: ${{ vars.TEST_DNS_ZONE_ID }}
@@ -76,7 +76,7 @@ jobs:
       TF_VAR_target: test
       TF_VAR_environment: test
       TF_VAR_state_bucket_arn: arn:aws:s3:::${{ vars.TEST_TF_STATE_BUCKET }}
-      TF_VAR_state_key: ${{ (inputs.group == 'foundation') && vars.TEST_FOUNDATION_TF_STATE_KEY || vars.TEST_TF_STATE_KEY }}
+      TF_VAR_state_key: ${{ vars.TEST_TF_STATE_KEY }}-${{ inputs.group }}
       TF_VAR_state_region: ${{ vars.TEST_TF_STATE_REGION }}
       TF_VAR_run_id: ${{ github.run_id }}
       TF_VAR_attempt: ${{ github.run_attempt }}

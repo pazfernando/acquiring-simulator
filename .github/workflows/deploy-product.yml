@@ -92,7 +92,7 @@ jobs:
       BASE_DOMAIN: ${{ vars.TEST_BASE_DOMAIN }}
       DNS_ZONE_ID: ${{ vars.TEST_DNS_ZONE_ID }}
       AWS_ROLE_ARN: ${{ vars.TEST_AWS_ROLE_ARN }}
-      TF_STATE_KEY: ${{ vars.TEST_TF_STATE_KEY }}
+      TF_STATE_KEY: ${{ vars.TEST_TF_STATE_KEY }}-application
       DELIVERY_GROUP: application
       OPERATION: install
       TARGET: test
@@ -113,7 +113,7 @@ jobs:
       TF_VAR_target: test
       TF_VAR_environment: test
       TF_VAR_state_bucket_arn: arn:aws:s3:::${{ vars.TEST_TF_STATE_BUCKET }}
-      TF_VAR_state_key: ${{ vars.TEST_TF_STATE_KEY }}
+      TF_VAR_state_key: ${{ vars.TEST_TF_STATE_KEY }}-application
       TF_VAR_state_region: ${{ vars.TEST_TF_STATE_REGION }}
       TF_VAR_run_id: ${{ github.run_id }}
       TF_VAR_attempt: ${{ github.run_attempt }}

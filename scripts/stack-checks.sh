@@ -807,7 +807,7 @@ foundation_ready() {
 # Read-only exception for the Foundation teardown reviewer; never grant this
 # permission in the opposite direction. No cross-state Terraform data source.
 require_empty_application() {
-  local key=env/test/application/terraform.tfstate
+  local key=env/test/terraform.tfstate-application
   state_api list-objects-v2 --prefix "$key" --no-paginate |
     jq -es --arg key "$key" 'length==1 and (.[0] | .IsTruncated==false and
       .NextToken==null and [.Contents[].Key]==[$key])'

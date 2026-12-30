@@ -167,8 +167,8 @@ TF
 )
 echo 'provider-free local indirection, child references and collection masks passed'
 export TARGET=test OPERATION=INSTALL AWS_REGION=us-east-2 AWS_ACCOUNT_ID=650251690024
-export TF_STATE_KEY=env/test/application/terraform.tfstate TF_STATE_REGION=us-east-1 TF_STATE_BUCKET=acq-sim-tfstate-650251690024-us-east-1-an
-export AWS_ROLE_ARN=arn:aws:iam::650251690024:role/github-oidc-application DNS_ZONE_ID=Z04859459S1V8RXNLR90 BASE_DOMAIN=test.acq-sim.cloudio.click
+export TF_STATE_KEY=env/test/terraform.tfstate-application TF_STATE_REGION=us-east-1 TF_STATE_BUCKET=acq-sim-tfstate-650251690024-us-east-1-an
+export AWS_ROLE_ARN=arn:aws:iam::650251690024:role/github-oidc DNS_ZONE_ID=Z04859459S1V8RXNLR90 BASE_DOMAIN=test.acq-sim.cloudio.click
 export TF_VAR_candidate="1:2:$(printf '%064d' 1)"
 export GITHUB_WORKSPACE=/tmp RUNNER_TEMP=/tmp GITHUB_STEP_SUMMARY=/tmp/summary
 work=/tmp/direct-bundle
@@ -187,7 +187,7 @@ jq -n --arg p "$prefix" '
   ($demo+{WS_API_AUDIENCE:"acq-test-observation",OAUTH_AUDIENCE_CONSOLE:"acq-test-console"}) as $client |
   ($common+$demo+$tables+{ACL_SUBJECT:($role+"acl"),CONSOLE_SUBJECT:($role+"console-api")}) as $rest |
   {acl:($rest+{BOUNDARY:($p+"acl"),BOOT_INSTANCE_ID:($p+"acl"),SERVICE_DOMAIN:("acl."+env.BASE_DOMAIN),SERVICE_API_ID:"acl",
-      VERSION_READER:("arn:aws:sts::"+env.AWS_ACCOUNT_ID+":assumed-role/github-oidc-application/terraform-test-plan"),
+      VERSION_READER:("arn:aws:sts::"+env.AWS_ACCOUNT_ID+":assumed-role/github-oidc/terraform-test-plan"),
       TEST_ACL_FQDN:("processor."+env.BASE_DOMAIN),ENABLE_LIVE_TRACE:"true"}),
    processor:($rest+{BOUNDARY:($p+"processor"),BOOT_INSTANCE_ID:($p+"processor"),SERVICE_DOMAIN:("processor."+env.BASE_DOMAIN),
       SERVICE_API_ID:"processor",MASTERCARD_FUNCTION:($fn+"network:test"),ISSUER_KEY_ARN:$key}),
@@ -1014,7 +1014,7 @@ aws() {
   [[ -f /tmp/federated ]] || exit 1
   local owner=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   case "$1 $2" in
-    "sts get-caller-identity") jq -n '{Account:env.AWS_ACCOUNT_ID,Arn:("arn:aws:sts::"+env.AWS_ACCOUNT_ID+":assumed-role/github-oidc-application/terraform-test-plan")}' ;;
+    "sts get-caller-identity") jq -n '{Account:env.AWS_ACCOUNT_ID,Arn:("arn:aws:sts::"+env.AWS_ACCOUNT_ID+":assumed-role/github-oidc/terraform-test-plan")}' ;;
     "route53 get-hosted-zone") jq -n '{HostedZone:{Id:("/hostedzone/"+env.DNS_ZONE_ID),Name:env.BASE_DOMAIN,Config:{PrivateZone:false}}}' ;;
     "s3api get-bucket-location") if [[ $* == *--query* ]]; then echo None; else echo '{"LocationConstraint":null}'; fi ;;
     "s3api get-bucket-acl"|"s3api list-buckets")

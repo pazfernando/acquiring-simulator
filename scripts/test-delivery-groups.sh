@@ -48,23 +48,23 @@ for group in foundation application; do
   export TF_VAR_environment=test TF_VAR_aws_region=$AWS_REGION TF_VAR_aws_account_id=$AWS_ACCOUNT_ID
   export TF_VAR_base_domain=$BASE_DOMAIN TF_VAR_dns_zone_id=$DNS_ZONE_ID
   export TF_VAR_state_bucket_arn=arn:aws:s3:::acq-sim-tfstate-650251690024-us-east-1-an
-  export TF_VAR_aws_role_arn=arn:aws:iam::650251690024:role/github-oidc-$group
-  export TF_VAR_state_key=env/test/$group/terraform.tfstate
+  export TF_VAR_aws_role_arn=arn:aws:iam::650251690024:role/github-oidc
+  export TF_VAR_state_key=env/test/terraform.tfstate-$group
   terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color > "$tmp/out"
 done
 if TF_VAR_state_key=env/test/terraform.tfstate terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color > "$tmp/out" 2>&1; then exit 1; fi
 grep -q 'scoped TEST key' "$tmp/out"
 echo '2 target plans and legacy key rejection passed'
-# The loop above ends on Application. Reject the Foundation key or role in
+# The loop above ends on Application. Reject the Foundation key or an unpinned role in
 # isolation, including differences Actions expressions compare case-insensitively.
-for bad in TF_VAR_state_region=US-EAST-1 TF_VAR_state_key=env/test/foundation/terraform.tfstate TF_VAR_aws_region=us-east-1 \
-    TF_VAR_aws_role_arn=arn:aws:iam::650251690024:role/github-oidc-foundation TF_VAR_dns_zone_id=ZOTHER \
-    TF_VAR_aws_role_arn=arn:aws:iam::650251690024:role/github-oidc-Application; do
+for bad in TF_VAR_state_region=US-EAST-1 TF_VAR_state_key=env/test/terraform.tfstate-foundation TF_VAR_aws_region=us-east-1 \
+    TF_VAR_aws_role_arn=arn:aws:iam::650251690024:role/unexpected TF_VAR_dns_zone_id=ZOTHER \
+    TF_VAR_aws_role_arn=arn:aws:iam::650251690024:role/GitHub-OIDC; do
   if env "$bad" terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color > "$tmp/out" 2>&1; then exit 1; fi
   grep -Eq 'Wrong TEST account|Expected us-east-2' "$tmp/out"
 done
-if TF_VAR_state_key=env/test/foundation/terraform.tfstate \
-    TF_VAR_aws_role_arn=arn:aws:iam::650251690024:role/github-oidc-foundation \
+if TF_VAR_state_key=env/test/terraform.tfstate-application \
+    TF_VAR_delivery_group=foundation TF_VAR_aws_role_arn=arn:aws:iam::650251690024:role/github-oidc \
     terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color > "$tmp/out" 2>&1; then exit 1; fi
 grep -q 'Wrong TEST account' "$tmp/out"
 echo '7 wrong-target plans rejected'
@@ -136,7 +136,7 @@ echo '16 lifecycle selection plans passed'
 mkdir "$tmp/proof"
 proof=$tmp/proof
 cat > "$proof/caller.json" <<'JSON'
-{"Account":"650251690024","Arn":"arn:aws:sts::650251690024:assumed-role/github-oidc-application/terraform-test-plan"}
+{"Account":"650251690024","Arn":"arn:aws:sts::650251690024:assumed-role/github-oidc/terraform-test-plan"}
 JSON
 jq -n '{id:("/hostedzone/"+env.DNS_ZONE_ID),name:(env.BASE_DOMAIN+"."),private:false}' > "$proof/zone.json"
 echo '{"cloudwatchRoleArn":"arn:aws:iam::650251690024:role/demo-logs"}' > "$proof/gateway.json"
@@ -165,15 +165,16 @@ for change in 'zone:.private=true' 'zone:.name="other.example."' 'zone:.id="/hos
 done
 # Foundation initially verifies the caller and regional prerequisite before storage reads.
 foundation_gate() {
-  TF_VAR_delivery_group=foundation TF_VAR_state_key=env/test/foundation/terraform.tfstate \
-    TF_VAR_aws_role_arn=arn:aws:iam::650251690024:role/github-oidc-foundation \
+  TF_VAR_delivery_group=foundation TF_VAR_state_key=env/test/terraform.tfstate-foundation \
+    TF_VAR_aws_role_arn=arn:aws:iam::650251690024:role/github-oidc \
     terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color \
       -var="caller_file=$proof/caller.json" "$@" > "$tmp/proof.log" 2>&1
 }
 gate_arg="-var=gateway_file=$proof/gateway.json"
+sed -i 's@/github-oidc/@/unexpected/@' "$proof/caller.json"
 if foundation_gate "$gate_arg"; then exit 1; fi
 grep -q 'Unexpected STS account' "$tmp/proof.log"
-sed -i 's/github-oidc-application/github-oidc-foundation/' "$proof/caller.json"
+sed -i 's@/unexpected/@/github-oidc/@' "$proof/caller.json"
 foundation_gate "$gate_arg"
 if foundation_gate; then exit 1; fi
 grep -q 'Missing or invalid regional' "$tmp/proof.log"
@@ -225,8 +226,8 @@ def inventory(root):
     assert "use_lockfile = true" in text and "encrypt      = true" in text
     assert "terraform_remote_state" not in text
     group="application" if root=="stack" else "foundation"
-    assert f'env/test/{group}/terraform.tfstate' in text
-    assert f'github-oidc-{group}' in text
+    assert f'env/test/terraform.tfstate-{group}' in text
+    assert 'role/github-oidc"' in text
     assert not set(re.findall(r'var\.(\w+)',text))-set(re.findall(r'variable "(\w+)"',text))
     def managed(body,prefix=""):
         return {prefix+t+"."+n for t,n in re.findall(r'(?m)^resource "(\w+)" "(\w+)"',body)}
@@ -296,11 +297,8 @@ for w,job,group in [(foundation,'foundation','foundation'),(writer,'plan','appli
         name={"TF_STATE_REGION":"state_region","TF_STATE_BUCKET":"state_bucket_arn","TF_STATE_KEY":"state_key"}.get(key,key.lower())
         prefix="arn:aws:s3:::" if key=="TF_STATE_BUCKET" else ""
         binding="${{ vars.TEST_"+key+" }}"
-        if key in ('AWS_ROLE_ARN','TF_STATE_KEY'):
-            if job=='foundation':
-                binding="${{ vars.TEST_FOUNDATION_"+key+" }}"
-            if job=='remove':
-                binding="${{ (inputs.group == 'foundation') && vars.TEST_FOUNDATION_"+key+" || vars.TEST_"+key+" }}"
+        if key=='TF_STATE_KEY':
+            binding += '-'+group
         assert e[key]==binding and e['TF_VAR_'+name]==prefix+binding,(job,key)
     assert ' -target' not in w and 'continue-on-error:' not in w
     assert w.index("Verify target")<w.index("aws-actions/configure-aws-credentials@")<w.index("./.github/actions/backend")<w.index("terraform init -input=false -lockfile=readonly")

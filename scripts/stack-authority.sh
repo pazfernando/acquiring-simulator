@@ -26,8 +26,8 @@ esac
 if [[ $TARGET == test ]]; then
   [[ $GITHUB_REF == refs/heads/main ]]
   [[ $DELIVERY_GROUP == foundation || $DELIVERY_GROUP == application ]]
-  [[ $AWS_ACCOUNT_ID == 650251690024 && $AWS_ROLE_ARN == "arn:aws:iam::650251690024:role/github-oidc-$DELIVERY_GROUP" ]]
-  [[ $AWS_REGION == us-east-2 && $TF_STATE_REGION == us-east-1 && $TF_STATE_KEY == "env/test/$DELIVERY_GROUP/terraform.tfstate" ]]
+  [[ $AWS_ACCOUNT_ID == 650251690024 && $AWS_ROLE_ARN == "arn:aws:iam::650251690024:role/github-oidc" ]]
+  [[ $AWS_REGION == us-east-2 && $TF_STATE_REGION == us-east-1 && $TF_STATE_KEY == "env/test/terraform.tfstate-$DELIVERY_GROUP" ]]
   [[ $TF_STATE_BUCKET == acq-sim-tfstate-650251690024-us-east-1-an && $DNS_ZONE_ID == Z04859459S1V8RXNLR90 ]]
 else
   [[ $GITHUB_REF =~ ^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]

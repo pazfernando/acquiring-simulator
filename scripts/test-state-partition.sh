@@ -51,7 +51,7 @@ echo 'Offline partition, six refusal cases and recovery passed'
 # Exercise the destructive workflow's reverse dependency guard.
 export TARGET=test OPERATION=TEARDOWN AWS_REGION=us-east-2 AWS_ACCOUNT_ID=650251690024
 export TF_STATE_REGION=us-east-1 TF_STATE_BUCKET=mock-backend work="$tmp"
-export key=env/test/application/terraform.tfstate
+export key=env/test/terraform.tfstate-application
 aws() {
   [[ $1 == s3api ]]
   case "$2" in

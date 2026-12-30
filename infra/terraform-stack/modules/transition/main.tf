@@ -58,7 +58,7 @@ output "fields" {
   ])
   precondition {
     condition = try(contains(["before", "previous", "collision", "plan", "current", "after"], var.phase) &&
-      local.key == "env/test/${var.delivery_group}/terraform.tfstate" &&
+      local.key == "env/test/terraform.tfstate-${var.delivery_group}" &&
       (local.versioned || (var.operation == "install" && contains(["", "{}"], trimspace(file("${local.d}/versioning.json"))))) &&
       local.meta.ServerSideEncryption == "AES256" && local.meta.ContentLength == local.size && local.size > 0 &&
       local.meta.ETag == local.head.ETag && local.head.ContentLength == local.size &&
@@ -125,7 +125,7 @@ output "fields" {
   precondition {
     condition = !(local.teardown && local.foundation && contains(["before", "current"], var.phase)) || try(
       local.listing.IsTruncated == false && !can(local.listing.NextToken) &&
-      one(local.listing.Contents).Key == "env/test/application/terraform.tfstate" &&
+      one(local.listing.Contents).Key == "env/test/terraform.tfstate-application" &&
       jsondecode(file("${local.d}/application.meta")).ServerSideEncryption == "AES256" &&
       local.app.version == 4 && local.app.lineage != local.s.lineage && length(local.app.lineage) > 0 &&
       local.app.serial >= 0 && can(concat([], local.app.resources)) &&

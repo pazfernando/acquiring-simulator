@@ -17,11 +17,11 @@ runs:
     - name: Require unlocked Application listing
       if: env.DELIVERY_GROUP == 'foundation' && env.OPERATION == 'teardown' && inputs.phase != 'after'
       shell: bash
-      run: aws s3api list-objects-v2 --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --prefix env/test/application/terraform.tfstate --no-paginate --output json > "$RUNNER_TEMP/direct-bundle/application.list" 2>/dev/null
+      run: aws s3api list-objects-v2 --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --prefix env/test/terraform.tfstate-application --no-paginate --output json > "$RUNNER_TEMP/direct-bundle/application.list" 2>/dev/null
     - name: Require empty Application resources
       if: env.DELIVERY_GROUP == 'foundation' && env.OPERATION == 'teardown' && inputs.phase != 'after'
       shell: bash
-      run: aws s3api get-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key env/test/application/terraform.tfstate "$RUNNER_TEMP/direct-bundle/application.raw" --output json > "$RUNNER_TEMP/direct-bundle/application.meta" 2>/dev/null
+      run: aws s3api get-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key env/test/terraform.tfstate-application "$RUNNER_TEMP/direct-bundle/application.raw" --output json > "$RUNNER_TEMP/direct-bundle/application.meta" 2>/dev/null
     - name: Read scoped state
       env:
         PHASE: ${{ inputs.phase }}

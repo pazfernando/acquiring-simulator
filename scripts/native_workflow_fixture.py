@@ -28,7 +28,7 @@ class WriterFixture:
         self.foundation = self.group == "foundation"
         self.root = "foundation" if self.foundation else "stack"
         self.steps = steps_for("deploy-foundation", "foundation") if self.foundation else steps_for("terraform", "plan")
-        self.key = f"env/test/{self.group}/terraform.tfstate"
+        self.key = f"env/test/terraform.tfstate-{self.group}"
         self.env = dict(PATH=os.environ["PATH"], HOME=str(self.base), CHECKPOINT_DISABLE="1",
                         TF_VAR_delivery_group=self.group, TF_VAR_operation="foundation" if self.foundation else "install",
                         TF_VAR_receipts=str(self.work), TF_VAR_revision="a"*40, TF_VAR_state_key=self.key,

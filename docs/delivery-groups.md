@@ -11,16 +11,34 @@ Verify both the external backend default and the state objects. If either uses K
 
 Keep the existing account, public zone and environment pins (TEST_AWS_ACCOUNT_ID, TEST_AWS_REGION us-east-2, TEST_BASE_DOMAIN, TEST_DNS_ZONE_ID, TEST_TF_STATE_BUCKET and TEST_TF_STATE_REGION us-east-1). Preserve default workspace, owner-enforced private S3, encryption, version history, native .tflock, no lifecycle expiry of state or locks. Require versioning for Foundation and teardown. Both encrypted state objects must exist, including separately initialized empty states with distinct UUID lineages for a clean environment. Do not assume a reported teardown proves either AWS or state is empty.
 
-| Repository variable | Required value in the pinned account |
-|---|---|
-| TEST_FOUNDATION_AWS_ROLE_ARN | ARN of github-oidc-foundation |
-| TEST_FOUNDATION_TF_STATE_KEY | env/test/foundation/terraform.tfstate |
-| TEST_AWS_ROLE_ARN | ARN of github-oidc-application |
-| TEST_TF_STATE_KEY | env/test/application/terraform.tfstate |
+### Shared TEST role and suffixed state keys — owner decision, 2026-12-30
 
-Do not use the previous shared PowerUser role. Have an IAM administrator verify separate trusts bound to the repository, audience sts.amazonaws.com, protected main, test Environment and permitted workflow identity via a supported customized OIDC subject. Constrain teardown to its reviewed caller. An environment-only subject cannot isolate workflows. Verify actual emitted subjects and deny cross-role assumption before activation. Retain required reviewers, no admin bypass, pinned actions and branch protection. Protect workflow, registry and module edits with review. Restrict PassRole by exact role and destination service.
+Keep the existing repository variables. Both groups use TEST_AWS_ROLE_ARN
+(role github-oidc), TEST_TF_STATE_BUCKET and TEST_TF_STATE_KEY. The latter
+is a **base**, not a destination. Append the lowercase delivery group:
 
-Grant each role only its own state object/history, lock create/read/delete and required bucket metadata/list operations. No state delete. Only for Foundation teardown, allow read of the Application state and lock listing to prove absence; treat as confidential and remove the exception afterward. No Application access to Foundation state. Permit Foundation named SSM writes/reads and tagging for /acq-sim/test/foundation/v1 and /acq-sim/test/foundation/origin. Application may GetParameter only on these exact names with necessary decryption, no recursive reads or writes. Give both the required read-only probes (ACM, API Gateway account, ECS task/service, DynamoDB DescribeTable, CloudFront, S3, Route 53 and STS). Scope writes by the matrix, including exact alias names and UI object keys; explicitly deny Application bucket control, SSM mutation, shared IAM/policy mutation, Keycloak, table administration, VPC, RDS, ACM and distribution writes. Do not grant arbitrary IAM policy escalation. Verify allowed and denied calls before use.
+| Group | State key | Lock |
+|---|---|---|
+| Foundation | env/test/terraform.tfstate-foundation | env/test/terraform.tfstate-foundation.tflock |
+| Application | env/test/terraform.tfstate-application | env/test/terraform.tfstate-application.tflock |
+
+Never write the unsuffixed legacy key or copy its lineage to either group.
+Do not create extra variables, deployment roles or buckets. Recheck the
+actual suffixed keys and their histories before initialising: a previous
+inventory of directory-style paths does not establish their absence.
+
+The shared role has the combined permissions of the two groups. The
+separation is enforced by workflow admission, exact HCL key checks and the
+resource matrix, **not by separate AWS identities**. Keep the protected
+main branch, TEST Environment approval, group-specific confirmation and
+single-writer concurrency. Verify the OIDC provider, audience sts.amazonaws.com
+and exact immutable repository subject for environment test. Inspect all
+trust statements privately, including legacy or wildcard grants. Do not
+change the repository-wide subject template or grant additional PowerUser
+access. Check effective permissions, including role passing by exact role
+and service, the two state objects and histories, and only their own locks
+for deletion. Restrict access to the two Foundation parameters and reviewed
+resources. Never use the historical permission supplement as a bootstrap.
 
 Validate the account-wide API Gateway CloudWatch Logs role in Ohio separately. If unset, an account owner must first review/create a role trusted by apigateway.amazonaws.com with the AWS API Gateway push-to-CloudWatch logs policy and configure the regional account once. Never replace another product's setting. Both workflows stop on absent ARN; presence alone cannot prove effective delivery. No automatic account mutation.
 
@@ -125,7 +143,7 @@ On a scope mismatch, incomplete checkout or altered policy, stop. Do not edit th
 
 This is an operator procedure, not a workflow step. No remote writes are authorized by this document.
 
-1. Freeze all writers and retries. Disable legacy access before enabling either new writer. Confirm account, region, bucket, key, protected revision, lock absence and versioning. Privately back up env/test/terraform.tfstate and any destinations, recording VersionId, ETag, SHA-256, Terraform/provider versions, serial, lineage and physical-resource inventory. Keep encrypted, offline, access-limited copies and rehearse recovery. Never upload state to CI. Stop on unknown ownership, failed writes, deposed/tainted instances, locks or nonempty destinations.
+1. Freeze all writers and retries. Disable the legacy workflow's access to the unsuffixed key before enabling the new workflows. Confirm account, region, bucket, key, protected revision, lock absence and versioning. Privately back up env/test/terraform.tfstate and any destinations, recording VersionId, ETag, SHA-256, Terraform/provider versions, serial, lineage and physical-resource inventory. Keep encrypted, offline, access-limited copies and rehearse recovery. Never upload state to CI. Stop on unknown ownership, failed writes, deposed/tainted instances, locks or nonempty destinations.
 2. Reconcile actual AWS IDs, aliases, KMS keys, object versions, pending deletions and orphaned resources with state. For a partial environment classify **only present instances**. Do not manufacture missing resources or assume an empty state means an empty account. Reconcile imports separately with owner review; no ordinary install until known clean.
 3. Work offline on disposable encrypted copies, Terraform 1.17.2 local backend only, no cloud credentials. Use terraform state list and the exact ownership.json registry (remove the instance suffix for lookup). Move each managed instance including quoted keys from working.tfstate with terraform state mv -state=working.tfstate -state-out=foundation.tfstate ADDRESS ADDRESS or the corresponding application.tfstate. Preserve whole instance keys, module labels and provider aliases. No wholesale module move for console or observability. Never copy the original twice as two writable destinations. Require zero unmanaged leftovers among managed instances, distinct destination lineages, and disjoint inventories whose exact union including IDs equals the original. Data reads and root outputs are recomputed, not duplicated bindings.
 4. A legacy state has no SSM publications. Treat bootstrap as a **separately reviewed** additive change, not a migration apply. Review Foundation plan without refresh first: only the two declared parameters may be new on a complete legacy deployment. Preserve the existing random password, exact issuer key, DNS and bucket names. Any other create, update, deletion or replacement stops migration. Incomplete deployments require an explicit inventory of missing resources and a separate completion plan. Validate Application against the matching contract and original verified bundle. No guessed passwords, state edits or silent imports.

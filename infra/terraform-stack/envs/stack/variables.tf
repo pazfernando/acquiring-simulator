@@ -21,7 +21,7 @@ variable "state_bucket_arn" {
 
 variable "state_key" {
   validation {
-    condition     = var.environment == "test" && var.state_key == "env/test/application/terraform.tfstate" && var.aws_role_arn == "arn:aws:iam::650251690024:role/github-oidc-application"
+    condition     = var.environment == "test" && var.state_key == "env/test/terraform.tfstate-application" && var.aws_role_arn == "arn:aws:iam::650251690024:role/github-oidc"
     error_message = "Only the pinned TEST application state and writer are enabled."
   }
   description = "Exact default workspace key configured in the backend."

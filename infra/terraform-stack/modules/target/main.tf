@@ -92,8 +92,8 @@ output "environment" {
       var.base_domain == "test.acq-sim.cloudio.click" &&
       var.dns_zone_id == "Z04859459S1V8RXNLR90" &&
       var.state_region == "us-east-1" &&
-      var.state_key == "env/test/${var.delivery_group}/terraform.tfstate" &&
-      var.aws_role_arn == "arn:aws:iam::650251690024:role/github-oidc-${var.delivery_group}"
+      var.state_key == "env/test/terraform.tfstate-${var.delivery_group}" &&
+      var.aws_role_arn == "arn:aws:iam::650251690024:role/github-oidc"
     )
     error_message = "Wrong TEST account, domain, zone, backend region or mismatched writer and state."
   }
@@ -128,7 +128,7 @@ output "environment" {
   }
 
   precondition {
-    condition = var.environment == "test" ? contains(["env/test/foundation/terraform.tfstate", "env/test/application/terraform.tfstate"], var.state_key) : (
+    condition = var.environment == "test" ? contains(["env/test/terraform.tfstate-foundation", "env/test/terraform.tfstate-application"], var.state_key) : (
       length("${var.state_key}.tflock") <= 1024 &&
       alltrue([
         for segment in split("/", var.state_key) :

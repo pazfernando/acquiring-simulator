@@ -20,7 +20,7 @@ MODULES = ROOT / "infra/terraform-stack/modules"
 SHA = "a" * 40
 REPO = "pazfernando/acquiring-simulator"
 ACCOUNT = "650251690024"
-KEY = "env/test/application/terraform.tfstate"
+KEY = "env/test/terraform.tfstate-application"
 
 
 def archive(files):
@@ -53,7 +53,7 @@ class NativeDelivery(unittest.TestCase):
         values = dict(receipts=str(self.work), event_path=self.env["GITHUB_EVENT_PATH"], environment="test",
                       revision=SHA, checkout=SHA, operation="install", delivery_group="application",
                       aws_account_id=ACCOUNT, aws_region="us-east-2", base_domain="test.acq-sim.cloudio.click",
-                      aws_role_arn=f"arn:aws:iam::{ACCOUNT}:role/github-oidc-application",
+                      aws_role_arn=f"arn:aws:iam::{ACCOUNT}:role/github-oidc",
                       dns_zone_id="Z04859459S1V8RXNLR90", state_key=KEY, state_region="us-east-1",
                       state_bucket_arn=f"arn:aws:s3:::acq-sim-tfstate-{ACCOUNT}-us-east-1-an",
                       event="workflow_run", workflow_ref=REPO+"/.github/workflows/deploy-product.yml@refs/heads/main")

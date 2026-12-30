@@ -54,8 +54,8 @@ reject() {
 }
 for path in foundation:FOUNDATION application:INSTALL foundation:TEARDOWN application:TEARDOWN; do
   export DELIVERY_GROUP=${path%:*} OPERATION=${path#*:}
-  export AWS_ROLE_ARN="arn:aws:iam::$AWS_ACCOUNT_ID:role/github-oidc-$DELIVERY_GROUP"
-  export TF_STATE_KEY="env/test/$DELIVERY_GROUP/terraform.tfstate"
+  export AWS_ROLE_ARN="arn:aws:iam::$AWS_ACCOUNT_ID:role/github-oidc"
+  export TF_STATE_KEY="env/test/terraform.tfstate-$DELIVERY_GROUP"
   export GITHUB_EVENT_NAME=workflow_dispatch CONFIRM="DELETE test $DELIVERY_GROUP ALL DATA NO NEW BACKUPS"
   case $OPERATION in
     FOUNDATION) export caller=deploy-foundation.yml ;;
@@ -65,7 +65,7 @@ for path in foundation:FOUNDATION application:INSTALL foundation:TEARDOWN applic
   export GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/$caller@$GITHUB_REF"
   echo '{"inputs":{"ci_run":"2","ci_attempt":"1"}}' > "$GITHUB_EVENT_PATH"
   bash scripts/stack-authority.sh
-  for b in fault=branch fault=approval TARGET=prod TF_STATE_KEY=env/test/terraform.tfstate AWS_ROLE_ARN=arn:aws:iam::650251690024:role/github-oidc GITHUB_RUN_ATTEMPT=2; do
+  for b in fault=branch fault=approval TARGET=prod TF_STATE_KEY=env/test/terraform.tfstate AWS_ROLE_ARN=arn:aws:iam::650251690024:role/unexpected GITHUB_RUN_ATTEMPT=2; do
     reject env "$b"
   done
   if [[ $DELIVERY_GROUP == foundation ]]; then reject env fault=ci; fi
@@ -135,7 +135,7 @@ simulate() {
   if grep -q 'writes=true' "$RUNNER_TEMP/result"; then echo apply > "$RUNNER_TEMP/writes"; fi
 }
 for group in application foundation; do
-  export TF_VAR_delivery_group="$group" TF_VAR_state_key="env/test/$group/terraform.tfstate"
+  export TF_VAR_delivery_group="$group" TF_VAR_state_key="env/test/terraform.tfstate-$group"
   jq -n --argjson size "$size" '{Versions:[{Key:env.TF_VAR_state_key,ETag:"etag",VersionId:"one",IsLatest:true,Size:$size}]}' > "$work/before.raw.history"
   for suffix in raw raw.size raw.meta raw.history; do cp "$work/before.$suffix" "$work/current.$suffix"; done
   faults=(none cross replace tamper noop restored modified)
@@ -148,8 +148,8 @@ for group in application foundation; do
   git sparse-checkout set --no-cone '/*' "!/$selected/protection_override.tf.json"
   for fault in "${faults[@]}"; do
     rm -f "$RUNNER_TEMP/writes" "$work/review.tfplan" "$work/collision.json"
-    jq -n '{IsTruncated:false,Contents:([{Key:"env/test/application/terraform.tfstate"}]+
-      (if env.fault=="lock" then [{Key:"env/test/application/terraform.tfstate.tflock"}] else [] end))}' > "$work/application.list"
+    jq -n '{IsTruncated:false,Contents:([{Key:"env/test/terraform.tfstate-application"}]+
+      (if env.fault=="lock" then [{Key:"env/test/terraform.tfstate-application.tflock"}] else [] end))}' > "$work/application.list"
     jq '.lineage="22345678-1234-1234-1234-123456789abc"' "$work/before.raw" > "$work/application.raw"
     jq '.resources=[{mode:"managed",instances:[{}]}]' "$work/application.raw" > "$work/populated"
     if [[ $fault == populated ]]; then cp "$work/populated" "$work/application.raw"; fi

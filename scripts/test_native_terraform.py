@@ -225,10 +225,10 @@ terraform() { probe; }
         shutil.copy(ROOT / "infra/terraform-stack/modules/target/main.tf", root)
         env = dict(PATH=os.environ["PATH"], HOME=str(self.base), CHECKPOINT_DISABLE="1",
                    TF_VAR_environment="test", TF_VAR_aws_account_id="650251690024",
-                   TF_VAR_aws_role_arn="arn:aws:iam::650251690024:role/github-oidc-application",
+                   TF_VAR_aws_role_arn="arn:aws:iam::650251690024:role/github-oidc",
                    TF_VAR_state_bucket_arn="arn:aws:s3:::acq-sim-tfstate-650251690024-us-east-1-an",
                    TF_VAR_delivery_group="application", TF_VAR_state_region="us-east-1",
-                   TF_VAR_state_key="env/test/application/terraform.tfstate", TF_VAR_aws_region="us-east-2",
+                   TF_VAR_state_key="env/test/terraform.tfstate-application", TF_VAR_aws_region="us-east-2",
                    TF_VAR_base_domain="test.acq-sim.cloudio.click", TF_VAR_dns_zone_id="Z04859459S1V8RXNLR90",
                    TF_VAR_reviewed_event=str(self.work / "event"), TF_VAR_reviewed_sha=self.sha)
         user = dict(type="User", id=7, login="reviewer")

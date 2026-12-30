@@ -4,7 +4,7 @@ mock_provider "aws" {
   mock_data "aws_caller_identity" {
     defaults = {
       account_id = "650251690024"
-      arn        = "arn:aws:sts::650251690024:assumed-role/github-oidc-application/terraform-test-plan"
+      arn        = "arn:aws:sts::650251690024:assumed-role/github-oidc/terraform-test-plan"
     }
   }
   mock_data "aws_route53_zone" {
@@ -67,13 +67,13 @@ override_data {
 variables {
   environment       = "test"
   aws_account_id    = "650251690024"
-  aws_role_arn      = "arn:aws:iam::650251690024:role/github-oidc-application"
+  aws_role_arn      = "arn:aws:iam::650251690024:role/github-oidc"
   aws_region        = "us-east-2"
   base_domain       = "test.acq-sim.cloudio.click"
   dns_zone_id       = "Z04859459S1V8RXNLR90"
   foundation_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   state_bucket_arn  = "arn:aws:s3:::acq-sim-tfstate-650251690024-us-east-1-an"
-  state_key         = "env/test/application/terraform.tfstate"
+  state_key         = "env/test/terraform.tfstate-application"
 }
 
 run "direct_bundle" {

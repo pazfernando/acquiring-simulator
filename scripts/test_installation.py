@@ -161,7 +161,7 @@ class Installation(unittest.TestCase):
         self.assertIn("aws_db_instance.keycloak.master_user_secret[0].secret_arn", text)
         self.assertIn("subnet_ids = var.private_subnet_ids", text)
         self.assertIn("publicly_accessible = false", text)
-        self.assertIn('var.environment == "test" && var.state_key == "env/test/foundation/terraform.tfstate"',
+        self.assertIn('var.environment == "test" && var.state_key == "env/test/terraform.tfstate-foundation"',
                       (root / "envs/foundation/variables.tf").read_text())
         self.assertIn('subnets          = var.realm_name == "acq-test" ? var.public_subnet_ids : var.private_subnet_ids', text)
         self.assertEqual(text.count("assign_public_ip ="), 1)
@@ -178,7 +178,7 @@ class Installation(unittest.TestCase):
         self.assertIn(f'var.keycloak_image_digest == "{installation.keycloak_image()}"', text)
 
     def check_event_writes(self, root):
-        self.assertIn('var.environment == "test" && var.state_key == "env/test/application/terraform.tfstate"',
+        self.assertIn('var.environment == "test" && var.state_key == "env/test/terraform.tfstate-application"',
                       (root / "envs/stack/variables.tf").read_text())
         services = (root/"modules/mtls/services.tf").read_text().replace("${var.environment}", "test")
         self.assertNotIn("dynamodb:UpdateItem", services)

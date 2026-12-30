@@ -57,7 +57,7 @@ class PreviewChecks(unittest.TestCase):
         self.assertNotIn("test_history_cursor", (root / "variables_inputs.tf").read_text())
         self.assertIn("allow_overwrite = false", (foundation / "certificate.tf").read_text())
         service = root.parents[1] / "modules/mtls"
-        self.assertIn('var.environment == "test" && var.state_key == "env/test/application/terraform.tfstate"',
+        self.assertIn('var.environment == "test" && var.state_key == "env/test/terraform.tfstate-application"',
                       (root / "variables.tf").read_text())
         effective = (graph + "".join(p.read_text() for p in service.glob("*.tf"))).replace("${var.environment}", "test")
         for marker in ("mutual_tls_authentication", "truststore_", "ENV#test#TLS#", "MTLS_DOMAIN", "TEST_ACL_IDENTITY_PARAMETER", "AWS-Parameters-and-Secrets", "CUSTOM"):
