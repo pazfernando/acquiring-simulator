@@ -24,10 +24,16 @@ jobs:
       group: foundation
       target: test
   foundation:
+    # Reserve a fresh SHA for the existing manual setup before any automatic
+    # approval. A skipped writer emits no ready SHA and cannot unlock Product.
+    if: >-
+      github.repository == 'pazfernando/acquiring-simulator' && github.repository_id == '1464183820' &&
+      github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.run_attempt == 1 && (github.event_name != 'workflow_run' || vars.TEST_HOLD_FOR_GATEWAY_SETUP != 'true')
     outputs:
       ready: ${{ steps.ready.outputs.sha }}
     needs: admission
-    name: TEST Foundation / ${{ inputs.setup_gateway_logs && 'CREATE REGIONAL LOG ROLE + DEPLOY' || 'DEPLOY' }} / ${{ github.sha }}
+    name: TEST Foundation / ${{ github.event_name == 'workflow_run' && vars.TEST_HOLD_FOR_GATEWAY_SETUP == 'true' && 'HELD FOR MANUAL GATEWAY SETUP' || inputs.setup_gateway_logs && 'CREATE REGIONAL LOG ROLE + DEPLOY' || 'DEPLOY' }} / ${{ github.sha }}
     environment: test
     runs-on: ubuntu-latest
     timeout-minutes: 55
@@ -355,4 +361,3 @@ jobs:
       - name: Report verified result
         shell: bash
         run: echo "Foundation verified. Only the orchestrator can advance to Application." >> "$GITHUB_STEP_SUMMARY"
-    if: github.repository == 'pazfernando/acquiring-simulator' && github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1

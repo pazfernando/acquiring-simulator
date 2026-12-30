@@ -77,6 +77,14 @@ locals {
   caller       = try(jsondecode(file(var.caller_file)), null)
   gateway_path = var.backend_receipts == null ? var.gateway_file : "${var.backend_receipts}/gateway.json"
   gateway      = try(jsondecode(file(local.gateway_path)), null)
+  # Only a complete GetAccount response can indicate an unassigned role.
+  # This distinction is diagnostic only; neither case grants backend access.
+  gateway_role = try(local.gateway.cloudwatchRoleArn, null)
+  gateway_unset = try(
+    local.gateway.throttleSettings.rateLimit >= 0 && local.gateway.throttleSettings.burstLimit >= 0 &&
+    !can(local.gateway.Error) && !can(local.gateway.cloudWatchRoleArn) &&
+    (local.gateway_role == null || local.gateway_role == ""), false
+  )
 
   proof = {
     for key in ["zone", "location", "owner", "acl", "enc", "pab", "own", "head", "versioning"] :
@@ -152,7 +160,7 @@ output "environment" {
       local.caller.Arn == "arn:aws:sts::${var.aws_account_id}:assumed-role/${basename(var.aws_role_arn)}/terraform-${var.environment}-plan",
       false
     )
-    error_message = "Unexpected STS account, role or session. No backend access permitted."
+    error_message = "TARGET_STS_REJECTED: Unexpected STS account, role or session. No backend access permitted."
   }
 
   precondition {
@@ -170,7 +178,7 @@ output "environment" {
       can(regex("^arn:aws:iam::${var.aws_account_id}:role/[A-Za-z0-9+=,.@_/-]+$", local.gateway.cloudwatchRoleArn)),
       false
     )
-    error_message = "Missing or invalid regional API Gateway CloudWatch Logs role."
+    error_message = "${local.gateway_unset ? "TARGET_LOGS_UNSET" : "TARGET_LOGS_INVALID"}: Missing or invalid regional API Gateway CloudWatch Logs role."
   }
 
   precondition {
@@ -200,7 +208,7 @@ output "environment" {
   }
 }
 
-# Only used by the provider-free diagnostic step after a failed init/validate.
+# Only used by provider-free diagnostics after failed preflight/init/validate.
 # Do not output input substrings, paths, line numbers or provider text.
 variable "initialization_log" {
   type    = string
@@ -212,10 +220,13 @@ locals {
   init_bytes   = length(local.init_encoded) / 4 * 3 - length(regexall("=", local.init_encoded))
   init_text    = local.init_bytes > 0 && local.init_bytes <= 65536 ? try(base64decode(local.init_encoded), "") : ""
   init_labels = {
-    "state lock acquisition failed" = "Error acquiring the state lock"
-    "access denied"                 = "AccessDenied|Access Denied|access denied"
-    "provider installation failed"  = "Failed to install provider"
-    "storage exhausted"             = "no space left on device"
+    "STS identity rejected; verify the account, role and session"                          = "(?m)^TARGET_STS_REJECTED:"
+    "API Gateway logging role unset; review manual Foundation setup_gateway_logs"          = "(?m)^TARGET_LOGS_UNSET:"
+    "API Gateway logging role or receipt invalid; inspect privately and do not replace it" = "(?m)^TARGET_LOGS_INVALID:"
+    "state lock acquisition failed"                                                        = "Error acquiring the state lock"
+    "access denied"                                                                        = "AccessDenied|Access Denied|access denied"
+    "provider installation failed"                                                         = "Failed to install provider"
+    "storage exhausted"                                                                    = "no space left on device"
   }
   init_matches = [for label, pattern in local.init_labels : label if can(regex(pattern, local.init_text))]
 }
