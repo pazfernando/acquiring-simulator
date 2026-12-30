@@ -9,10 +9,12 @@ variable "aws_region" { type = string }
 variable "aws_role_arn" { type = string }
 variable "base_domain" { type = string }
 locals {
-  d     = var.receipts
-  prior = contains(["before", "current"], var.phase)
-  stage = local.prior ? "before" : "after"
-  state = jsondecode(file("${local.d}/${local.stage}.raw"))
+  # Public KMS algorithm identifier, pinned independently of the live key.
+  issuer_curve = "ECC_NIST_EDWARDS25519"
+  d            = var.receipts
+  prior        = contains(["before", "current"], var.phase)
+  stage        = local.prior ? "before" : "after"
+  state        = jsondecode(file("${local.d}/${local.stage}.raw"))
   objects = { for i in flatten([for r in local.state.resources : [for i in r.instances : {
     address = "${try("${r.module}.", "")}${r.type}.${r.name}${try("[${jsonencode(i.index_key)}]", "")}"
     values  = i.attributes
@@ -84,7 +86,7 @@ output "fields" {
   precondition {
     condition = var.lookup || try(
       local.key.Arn == local.issuer.arn && local.key.Origin == "AWS_KMS" && local.key.KeyState == "Enabled" && local.key.KeyUsage == "SIGN_VERIFY" &&
-      local.key.KeySpec == "ECC_NIST_EDWARDS25519" && local.key.MultiRegion == false &&
+      local.key.KeySpec == local.issuer_curve && local.key.MultiRegion == false &&
       length(concat([], jsondecode(file("${local.d}/grants")).Grants)) == 0 && local.pub.KeyId == local.issuer.arn && local.pub.KeyUsage == "SIGN_VERIFY" &&
       local.pub.KeySpec == local.key.KeySpec && contains(local.pub.SigningAlgorithms, "ED25519_SHA_512") &&
       can(regex("^MCowBQYDK2VwAyEA[A-Za-z0-9+/]{43}=$", local.pub.PublicKey)) &&
