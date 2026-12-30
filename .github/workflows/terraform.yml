@@ -187,7 +187,6 @@ jobs:
       TF_VAR_revision: ${{ github.sha }}
       TF_VAR_event: ${{ github.event_name }}
       TF_VAR_workflow_ref: ${{ github.workflow_ref }}
-      TF_VAR_event_path: ${{ github.event_path }}
       TF_VAR_candidate: ${{ inputs.candidate }}
     defaults:
       run:

@@ -51,7 +51,7 @@ runs:
         TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
         TF_VAR_trusted: ${{ github.repository == 'pazfernando/acquiring-simulator' && github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 }}
       shell: bash
-      run: terraform -chdir=infra/terraform-stack/modules/selection apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/selection-scope.local" > "$RUNNER_TEMP/direct-bundle/selection.log" 2>&1
+      run: terraform -chdir=infra/terraform-stack/modules/selection apply -refresh=false -var="event_path=$GITHUB_EVENT_PATH" -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/selection-scope.local" > "$RUNNER_TEMP/direct-bundle/selection.log" 2>&1
     - name: Expose validated selection fields
       id: scope
       shell: bash
@@ -285,7 +285,7 @@ runs:
         TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
         TF_VAR_trusted: ${{ github.repository == 'pazfernando/acquiring-simulator' && github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 }}
       shell: bash
-      run: terraform -chdir=infra/terraform-stack/modules/selection plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/selection.log" 2>&1
+      run: terraform -chdir=infra/terraform-stack/modules/selection plan -var="event_path=$GITHUB_EVENT_PATH" -input=false -no-color > "$RUNNER_TEMP/direct-bundle/selection.log" 2>&1
     - name: Verify target
       if: steps.scope.outputs.selected == 'true' && env.OPERATION == 'install'
       shell: bash
