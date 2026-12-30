@@ -30,28 +30,15 @@ output "console_api_endpoint_disabled" {
 }
 
 output "console_distribution_id" {
-  value = module.console.distribution_id
+  value = local.foundation.distribution
 }
 
 output "console_bucket_name" {
   value = module.console.console_bucket_name
 }
 
-output "deploy_role_arn" {
-  description = "Value for the GitHub environment variable AWS_ROLE_ARN."
-  value       = module.identity.deploy_role_arn
-}
-
 output "table_names" {
-  value = module.data.table_names
-}
-
-output "keycloak_alb_dns_name" {
-  value = module.keycloak.alb_dns_name
-}
-
-output "keycloak_service_name" {
-  value = module.keycloak.service_name
+  value = local.foundation.data.table_names
 }
 
 output "alarm_names" {

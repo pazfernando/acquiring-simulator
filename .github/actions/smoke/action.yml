@@ -1,0 +1,65 @@
+name: smoke
+description: Read-only public and SigV4 HTTPS checks; no payment requests
+runs:
+  using: composite
+  steps:
+    - name: GET http/auth/callback.html
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/auth/callback.html" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/auth/callback.html" > "$RUNNER_TEMP/direct-bundle/status-auth-callback.html.status" 2>/dev/null
+    - name: GET http/index.html
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/index.html" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/index.html" > "$RUNNER_TEMP/direct-bundle/status-index.html.status" 2>/dev/null
+    - name: GET http/js/app.js
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/js/app.js" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/js/app.js" > "$RUNNER_TEMP/direct-bundle/status-js-app.js.status" 2>/dev/null
+    - name: GET http/js/form.js
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/js/form.js" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/js/form.js" > "$RUNNER_TEMP/direct-bundle/status-js-form.js.status" 2>/dev/null
+    - name: GET http/js/live-trace.js
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/js/live-trace.js" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/js/live-trace.js" > "$RUNNER_TEMP/direct-bundle/status-js-live-trace.js.status" 2>/dev/null
+    - name: GET http/js/render.js
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/js/render.js" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/js/render.js" > "$RUNNER_TEMP/direct-bundle/status-js-render.js.status" 2>/dev/null
+    - name: GET http/js/server-history.js
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/js/server-history.js" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/js/server-history.js" > "$RUNNER_TEMP/direct-bundle/status-js-server-history.js.status" 2>/dev/null
+    - name: GET http/js/session-history.js
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/js/session-history.js" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/js/session-history.js" > "$RUNNER_TEMP/direct-bundle/status-js-session-history.js.status" 2>/dev/null
+    - name: GET http/js/token/callback-page.js
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/js/token/callback-page.js" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/js/token/callback-page.js" > "$RUNNER_TEMP/direct-bundle/status-js-token-callback-page.js.status" 2>/dev/null
+    - name: GET http/js/token/dev-stub-provider.js
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/js/token/dev-stub-provider.js" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/js/token/dev-stub-provider.js" > "$RUNNER_TEMP/direct-bundle/status-js-token-dev-stub-provider.js.status" 2>/dev/null
+    - name: GET http/js/token/oidc-browser-flow.js
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/js/token/oidc-browser-flow.js" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/js/token/oidc-browser-flow.js" > "$RUNNER_TEMP/direct-bundle/status-js-token-oidc-browser-flow.js.status" 2>/dev/null
+    - name: GET http/js/token/oidc-callback.js
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/js/token/oidc-callback.js" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/js/token/oidc-callback.js" > "$RUNNER_TEMP/direct-bundle/status-js-token-oidc-callback.js.status" 2>/dev/null
+    - name: GET http/js/token/oidc-issuer.js
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/js/token/oidc-issuer.js" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/js/token/oidc-issuer.js" > "$RUNNER_TEMP/direct-bundle/status-js-token-oidc-issuer.js.status" 2>/dev/null
+    - name: GET http/js/token/oidc-pkce-client.js
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/js/token/oidc-pkce-client.js" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/js/token/oidc-pkce-client.js" > "$RUNNER_TEMP/direct-bundle/status-js-token-oidc-pkce-client.js.status" 2>/dev/null
+    - name: GET http/styles.css
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/http/styles.css" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/styles.css" > "$RUNNER_TEMP/direct-bundle/status-styles.css.status" 2>/dev/null
+    - name: GET index
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/index" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/" > "$RUNNER_TEMP/direct-bundle/index.status" 2>/dev/null
+    - name: GET callback
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/callback" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/auth/callback" > "$RUNNER_TEMP/direct-bundle/callback.status" 2>/dev/null
+    - name: GET config
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/config" --write-out "%{response_code}" "https://console.test.acq-sim.cloudio.click/config.json" > "$RUNNER_TEMP/direct-bundle/config.status" 2>/dev/null
+    - name: GET anonymous
+      shell: bash
+      run: curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --output "$RUNNER_TEMP/direct-bundle/anonymous" --write-out "%{response_code}" "https://acl.test.acq-sim.cloudio.click/version" > "$RUNNER_TEMP/direct-bundle/anonymous.status" 2>/dev/null
+    - name: GET version
+      shell: bash
+      run: 'curl -q --silent --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 3 --retry-max-time 45 --retry-connrefused --max-filesize 5242880 --create-dirs --variable %AWS_ACCESS_KEY_ID --variable %AWS_SECRET_ACCESS_KEY --variable %AWS_SESSION_TOKEN --expand-user "{{AWS_ACCESS_KEY_ID}}:{{AWS_SECRET_ACCESS_KEY}}" --expand-header "x-amz-security-token: {{AWS_SESSION_TOKEN}}" --aws-sigv4 aws:amz:us-east-2:execute-api --output "$RUNNER_TEMP/direct-bundle/version" --write-out "%{response_code}" "https://acl.test.acq-sim.cloudio.click/version" > "$RUNNER_TEMP/direct-bundle/version.status" 2>/dev/null'

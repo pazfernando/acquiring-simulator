@@ -1,0 +1,104 @@
+"""Offline validation of the optional, approved Foundation logging setup."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+MODULE = ROOT / "infra/terraform-stack/modules/gateway-logs"
+ACTION = ROOT / ".github/actions/gateway-logs/action.yml"
+ACCOUNT = "650251690024"
+ROLE = "acq-sim-test-apigateway-logs"
+ARN = f"arn:aws:iam::{ACCOUNT}:role/{ROLE}"
+POLICY = "arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs"
+
+
+class GatewayLogs(unittest.TestCase):
+    def test_only_approved_foundation_can_request_setup(self):
+        path = ROOT / ".github/workflows/deploy-foundation.yml"
+        workflow = yaml.safe_load(path.read_text())
+        option = workflow[True]["workflow_dispatch"]["inputs"]["setup_gateway_logs"]
+        self.assertEqual(option["type"], "boolean")
+        self.assertIs(option["default"], False)
+        job = workflow["jobs"]["foundation"]
+        self.assertEqual(job["environment"], "test")
+        self.assertEqual(job["needs"], "admission")
+        steps = job["steps"]
+        actions = [s.get("uses", "") for s in steps]
+        action = "./.github/actions/gateway-logs"
+        self.assertEqual(actions.count(action), 1)
+        i = actions.index(action)
+        self.assertEqual(steps[i]["if"], "inputs.setup_gateway_logs == true")
+        self.assertNotIn("continue-on-error", steps[i])
+        self.assertIn("aws-actions/configure-aws-credentials@", actions[i-1])
+        self.assertEqual(actions[i+1], "./.github/actions/backend")
+        self.assertLess(actions.index("./.github/actions/authority"), i)
+        for name in ("teardown", "terraform", "deploy-product", "test-admission"):
+            self.assertNotIn(action, (path.parent / (name+".yml")).read_text())
+        setup = yaml.safe_load(ACTION.read_text())["runs"]["steps"]
+        for step in setup:
+            self.assertNotIn("continue-on-error", step)
+            self.assertNotIn("if", step)
+            self.assertNotIn("\n", step["run"])
+        commands = [s["run"] for s in setup]
+        self.assertEqual([s.split()[2] for s in commands if s.startswith("aws ")], [
+            "get-caller-identity", "get-account", "create-role", "wait", "get-role",
+            "attach-role-policy", "list-attached-role-policies", "get-role", "get-account",
+            "update-account", "get-account"])
+        for command in commands:
+            if command.startswith("aws iam "):
+                self.assertIn("--role-name " + ROLE, command)
+            if command.startswith("aws apigateway "):
+                self.assertIn("--region us-east-2", command)
+        self.assertTrue(any("attach-role-policy" in c and POLICY in c for c in commands))
+        self.assertTrue(any("update-account" in c and "value="+ARN in c for c in commands))
+        self.assertEqual([s["env"]["TF_VAR_phase"] for s in setup if s["run"].startswith("terraform ")],
+                         ["create", "attach", "bind", "verify"])
+        for i, op in enumerate(("create-role", "attach-role-policy", "update-account")):
+            j = next(k for k,c in enumerate(commands) if " "+op+" " in c)
+            self.assertEqual(setup[j-1]["env"]["TF_VAR_phase"], ("create","attach","bind")[i])
+
+    def test_real_policy_with_synthetic_aws_responses(self):
+        d = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = dict(PATH=os.environ["PATH"], HOME=str(d), CHECKPOINT_DISABLE="1",
+                   TF_VAR_receipts=str(d), TF_VAR_aws_account_id=ACCOUNT,
+                   TF_VAR_aws_region="us-east-2", TF_VAR_delivery_group="foundation",
+                   TF_VAR_operation="foundation", TF_VAR_environment="test")
+        caller = dict(Account=ACCOUNT, Arn=f"arn:aws:sts::{ACCOUNT}:assumed-role/github-oidc/terraform-test-plan")
+        settings = dict(throttleSettings=dict(rateLimit=1000, burstLimit=500))
+        trust = dict(Version="2012-10-17", Statement=[dict(
+            Effect="Allow", Action="sts:AssumeRole", Principal=dict(Service="apigateway.amazonaws.com"))])
+        self.assertEqual(json.loads((MODULE/"trust.json").read_text()), trust)
+        role = dict(Arn=ARN, RoleName=ROLE, RoleId="unique-id", AssumeRolePolicyDocument=trust)
+        attached = dict(AttachedPolicies=[dict(PolicyArn=POLICY)])
+        base = dict(caller=caller, created=dict(Role=role), current=dict(Role=role), attached=attached)
+
+        def check(phase, ok=True, override=None, **fault):
+            gateway = settings | (dict(cloudwatchRoleArn=ARN) if phase=="verify" else {})
+            for key, value in (base | dict(gateway=gateway) | fault).items():
+                (d/("logging-"+key+".json")).write_text(json.dumps(value))
+            result = subprocess.run(["terraform","plan","-input=false","-no-color"], cwd=MODULE,
+                                    env=env | dict(TF_VAR_phase=phase) | (override or {}),
+                                    capture_output=True, text=True, timeout=25)
+            self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
+            if not ok:
+                self.assertIn("Regional logging", result.stderr)
+        for phase in ("create", "attach", "bind", "verify"):
+            check(phase)
+        for key,value in [("aws_region","us-east-1"),("operation","teardown"),
+                          ("delivery_group","application"),("environment","prod")]:
+            check("create",False,override={"TF_VAR_"+key:value})
+        check("create",False,caller=caller | dict(Arn="other"))
+        check("create",False,gateway={})
+        for phase in ("create","bind"):
+            check(phase,False,gateway=settings | dict(cloudwatchRoleArn=ARN))
+            check(phase,False,gateway=settings | dict(cloudWatchRoleArn="foreign"))
+        for change in [dict(RoleId="replaced"),dict(Arn="other"),dict(AssumeRolePolicyDocument={})]:
+            check("attach",False,current=dict(Role=role | change))
+        check("bind",False,attached=dict(AttachedPolicies=[]))
+        check("bind",False,attached=dict(AttachedPolicies=attached["AttachedPolicies"]*2))
+        check("verify",False,gateway=settings | dict(cloudwatchRoleArn="other"))

@@ -1,0 +1,89 @@
+name: snapshot
+description: Verify state continuity, installation collisions and destruction order
+inputs:
+  phase:
+    description: phase
+    required: true
+outputs:
+  empty:
+    description: empty
+    value: ${{ steps.snapshot.outputs.empty }}
+  writes:
+    description: writes
+    value: ${{ steps.snapshot.outputs.writes }}
+runs:
+  using: composite
+  steps:
+    - name: Require unlocked Application listing
+      if: env.DELIVERY_GROUP == 'foundation' && env.OPERATION == 'teardown' && inputs.phase != 'after'
+      shell: bash
+      run: aws s3api list-objects-v2 --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --prefix env/test/terraform.tfstate-application --no-paginate --output json > "$RUNNER_TEMP/direct-bundle/application.list" 2>/dev/null
+    - name: Require empty Application resources
+      if: env.DELIVERY_GROUP == 'foundation' && env.OPERATION == 'teardown' && inputs.phase != 'after'
+      shell: bash
+      run: aws s3api get-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key env/test/terraform.tfstate-application "$RUNNER_TEMP/direct-bundle/application.raw" --output json > "$RUNNER_TEMP/direct-bundle/application.meta" 2>/dev/null
+    - name: Read scoped state
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: aws s3api get-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key "$TF_STATE_KEY" "$RUNNER_TEMP/direct-bundle/$PHASE.raw" --output json > "$RUNNER_TEMP/direct-bundle/$PHASE.raw.meta" 2>/dev/null
+    - name: Read version and lock history
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: aws s3api list-object-versions --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --prefix "$TF_STATE_KEY" --output json > "$RUNNER_TEMP/direct-bundle/$PHASE.raw.history" 2>/dev/null
+    - name: Measure state
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: stat -c %s "$RUNNER_TEMP/direct-bundle/$PHASE.raw" > "$RUNNER_TEMP/direct-bundle/$PHASE.raw.size"
+    - name: Verify transition ${{ inputs.phase }}
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: ${{ inputs.phase }}
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/transition apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/transition-snapshot.local" > "$RUNNER_TEMP/direct-bundle/transition.log" 2>&1
+    - name: Expose validated transition fields
+      id: snapshot
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/transition output -state="$RUNNER_TEMP/direct-bundle/transition-snapshot.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Read immutable prior version
+      if: inputs.phase == 'before' && steps.snapshot.outputs.previous != ''
+      env:
+        PREVIOUS: ${{ steps.snapshot.outputs.previous }}
+      shell: bash
+      run: aws s3api get-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key "$TF_STATE_KEY" --version-id "$PREVIOUS" "$RUNNER_TEMP/direct-bundle/prior.raw" --output json > "$RUNNER_TEMP/direct-bundle/prior.meta" 2>/dev/null
+    - name: Measure prior version
+      if: inputs.phase == 'before' && steps.snapshot.outputs.previous != ''
+      shell: bash
+      run: stat -c %s "$RUNNER_TEMP/direct-bundle/prior.raw" > "$RUNNER_TEMP/direct-bundle/prior.size"
+    - name: Verify transition previous
+      if: inputs.phase == 'before' && steps.snapshot.outputs.previous != ''
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: previous
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/transition plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/transition.log" 2>&1
+    - name: Bind canonical owner
+      if: inputs.phase != 'after' && env.OPERATION != 'teardown' && steps.snapshot.outputs.empty == 'true' && env.DELIVERY_GROUP == 'foundation'
+      shell: bash
+      run: aws s3api get-bucket-acl --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --query '{id:Owner.ID}' --output json > "$RUNNER_TEMP/direct-bundle/acl.json" 2>/dev/null
+    - name: Refuse console adoption
+      if: inputs.phase != 'after' && env.OPERATION != 'teardown' && steps.snapshot.outputs.empty == 'true' && env.DELIVERY_GROUP == 'foundation'
+      shell: bash
+      run: aws s3api list-buckets --prefix "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --max-buckets 1000 --no-paginate --output json > "$RUNNER_TEMP/direct-bundle/collision.json" 2>/dev/null
+    - name: Check first release
+      if: inputs.phase != 'after' && env.OPERATION != 'teardown' && steps.snapshot.outputs.empty == 'true' && env.DELIVERY_GROUP == 'application'
+      shell: bash
+      run: aws s3api list-objects-v2 --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --no-paginate --output json > "$RUNNER_TEMP/direct-bundle/collision.json" 2>/dev/null
+    - name: Refuse versions or delete markers
+      if: inputs.phase == 'current' && env.DELIVERY_GROUP == 'foundation' && env.OPERATION == 'teardown' && inputs.phase != 'after' && steps.snapshot.outputs.delete_bucket == 'true'
+      shell: bash
+      run: aws s3api list-object-versions --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --no-paginate --output json > "$RUNNER_TEMP/direct-bundle/collision.json" 2>/dev/null
+    - name: Verify transition collision
+      if: (inputs.phase != 'after' && env.OPERATION != 'teardown' && steps.snapshot.outputs.empty == 'true') || (inputs.phase == 'current' && env.DELIVERY_GROUP == 'foundation' && env.OPERATION == 'teardown' && inputs.phase != 'after' && steps.snapshot.outputs.delete_bucket == 'true')
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: collision
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/transition plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/transition.log" 2>&1

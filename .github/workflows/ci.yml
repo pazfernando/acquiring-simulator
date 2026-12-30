@@ -28,6 +28,27 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  delivery-scope:
+    name: Delivery scope
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: bash scripts/delivery-scope.sh push "$BEFORE" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - name: Application changed
+        if: steps.scope.outputs.application == 'true'
+        run: echo application
+      - name: Foundation changed
+        if: steps.scope.outputs.foundation == 'true'
+        run: echo foundation
+
   # Single source of truth for the revision under test. Every gate job checks
   # out this exact commit and re-verifies it before running, so a workflow can
   # never report results for a different commit than the one it names.

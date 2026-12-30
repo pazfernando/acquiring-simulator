@@ -1,0 +1,9 @@
+flowchart TB
+  CI["Protected main · CI push"] --> F["Manual Foundation · TEST approval"]
+  CI --> A["Application changes · verified CI artifact · TEST approval"]
+  F --> I["Network · Keycloak Fargate · RDS · tables · edge · S3"]
+  F --> FS["S3 / foundation state + lock"]
+  I --> C["SSM v1 · SecureString · DNS"]
+  C --> A
+  A --> R["Console objects · Lambdas · REST / HTTP · WebSocket · smoke"]
+  A --> AS["S3 / application state + lock"]

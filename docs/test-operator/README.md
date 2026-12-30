@@ -1,5 +1,7 @@
 # TEST recovery · Fernando only
 
+> **Current TEST delivery:** [Foundation and Application](../delivery-groups.md). This supersedes single-state, shared-writer, trigger and teardown instructions below. Historical diagnostics remain context, not activation authority.
+
 These are separate, manual account changes. Neither CI nor Terraform runs these commands. A code review or merge does not authorize them, a new INSTALL, or PROD. Use a private terminal, an independently privileged **Demos2024** session and a coordinated window with no other writers. Never let `github-oidc` grant itself access. Keep all identifiers, policies, errors and evidence private.
 
 ## Before any write
@@ -64,48 +66,16 @@ Review the template and existing permissions. The block substitutes `ACCOUNT_ID`
 
 ## 2. Regional API Gateway logging
 
-This account setting is **shared by APIs in us-east-2**, beyond this stack. Coordinate with the regional owner first. An existing service-linked role is not this logging role. Before deployment, verify the regional role is set and readable afterwards; never replace an existing shared role. Inspect privately and re-read the setting after any authorized change:
+This account setting is **shared by APIs in us-east-2**, beyond this stack. Coordinate with the regional owner first. An existing service-linked role is not this logging role. Never replace an existing shared role. Inspect privately and re-read the setting after any authorized change:
 
 ```bash
 check_operator && demo apigateway get-account | jq '{cloudwatchRoleArn}'
 ```
 
-If already set, stop and have the owner verify the existing role. Only if unset and explicitly authorized, create a **new** dedicated role. `create-role` must succeed; a taken name stops before attachment. The operator needs separate permission to create, attach and pass this role. The second confirmation covers the regional update. If propagation, verification or any step fails, stop and inspect partial changes privately; do not rerun or adopt a leftover role.
-
-```bash
-(
-  set -euo pipefail
-  check_operator
-  unset_role() {
-    demo apigateway get-account | jq -e '(.throttleSettings|type)=="object" and
-      (has("cloudWatchRoleArn")|not) and (.cloudwatchRoleArn==null or .cloudwatchRoleArn=="")' >/dev/null
-  }
-  unset_role
-  role=AcqSimTestApiGatewayLogsOhio
-  policy=arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs
-  trust='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"apigateway.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
-  confirm CREATE-LOG-ROLE
-  unset_role
-  created=$(demo iam create-role --role-name "$role" --assume-role-policy-document "$trust")
-  arn="arn:aws:iam::$expected:role/$role"
-  id=$(jq -er --arg a "$arn" '.Role | select(.Arn==$a) | .RoleId | strings | select(length>0)' <<<"$created")
-  demo iam wait role-exists --role-name "$role"
-  same_role() {
-    demo iam get-role --role-name "$role" |
-      jq -e --arg id "$id" --arg a "$arn" '.Role.RoleId==$id and .Role.Arn==$a' >/dev/null
-  }
-  same_role
-  demo iam attach-role-policy --role-name "$role" --policy-arn "$policy"
-  demo iam list-attached-role-policies --role-name "$role" |
-    jq -e --arg p "$policy" '[.AttachedPolicies[].PolicyArn]==[$p]'
-  confirm SET-OHIO-LOG-ROLE
-  check_operator
-  same_role
-  unset_role
-  demo apigateway update-account --patch-operations "op=replace,path=/cloudwatchRoleArn,value=$arn" >/dev/null
-  demo apigateway get-account | jq -e --arg a "$arn" '.cloudwatchRoleArn==$a'
-)
-```
+If already set, have the regional owner verify the existing role and leave
+setup disabled. If unset, only the explicitly approved [Foundation setup](../delivery-groups.md#one-time-regional-logging-setup)
+creates acq-sim-test-apigateway-logs and assigns it before continuing to deploy.
+Do not create it manually or reuse a role left by a partial attempt.
 
 ## 3. JWT authorizer and HTTP API failures
 

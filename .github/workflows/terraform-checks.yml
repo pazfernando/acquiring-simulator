@@ -31,6 +31,39 @@ jobs:
           terraform_version: 1.17.2
           terraform_wrapper: false
 
+      # Never silently skip the CLI-dependent tests on the hosted runner.
+      # The fixtures use private temporary directories, not the product backend.
+      - name: Require local Terraform for regression tests
+        run: terraform version
+      - name: Exercise TEST workflow and local Terraform regressions
+        env:
+          CHECKPOINT_DISABLE: "1"
+          PYTHONPATH: scripts
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: >-
+          /usr/bin/python3 -m unittest
+          test_provision_test.FoundationDispatch
+          test_native_terraform.ApplicationJob
+          test_native_terraform.DeliveryReceipts
+          test_native_receipts.Receipts
+          test_gateway_logs.GatewayLogs
+          test_initial_states.InitialStates
+          test_terraform_test_plan.WorkflowTests
+          test_deploy_product.ProductGate.test_real_graph_and_conditions
+          test_deploy_product.ProductGate.test_caller_requires_terminal_product_success
+          test_admission_policy.AdmissionPolicy
+          test_provision_test.ChallengePredicates
+
+      - name: Verify delivery boundaries offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/test-delivery-groups.sh
+          bash scripts/test-foundation-readiness.sh
+          bash scripts/test-delivery-authority.sh
+          bash scripts/test-release-admission.sh
+          bash scripts/test-state-partition.sh
+
       - name: Format check
         run: terraform fmt -check -recursive -diff infra/terraform infra/terraform-stack
 
@@ -52,6 +85,12 @@ jobs:
           terraform validate -no-color
         working-directory: infra/terraform-stack/envs/stack
 
+      - name: Validate Foundation root
+        run: |
+          terraform init -backend=false -lockfile=readonly -input=false -no-color
+          terraform validate -no-color
+        working-directory: infra/terraform-stack/envs/foundation
+
       - name: Set up tflint
         uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
         with:
@@ -67,4 +106,5 @@ jobs:
         run: |
           tflint --recursive --format compact
           tflint --chdir=../terraform-stack/envs/stack --config="$PWD/.tflint.hcl" --format compact
+          tflint --chdir=../terraform-stack/envs/foundation --config="$PWD/.tflint.hcl" --format compact
         working-directory: infra/terraform

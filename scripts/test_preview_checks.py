@@ -1,12 +1,11 @@
 import json
-import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import test_preview as preview
 from test_terraform_test_plan import BACKEND, KEY_ID, enrolled
-from test_terraform_root import materialize, guard_resource
+from test_terraform_root import guard_resource
 from terraform_test_plan import DOMAINS, stack_inputs
 
 ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
@@ -38,29 +37,37 @@ class PreviewChecks(unittest.TestCase):
         inputs = stack_inputs(env, BACKEND, discover_network=True, discover_package=True)
         self.assertEqual(inputs["release_artifact_bucket_name"], "acq-sim-test-releases-123456789012-us-east-2")
         self.assertFalse(any(k.endswith("_certificate_arn") for k in inputs))
-        with tempfile.TemporaryDirectory() as directory:
-            root = materialize(Path(directory))
-            self.assertEqual((root / "main.tf").read_text().count("local.test_certificate_arn"), 5)
-            self.assertEqual((root / "main.tf").read_text().count("local.viewer_certificate_arn"), 1)
-            api = root.parents[1] / "modules/api"
-            graph = "\n".join(f.read_text() for folder in (root, api) for f in folder.glob("*.tf"))
-            for retired in ("history_cursor", "HISTORY_CURSOR", "READPASS#", "TestHistoryReadPasses",
-                            '"cursor"', '"aws_secretsmanager_secret"', '"aws_secretsmanager_secret_version"'):
-                self.assertNotIn(retired, graph)
-            for required in ("WS_API_AUDIENCE", "TEST_ACL_FQDN", "EDGE_ORIGIN_VERIFY", "origin_verify"):
-                self.assertIn(required, graph)
-            self.assertNotIn("test_history_cursor", (root / "variables_inputs.tf").read_text())
-            self.assertIn("allow_overwrite = false", (root / "certificate.tf").read_text())
-            service = root.parents[1] / "modules/mtls"
-            effective = graph + "".join(p.read_text() for p in service.glob("*.tf"))
-            for marker in ("mutual_tls_authentication", "truststore_", "ENV#test#TLS#", "MTLS_DOMAIN", "TEST_ACL_IDENTITY_PARAMETER", "AWS-Parameters-and-Secrets", "CUSTOM"):
-                self.assertNotIn(marker, effective)
-            for obsolete in ("ENV#test#SERVICE#", "ENV#test#DEMO", "CONFIG#ACTIVE", "CALLER#svc-console"):
-                self.assertNotIn(obsolete, effective + (root.parents[1] / "modules/ws/main.tf").read_text())
-            for marker in ('authorization = "AWS_IAM"', 'security_policy          = "TLS_1_2"',
-                           "disable_execute_api_endpoint = true", "ENV#test#MANDATE#*",
-                           "kms:Sign", "ECC_NIST_EDWARDS25519", "execute-api:Invoke"):
-                self.assertIn(marker, effective)
+        envs = Path(__file__).resolve().parents[1] / "infra/terraform-stack/envs"
+        root, foundation = envs / "stack", envs / "foundation"
+        app = (root / "main.tf").read_text()
+        shared = (foundation / "main.tf").read_text()
+        self.assertEqual(app.count("local.test_certificate_arn"), 4)
+        self.assertEqual(shared.count("local.test_certificate_arn"), 1)
+        self.assertEqual(shared.count("local.viewer_certificate_arn"), 1)
+        self.assertNotIn("local.viewer_certificate_arn", app)
+        self.assertIn("data.aws_ssm_parameter.origin.value", app)
+        self.assertNotIn('resource "aws_acm_certificate"', (root / "certificate.tf").read_text())
+        api = root.parents[1] / "modules/api"
+        graph = "\n".join(f.read_text() for folder in (root, foundation, api) for f in folder.glob("*.tf"))
+        for retired in ("history_cursor", "HISTORY_CURSOR", "READPASS#", "TestHistoryReadPasses",
+                        '"cursor"', '"aws_secretsmanager_secret"', '"aws_secretsmanager_secret_version"'):
+            self.assertNotIn(retired, graph)
+        for required in ("WS_API_AUDIENCE", "TEST_ACL_FQDN", "EDGE_ORIGIN_VERIFY", "origin_verify"):
+            self.assertIn(required, graph)
+        self.assertNotIn("test_history_cursor", (root / "variables_inputs.tf").read_text())
+        self.assertIn("allow_overwrite = false", (foundation / "certificate.tf").read_text())
+        service = root.parents[1] / "modules/mtls"
+        self.assertIn('var.environment == "test" && var.state_key == "env/test/terraform.tfstate-application"',
+                      (root / "variables.tf").read_text())
+        effective = (graph + "".join(p.read_text() for p in service.glob("*.tf"))).replace("${var.environment}", "test")
+        for marker in ("mutual_tls_authentication", "truststore_", "ENV#test#TLS#", "MTLS_DOMAIN", "TEST_ACL_IDENTITY_PARAMETER", "AWS-Parameters-and-Secrets", "CUSTOM"):
+            self.assertNotIn(marker, effective)
+        for obsolete in ("ENV#test#SERVICE#", "ENV#test#DEMO", "CONFIG#ACTIVE", "CALLER#svc-console"):
+            self.assertNotIn(obsolete, effective + (root.parents[1] / "modules/ws/main.tf").read_text())
+        for marker in ('authorization = "AWS_IAM"', 'security_policy          = "TLS_1_2"',
+                       "disable_execute_api_endpoint = true", "ENV#test#MANDATE#*",
+                       "kms:Sign", "ECC_NIST_EDWARDS25519", "execute-api:Invoke"):
+            self.assertIn(marker, effective)
         with self.assertRaisesRegex(preview.PlanError, "legacy cursor"):
             guard_resource({"type": "aws_lambda_function"},
                            {"environment": [{"variables": {"HISTORY_CURSOR_KEY_B64": "never-print"}}]},

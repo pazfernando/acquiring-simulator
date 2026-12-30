@@ -11,19 +11,23 @@ trap 'echo "::error::Stack admission refused: $reason." >&3' ERR
 case "$OPERATION:$TARGET" in
   INSTALL:test)
     caller=deploy-product.yml
-    [[ $GITHUB_EVENT_NAME == workflow_run && $GITHUB_SHA == "$CANDIDATE_SHA" ]] ;;
-  TEARDOWN:test|TEARDOWN:prod)
+    [[ $DELIVERY_GROUP == application && $TF_WORKSPACE == default && ( $GITHUB_EVENT_NAME == workflow_run || $GITHUB_EVENT_NAME == workflow_dispatch ) && $GITHUB_SHA == "$CANDIDATE_SHA" ]] ;;
+  FOUNDATION:test)
+    caller=deploy-foundation.yml
+    [[ $DELIVERY_GROUP == foundation && $GITHUB_EVENT_NAME == workflow_dispatch && $TF_WORKSPACE == default ]] ;;
+  TEARDOWN:test)
     caller=teardown.yml
     [[ $GITHUB_EVENT_NAME == workflow_dispatch && $TF_WORKSPACE == default ]]
-    [[ $CONFIRM == "DELETE $TARGET ALL DATA NO NEW BACKUPS" ]] ;;
+    [[ $CONFIRM == "DELETE $TARGET $DELIVERY_GROUP ALL DATA NO NEW BACKUPS" ]] ;;
   *) false ;;
 esac
 [[ $GITHUB_WORKFLOW_REF == "$GITHUB_REPOSITORY/.github/workflows/$caller@$GITHUB_REF" ]]
 [[ $BASE_DOMAIN == "$TARGET.acq-sim.cloudio.click" && $DNS_ZONE_ID =~ ^Z[A-Z0-9]{1,32}$ ]]
 if [[ $TARGET == test ]]; then
   [[ $GITHUB_REF == refs/heads/main ]]
-  [[ $AWS_ACCOUNT_ID == 650251690024 && $AWS_ROLE_ARN == arn:aws:iam::650251690024:role/github-oidc ]]
-  [[ $AWS_REGION == us-east-2 && $TF_STATE_REGION == us-east-1 && $TF_STATE_KEY == env/test/terraform.tfstate ]]
+  [[ $DELIVERY_GROUP == foundation || $DELIVERY_GROUP == application ]]
+  [[ $AWS_ACCOUNT_ID == 650251690024 && $AWS_ROLE_ARN == "arn:aws:iam::650251690024:role/github-oidc" ]]
+  [[ $AWS_REGION == us-east-2 && $TF_STATE_REGION == us-east-1 && $TF_STATE_KEY == "env/test/terraform.tfstate-$DELIVERY_GROUP" ]]
   [[ $TF_STATE_BUCKET == acq-sim-tfstate-650251690024-us-east-1-an && $DNS_ZONE_ID == Z04859459S1V8RXNLR90 ]]
 else
   [[ $GITHUB_REF =~ ^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
@@ -40,21 +44,36 @@ main=$(get branches/main | jq -er 'select(.protected==true)|.commit.sha')
 [[ $(git rev-parse HEAD) == "$main" ]]
 if [[ $TARGET == test ]]; then
   [[ $main == "$GITHUB_SHA" ]]
+  if [[ $DELIVERY_GROUP == foundation ]]; then
+    reason='missing successful protected main CI for Foundation'
+    get "actions/workflows/ci.yml" | jq -e 'select(.state=="active" and .path==".github/workflows/ci.yml")' > "$tmp/ci"
+    get "actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA" |
+      jq -e --slurpfile wf "$tmp/ci" 'select(.total_count==1 and (.workflow_runs|length)==1) |
+        .workflow_runs[0] | select(.workflow_id==$wf[0].id and .event=="push" and .head_branch=="main" and
+        .path==".github/workflows/ci.yml" and .head_sha==env.GITHUB_SHA and .repository.id==1464183820 and
+        .head_repository.id==1464183820 and .status=="completed" and .conclusion=="success") |
+        {id,run_attempt,head_sha}' > "$tmp/source"
+    if [[ -d $work ]]; then
+      if [[ -f $work/ci ]]; then cmp "$tmp/source" "$work/ci"; else cp "$tmp/source" "$work/ci"; fi
+    fi
+  fi
   if [[ $OPERATION == INSTALL ]]; then
     reason='duplicate writer, consumed attempt or uncertain previous effects'
-    get "actions/workflows/deploy-product.yml/runs?head_sha=$GITHUB_SHA&event=workflow_run&per_page=100" > "$tmp/runs"
+    get "actions/workflows/deploy-product.yml/runs?head_sha=$GITHUB_SHA&per_page=100" > "$tmp/runs"
     jq -e '.total_count==(.workflow_runs|length) and
       ([.workflow_runs[]|select((.id|tostring)==env.GITHUB_RUN_ID)]|length==1) and
       all(.workflow_runs[]; (.id|tostring)==env.GITHUB_RUN_ID or
-        (.status=="completed" and .conclusion=="failure" and .run_attempt==1 and (.id|type=="number")))' "$tmp/runs"
+        (.status=="completed" and (.conclusion|IN("failure","success")) and .run_attempt==1 and (.id|type=="number")))' "$tmp/runs"
     jq -r '.workflow_runs[]|select((.id|tostring)!=env.GITHUB_RUN_ID)|.id' "$tmp/runs" > "$tmp/previous"
     while read -r previous; do
-      # Only a failed, never approved admission with a skipped writer qualifies.
+      # Allow only never-approved runs with no writer effects, including a scope hold.
       get "actions/runs/$previous/approvals" | jq -e '.==[]'
       get "actions/runs/$previous/jobs?filter=all&per_page=100" | jq -e '
         .total_count==(.jobs|length) and
         (([.jobs[]|select(.name|contains("TEST INSTALL (PLAN + APPLY"))]|
           length==1 and .[0].conclusion=="skipped" and (.[0].steps//[])==[]) or
+         (any(.jobs[];.name=="candidate" and .conclusion=="success") and
+          all(.jobs[];.name=="candidate" or (.conclusion=="skipped" and (.steps//[])==[]))) or
          (any(.jobs[];.name=="candidate" and .conclusion=="failure" and
             any(.steps[];.name=="Require successful protected main CI push completion" and .conclusion=="failure"))
           and all(.jobs[];.name=="candidate" or (.conclusion=="skipped" and (.steps//[])==[]))))'
@@ -62,7 +81,7 @@ if [[ $TARGET == test ]]; then
     reason='expired artifact or stale CI attempt'
     get "actions/artifacts/$ARTIFACT_ID" | jq -e --slurpfile a "$work/item" '.==$a[0] and .expired==false and (.expires_at|fromdate)>now'
     get "actions/runs/$CI_RUN_ID" | jq -e --slurpfile event "$GITHUB_EVENT_PATH" '
-      .run_attempt==$event[0].workflow_run.run_attempt and .head_sha==env.GITHUB_SHA and .conclusion=="success"
+      .run_attempt==($event[0].workflow_run.run_attempt // ($event[0].inputs.ci_attempt|tonumber)) and .head_sha==env.GITHUB_SHA and .conclusion=="success"
       and .head_branch=="main" and .event=="push" and .path==".github/workflows/ci.yml"'
   fi
 else
@@ -112,7 +131,6 @@ if [[ $TARGET == prod ]]; then
   reason='PROD tag creator, accepted TEST digest and separate infrastructure apply authorization unverified (FER-3:117)'
   false
 fi
-if [[ $OPERATION == TEARDOWN && ${1:-} == preflight ]]; then exit 0; fi
 reason='missing, rejected or ineligible manual review'
 get "actions/runs/$GITHUB_RUN_ID/approvals" > "$tmp/reviews"
 reviewer=$(jq -er --slurpfile e "$tmp/env" '

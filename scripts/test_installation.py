@@ -5,6 +5,7 @@ from copy import deepcopy
 from hashlib import sha256
 from io import StringIO
 import json
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -58,10 +59,54 @@ class Installation(unittest.TestCase):
                 with patch.object(Path, "read_bytes", lambda p: json.dumps(altered).encode()
                                   if p.name == "supply.json" else original(p)), self.assertRaises(ReleaseRefused):
                     config.keycloak_image()
-            with patch.object(Path, "read_bytes", lambda p: original(p).replace(
-                    b"referenced_security_group_id = aws_security_group.alb.id", b'cidr_ipv4 = "0.0.0.0/0"')), \
-                    self.assertRaisesRegex(ValueError, "unreviewed TEST network"):
-                config.materialize(Path(tmp))
+            # Foundation replaces the retired terraform-test materializer.
+            # Measure real Git trees, then require the active Application gate to
+            # reject the previous contract even for a well-formed new digest.
+            repo = Path(__file__).resolve().parents[1]
+            fixture = Path(tmp)
+            network = Path("infra/terraform-stack/modules/network/main.tf")
+            rule = "referenced_security_group_id = aws_security_group.alb.id"
+            source = (repo / network).read_text()
+            self.assertEqual(source.count(rule), 1)
+            (fixture / network).parent.mkdir(parents=True)
+
+            def run(*args, **options):
+                options.setdefault("env", {"HOME": tmp, "GIT_CONFIG_NOSYSTEM": "1"})
+                return subprocess.run(args, cwd=fixture, text=True, capture_output=True, **options)
+
+            run("git", "init", "-q", check=True)
+
+            def measure(content):
+                (fixture / network).write_text(content)
+                run("git", "add", str(network), check=True)
+                run("git", "-c", "user.name=Fixture", "-c", "user.email=qa@example.invalid",
+                    "commit", "-qm", "Synthetic topology", check=True)
+                digest = run("bash", repo / "scripts/delivery-scope.sh", "digest", check=True).stdout.strip()
+                self.assertRegex(digest, r"^[a-f0-9]{64}$")
+                return digest
+
+            approved = measure(source)
+            altered = measure(source.replace(rule, 'cidr_ipv4 = "0.0.0.0/0"'))
+            self.assertNotEqual(approved, altered)
+            account, region = "650251690024", "us-east-2"
+            prefix = "arn:aws:"
+            table_prefix = f"{prefix}dynamodb:{region}:{account}:table/"
+            tables = {k: "acq-sim-test-" + k.replace("_", "-") for k in
+                      ("journal", "events", "issuer_truth", "registry", "connections", "assertion_replay")}
+            contract = dict(version=1, digest=approved, account=account, region=region, zone="ZFIXTURE",
+                            issuer="https://auth.test.example/realms/acq-test", task="task", ready="ok",
+                            distribution="cf", bucket=f"acq-sim-test-console-{account}-{region}",
+                            certificate=f"{prefix}acm:{region}:{account}:certificate/mock",
+                            viewer=f"{prefix}acm:us-east-1:{account}:certificate/mock",
+                            guardrail=f"{prefix}iam::{account}:policy/acq-sim-test-runtime-guardrail",
+                            data=dict(table_names=tables, table_arns={k: table_prefix + v for k, v in tables.items()}))
+            (fixture / "contract.json").write_text(json.dumps(contract))
+            for digest, expected in ((approved, 0), (altered, 1)):
+                env = dict(TARGET="test", OPERATION="INSTALL", AWS_ACCOUNT_ID=account, AWS_REGION=region,
+                           BASE_DOMAIN="test.example", DNS_ZONE_ID="ZFIXTURE", TF_VAR_foundation_sha256=digest)
+                result = run("bash", "-ec", 'source "$1"; validate_contract contract.json', "qa",
+                             repo / "scripts/stack-checks.sh", env=env)
+                self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_release_discovers_running_task_without_prior_records(self):
         target = installation.scope(BACKEND, "test.example", "ZFIXTURE")
@@ -85,16 +130,26 @@ class Installation(unittest.TestCase):
             process.assert_not_called()
 
     def test_keycloak_service_waits_for_forwarding_writer_and_execution_permissions(self):
-        from test_terraform_root import materialize
-        with TemporaryDirectory() as tmp:
-            materialize(Path(tmp))
-            self.check_event_writes(Path(tmp))
-            module = (Path(tmp)/"modules/keycloak/main.tf").read_text()
-            self.check_topology(Path(tmp))
+        root = Path(__file__).resolve().parents[1] / "infra/terraform-stack"
+        self.check_event_writes(root)
+        self.check_topology(root)
+        module = (root / "modules/keycloak/main.tf").read_text()
+        self.assertNotIn("aws_rds_cluster", module)
+        self.assertIn('resource "aws_db_instance" "keycloak"', module)
+        self.assertIn('engine         = "postgres"', module)
+        self.assertIn('instance_class = "db.t3.micro"', module)
+        self.assertIn('requires_compatibilities = ["FARGATE"]', module)
         service = module.split('resource "aws_ecs_service" "keycloak" {')[1].split("\n}")[0]
+        self.assertIn('launch_type     = "FARGATE"', service)
+        self.assertRegex(service, r'wait_for_steady_state\s*=\s*var.realm_name == "acq-test"')
+        self.assertRegex(service, r'health_check_grace_period_seconds\s*=\s*var.realm_name == "acq-test" \? 180 : 60')
+        target = module.split('resource "aws_lb_target_group" "keycloak" {')[1].split("\n}")[0]
+        self.assertIn('var.realm_name == "acq-test" ? "/realms/${var.realm_name}/.well-known/openid-configuration"', target)
+        self.assertRegex(target, r'matcher\s*=\s*var.realm_name == "acq-test" \? "200" :')
+
         dependencies = service.split("depends_on = [")[1].split("]")[0]
         self.assertEqual({item.strip() for item in dependencies.split(",") if item.strip()}, {
-            "aws_lb_listener_rule.allowlisted_paths", "aws_rds_cluster_instance.keycloak",
+            "aws_lb_listener_rule.allowlisted_paths", "aws_db_instance.keycloak",
             "aws_iam_role_policy.execution_secrets",
         })
 
@@ -103,11 +158,14 @@ class Installation(unittest.TestCase):
         self.assertNotRegex(text, r"(?i)\becr\b|AmazonECSTaskExecutionRolePolicy|app_to_regional_layers")
         self.assertIn('actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]', text)
         self.assertIn('resources = ["${aws_cloudwatch_log_group.keycloak.arn}:*"]', text)
-        self.assertIn("aws_rds_cluster.keycloak.master_user_secret[0].secret_arn", text)
+        self.assertIn("aws_db_instance.keycloak.master_user_secret[0].secret_arn", text)
         self.assertIn("subnet_ids = var.private_subnet_ids", text)
         self.assertIn("publicly_accessible = false", text)
-        self.assertIn("subnets          = var.public_subnet_ids", text)
-        self.assertEqual(text.count("assign_public_ip = true"), 1)
+        self.assertIn('var.environment == "test" && var.state_key == "env/test/terraform.tfstate-foundation"',
+                      (root / "envs/foundation/variables.tf").read_text())
+        self.assertIn('subnets          = var.realm_name == "acq-test" ? var.public_subnet_ids : var.private_subnet_ids', text)
+        self.assertEqual(text.count("assign_public_ip ="), 1)
+        self.assertIn('assign_public_ip = var.realm_name == "acq-test"', text)
         self.assertIn("map_public_ip_on_launch = false", text)
         self.assertIn("gateway_id = aws_internet_gateway.this.id", text)
         self.assertIn("create_nat_gateways     = false", text)
@@ -120,7 +178,9 @@ class Installation(unittest.TestCase):
         self.assertIn(f'var.keycloak_image_digest == "{installation.keycloak_image()}"', text)
 
     def check_event_writes(self, root):
-        services = (root/"modules/mtls/services.tf").read_text()
+        self.assertIn('var.environment == "test" && var.state_key == "env/test/terraform.tfstate-application"',
+                      (root / "envs/stack/variables.tf").read_text())
+        services = (root/"modules/mtls/services.tf").read_text().replace("${var.environment}", "test")
         self.assertNotIn("dynamodb:UpdateItem", services)
         writes = services.split('Action   = ["dynamodb:PutItem", "dynamodb:ConditionCheckItem"]',1)[1].split(
             'Effect   = "Allow"',1)[0]
@@ -131,7 +191,6 @@ class Installation(unittest.TestCase):
             self.assertNotRegex(path.read_text().lower(), "critical_(max|slot)")
 
     def test_federated_root_and_first_plan_do_not_use_registration(self):
-        from test_terraform_root import materialize
         from test_realm import realm_document
         from terraform_test_plan import SESSION
         target = installation.scope(BACKEND, "test.example", "ZFIXTURE")
@@ -144,20 +203,29 @@ class Installation(unittest.TestCase):
             load = installation.discovery(read,target)
             token = bootstrap_scope.set(load)
             try:
-                root = materialize(Path(tmp))
-                self.check_topology(Path(tmp))
+                root = Path(__file__).resolve().parents[1] / "infra/terraform-stack"
+                self.check_topology(root)
                 self.assertEqual(load()["realm"],realm_document(target["domain"]))
-                text = "".join(path.read_text() for path in Path(tmp).rglob("*.tf"))
+                realm = (root / "envs/foundation/realm.tf").read_text()
+                self.assertRegex(realm, r"registrationAllowed\s*=\s*false")
+                self.assertRegex(realm, r"serviceAccountsEnabled\s*=\s*false")
+                self.assertNotRegex(realm, r"(registrationAllowed|serviceAccountsEnabled)\s*=\s*true")
+                text = "\n".join(path.read_text() for path in root.rglob("*.tf"))
                 self.assertEqual(load()["services"], {"release_role":target["role"]})
-                self.check_event_writes(Path(tmp))
-                grants = (Path(tmp)/"modules/mtls/grants.tf").read_text()
-                relay = next(line for line in grants.splitlines() if "network_policy" in line)
+                self.check_event_writes(root)
+                grants = (root / "modules/mtls/grants.tf").read_text()
+                relay = grants.split("network_policy = [{", 1)[1].split("}]", 1)[0]
+                self.assertIn('prefix    = "acq-sim-${var.environment}"', grants)
+                self.assertIn('function:${local.prefix}-', grants)
+                self.assertIn('Resource  = "${local.functions}network:${var.environment}"', grants)
+                self.assertIn('Resource  = "${local.functions}issuer:${var.environment}"', relay)
                 self.assertIn("lambda:InvokeFunction", relay)
                 self.assertNotIn("dynamodb:", relay)
                 self.assertEqual(text.count('resource "aws_kms_key"'),1)
                 for value in ("ED25519_SHA_512", "kms:Sign", "kms:GetPublicKey", "--import-realm",
                               "v1/POST/console/v1/authorizations", "v1/POST/internal/sim-iso87a/v1/authorizations",
-                              "acq-sim-test-network:test", "acq-sim-test-issuer:test", "lambda:SourceFunctionArn"):
+                              "${local.function_prefix}network:${var.environment}",
+                              "${local.function_prefix}issuer:${var.environment}", "lambda:SourceFunctionArn"):
                     self.assertIn(value,text)
                 for value in ("TEST_ACL_IDENTITY_PARAMETER", "private_key_jwt", "client-jwt", "evidence-network",
                               "AWS-Parameters-and-Secrets", "aws_api_gateway_authorizer", "serviceAccountClientId"):

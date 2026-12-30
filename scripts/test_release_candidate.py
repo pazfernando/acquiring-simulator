@@ -68,14 +68,14 @@ class Provider:
 
 class Resolution(unittest.TestCase):
     def setUp(self):
-        from test_provision_test import StackDispatch
+        from test_provision_test import CandidateFixture
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name)
         self.sha = "a"*40
         self.env = {"GITHUB_SHA": self.sha}
         self.version = "v1"
-        StackDispatch.candidate_fixture(self)
+        CandidateFixture.candidate_fixture(self)
         self.provider = Provider(self.sha, self.bundle)
         self.digest = self.env["CANDIDATE"].split(":")[2]
         self.candidate = ci.Candidate(self.provider, self.sha, "101")

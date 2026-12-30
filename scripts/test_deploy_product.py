@@ -692,15 +692,39 @@ class ProductGate(unittest.TestCase):
         self.assertFalse((WORKFLOWS / "stage-initial-zip.yml").exists())
         self.assertNotIn("test-stage", yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"])
 
-        guard, checkout, resolve = caller["jobs"]["candidate"]["steps"]
-        for target, operation, status in (("test", "PLAN", 0), ("test", "APPLY", 0), ("production", "APPLY", 1),
-                                          ("TEST", "PLAN", 1), ("test", "apply", 1), ("test", "", 1)):
-            result = subprocess.run(["bash", "-c", guard["run"]], env={"TRUSTED": "true", "TARGET": target, "OPERATION": operation},
-                                    capture_output=True)
-            self.assertEqual(result.returncode, status)
-        for step in (checkout, resolve):
-            self.assertNotIn("if", step)
-        self.assertNotIn("if", caller["jobs"]["infrastructure"])
+        events = caller[True]  # PyYAML parses the unquoted key "on" as True.
+        self.assertEqual(set(events), {"workflow_dispatch", "workflow_run"})
+        self.assertEqual(events["workflow_run"], {
+            "workflows": ["ci"], "types": ["completed"], "branches": ["main"],
+        })
+        # Neither target nor operation is caller-controlled in the split.
+        manual = events["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(manual), {"ci_run", "ci_attempt"})
+        self.assertTrue(all(v["required"] is True and v["type"] == "string" for v in manual.values()))
+        self.assertEqual(set(caller["jobs"]), {"candidate", "infrastructure"})
+        candidate = caller["jobs"]["candidate"]
+        self.assertNotIn("environment", candidate)
+        self.assertIn("github.event.workflow_run.conclusion == 'success'",candidate["if"])
+        self.assertIn("github.event.workflow_run.head_sha == github.sha",candidate["if"])
+        self.assertIn("github.ref_protected",candidate["if"])
+        for step in candidate["steps"]:
+            if "if" in step:
+                self.assertTrue(step["if"].startswith("always()"))
+        release, = [s for s in candidate["steps"] if s.get("uses")=="./.github/actions/release"]
+        self.assertNotIn("if",release)
+        self.assertEqual(candidate["outputs"]["candidate"], "${{ steps."+release["id"]+".outputs.candidate }}")
+        for step in candidate["steps"]:
+            self.assertNotIn("continue-on-error", step)
+        delivery = caller["jobs"]["infrastructure"]
+        self.assertEqual(delivery["needs"], "candidate")
+        self.assertEqual(delivery["if"], "needs.candidate.outputs.candidate != ''")
+        self.assertEqual(delivery["uses"], "./.github/workflows/terraform.yml")
+        self.assertEqual(delivery["with"], {
+            "target": "test", "sha": "${{ needs.candidate.outputs.sha }}",
+            "candidate": "${{ needs.candidate.outputs.candidate }}",
+        })
+        for job in caller["jobs"].values():
+            self.assertNotIn("continue-on-error", job)
 
     def test_candidate_pins_unique_push_run_and_bundle(self):
         with TemporaryDirectory() as tmp, patch.object(stack, "verify_source"), \
@@ -722,15 +746,43 @@ class ProductGate(unittest.TestCase):
 
     def test_caller_requires_terminal_product_success(self):
         infra = yaml.safe_load((WORKFLOWS / "terraform.yml").read_text())
-        script = infra["jobs"]["result"]["steps"][0]["run"]
-        for values in (("PLAN", "success", "inspected", "skipped"), ("APPLY", "success", "applied", "success")):
-            env = dict(zip(("OPERATION", "WRITER", "OUTCOME", "PRODUCT"), values))
-            self.assertEqual(subprocess.run(["bash", "-c", script], env=env).returncode, 0)
-            for key in env:
-                for value in ("failure", "cancelled", "skipped", "", "success"):
-                    if value != env[key]:
-                        self.assertNotEqual(subprocess.run(["bash", "-c", script],
-                                                           env=env | {key: value}).returncode, 0)
+        # PLAN and APPLY are one protected job. No independent result job may
+        # turn a failed or skipped writer into an apparent product success.
+        jobs = infra["jobs"]
+        self.assertEqual(set(jobs), {"static", "admission", "plan"})
+        self.assertEqual(jobs["admission"]["needs"], "static")
+        self.assertEqual(jobs["plan"]["needs"], "admission")
+        self.assertEqual(jobs["plan"]["environment"], "test")
+        self.assertEqual(jobs["plan"]["env"]["DELIVERY_GROUP"], "application")
+        for name, job in jobs.items():
+            self.assertNotIn("if", job)
+            self.assertNotIn("continue-on-error", job)
+            if name != "plan":
+                self.assertNotIn("id-token", job.get("permissions", {}))
+            for step in job.get("steps", []):
+                self.assertNotIn("continue-on-error", step)
+        steps = jobs["plan"]["steps"]
+        names = [step.get("name") for step in steps]
+        apply = names.index("Apply exact saved bytes once and verify TEST")
+        self.assertNotIn("if", steps[apply])
+        plan = names.index("Create one locked plan")
+        self.assertLess(plan,apply)
+        for index in (plan,apply):
+            self.assertEqual(steps[index]["env"]["TF_VAR_delivery_dir"], "${{ runner.temp }}/direct-bundle")
+        self.assertFalse(any("ln -s" in s.get("run","") or "unlink " in s.get("run","") for s in steps))
+        release = yaml.safe_load((WORKFLOWS.parent/"actions/release/action.yml").read_text())
+        self.assertTrue(any('bundle=$RUNNER_TEMP/direct-bundle/bundle' in s["run"] for s in release["runs"]["steps"]))
+        clear = names.index("Clear session")
+        self.assertEqual([s["uses"].split("/")[-1] for s in steps[apply+1:clear] if "uses" in s],
+                         ["backend","snapshot","dependencies","serving","smoke","serving"])
+        for step in steps[apply+1:clear]:
+            self.assertNotIn("if",step)
+        for step in steps[clear:-1]:
+            self.assertTrue(step["if"].startswith("always()"))
+        self.assertIn("steps.checkdir.outputs.identity == steps.directory.outputs.identity",
+                      steps[names.index("Remove private bundle, backend metadata and logs")]["if"])
+        self.assertEqual(names[-1],"Report verified result")
+        self.assertNotIn("if",steps[-1])
 
     def test_exit_requires_consistent_rendered_actions(self):
         for changed in (True, False):
@@ -994,10 +1046,15 @@ class ProductGate(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch.object(stack, "candidate_zip") as package:
             stack.configure(env | {"GITHUB_JOB": "apply", "RUNNER_TEMP": tmp}, BACKEND.copy())
             package.assert_not_called()
-        with TemporaryDirectory() as tmp:
-            root = stack.materialize(Path(tmp))
-            self.assertIn("module.mtls_acl.api_id", (root / "product.tf").read_text())
-            self.assertNotIn('resource "aws_lambda_permission" "backend"', (Path(tmp)/"modules/mtls/main.tf").read_text())
+        stack_dir = WORKFLOWS.parents[1] / "infra/terraform-stack"
+        root = stack_dir / "envs/stack"
+        self.assertIn("module.mtls_acl.api_id", (root / "product.tf").read_text())
+        self.assertIn("module.mtls_acl.api_id", (root / "lambda.tf").read_text())
+        permission = 'resource "aws_lambda_permission" "backend"'
+        self.assertIn(permission, (root / "lambda.tf").read_text())
+        for folder in (stack_dir / "modules/mtls", stack_dir / "envs/foundation"):
+            for tf_file in folder.glob("*.tf"):
+                self.assertNotIn(permission, tf_file.read_text())
 
     def test_private_reuse_requires_resource_policy_checks(self):
         message = (b"An error occurred (ResourceNotFoundException) when calling the GetPolicy operation: "

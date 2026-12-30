@@ -1,0 +1,56 @@
+name: backend
+description: Validate identity, logging, zone and storage before Terraform backend access
+inputs:
+  initial_foundation:
+    description: Check for a first installation before the first Foundation init only
+    default: 'no'
+runs:
+  using: composite
+  steps:
+    - name: Read the authenticated caller
+      run: aws sts get-caller-identity --output json > "$RUNNER_TEMP/direct-bundle/caller.json" 2>/dev/null
+      shell: bash
+    - name: Read regional API Gateway logging settings
+      run: aws apigateway get-account --region "$AWS_REGION" --output json > "$RUNNER_TEMP/direct-bundle/gateway.json" 2>/dev/null
+      shell: bash
+    - name: Verify target
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color -var="caller_file=$RUNNER_TEMP/direct-bundle/caller.json" -var="gateway_file=$RUNNER_TEMP/direct-bundle/gateway.json" > "$RUNNER_TEMP/direct-bundle/target.log" 2>&1
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+    - name: Read the public hosted zone before initializing the backend
+      run: aws route53 get-hosted-zone --id "$DNS_ZONE_ID" --query 'HostedZone.{id:Id,name:Name,private:Config.PrivateZone}' --output json > "$RUNNER_TEMP/direct-bundle/zone.json" 2>/dev/null
+      shell: bash
+    - name: Read versioning
+      shell: bash
+      run: aws s3api get-bucket-versioning --bucket "$TF_STATE_BUCKET" --region "$TF_STATE_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/versioning.json" 2>/dev/null
+    - name: Read state bucket region
+      run: aws s3api get-bucket-location --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/location.json" 2>/dev/null
+      shell: bash
+    - name: Read canonical account owner
+      run: aws s3api list-buckets --region "$TF_STATE_REGION" --query '{id:Owner.ID}' --output json > "$RUNNER_TEMP/direct-bundle/owner.json" 2>/dev/null
+      shell: bash
+      if: env.DELIVERY_GROUP == 'application'
+    - name: Read state bucket owner
+      run: aws s3api get-bucket-acl --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --query '{id:Owner.ID}' --output json > "$RUNNER_TEMP/direct-bundle/acl.json" 2>/dev/null
+      shell: bash
+      if: env.DELIVERY_GROUP == 'application'
+    - name: Read default state encryption
+      run: aws s3api get-bucket-encryption --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/enc.json" 2>/dev/null
+      shell: bash
+    - name: Read state public access blocks
+      run: aws s3api get-public-access-block --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/pab.json" 2>/dev/null
+      shell: bash
+    - name: Read state object ownership controls
+      run: aws s3api get-bucket-ownership-controls --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/own.json" 2>/dev/null
+      shell: bash
+    - name: Initialize a pristine TEST state pair only on approved Foundation entry
+      if: inputs.initial_foundation == 'yes' && env.OPERATION == 'foundation' && env.DELIVERY_GROUP == 'foundation'
+      uses: ./.github/actions/initial-states
+    - name: Require existing TEST state metadata
+      run: aws s3api head-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key "$TF_STATE_KEY" --output json > "$RUNNER_TEMP/direct-bundle/head.json" 2>/dev/null
+      shell: bash
+    - name: Verify storage controls and require existing encrypted TEST state
+      working-directory: infra/terraform-stack/modules/target
+      run: terraform plan -input=false -no-color -var="caller_file=$RUNNER_TEMP/direct-bundle/caller.json" -var="backend_receipts=$RUNNER_TEMP/direct-bundle" > "$RUNNER_TEMP/direct-bundle/receipts.log" 2>&1
+      shell: bash

@@ -74,6 +74,8 @@ resource "aws_s3_bucket_versioning" "console" {
   }
 }
 
+# ADR-003 (WI-ACQ-PROMOTION-001): SSE-S3 is the demo standard, not a customer KMS key.
+#trivy:ignore:AVD-AWS-0132
 resource "aws_s3_bucket_server_side_encryption_configuration" "console" {
   bucket = aws_s3_bucket.console.id
 
@@ -479,31 +481,6 @@ resource "aws_s3_bucket_policy" "console" {
 ############################################################
 # Runtime configuration object (public values only)
 ############################################################
-
-resource "aws_s3_object" "config" {
-  bucket       = aws_s3_bucket.console.id
-  key          = "config.json"
-  content_type = "application/json"
-
-  cache_control = var.test_oidc == null ? null : "no-store"
-
-  content = var.test_oidc == null ? jsonencode(local.console_config) : jsonencode(merge(local.console_config, {
-    mode       = "oidc"
-    audience   = var.console_audience
-    wsAudience = var.test_oidc.ws_audience
-    pkce       = true
-    history    = { mode = "http-only", serverReadImplemented = true }
-    }, var.environment == "test" ? {
-    demoSubject = var.test_oidc.subject
-    scope       = "console.demo"
-    } : {}, var.test_oidc.live_context == null ? null : {
-    environment          = var.environment
-    liveTraceImplemented = true
-    demoContext          = var.test_oidc.live_context
-  }))
-
-  tags = var.tags
-}
 
 ############################################################
 # WAF (CLOUDFRONT scope, us-east-1)

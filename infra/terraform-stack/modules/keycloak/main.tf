@@ -179,6 +179,8 @@ resource "aws_ecs_task_definition" "keycloak" {
   lifecycle {
     precondition {
       condition = try(
+        can(regex("^[ -~]+$", local.realm_json)) &&
+        length(local.realm_json) <= 8192 &&
         jsondecode(local.realm_json).realm == var.realm_name &&
         (var.realm_name == "acq-test" || (
           jsondecode(local.realm_json).enabled == false &&
@@ -189,14 +191,38 @@ resource "aws_ecs_task_definition" "keycloak" {
     }
   }
 
+  volume {
+    name = "realm"
+  }
+
+  # The official image includes GNU env/dd. Replace the entire environment
+  # before reading it: the only bytes are REALM=<public ASCII JSON> and NUL.
+  # A fresh task volume starts root-owned; only the short-lived writer needs
+  # access. Neither the database credentials nor a shell enter this container.
   container_definitions = jsonencode([
+    {
+      name                   = "realm-import"
+      image                  = var.keycloak_image_digest
+      essential              = false
+      user                   = "0"
+      readonlyRootFilesystem = true
+      linuxParameters        = { capabilities = { drop = ["ALL"] } }
+      entryPoint             = ["/usr/bin/env", "-i"]
+      command = [
+        "REALM=${local.realm_json}", "/usr/bin/dd", "if=/proc/self/environ",
+        "of=/realm/${var.realm_name}-realm.json", "bs=1", "skip=6",
+        "count=${length(local.realm_json)}", "conv=excl", "status=none"
+      ]
+      mountPoints = [{ sourceVolume = "realm", containerPath = "/realm", readOnly = false }]
+    },
     {
       name      = "keycloak"
       image     = var.keycloak_image_digest
       essential = true
 
-      entryPoint = ["/bin/bash", "-ec"]
-      command    = ["umask 077; mkdir -p /opt/keycloak/data/import; printf '%s' \"$1\" > /opt/keycloak/data/import/${var.realm_name}-realm.json; exec /opt/keycloak/bin/kc.sh start --import-realm", "${trimprefix(var.realm_name, "acq-")}-import", local.realm_json]
+      dependsOn   = [{ containerName = "realm-import", condition = "SUCCESS" }]
+      mountPoints = [{ sourceVolume = "realm", containerPath = "/opt/keycloak/data/import", readOnly = true }]
+      command     = ["start", "--import-realm"]
 
       portMappings = [
         { containerPort = 8080, protocol = "tcp" },
@@ -264,9 +290,10 @@ resource "aws_lb_target_group" "keycloak" {
   target_type = "ip"
 
   health_check {
+    # A redirect from / does not prove the TEST realm was imported.
     enabled             = true
-    path                = "/"
-    matcher             = "200-399"
+    path                = var.realm_name == "acq-test" ? "/realms/${var.realm_name}/.well-known/openid-configuration" : "/"
+    matcher             = var.realm_name == "acq-test" ? "200" : "200-399"
     interval            = 30
     timeout             = 5
     healthy_threshold   = 2
@@ -349,7 +376,8 @@ resource "aws_ecs_service" "keycloak" {
 
   platform_version                  = "LATEST"
   enable_execute_command            = true
-  health_check_grace_period_seconds = 60
+  health_check_grace_period_seconds = var.realm_name == "acq-test" ? 180 : 60
+  wait_for_steady_state             = var.realm_name == "acq-test"
 
   network_configuration {
     # The public task exception is TEST-only. No production egress is provisioned.

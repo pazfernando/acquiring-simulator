@@ -1,0 +1,208 @@
+name: installed
+description: Resolve last successful writer and verify immutable release against live S3
+inputs:
+  initial:
+    description: initial
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Find last successful writer
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-product.yml/runs?branch=main&status=success&per_page=100" > "$RUNNER_TEMP/direct-bundle/success.json" 2>/dev/null
+    - name: Verify installed list
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: list
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/installed apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/installed-recent.local" > "$RUNNER_TEMP/direct-bundle/installed.log" 2>&1
+    - name: Expose validated installed fields
+      id: recent
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/installed output -state="$RUNNER_TEMP/direct-bundle/installed-recent.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Inspect recent delivery 0
+      if: steps.recent.outputs.id0 != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN: ${{ steps.recent.outputs.id0 }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?per_page=100" > "$RUNNER_TEMP/direct-bundle/success-0" 2>/dev/null
+    - name: Inspect recent delivery 1
+      if: steps.recent.outputs.id1 != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN: ${{ steps.recent.outputs.id1 }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?per_page=100" > "$RUNNER_TEMP/direct-bundle/success-1" 2>/dev/null
+    - name: Inspect recent delivery 2
+      if: steps.recent.outputs.id2 != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN: ${{ steps.recent.outputs.id2 }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?per_page=100" > "$RUNNER_TEMP/direct-bundle/success-2" 2>/dev/null
+    - name: Inspect recent delivery 3
+      if: steps.recent.outputs.id3 != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN: ${{ steps.recent.outputs.id3 }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?per_page=100" > "$RUNNER_TEMP/direct-bundle/success-3" 2>/dev/null
+    - name: Inspect recent delivery 4
+      if: steps.recent.outputs.id4 != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN: ${{ steps.recent.outputs.id4 }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?per_page=100" > "$RUNNER_TEMP/direct-bundle/success-4" 2>/dev/null
+    - name: Verify installed select
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: select
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/installed apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/installed-last.local" > "$RUNNER_TEMP/direct-bundle/installed.log" 2>&1
+    - name: Expose validated installed fields
+      id: last
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/installed output -state="$RUNNER_TEMP/direct-bundle/installed-last.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Check installed CI
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN: ${{ steps.last.outputs.run }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" > "$RUNNER_TEMP/direct-bundle/prior-ci" 2>/dev/null
+    - name: Check installed artifact
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PRIOR: ${{ steps.last.outputs.artifact }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts/$PRIOR" > "$RUNNER_TEMP/direct-bundle/prior-artifact" 2>/dev/null
+    - name: Bound previous download
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PRIOR: ${{ steps.last.outputs.artifact }}
+      shell: bash
+      run: prlimit --fsize=536870912 -- gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts/$PRIOR/zip" > "$RUNNER_TEMP/direct-bundle/prior.zip" 2>/dev/null
+    - name: Verify installed download
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: download
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/installed plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/installed.log" 2>&1
+    - name: Read release-manifest.json
+      shell: bash
+      run: prlimit --fsize=536870912 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior.zip" "release-manifest.json" > "$RUNNER_TEMP/direct-bundle/prior-manifest" 2>/dev/null
+    - name: Read lambda/lambda.zip
+      shell: bash
+      run: prlimit --fsize=536870912 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior.zip" "lambda/lambda.zip" > "$RUNNER_TEMP/direct-bundle/prior-lambda" 2>/dev/null
+    - name: Read console/console.zip
+      shell: bash
+      run: prlimit --fsize=536870912 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior.zip" "console/console.zip" > "$RUNNER_TEMP/direct-bundle/prior-console" 2>/dev/null
+    - name: Read prior console inventory
+      shell: bash
+      run: unzip -Z1 "$RUNNER_TEMP/direct-bundle/prior-console" > "$RUNNER_TEMP/direct-bundle/prior-files" 2>/dev/null
+    - name: Verify installed package
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: package
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/installed plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/installed.log" 2>&1
+    - name: Pin prior generation
+      if: inputs.initial == 'yes'
+      shell: bash
+      run: cp "$RUNNER_TEMP/direct-bundle/prior-manifest" "$RUNNER_TEMP/direct-bundle/installed-manifest"
+    - name: Reject changed generation
+      shell: bash
+      run: cmp -s "$RUNNER_TEMP/direct-bundle/prior-manifest" "$RUNNER_TEMP/direct-bundle/installed-manifest"
+    - name: Read auth/callback.html
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "auth/callback.html" > "$RUNNER_TEMP/direct-bundle/prior-73a24688ced8f7a4c3e31c3aa49ce083a1146836c25cd957626a5dc8fc013bf8" 2>/dev/null
+    - name: Read installed auth/callback.html
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key auth/callback.html "$RUNNER_TEMP/direct-bundle/asset-73a24688ced8f7a4c3e31c3aa49ce083a1146836c25cd957626a5dc8fc013bf8" --output json > "$RUNNER_TEMP/direct-bundle/metadata-73a24688ced8f7a4c3e31c3aa49ce083a1146836c25cd957626a5dc8fc013bf8" 2>/dev/null
+    - name: Read index.html
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "index.html" > "$RUNNER_TEMP/direct-bundle/prior-0eb547304658805aad788d320f10bf1f292797b5e6d745a3bf617584da017051" 2>/dev/null
+    - name: Read installed index.html
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key index.html "$RUNNER_TEMP/direct-bundle/asset-0eb547304658805aad788d320f10bf1f292797b5e6d745a3bf617584da017051" --output json > "$RUNNER_TEMP/direct-bundle/metadata-0eb547304658805aad788d320f10bf1f292797b5e6d745a3bf617584da017051" 2>/dev/null
+    - name: Read js/app.js
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "js/app.js" > "$RUNNER_TEMP/direct-bundle/prior-32cdce28ac549728f6a28999f6d874aa4f29e6da1406c28c3134cd8d421a866a" 2>/dev/null
+    - name: Read installed js/app.js
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key js/app.js "$RUNNER_TEMP/direct-bundle/asset-32cdce28ac549728f6a28999f6d874aa4f29e6da1406c28c3134cd8d421a866a" --output json > "$RUNNER_TEMP/direct-bundle/metadata-32cdce28ac549728f6a28999f6d874aa4f29e6da1406c28c3134cd8d421a866a" 2>/dev/null
+    - name: Read js/form.js
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "js/form.js" > "$RUNNER_TEMP/direct-bundle/prior-9c87797f9681e64603698728bf3e3dfc586fc41a44b0175991f763634662e066" 2>/dev/null
+    - name: Read installed js/form.js
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key js/form.js "$RUNNER_TEMP/direct-bundle/asset-9c87797f9681e64603698728bf3e3dfc586fc41a44b0175991f763634662e066" --output json > "$RUNNER_TEMP/direct-bundle/metadata-9c87797f9681e64603698728bf3e3dfc586fc41a44b0175991f763634662e066" 2>/dev/null
+    - name: Read js/live-trace.js
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "js/live-trace.js" > "$RUNNER_TEMP/direct-bundle/prior-d0dae2b56159e63fac4fddac793c913418fe34af680671afbbac54987ae17171" 2>/dev/null
+    - name: Read installed js/live-trace.js
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key js/live-trace.js "$RUNNER_TEMP/direct-bundle/asset-d0dae2b56159e63fac4fddac793c913418fe34af680671afbbac54987ae17171" --output json > "$RUNNER_TEMP/direct-bundle/metadata-d0dae2b56159e63fac4fddac793c913418fe34af680671afbbac54987ae17171" 2>/dev/null
+    - name: Read js/render.js
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "js/render.js" > "$RUNNER_TEMP/direct-bundle/prior-954c757debce2c950e3785610ef683ef2eb659c2dd3dbc4f0ca51eda4c227975" 2>/dev/null
+    - name: Read installed js/render.js
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key js/render.js "$RUNNER_TEMP/direct-bundle/asset-954c757debce2c950e3785610ef683ef2eb659c2dd3dbc4f0ca51eda4c227975" --output json > "$RUNNER_TEMP/direct-bundle/metadata-954c757debce2c950e3785610ef683ef2eb659c2dd3dbc4f0ca51eda4c227975" 2>/dev/null
+    - name: Read js/server-history.js
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "js/server-history.js" > "$RUNNER_TEMP/direct-bundle/prior-579d843d718eadf3e3315853126b2fc93fd183b1fc337fa3ad053098f7cce7d0" 2>/dev/null
+    - name: Read installed js/server-history.js
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key js/server-history.js "$RUNNER_TEMP/direct-bundle/asset-579d843d718eadf3e3315853126b2fc93fd183b1fc337fa3ad053098f7cce7d0" --output json > "$RUNNER_TEMP/direct-bundle/metadata-579d843d718eadf3e3315853126b2fc93fd183b1fc337fa3ad053098f7cce7d0" 2>/dev/null
+    - name: Read js/session-history.js
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "js/session-history.js" > "$RUNNER_TEMP/direct-bundle/prior-7e5c56478c8be341a48e6c64b73db07ada6187f6392850a65140ff73f32a1c7f" 2>/dev/null
+    - name: Read installed js/session-history.js
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key js/session-history.js "$RUNNER_TEMP/direct-bundle/asset-7e5c56478c8be341a48e6c64b73db07ada6187f6392850a65140ff73f32a1c7f" --output json > "$RUNNER_TEMP/direct-bundle/metadata-7e5c56478c8be341a48e6c64b73db07ada6187f6392850a65140ff73f32a1c7f" 2>/dev/null
+    - name: Read js/token/callback-page.js
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "js/token/callback-page.js" > "$RUNNER_TEMP/direct-bundle/prior-3dc5c576e6fe4129928cf0705dbe3114a9bcfa297d6ce35d66db3027a82b5966" 2>/dev/null
+    - name: Read installed js/token/callback-page.js
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key js/token/callback-page.js "$RUNNER_TEMP/direct-bundle/asset-3dc5c576e6fe4129928cf0705dbe3114a9bcfa297d6ce35d66db3027a82b5966" --output json > "$RUNNER_TEMP/direct-bundle/metadata-3dc5c576e6fe4129928cf0705dbe3114a9bcfa297d6ce35d66db3027a82b5966" 2>/dev/null
+    - name: Read js/token/dev-stub-provider.js
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "js/token/dev-stub-provider.js" > "$RUNNER_TEMP/direct-bundle/prior-daed776a03bed104331d90063f1838c99050967be5c97b5edd361e94eb5b6019" 2>/dev/null
+    - name: Read installed js/token/dev-stub-provider.js
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key js/token/dev-stub-provider.js "$RUNNER_TEMP/direct-bundle/asset-daed776a03bed104331d90063f1838c99050967be5c97b5edd361e94eb5b6019" --output json > "$RUNNER_TEMP/direct-bundle/metadata-daed776a03bed104331d90063f1838c99050967be5c97b5edd361e94eb5b6019" 2>/dev/null
+    - name: Read js/token/oidc-browser-flow.js
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "js/token/oidc-browser-flow.js" > "$RUNNER_TEMP/direct-bundle/prior-a729b622082531282a147af8ab45ff66dcc13d148f9c11476fb7d82dc789bc70" 2>/dev/null
+    - name: Read installed js/token/oidc-browser-flow.js
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key js/token/oidc-browser-flow.js "$RUNNER_TEMP/direct-bundle/asset-a729b622082531282a147af8ab45ff66dcc13d148f9c11476fb7d82dc789bc70" --output json > "$RUNNER_TEMP/direct-bundle/metadata-a729b622082531282a147af8ab45ff66dcc13d148f9c11476fb7d82dc789bc70" 2>/dev/null
+    - name: Read js/token/oidc-callback.js
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "js/token/oidc-callback.js" > "$RUNNER_TEMP/direct-bundle/prior-69b8385d9a23225d41eb5664e2fa4847d3aff33477718303c44ec52da4bebbd4" 2>/dev/null
+    - name: Read installed js/token/oidc-callback.js
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key js/token/oidc-callback.js "$RUNNER_TEMP/direct-bundle/asset-69b8385d9a23225d41eb5664e2fa4847d3aff33477718303c44ec52da4bebbd4" --output json > "$RUNNER_TEMP/direct-bundle/metadata-69b8385d9a23225d41eb5664e2fa4847d3aff33477718303c44ec52da4bebbd4" 2>/dev/null
+    - name: Read js/token/oidc-issuer.js
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "js/token/oidc-issuer.js" > "$RUNNER_TEMP/direct-bundle/prior-7138fbbab00f262dc74f66f6d0484cfcdd1cef8f856c276d675088f8507c3dba" 2>/dev/null
+    - name: Read installed js/token/oidc-issuer.js
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key js/token/oidc-issuer.js "$RUNNER_TEMP/direct-bundle/asset-7138fbbab00f262dc74f66f6d0484cfcdd1cef8f856c276d675088f8507c3dba" --output json > "$RUNNER_TEMP/direct-bundle/metadata-7138fbbab00f262dc74f66f6d0484cfcdd1cef8f856c276d675088f8507c3dba" 2>/dev/null
+    - name: Read js/token/oidc-pkce-client.js
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "js/token/oidc-pkce-client.js" > "$RUNNER_TEMP/direct-bundle/prior-550cf095a99b68d0abbe6d9e018c0657eb93b3a408b97bcd265c1bd4af01b00d" 2>/dev/null
+    - name: Read installed js/token/oidc-pkce-client.js
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key js/token/oidc-pkce-client.js "$RUNNER_TEMP/direct-bundle/asset-550cf095a99b68d0abbe6d9e018c0657eb93b3a408b97bcd265c1bd4af01b00d" --output json > "$RUNNER_TEMP/direct-bundle/metadata-550cf095a99b68d0abbe6d9e018c0657eb93b3a408b97bcd265c1bd4af01b00d" 2>/dev/null
+    - name: Read styles.css
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/prior-console" "styles.css" > "$RUNNER_TEMP/direct-bundle/prior-380b7b38760dd442e897eb0164c58f6a17da966ccaca6318017a468c163979b1" 2>/dev/null
+    - name: Read installed styles.css
+      shell: bash
+      run: aws s3api get-object --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key styles.css "$RUNNER_TEMP/direct-bundle/asset-380b7b38760dd442e897eb0164c58f6a17da966ccaca6318017a468c163979b1" --output json > "$RUNNER_TEMP/direct-bundle/metadata-380b7b38760dd442e897eb0164c58f6a17da966ccaca6318017a468c163979b1" 2>/dev/null

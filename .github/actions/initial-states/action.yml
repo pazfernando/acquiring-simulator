@@ -1,0 +1,86 @@
+name: Initialize TEST states
+description: Create two independent states once, only for the first approved Foundation installation
+runs:
+  using: composite
+  steps:
+    - name: Validate TEST storage before any state write
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color -var="caller_file=$RUNNER_TEMP/direct-bundle/caller.json" -var="backend_receipts=$RUNNER_TEMP/direct-bundle" -var=initial_storage_check=true > "$RUNNER_TEMP/direct-bundle/initial-storage.log" 2>&1
+    - name: Inspect foundation state history
+      shell: bash
+      run: aws s3api list-object-versions --bucket "$TF_STATE_BUCKET" --region "$TF_STATE_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --prefix env/test/terraform.tfstate-foundation --max-keys 1 --no-paginate --output json > "$RUNNER_TEMP/direct-bundle/foundation.probe" 2>/dev/null
+    - name: Inspect application state history
+      shell: bash
+      run: aws s3api list-object-versions --bucket "$TF_STATE_BUCKET" --region "$TF_STATE_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --prefix env/test/terraform.tfstate-application --max-keys 1 --no-paginate --output json > "$RUNNER_TEMP/direct-bundle/application.probe" 2>/dev/null
+    - name: Distinguish a new pair from existing or incomplete state
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: probe
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/state-init apply -refresh=false -auto-approve -state="$RUNNER_TEMP/direct-bundle/probe.local" -input=false -no-color > "$RUNNER_TEMP/direct-bundle/bootstrap-probe.log" 2>&1
+    - name: Expose probe decision
+      id: probe
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/state-init output -state="$RUNNER_TEMP/direct-bundle/probe.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Read the complete initial namespace including locks
+      if: steps.probe.outputs.fresh == 'true'
+      shell: bash
+      run: aws s3api list-object-versions --bucket "$TF_STATE_BUCKET" --region "$TF_STATE_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --prefix env/test/terraform.tfstate --no-paginate --output json > "$RUNNER_TEMP/direct-bundle/base.history" 2>/dev/null
+    - name: Reject previous group versions, markers and locks
+      if: steps.probe.outputs.fresh == 'true'
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: history
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/state-init apply -refresh=false -auto-approve -state="$RUNNER_TEMP/direct-bundle/history.local" -input=false -no-color > "$RUNNER_TEMP/direct-bundle/bootstrap-history.log" 2>&1
+    - name: Expose history decision
+      id: history
+      if: steps.probe.outputs.fresh == 'true'
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/state-init output -state="$RUNNER_TEMP/direct-bundle/history.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Read the legacy inventory privately when present
+      if: steps.probe.outputs.fresh == 'true' && steps.history.outputs.legacy == 'true'
+      shell: bash
+      run: aws s3api get-object --bucket "$TF_STATE_BUCKET" --region "$TF_STATE_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key env/test/terraform.tfstate --output json "$RUNNER_TEMP/direct-bundle/legacy.raw" > "$RUNNER_TEMP/direct-bundle/legacy.meta" 2>/dev/null
+    - name: Generate an empty local foundation state with Terraform
+      if: steps.probe.outputs.fresh == 'true'
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/empty-state apply -refresh=false -auto-approve -input=false -no-color -state="$RUNNER_TEMP/direct-bundle/foundation.seed" > "$RUNNER_TEMP/direct-bundle/foundation.seed.log" 2>&1
+    - name: Generate an empty local application state with Terraform
+      if: steps.probe.outputs.fresh == 'true'
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/empty-state apply -refresh=false -auto-approve -input=false -no-color -state="$RUNNER_TEMP/direct-bundle/application.seed" > "$RUNNER_TEMP/direct-bundle/application.seed.log" 2>&1
+    - name: Require no legacy resources and two distinct empty lineages
+      if: steps.probe.outputs.fresh == 'true'
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: prepare
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/state-init plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/bootstrap-prepare.log" 2>&1
+    - name: Create foundation state only if absent
+      if: steps.probe.outputs.fresh == 'true'
+      shell: bash
+      run: aws s3api put-object --bucket "$TF_STATE_BUCKET" --region "$TF_STATE_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key env/test/terraform.tfstate-foundation --body "$RUNNER_TEMP/direct-bundle/foundation.seed" --if-none-match '*' --server-side-encryption AES256 --output json > "$RUNNER_TEMP/direct-bundle/foundation.put" 2>/dev/null
+    - name: Read back foundation state
+      if: steps.probe.outputs.fresh == 'true'
+      shell: bash
+      run: aws s3api get-object --bucket "$TF_STATE_BUCKET" --region "$TF_STATE_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key env/test/terraform.tfstate-foundation --output json "$RUNNER_TEMP/direct-bundle/foundation.returned" > "$RUNNER_TEMP/direct-bundle/foundation.read" 2>/dev/null
+    - name: Create application state only if absent
+      if: steps.probe.outputs.fresh == 'true'
+      shell: bash
+      run: aws s3api put-object --bucket "$TF_STATE_BUCKET" --region "$TF_STATE_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key env/test/terraform.tfstate-application --body "$RUNNER_TEMP/direct-bundle/application.seed" --if-none-match '*' --server-side-encryption AES256 --output json > "$RUNNER_TEMP/direct-bundle/application.put" 2>/dev/null
+    - name: Read back application state
+      if: steps.probe.outputs.fresh == 'true'
+      shell: bash
+      run: aws s3api get-object --bucket "$TF_STATE_BUCKET" --region "$TF_STATE_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key env/test/terraform.tfstate-application --output json "$RUNNER_TEMP/direct-bundle/application.returned" > "$RUNNER_TEMP/direct-bundle/application.read" 2>/dev/null
+    - name: Verify both versions, encryption and exact bytes
+      if: steps.probe.outputs.fresh == 'true'
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: verify
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/state-init plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/bootstrap-verify.log" 2>&1
+    - name: Record the initial pair
+      if: steps.probe.outputs.fresh == 'true'
+      shell: bash
+      run: echo "Created and verified the two empty TEST states. They persist independently of deployment success." >> "$GITHUB_STEP_SUMMARY"
