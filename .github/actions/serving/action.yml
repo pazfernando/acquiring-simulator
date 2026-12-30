@@ -1,0 +1,269 @@
+name: serving
+description: Verify live Lambda generation, key, grants, routes and outputs
+inputs:
+  phase:
+    description: phase
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Verify serving ${{ inputs.phase }}
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: ${{ inputs.phase }}
+        TF_VAR_lookup: 'true'
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/serving apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/serving-ids.local" > "$RUNNER_TEMP/direct-bundle/serving.log" 2>&1
+    - name: Expose validated serving fields
+      id: ids
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/serving output -state="$RUNNER_TEMP/direct-bundle/serving-ids.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Read issuer key
+      env:
+        ISSUER: ${{ steps.ids.outputs.issuer }}
+      shell: bash
+      run: aws kms describe-key --key-id "$ISSUER" --output json > "$RUNNER_TEMP/direct-bundle/key" 2>/dev/null
+    - name: Read issuer public
+      env:
+        ISSUER: ${{ steps.ids.outputs.issuer }}
+      shell: bash
+      run: aws kms get-public-key --key-id "$ISSUER" --output json > "$RUNNER_TEMP/direct-bundle/public" 2>/dev/null
+    - name: Read issuer grants
+      env:
+        ISSUER: ${{ steps.ids.outputs.issuer }}
+      shell: bash
+      run: aws kms list-grants --key-id "$ISSUER" --output json > "$RUNNER_TEMP/direct-bundle/grants" 2>/dev/null
+    - name: Read issuer keypolicy
+      env:
+        ISSUER: ${{ steps.ids.outputs.issuer }}
+      shell: bash
+      run: aws kms get-key-policy --policy-name default --key-id "$ISSUER" --output json > "$RUNNER_TEMP/direct-bundle/keypolicy" 2>/dev/null
+    - name: Read aliases acl
+      shell: bash
+      run: aws lambda list-aliases --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-acl" --output json > "$RUNNER_TEMP/direct-bundle/aliases-acl" 2>/dev/null
+    - name: Read policy acl
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-acl" --output json > "$RUNNER_TEMP/direct-bundle/policy-acl" 2> "$RUNNER_TEMP/direct-bundle/policy-acl.err"
+      continue-on-error: true
+    - name: Read configuration acl
+      shell: bash
+      run: aws lambda get-function-configuration --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-acl" --output json > "$RUNNER_TEMP/direct-bundle/live-acl" 2>/dev/null
+    - name: Pin revision acl
+      if: inputs.phase == 'before' || inputs.phase == 'installed'
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: cp "$RUNNER_TEMP/direct-bundle/live-acl" "$RUNNER_TEMP/direct-bundle/$PHASE-acl"
+    - name: Read policy acl-alias
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-acl" --qualifier test --output json > "$RUNNER_TEMP/direct-bundle/policy-acl-alias" 2> "$RUNNER_TEMP/direct-bundle/policy-acl-alias.err"
+    - name: Read policy acl-version
+      env:
+        VERSION: ${{ steps.ids.outputs.acl }}
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-acl" --qualifier "$VERSION" --output json > "$RUNNER_TEMP/direct-bundle/policy-acl-version" 2> "$RUNNER_TEMP/direct-bundle/policy-acl-version.err"
+      continue-on-error: true
+    - name: Read configuration acl-version
+      env:
+        VERSION: ${{ steps.ids.outputs.acl }}
+      shell: bash
+      run: aws lambda get-function-configuration --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-acl" --qualifier "$VERSION" --output json > "$RUNNER_TEMP/direct-bundle/live-acl-version" 2>/dev/null
+    - name: Pin revision acl-version
+      if: inputs.phase == 'before' || inputs.phase == 'installed'
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: cp "$RUNNER_TEMP/direct-bundle/live-acl-version" "$RUNNER_TEMP/direct-bundle/$PHASE-acl-version"
+    - name: Read aliases processor
+      shell: bash
+      run: aws lambda list-aliases --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-processor" --output json > "$RUNNER_TEMP/direct-bundle/aliases-processor" 2>/dev/null
+    - name: Read policy processor
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-processor" --output json > "$RUNNER_TEMP/direct-bundle/policy-processor" 2> "$RUNNER_TEMP/direct-bundle/policy-processor.err"
+      continue-on-error: true
+    - name: Read configuration processor
+      shell: bash
+      run: aws lambda get-function-configuration --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-processor" --output json > "$RUNNER_TEMP/direct-bundle/live-processor" 2>/dev/null
+    - name: Pin revision processor
+      if: inputs.phase == 'before' || inputs.phase == 'installed'
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: cp "$RUNNER_TEMP/direct-bundle/live-processor" "$RUNNER_TEMP/direct-bundle/$PHASE-processor"
+    - name: Read policy processor-alias
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-processor" --qualifier test --output json > "$RUNNER_TEMP/direct-bundle/policy-processor-alias" 2> "$RUNNER_TEMP/direct-bundle/policy-processor-alias.err"
+    - name: Read policy processor-version
+      env:
+        VERSION: ${{ steps.ids.outputs.processor }}
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-processor" --qualifier "$VERSION" --output json > "$RUNNER_TEMP/direct-bundle/policy-processor-version" 2> "$RUNNER_TEMP/direct-bundle/policy-processor-version.err"
+      continue-on-error: true
+    - name: Read configuration processor-version
+      env:
+        VERSION: ${{ steps.ids.outputs.processor }}
+      shell: bash
+      run: aws lambda get-function-configuration --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-processor" --qualifier "$VERSION" --output json > "$RUNNER_TEMP/direct-bundle/live-processor-version" 2>/dev/null
+    - name: Pin revision processor-version
+      if: inputs.phase == 'before' || inputs.phase == 'installed'
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: cp "$RUNNER_TEMP/direct-bundle/live-processor-version" "$RUNNER_TEMP/direct-bundle/$PHASE-processor-version"
+    - name: Read aliases issuer
+      shell: bash
+      run: aws lambda list-aliases --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-issuer" --output json > "$RUNNER_TEMP/direct-bundle/aliases-issuer" 2>/dev/null
+    - name: Read policy issuer
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-issuer" --output json > "$RUNNER_TEMP/direct-bundle/policy-issuer" 2> "$RUNNER_TEMP/direct-bundle/policy-issuer.err"
+      continue-on-error: true
+    - name: Read configuration issuer
+      shell: bash
+      run: aws lambda get-function-configuration --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-issuer" --output json > "$RUNNER_TEMP/direct-bundle/live-issuer" 2>/dev/null
+    - name: Pin revision issuer
+      if: inputs.phase == 'before' || inputs.phase == 'installed'
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: cp "$RUNNER_TEMP/direct-bundle/live-issuer" "$RUNNER_TEMP/direct-bundle/$PHASE-issuer"
+    - name: Read policy issuer-alias
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-issuer" --qualifier test --output json > "$RUNNER_TEMP/direct-bundle/policy-issuer-alias" 2> "$RUNNER_TEMP/direct-bundle/policy-issuer-alias.err"
+      continue-on-error: true
+    - name: Read policy issuer-version
+      env:
+        VERSION: ${{ steps.ids.outputs.issuer }}
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-issuer" --qualifier "$VERSION" --output json > "$RUNNER_TEMP/direct-bundle/policy-issuer-version" 2> "$RUNNER_TEMP/direct-bundle/policy-issuer-version.err"
+      continue-on-error: true
+    - name: Read configuration issuer-version
+      env:
+        VERSION: ${{ steps.ids.outputs.issuer }}
+      shell: bash
+      run: aws lambda get-function-configuration --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-issuer" --qualifier "$VERSION" --output json > "$RUNNER_TEMP/direct-bundle/live-issuer-version" 2>/dev/null
+    - name: Pin revision issuer-version
+      if: inputs.phase == 'before' || inputs.phase == 'installed'
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: cp "$RUNNER_TEMP/direct-bundle/live-issuer-version" "$RUNNER_TEMP/direct-bundle/$PHASE-issuer-version"
+    - name: Read aliases network
+      shell: bash
+      run: aws lambda list-aliases --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-network" --output json > "$RUNNER_TEMP/direct-bundle/aliases-network" 2>/dev/null
+    - name: Read policy network
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-network" --output json > "$RUNNER_TEMP/direct-bundle/policy-network" 2> "$RUNNER_TEMP/direct-bundle/policy-network.err"
+      continue-on-error: true
+    - name: Read configuration network
+      shell: bash
+      run: aws lambda get-function-configuration --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-network" --output json > "$RUNNER_TEMP/direct-bundle/live-network" 2>/dev/null
+    - name: Pin revision network
+      if: inputs.phase == 'before' || inputs.phase == 'installed'
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: cp "$RUNNER_TEMP/direct-bundle/live-network" "$RUNNER_TEMP/direct-bundle/$PHASE-network"
+    - name: Read policy network-alias
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-network" --qualifier test --output json > "$RUNNER_TEMP/direct-bundle/policy-network-alias" 2> "$RUNNER_TEMP/direct-bundle/policy-network-alias.err"
+      continue-on-error: true
+    - name: Read policy network-version
+      env:
+        VERSION: ${{ steps.ids.outputs.network }}
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-network" --qualifier "$VERSION" --output json > "$RUNNER_TEMP/direct-bundle/policy-network-version" 2> "$RUNNER_TEMP/direct-bundle/policy-network-version.err"
+      continue-on-error: true
+    - name: Read configuration network-version
+      env:
+        VERSION: ${{ steps.ids.outputs.network }}
+      shell: bash
+      run: aws lambda get-function-configuration --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-network" --qualifier "$VERSION" --output json > "$RUNNER_TEMP/direct-bundle/live-network-version" 2>/dev/null
+    - name: Pin revision network-version
+      if: inputs.phase == 'before' || inputs.phase == 'installed'
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: cp "$RUNNER_TEMP/direct-bundle/live-network-version" "$RUNNER_TEMP/direct-bundle/$PHASE-network-version"
+    - name: Read aliases ws-authorizer
+      shell: bash
+      run: aws lambda list-aliases --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-ws-authorizer" --output json > "$RUNNER_TEMP/direct-bundle/aliases-ws-authorizer" 2>/dev/null
+    - name: Read policy ws-authorizer
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-ws-authorizer" --output json > "$RUNNER_TEMP/direct-bundle/policy-ws-authorizer" 2> "$RUNNER_TEMP/direct-bundle/policy-ws-authorizer.err"
+    - name: Read configuration ws-authorizer
+      shell: bash
+      run: aws lambda get-function-configuration --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-ws-authorizer" --output json > "$RUNNER_TEMP/direct-bundle/live-ws-authorizer" 2>/dev/null
+    - name: Pin revision ws-authorizer
+      if: inputs.phase == 'before' || inputs.phase == 'installed'
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: cp "$RUNNER_TEMP/direct-bundle/live-ws-authorizer" "$RUNNER_TEMP/direct-bundle/$PHASE-ws-authorizer"
+    - name: Read aliases ws-notifier
+      shell: bash
+      run: aws lambda list-aliases --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-ws-notifier" --output json > "$RUNNER_TEMP/direct-bundle/aliases-ws-notifier" 2>/dev/null
+    - name: Read policy ws-notifier
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-ws-notifier" --output json > "$RUNNER_TEMP/direct-bundle/policy-ws-notifier" 2> "$RUNNER_TEMP/direct-bundle/policy-ws-notifier.err"
+    - name: Read configuration ws-notifier
+      shell: bash
+      run: aws lambda get-function-configuration --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-ws-notifier" --output json > "$RUNNER_TEMP/direct-bundle/live-ws-notifier" 2>/dev/null
+    - name: Pin revision ws-notifier
+      if: inputs.phase == 'before' || inputs.phase == 'installed'
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: cp "$RUNNER_TEMP/direct-bundle/live-ws-notifier" "$RUNNER_TEMP/direct-bundle/$PHASE-ws-notifier"
+    - name: Read aliases console-api
+      shell: bash
+      run: aws lambda list-aliases --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-console-api" --output json > "$RUNNER_TEMP/direct-bundle/aliases-console-api" 2>/dev/null
+    - name: Read policy console-api
+      shell: bash
+      run: aws lambda get-policy --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-console-api" --output json > "$RUNNER_TEMP/direct-bundle/policy-console-api" 2> "$RUNNER_TEMP/direct-bundle/policy-console-api.err"
+    - name: Read configuration console-api
+      shell: bash
+      run: aws lambda get-function-configuration --function-name "arn:aws:lambda:$AWS_REGION:$AWS_ACCOUNT_ID:function:acq-sim-test-console-api" --output json > "$RUNNER_TEMP/direct-bundle/live-console-api" 2>/dev/null
+    - name: Pin revision console-api
+      if: inputs.phase == 'before' || inputs.phase == 'installed'
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: cp "$RUNNER_TEMP/direct-bundle/live-console-api" "$RUNNER_TEMP/direct-bundle/$PHASE-console-api"
+    - name: Read acl custom domain
+      if: inputs.phase == 'installed'
+      shell: bash
+      run: aws apigateway get-base-path-mappings --domain-name "acl.$BASE_DOMAIN" --output json > "$RUNNER_TEMP/direct-bundle/mapping-acl" 2>/dev/null
+    - name: Read acl stage
+      if: inputs.phase == 'installed'
+      env:
+        API: ${{ steps.ids.outputs.acl_id }}
+      shell: bash
+      run: aws apigateway get-stage --rest-api-id "$API" --stage-name v1 --output json > "$RUNNER_TEMP/direct-bundle/stage-acl" 2>/dev/null
+    - name: Read acl live routes
+      if: inputs.phase == 'installed'
+      env:
+        API: ${{ steps.ids.outputs.acl_id }}
+      shell: bash
+      run: aws apigateway get-export --rest-api-id "$API" --stage-name v1 --export-type oas30 --parameters extensions=apigateway --accepts application/json "$RUNNER_TEMP/direct-bundle/routes-acl" --output json > "$RUNNER_TEMP/direct-bundle/export-acl" 2>/dev/null
+    - name: Read processor custom domain
+      if: inputs.phase == 'installed'
+      shell: bash
+      run: aws apigateway get-base-path-mappings --domain-name "processor.$BASE_DOMAIN" --output json > "$RUNNER_TEMP/direct-bundle/mapping-processor" 2>/dev/null
+    - name: Read processor stage
+      if: inputs.phase == 'installed'
+      env:
+        API: ${{ steps.ids.outputs.processor_id }}
+      shell: bash
+      run: aws apigateway get-stage --rest-api-id "$API" --stage-name v1 --output json > "$RUNNER_TEMP/direct-bundle/stage-processor" 2>/dev/null
+    - name: Read processor live routes
+      if: inputs.phase == 'installed'
+      env:
+        API: ${{ steps.ids.outputs.processor_id }}
+      shell: bash
+      run: aws apigateway get-export --rest-api-id "$API" --stage-name v1 --export-type oas30 --parameters extensions=apigateway --accepts application/json "$RUNNER_TEMP/direct-bundle/routes-processor" --output json > "$RUNNER_TEMP/direct-bundle/export-processor" 2>/dev/null
+    - name: Verify serving ${{ inputs.phase }}
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: ${{ inputs.phase }}
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/serving plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/serving.log" 2>&1

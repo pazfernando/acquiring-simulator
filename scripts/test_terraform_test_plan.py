@@ -1,4 +1,4 @@
-"""Offline workflow, input and backend fixtures. Never invoke AWS or Terraform."""
+"""Offline workflow, input and backend fixtures. No AWS or remote backend."""
 
 import io
 import json
@@ -278,8 +278,24 @@ class WorkflowTests(unittest.TestCase):
         jobs = self.doc["jobs"]
         caller = jobs["admission"]["steps"][0]
         self.assertEqual(caller, jobs["plan"]["steps"][0])
-        self.assertEqual(jobs["plan"]["env"]["OPERATION"], "INSTALL")
+        self.assertEqual(jobs["plan"]["env"]["OPERATION"], "install")
         self.assertNotIn("operation", self.doc[True]["workflow_call"]["inputs"])
+        # Assert the actual workflow mapping. The production HCL, not a
+        # precomputed TRUSTED flag, decides every mutation below.
+        for job in ("admission","plan"):
+            steps = jobs[job]["steps"]
+            gate = next(s for s in steps if s.get("name") == "Check exact caller and event")
+            self.assertNotIn("if",gate)
+            self.assertNotIn("continue-on-error",gate)
+            self.assertEqual(gate["working-directory"],"infra/terraform-stack/modules/caller")
+            self.assertLess(steps.index(gate), 5)
+            self.assertEqual(gate["env"], {"TF_VAR_"+k: "${{ "+v+" }}" for k,v in
+                {'repository': 'github.repository', 'repository_id': 'github.repository_id', 'owner_id': 'github.repository_owner_id', 'ref': 'github.ref', 'protected': 'github.ref_protected', 'target': 'inputs.target', 'workflow_ref': 'github.workflow_ref', 'attempt': 'github.run_attempt', 'revision': 'github.sha', 'selected': 'inputs.sha', 'candidate': 'inputs.candidate', 'tag': 'inputs.tag', 'tag_object': 'inputs.tag_object', 'event': 'github.event_name', 'event_path': 'github.event_path'}.items()})
+        module = Path(__file__).resolve().parents[1] / gate["working-directory"]
+        mapping = dict(zip(("GITHUB_REPOSITORY GITHUB_REPOSITORY_ID GITHUB_REPOSITORY_OWNER_ID GITHUB_REF "
+                            "GITHUB_REF_PROTECTED TARGET GITHUB_WORKFLOW_REF GITHUB_RUN_ATTEMPT GITHUB_SHA "
+                            "CANDIDATE_SHA CANDIDATE TAG TAG_OBJECT GITHUB_EVENT_NAME GITHUB_EVENT_PATH").split(),
+                           "repository repository_id owner_id ref protected target workflow_ref attempt revision selected candidate tag tag_object event event_path".split()))
         sha = "b" * 40
         repo = "pazfernando/acquiring-simulator"
         good = {
@@ -298,10 +314,14 @@ class WorkflowTests(unittest.TestCase):
                 env = good | {"GITHUB_EVENT_PATH": str(path), "GITHUB_EVENT_NAME": event}
 
                 def check(accepted, **change):
-                    result = subprocess.run(["bash", "-c", caller["run"]], env=env | change, capture_output=True)
-                    self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
+                    values = {"TF_VAR_"+mapping[k]:v for k,v in (env | change).items()}
+                    result = subprocess.run(["bash","-ec",gate["run"]],cwd=module,
+                                            env=dict(values,PATH=os.environ["PATH"],CHECKPOINT_DISABLE="1",RUNNER_TEMP=tmp),
+                                            capture_output=True)
+                    report = (Path(tmp)/"admission-caller.log").read_text()
+                    self.assertEqual(result.returncode, 0 if accepted else 1, report)
                     if not accepted:
-                        self.assertIn(b"Promotion admission rejected", result.stderr)
+                        self.assertIn("Promotion admission rejected",report)
 
                 path.write_text(json.dumps(payload))
                 check(True)

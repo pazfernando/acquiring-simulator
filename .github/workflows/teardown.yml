@@ -1,48 +1,33 @@
 name: Manual stack teardown
 run-name: TEARDOWN ${{ inputs.target }} ${{ inputs.group }} / ${{ github.ref }} / ${{ github.sha }} / complete data loss
+concurrency:
+  group: acquiring-simulator-${{ inputs.target == 'prod' && 'prod' || 'test' }}-delivery
+  cancel-in-progress: false
 on:
   workflow_dispatch:
     inputs:
       target:
         type: choice
         description: One stack only
-        options: [test]
+        options:
+          - test
         required: true
       group:
         type: choice
         description: Destroy Application first, then Foundation
-        options: [application, foundation]
+        options:
+          - application
+          - foundation
         required: true
       confirmation:
         type: string
         description: Type DELETE <target> <group> ALL DATA NO NEW BACKUPS (lowercase target)
         required: true
 
-concurrency:
-  group: acquiring-simulator-${{ inputs.target == 'prod' && 'prod' || 'test' }}-delivery
-  cancel-in-progress: false
 permissions:
   contents: read
   deployments: read
   actions: read
-env:
-  TARGET: ${{ inputs.target }}
-  CONFIRM: ${{ inputs.confirmation }}
-  OPERATION: TEARDOWN
-  DELIVERY_GROUP: ${{ inputs.group }}
-  ROOT_NAME: ${{ inputs.group == 'foundation' && 'foundation' || 'stack' }}
-  AWS_MAX_ATTEMPTS: "1"
-  TF_WORKSPACE: default
-  TF_IN_AUTOMATION: "true"
-  CHECKPOINT_DISABLE: "1"
-  AWS_ACCOUNT_ID: ${{ vars[format('{0}_AWS_ACCOUNT_ID', inputs.target)] }}
-  AWS_ROLE_ARN: ${{ vars[inputs.group == 'foundation' && 'TEST_FOUNDATION_AWS_ROLE_ARN' || 'TEST_AWS_ROLE_ARN'] }}
-  AWS_REGION: ${{ vars[format('{0}_AWS_REGION', inputs.target)] }}
-  TF_STATE_BUCKET: ${{ vars[format('{0}_TF_STATE_BUCKET', inputs.target)] }}
-  TF_STATE_KEY: ${{ vars[inputs.group == 'foundation' && 'TEST_FOUNDATION_TF_STATE_KEY' || 'TEST_TF_STATE_KEY'] }}
-  TF_STATE_REGION: ${{ vars[format('{0}_TF_STATE_REGION', inputs.target)] }}
-  BASE_DOMAIN: ${{ vars[format('{0}_BASE_DOMAIN', inputs.target)] }}
-  DNS_ZONE_ID: ${{ vars[format('{0}_DNS_ZONE_ID', inputs.target)] }}
 jobs:
   admission:
     uses: ./.github/workflows/test-admission.yml
@@ -63,178 +48,318 @@ jobs:
       actions: read
       id-token: write
     env:
-      TF_VAR_teardown_confirmation: ${{ inputs.confirmation }}
-      TF_VAR_environment: ${{ inputs.target }}
+      AWS_ACCOUNT_ID: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+      AWS_REGION: ${{ vars.TEST_AWS_REGION }}
+      TF_STATE_BUCKET: ${{ vars.TEST_TF_STATE_BUCKET }}
+      TF_STATE_REGION: ${{ vars.TEST_TF_STATE_REGION }}
+      BASE_DOMAIN: ${{ vars.TEST_BASE_DOMAIN }}
+      DNS_ZONE_ID: ${{ vars.TEST_DNS_ZONE_ID }}
+      AWS_ROLE_ARN: ${{ (inputs.group == 'foundation') && vars.TEST_FOUNDATION_AWS_ROLE_ARN || vars.TEST_AWS_ROLE_ARN }}
+      TF_STATE_KEY: ${{ (inputs.group == 'foundation') && vars.TEST_FOUNDATION_TF_STATE_KEY || vars.TEST_TF_STATE_KEY }}
+      DELIVERY_GROUP: ${{ inputs.group }}
+      OPERATION: teardown
+      TARGET: test
+      CALLER: teardown.yml
+      TF_WORKSPACE: default
+      TF_IN_AUTOMATION: 'true'
+      CHECKPOINT_DISABLE: '1'
+      AWS_MAX_ATTEMPTS: '1'
+      AWS_DEFAULT_OUTPUT: json
+      ROOT_NAME: ${{ (inputs.group == 'foundation') && 'foundation' || 'stack' }}
+      TF_VAR_aws_account_id: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+      TF_VAR_aws_role_arn: ${{ (inputs.group == 'foundation') && vars.TEST_FOUNDATION_AWS_ROLE_ARN || vars.TEST_AWS_ROLE_ARN }}
+      TF_VAR_aws_region: ${{ vars.TEST_AWS_REGION }}
+      TF_VAR_base_domain: ${{ vars.TEST_BASE_DOMAIN }}
+      TF_VAR_dns_zone_id: ${{ vars.TEST_DNS_ZONE_ID }}
       TF_VAR_delivery_group: ${{ inputs.group }}
-      TF_VAR_aws_account_id: ${{ vars[format('{0}_AWS_ACCOUNT_ID', inputs.target)] }}
-      TF_VAR_aws_role_arn: ${{ vars[inputs.group == 'foundation' && 'TEST_FOUNDATION_AWS_ROLE_ARN' || 'TEST_AWS_ROLE_ARN'] }}
-      TF_VAR_aws_region: ${{ vars[format('{0}_AWS_REGION', inputs.target)] }}
-      TF_VAR_state_bucket_arn: arn:aws:s3:::${{ vars[format('{0}_TF_STATE_BUCKET', inputs.target)] }}
-      TF_VAR_state_key: ${{ vars[inputs.group == 'foundation' && 'TEST_FOUNDATION_TF_STATE_KEY' || 'TEST_TF_STATE_KEY'] }}
-      TF_VAR_state_region: ${{ vars[format('{0}_TF_STATE_REGION', inputs.target)] }}
-      TF_VAR_base_domain: ${{ vars[format('{0}_BASE_DOMAIN', inputs.target)] }}
-      TF_VAR_dns_zone_id: ${{ vars[format('{0}_DNS_ZONE_ID', inputs.target)] }}
+      TF_VAR_operation: teardown
+      TF_VAR_target: test
+      TF_VAR_environment: test
+      TF_VAR_state_bucket_arn: arn:aws:s3:::${{ vars.TEST_TF_STATE_BUCKET }}
+      TF_VAR_state_key: ${{ (inputs.group == 'foundation') && vars.TEST_FOUNDATION_TF_STATE_KEY || vars.TEST_TF_STATE_KEY }}
+      TF_VAR_state_region: ${{ vars.TEST_TF_STATE_REGION }}
+      TF_VAR_run_id: ${{ github.run_id }}
+      TF_VAR_attempt: ${{ github.run_attempt }}
+      TF_VAR_revision: ${{ github.sha }}
+      TF_VAR_event: ${{ github.event_name }}
+      TF_VAR_workflow_ref: ${{ github.workflow_ref }}
+      TF_VAR_event_path: ${{ github.event_path }}
+      TF_VAR_confirmation: ${{ inputs.confirmation }}
+      TF_VAR_teardown_confirmation: ${{ inputs.confirmation }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.admission.outputs.main }}
-          # Only this Environment-approved job omits a lifecycle override.
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /*
             !/infra/terraform-stack/envs/${{ env.ROOT_NAME }}/protection_override.tf.json
           persist-credentials: false
-      - name: Check human TEARDOWN approval and matching CI bundle before federation
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          umask 077
-          mkdir "$RUNNER_TEMP/direct-bundle"
-          bash scripts/stack-authority.sh
-          if [[ $DELIVERY_GROUP == foundation ]]; then exit 0; fi
-          exec 3>&2 >/dev/null 2>&1
-          trap 'echo "CI bundle verification failed; private details withheld." >&3' ERR
-          cd "$RUNNER_TEMP/direct-bundle"
-          api="repos/$GITHUB_REPOSITORY/actions"
-          run=$(gh api "$api/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA" |
-            jq -er 'select(.total_count==1 and (.workflow_runs|length)==1).workflow_runs[0] |
-              select(.path==".github/workflows/ci.yml" and .event=="push" and .head_branch=="main" and
-                .head_sha==env.GITHUB_SHA and .repository.id==1464183820 and .head_repository.id==1464183820 and
-                .status=="completed" and .conclusion=="success").id|numbers|select(.>0 and .==floor)')
-          name="bundle-$GITHUB_SHA-$run"
-          item=$(gh api "$api/runs/$run/artifacts?name=$name" | jq -esr --arg name "$name" --argjson run "$run" '
-            select(length==1)[0] | select(.total_count==1 and (.artifacts|length)==1).artifacts[0] |
-            select(.name==$name and .expired==false and (.expires_at|fromdate)>now and
-              (.id|numbers|.>0 and .==floor) and (.size_in_bytes|numbers|.>0 and .<=536870912) and
-              (.workflow_run|.id==$run and .head_sha==env.GITHUB_SHA and .head_branch=="main" and
-                .repository_id==1464183820 and .head_repository_id==1464183820)) |
-            [.id,.size_in_bytes,.digest,(.created_at|fromdate)] | @tsv')
-          IFS=$'\t' read -r id size digest created <<< "$item"
-          ulimit -f 524288
-          gh api "$api/artifacts/$id/zip" > release.zip
-          archive=$(sha256sum release.zip)
-          [[ $digest == "sha256:${archive%% *}" && $size == "$(stat -c %s release.zip)" ]]
-          mkdir bundle bundle/{console,lambda}
-          for file in release-manifest.json console/{artifact-manifest.json,console.zip} lambda/{artifact-manifest.json,lambda.zip}; do
-            unzip -p release.zip "$file" > "bundle/$file"
-            test -s "bundle/$file"
-          done
-          gh api --paginate --slurp "$api/runs/$run/jobs?filter=all&per_page=100" |
-            jq -e --arg run "$run" --argjson t "$created" --slurpfile m bundle/release-manifest.json '
-              def green: .status=="completed" and .conclusion=="success";
-              [.[].jobs[]|select(.run_id==($run|tonumber) and .head_sha==env.GITHUB_SHA and green and
-                .name=="Build release artifact (main only)" and any(.steps[]; .name=="Verify stored release bundle" and green) and
-                any(.steps[]; .name=="Store complete release bundle" and green and (.started_at|fromdate)<=$t and (.completed_at|fromdate)>=$t))] |
-              select(length==1)[0].run_attempt|numbers|select(.>0 and .==floor)|tostring as $attempt |
-              ($m|length)==1 and ($m[0]|.workflow_run_id==$run and .workflow_run_attempt==$attempt and
-                .source_commit==env.GITHUB_SHA and .source_ref=="refs/heads/main" and .repository==env.GITHUB_REPOSITORY and
-                .workflow_ref==env.GITHUB_REPOSITORY+"/.github/workflows/ci.yml@refs/heads/main")'
-          manifest=$(sha256sum bundle/release-manifest.json)
-          echo "$run:$id:${manifest%% *}" > candidate
+        id: policy_source
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
         with:
           terraform_version: 1.17.2
           terraform_wrapper: false
-      - name: Validate teardown group and TEST state before federation
-        working-directory: infra/terraform-stack/modules/target
+      - name: Record protected checkout
         env:
-          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
-        run: terraform plan -input=false -no-color > /dev/null 2>&1
-      - name: Read TEST reviews for review
+          CHECKOUT: ${{ steps.policy_source.outputs.commit }}
+        shell: bash
+        run: echo "TF_VAR_policy_commit=$CHECKOUT" >> "$GITHUB_ENV"
+      - name: Bind producer checkout
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" > "$RUNNER_TEMP/direct-bundle/live-reviews.json" 2>/dev/null
-      - name: Read TEST policy for review
+          CHECKOUT: ${{ steps.policy_source.outputs.commit }}
+        shell: bash
+        run: echo "TF_VAR_checkout=$CHECKOUT" >> "$GITHUB_ENV"
+      - name: Create private workspace
+        id: workspace
+        shell: bash
+        run: mkdir -m 700 "$RUNNER_TEMP/direct-bundle"
+      - name: Pin workspace identity
+        id: directory
+        shell: bash
+        run: stat -c "identity=%d:%i" "$RUNNER_TEMP/direct-bundle" >> "$GITHUB_OUTPUT"
+      - name: Verify target
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/target.log" 2>&1
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api --method GET "repos/$GITHUB_REPOSITORY/environments/test" > "$RUNNER_TEMP/direct-bundle/live-policy.json" 2>/dev/null
-      - name: Require verified TEST review evidence
-        working-directory: infra/terraform-stack/modules/target
+          TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+      - uses: ./.github/actions/release
+        id: bundle
+        if: env.DELIVERY_GROUP == 'application'
+      - name: Bind Application release
+        if: env.DELIVERY_GROUP == 'application'
         env:
-          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
-        run: terraform plan -input=false -no-color -var="review_dir=$RUNNER_TEMP/direct-bundle" > "$RUNNER_TEMP/direct-bundle/review.log" 2>&1
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+          BOUND: ${{ steps.bundle.outputs.candidate }}
+        shell: bash
+        run: test -n "$BOUND"
+      - name: Bind teardown candidate
+        if: env.DELIVERY_GROUP == 'application'
+        env:
+          BOUND: ${{ steps.bundle.outputs.candidate }}
+        shell: bash
+        run: echo "TF_VAR_candidate=$BOUND" >> "$GITHUB_ENV"
+      - name: Keep verified teardown assets
+        if: env.DELIVERY_GROUP == 'application'
+        shell: bash
+        run: cp -R "$RUNNER_TEMP/direct-bundle/assets" "$RUNNER_TEMP/direct-bundle/console-ui"
+      - uses: ./.github/actions/authority
+        with:
+          initial: 'yes'
+      - name: Bind protected Foundation tree
+        shell: bash
+        run: git ls-tree -rz HEAD -- infra/terraform-stack/envs/foundation infra/terraform/modules/target infra/terraform/modules/console infra/terraform/modules/network infra/terraform/modules/data infra/terraform/modules/identity infra/terraform/modules/keycloak infra/terraform/modules/shared-alarms infra/terraform-stack/modules/target infra/terraform-stack/modules/console infra/terraform-stack/modules/network infra/terraform-stack/modules/data infra/terraform-stack/modules/identity infra/terraform-stack/modules/keycloak infra/terraform-stack/modules/shared-alarms infra/terraform/envs/stack/versions.tf infra/terraform/envs/stack/backend.tf infra/terraform/test-diagnostic/supply.json > "$RUNNER_TEMP/direct-bundle/foundation.tree"
+      - name: Verify seal source
+        env:
+          TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+          TF_VAR_phase: source
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/seal-source.local" > "$RUNNER_TEMP/direct-bundle/seal.log" 2>&1
+      - name: Expose validated seal fields
+        id: source
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal output -state="$RUNNER_TEMP/direct-bundle/seal-source.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+      - name: Require OIDC URL
+        shell: bash
+        run: test -n "$ACTIONS_ID_TOKEN_REQUEST_URL"
+      - name: Require OIDC token
+        shell: bash
+        run: test -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+      - name: Assume only the approved TEST role
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
         with:
           aws-region: ${{ env.AWS_REGION }}
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
           role-session-name: terraform-${{ env.TARGET }}-plan
           allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
+          disable-retry: true
           unset-current-credentials: true
           mask-aws-account-id: true
-          disable-retry: true
-      - name: Plan destroy and apply only the sealed plan
+      - uses: ./.github/actions/backend
+      - name: Require only selected protection omitted
         shell: bash
+        run: test ! -e "infra/terraform-stack/envs/$ROOT_NAME/protection_override.tf.json"
+      - name: Check sibling protection
         env:
+          SIBLING: ${{ env.ROOT_NAME == 'foundation' && 'stack' || 'foundation' }}
+        shell: bash
+        run: test -f "infra/terraform-stack/envs/$SIBLING/protection_override.tf.json"
+      - name: Initialize locked TEST backend
+        id: backend_init
+        working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
           TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -Eu
-          umask 077
-          work="$RUNNER_TEMP/direct-bundle"
-          [[ $OPERATION == TEARDOWN && -d $work && ! -L $work ]]
-          bash scripts/stack-authority.sh
-          exec 3>&2 >/dev/null 2>&1
-          trap 'echo "TEARDOWN stopped. Reconcile possible partial writes, pending effects and locks privately." >&3; exit 1' ERR TERM INT
-          source scripts/stack-checks.sh
-          if [[ $DELIVERY_GROUP == foundation ]]; then
-            require_empty_application
-          else
-            read -r TF_VAR_candidate < "$work/candidate"
-            export TF_VAR_candidate
-          fi
-          TF_VAR_foundation_sha256=$(bash scripts/delivery-scope.sh digest)
-          export TF_VAR_foundation_sha256 TF_DATA_DIR="$work/data"
-          git archive HEAD infra/terraform-stack infra/terraform/{modules,envs/stack,test-diagnostic/supply.json} console-ui \
-            ":(exclude)infra/terraform-stack/envs/$ROOT_NAME/protection_override.tf.json" | tar -x -C "$work"
-          for path in infra/terraform-stack infra/terraform/{modules,envs/stack,test-diagnostic/supply.json} console-ui; do
-            diff -r --no-dereference "$path" "$work/$path"
-          done
-          find "$work/infra/terraform-stack" -type l -print0 | while IFS= read -r -d '' link; do
-            dest=$(realpath -e "$link")
-            [[ -f $dest && ( $dest == "$work/infra/terraform/modules/"* || $dest == "$work/infra/terraform/envs/stack/"* ) ]]
-          done
-          cd "$work/infra/terraform-stack/envs/$ROOT_NAME"
-          verify_target
-          terraform init -json -input=false -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET" \
-            -backend-config="key=$TF_STATE_KEY" -backend-config="region=$TF_STATE_REGION" -backend-config=use_lockfile=true \
-            -backend-config=encrypt=true -backend-config="allowed_account_ids=[\"$AWS_ACCOUNT_ID\"]" > "$work/init.ui" ||
-            { terraform_diagnostics init "$?"; exit 1; }
-          rc=0
-          terraform plan -destroy -refresh=true -input=false -json -lock=true -lock-timeout=60s -detailed-exitcode \
-            -out="$work/review.tfplan" > "$work/plan.ui" || rc=$?
-          case $rc in
-            0) echo 'No changes in selected state. This does not establish erasure.' >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
-            2) seal; owned_plan ;;
-            *) terraform_diagnostics plan "$rc"; exit 1 ;;
-          esac
-          (cd "$GITHUB_WORKSPACE" && bash scripts/stack-authority.sh)
-          unset GH_TOKEN
-          verify_target
-          if [[ $DELIVERY_GROUP == foundation ]]; then
-            require_empty_application
-            require_empty_console
-          fi
-          echo 'Changes may be partial. Protected objects or pending key deletions may remain. No erasure guarantee.' >> "$GITHUB_STEP_SUMMARY"
-          sha256sum --check --strict "$work/seal"
-          mkdir "$work/apply-started"
-          terraform apply -json -input=false -lock=true -lock-timeout=60s "$work/review.tfplan" > "$work/apply.ui" ||
-            { terraform_diagnostics apply "$?"; exit 1; }
-          printf 'Applied SHA-256 `%s` once.\n' "$(cut -d' ' -f1 "$work/seal")" >> "$GITHUB_STEP_SUMMARY"
-      - name: Clear session and verify private cleanup
+          TF_VAR_foundation_sha256: ${{ steps.source.outputs.digest }}
+        run: terraform init -input=false -lockfile=readonly -no-color -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=$TF_STATE_KEY" -backend-config="region=$TF_STATE_REGION" -backend-config=use_lockfile=true -backend-config=encrypt=true -backend-config="allowed_account_ids=[\"$AWS_ACCOUNT_ID\"]" > "$RUNNER_TEMP/direct-bundle/init.log" 2>&1
+        shell: bash
+      - name: Validate initialized TEST configuration
+        id: backend_validate
+        working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
+          TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
+          TF_VAR_foundation_sha256: ${{ steps.source.outputs.digest }}
+        run: terraform validate -no-color > "$RUNNER_TEMP/direct-bundle/validate.log" 2>&1
+        shell: bash
+      - name: Classify initialization failure without displaying private logs
+        if: failure() && (steps.backend_init.outcome == 'failure' || steps.backend_validate.outcome == 'failure')
+        working-directory: infra/terraform-stack/modules/target
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
+          TF_VAR_initialization_log: ${{ runner.temp }}/direct-bundle/${{ steps.backend_init.outcome == 'failure' && 'init' || 'validate' }}.log
+        run: terraform plan -input=false -no-color
+        shell: bash
+      - uses: ./.github/actions/snapshot
+        with:
+          phase: before
+        id: before
+      - name: Reject checkout edits
+        shell: bash
+        run: git diff --exit-code --quiet HEAD -- infra console-ui .github
+      - name: List untracked input overrides
+        shell: bash
+        run: git ls-files --others -- infra console-ui .github > "$RUNNER_TEMP/direct-bundle/extras"
+      - name: Reject untracked overrides
+        shell: bash
+        run: test ! -s "$RUNNER_TEMP/direct-bundle/extras"
+      - name: Verify seal inputs
+        env:
+          TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+          TF_VAR_phase: inputs
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/seal-original.local" > "$RUNNER_TEMP/direct-bundle/seal.log" 2>&1
+      - name: Expose validated seal fields
+        id: original
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal output -state="$RUNNER_TEMP/direct-bundle/seal-original.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+      - name: Create one locked plan
+        working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
+          TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
+          TF_VAR_foundation_sha256: ${{ steps.source.outputs.digest }}
+        shell: bash
+        run: terraform plan -destroy -refresh=true -json -input=false -lock=true -lock-timeout=60s -out="$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/plan.ui" 2> "$RUNNER_TEMP/direct-bundle/plan.err"
+      - name: Make plan read only
+        shell: bash
+        run: chmod 400 "$RUNNER_TEMP/direct-bundle/review.tfplan"
+      - name: Seal approved plan
+        shell: bash
+        run: sha256sum "$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/seal"
+      - name: Measure plan
+        shell: bash
+        run: stat -c %s "$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/plan.size"
+      - name: Read exact plan
+        working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
+          TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
+          TF_VAR_foundation_sha256: ${{ steps.source.outputs.digest }}
+        shell: bash
+        run: terraform show -json "$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/plan.json" 2>/dev/null
+      - name: Verify transition plan
+        env:
+          TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+          TF_VAR_phase: plan
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/transition apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/transition-effects.local" > "$RUNNER_TEMP/direct-bundle/transition.log" 2>&1
+      - name: Expose validated transition fields
+        id: effects
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/transition output -state="$RUNNER_TEMP/direct-bundle/transition-effects.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+      - name: Verify seal summary
+        env:
+          TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+          TF_VAR_phase: summary
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/seal-summary.local" > "$RUNNER_TEMP/direct-bundle/seal.log" 2>&1
+      - name: Expose validated seal fields
+        id: summary
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal output -state="$RUNNER_TEMP/direct-bundle/seal-summary.local" -raw fields >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+      - uses: ./.github/actions/backend
+      - uses: ./.github/actions/snapshot
+        with:
+          phase: current
+        id: current
+      - uses: ./.github/actions/authority
+        with:
+          initial: 'no'
+      - name: Reject checkout edits
+        shell: bash
+        run: git diff --exit-code --quiet HEAD -- infra console-ui .github
+      - name: List untracked input overrides
+        shell: bash
+        run: git ls-files --others -- infra console-ui .github > "$RUNNER_TEMP/direct-bundle/extras"
+      - name: Reject untracked overrides
+        shell: bash
+        run: test ! -s "$RUNNER_TEMP/direct-bundle/extras"
+      - name: Verify seal inputs
+        env:
+          TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+          TF_VAR_phase: inputs
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/seal-final_inputs.local" > "$RUNNER_TEMP/direct-bundle/seal.log" 2>&1
+      - name: Expose validated seal fields
+        id: final_inputs
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal output -state="$RUNNER_TEMP/direct-bundle/seal-final_inputs.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+      - name: Require identical source, backend, modules and release
+        env:
+          EXPECTED: ${{ steps.original.outputs.signature }}
+          ACTUAL: ${{ steps.final_inputs.outputs.signature }}
+        shell: bash
+        run: test "$EXPECTED" = "$ACTUAL"
+      - name: Verify exact plan seal
+        shell: bash
+        run: sha256sum --check --strict --status "$RUNNER_TEMP/direct-bundle/seal"
+      - name: Reserve single apply
+        shell: bash
+        run: mkdir "$RUNNER_TEMP/direct-bundle/apply-started"
+      - name: Apply exact saved bytes once and verify TEST
+        working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+        if: steps.effects.outputs.writes == 'true'
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
+          TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
+          TF_VAR_foundation_sha256: ${{ steps.source.outputs.digest }}
+        shell: bash
+        run: terraform apply -json -input=false -lock=true -lock-timeout=60s "$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/apply.ui" 2> "$RUNNER_TEMP/direct-bundle/apply.err"
+      - uses: ./.github/actions/backend
+      - uses: ./.github/actions/snapshot
+        with:
+          phase: after
+        id: after
+      - name: Clear session
         if: always()
         shell: bash
-        run: |
-          printf 'AWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=\nAWS_SESSION_TOKEN=\n' >> "$GITHUB_ENV"
-          dir="$RUNNER_TEMP/direct-bundle"
-          [[ ! -L "$dir" ]]
-          result=0
-          if [[ -f "$dir/infra/terraform-stack/envs/$ROOT_NAME/errored.tfstate" ]]; then
-            recovery=$(mktemp -d "$RUNNER_TEMP/recovery.XXXXXXXX")
-            mv "$dir/infra/terraform-stack/envs/$ROOT_NAME/errored.tfstate" "$recovery/"
-            echo "::error::Private emergency state retained on ephemeral runner. Stop and reconcile."
-            result=1
-          fi
-          rm -rf -- "$dir"
-          [[ ! -e "$dir" && ! -L "$dir" ]]
-          exit "$result"
+        run: printf 'AWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=\nAWS_SESSION_TOKEN=\n' >> "$GITHUB_ENV"
+      - name: Require reconciliation for emergency state
+        if: always()
+        shell: bash
+        run: test ! -e "infra/terraform-stack/envs/$ROOT_NAME/errored.tfstate"
+      - name: Recheck private directory identity
+        id: checkdir
+        if: always() && steps.directory.outcome == 'success'
+        shell: bash
+        run: stat -c "identity=%d:%i" "$RUNNER_TEMP/direct-bundle" >> "$GITHUB_OUTPUT"
+      - name: Unlock private files
+        if: always() && steps.directory.outcome == 'success' && steps.checkdir.outcome == 'success' && steps.checkdir.outputs.identity == steps.directory.outputs.identity && steps.directory.outputs.identity != ''
+        shell: bash
+        run: chmod -R u+w "$RUNNER_TEMP/direct-bundle"
+      - name: Remove private bundle, backend metadata and logs
+        if: always() && steps.directory.outcome == 'success' && steps.checkdir.outcome == 'success' && steps.checkdir.outputs.identity == steps.directory.outputs.identity && steps.directory.outputs.identity != ''
+        shell: bash
+        run: rm -r -- "$RUNNER_TEMP/direct-bundle"
+      - name: Verify cleanup
+        if: always() && steps.directory.outcome == 'success'
+        shell: bash
+        run: test ! -e "$RUNNER_TEMP/direct-bundle"
+      - name: Remove admission receipts
+        if: always()
+        shell: bash
+        run: rm -f -- "$RUNNER_TEMP"/admission-*.json "$RUNNER_TEMP"/admission*.log
+      - name: Report verified result
+        shell: bash
+        run: echo "Selected group empty. Not proof of erasure; reconcile retention and pending effects." >> "$GITHUB_STEP_SUMMARY"
+    if: github.repository == 'pazfernando/acquiring-simulator' && github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1

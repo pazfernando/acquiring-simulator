@@ -1,0 +1,179 @@
+name: authority
+description: Refresh branch, reviewer, run, CI and replay protection
+inputs:
+  initial:
+    description: initial
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Read dispatch workflow
+      env:
+        GH_TOKEN: ${{ github.token }}
+        CALLER: ${{ env.CALLER }}
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$CALLER" > "$RUNNER_TEMP/admission-workflow.json" 2>/dev/null
+      shell: bash
+    - name: Read dispatch run
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > "$RUNNER_TEMP/admission-run.json" 2>/dev/null
+      shell: bash
+    - name: Read TEST environment policy
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/environments/test" > "$RUNNER_TEMP/admission-environment.json" 2>/dev/null
+      shell: bash
+    - name: Read effective collaborator permissions
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/collaborators?affiliation=all&per_page=100" --paginate --slurp > "$RUNNER_TEMP/admission-collaborators.json" 2>/dev/null
+      shell: bash
+    - name: Read protected branch rules
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/rules/branches/main" > "$RUNNER_TEMP/admission-rules.json" 2>/dev/null
+      shell: bash
+    - name: Read allowed deployment branches
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/environments/test/deployment-branch-policies?per_page=100" > "$RUNNER_TEMP/admission-policies.json" 2>/dev/null
+      shell: bash
+    - name: Read CI workflow for Foundation
+      if: env.DELIVERY_GROUP == 'foundation'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" > "$RUNNER_TEMP/admission-ci.json" 2>/dev/null
+      shell: bash
+    - name: Read CI run for Foundation
+      if: env.DELIVERY_GROUP == 'foundation'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA" > "$RUNNER_TEMP/admission-runs.json" 2>/dev/null
+      shell: bash
+    - name: Read current protected revision
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/branches/main" > "$RUNNER_TEMP/admission-main.json" 2>/dev/null
+      shell: bash
+    - name: Verify admission
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}
+        TF_VAR_selected_keys: ${{ github.repository == 'pazfernando/acquiring-simulator' && github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 }}
+        TF_VAR_flat_keys: |-
+          ${{ contains(toJSON(vars), '"AWS_ACCOUNT_ID":') ||
+              contains(toJSON(vars), '"AWS_REGION":') ||
+              contains(toJSON(vars), '"AWS_ROLE_ARN":') ||
+              contains(toJSON(vars), '"TF_STATE_BUCKET":') ||
+              contains(toJSON(vars), '"TF_STATE_KEY":') ||
+              contains(toJSON(vars), '"TF_STATE_REGION":') ||
+              contains(toJSON(vars), '"BASE_DOMAIN":') ||
+              contains(toJSON(vars), '"DNS_ZONE_ID":') }}
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/admission plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/admission.log" 2>&1
+    - name: Read review baseline
+      if: inputs.initial == 'yes'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" > "$RUNNER_TEMP/direct-bundle/reviews" 2>/dev/null
+    - name: Pin Environment snapshot
+      if: inputs.initial == 'yes'
+      shell: bash
+      run: cp "$RUNNER_TEMP/admission-environment.json" "$RUNNER_TEMP/direct-bundle/environment"
+    - name: Pin Foundation CI
+      if: inputs.initial == 'yes' && env.DELIVERY_GROUP == 'foundation'
+      shell: bash
+      run: cp "$RUNNER_TEMP/admission-runs.json" "$RUNNER_TEMP/direct-bundle/ci-baseline"
+    - name: Check concurrent writers
+      if: env.OPERATION == 'install'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-product.yml/runs?head_sha=$GITHUB_SHA&per_page=100" > "$RUNNER_TEMP/direct-bundle/writers.json" 2>/dev/null
+    - name: Verify continuity list
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: list
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/continuity apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/continuity-history.local" > "$RUNNER_TEMP/direct-bundle/continuity.log" 2>&1
+    - name: Expose validated continuity fields
+      id: history
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/continuity output -state="$RUNNER_TEMP/direct-bundle/continuity-history.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Verify no previous approval
+      if: env.OPERATION == 'install' && steps.history.outputs.other0 != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PREVIOUS: ${{ steps.history.outputs.other0 }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/approvals" > "$RUNNER_TEMP/direct-bundle/approvals-0" 2>/dev/null
+    - name: Verify no previous effects
+      if: env.OPERATION == 'install' && steps.history.outputs.other0 != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PREVIOUS: ${{ steps.history.outputs.other0 }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/jobs?filter=all&per_page=100" > "$RUNNER_TEMP/direct-bundle/jobs-0" 2>/dev/null
+    - name: Verify no previous approval
+      if: env.OPERATION == 'install' && steps.history.outputs.other1 != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PREVIOUS: ${{ steps.history.outputs.other1 }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/approvals" > "$RUNNER_TEMP/direct-bundle/approvals-1" 2>/dev/null
+    - name: Verify no previous effects
+      if: env.OPERATION == 'install' && steps.history.outputs.other1 != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PREVIOUS: ${{ steps.history.outputs.other1 }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/jobs?filter=all&per_page=100" > "$RUNNER_TEMP/direct-bundle/jobs-1" 2>/dev/null
+    - name: Verify no previous approval
+      if: env.OPERATION == 'install' && steps.history.outputs.other2 != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PREVIOUS: ${{ steps.history.outputs.other2 }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/approvals" > "$RUNNER_TEMP/direct-bundle/approvals-2" 2>/dev/null
+    - name: Verify no previous effects
+      if: env.OPERATION == 'install' && steps.history.outputs.other2 != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PREVIOUS: ${{ steps.history.outputs.other2 }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/jobs?filter=all&per_page=100" > "$RUNNER_TEMP/direct-bundle/jobs-2" 2>/dev/null
+    - name: Verify no previous approval
+      if: env.OPERATION == 'install' && steps.history.outputs.other3 != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PREVIOUS: ${{ steps.history.outputs.other3 }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/approvals" > "$RUNNER_TEMP/direct-bundle/approvals-3" 2>/dev/null
+    - name: Verify no previous effects
+      if: env.OPERATION == 'install' && steps.history.outputs.other3 != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PREVIOUS: ${{ steps.history.outputs.other3 }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/jobs?filter=all&per_page=100" > "$RUNNER_TEMP/direct-bundle/jobs-3" 2>/dev/null
+    - name: Verify continuity check
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: check
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/continuity plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/continuity.log" 2>&1
+    - name: Read human approval
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" > "$RUNNER_TEMP/direct-bundle/live-reviews.json" 2>/dev/null
+    - name: Read TEST policy
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/environments/test" > "$RUNNER_TEMP/direct-bundle/live-policy.json" 2>/dev/null
+    - name: Verify target
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color -var="review_dir=$RUNNER_TEMP/direct-bundle" > "$RUNNER_TEMP/direct-bundle/target.log" 2>&1
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle

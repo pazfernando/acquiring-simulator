@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Use the candidate shell directly from deploy-product. No real API, tokens or AWS.
+# Run the release composite against a simulated API, then test both package manifests. No real API, tokens or AWS.
 set -euo pipefail
 umask 077
 export RUNNER_TEMP
@@ -10,10 +10,7 @@ export SOURCE_SHA=1111111111111111111111111111111111111111
 export GITHUB_STEP_SUMMARY=$RUNNER_TEMP/summary GITHUB_OUTPUT=$RUNNER_TEMP/output
 export TF_VAR_bundle=$RUNNER_TEMP/bundle GITHUB_EVENT_NAME=workflow_run
 export TF_DATA_DIR=$RUNNER_TEMP/terraform
-awk '/^      - id: ci$/ {ci=1} ci && /^        run: \|$/ {active=1;next}
-     active && NF && !/^          / {exit} active {print substr($0,11)}' \
-     .github/workflows/deploy-product.yml > "$RUNNER_TEMP/select"
-grep -q 'candidate=%s' "$RUNNER_TEMP/select"
+PYTHONPATH=scripts python3 -m unittest test_native_delivery.NativeDelivery
 module=$PWD/infra/terraform-stack/modules/lambda-package
 cd "$RUNNER_TEMP"
 mkdir -p bundle/{console,lambda}
@@ -37,50 +34,7 @@ jq -n --arg sha "$(sha256sum artifact.zip|cut -d' ' -f1)" --argjson bytes "$(sta
   '{id:73,name:("bundle-"+env.SOURCE_SHA+"-"+env.SOURCE_RUN),expired:false,created_at:(now|todate),
     expires_at:((now+3600)|todate),size_in_bytes:$bytes,digest:("sha256:"+$sha),
     workflow_run:{id:41,head_sha:env.SOURCE_SHA,head_branch:"main",repository_id:1464183820,head_repository_id:1464183820}}' > item
-gh() {
-  local path=${!#}
-  case "${path#repos/$GITHUB_REPOSITORY/}" in
-    branches/main) jq -n '{protected:true,commit:{sha:env.SOURCE_SHA}}' ;;
-    actions/workflows/ci.yml) echo '{"id":52,"state":"active","path":".github/workflows/ci.yml"}' ;;
-    actions/workflows/ci.yml/runs\?*)
-      jq -n '{total_count:1,workflow_runs:[{id:41,workflow_id:52,head_sha:env.SOURCE_SHA,run_attempt:2,
-        path:".github/workflows/ci.yml",repository:{id:1464183820},head_repository:{id:1464183820},
-        head_branch:"main",event:"push",status:"completed",conclusion:"success"}]}' ;;
-    actions/runs/41/jobs\?filter=latest*)
-      jq -n '{total_count:1,jobs:[{name:"Delivery scope",head_sha:env.SOURCE_SHA,conclusion:"success",
-        steps:[{name:"Application changed",conclusion:env.app},{name:"Foundation changed",conclusion:env.infra}]}]}' ;;
-    actions/runs/41/jobs\?filter=all*)
-      jq -n '[{total_count:1,jobs:[{name:"Build release artifact (main only)",id:100,run_id:41,
-        run_attempt:1,head_sha:env.SOURCE_SHA,status:"completed",conclusion:"success",
-        steps:[{name:"Store complete release bundle",status:"completed",conclusion:"success",
-                started_at:((now-120)|todate),completed_at:((now+120)|todate)},
-               {name:"Verify stored release bundle",status:"completed",conclusion:"success"}]}]}]' ;;
-    actions/runs/41/artifacts\?*) jq '{total_count:1,artifacts:[.]}' "$RUNNER_TEMP/item" ;;
-    actions/artifacts/73) cat "$RUNNER_TEMP/item" ;;
-    actions/artifacts/73/zip) cat "$RUNNER_TEMP/artifact.zip" ;;
-    *) return 9 ;;
-  esac
-}
-export -f gh
-export app=skipped infra=skipped
-for pair in skipped:skipped skipped:success success:success; do
-  : > output
-  app=${pair%:*} infra=${pair#*:} bash select
-  test ! -s output
-done
-export app=success
-bash select
 expected=41:73:$(sha256sum bundle/release-manifest.json|cut -d' ' -f1)
-grep -Fxq "candidate=$expected" output
-mv output automatic
-GITHUB_EVENT_NAME=workflow_dispatch infra=success bash select
-cmp automatic output
-if SOURCE_ATTEMPT=3 bash select 2>err; then exit 1; fi
-grep -q 'Deployment admission rejected' err
-printf tamper >> artifact.zip
-if bash select 2>err; then exit 1; fi
-grep -q 'Deployment admission rejected' err
-echo '7 candidate decisions passed (including exact replay and archive tampering)'
 export TF_VAR_candidate=$expected
 # This module has no providers or backend; use writable local storage for the lock.
 mkdir package

@@ -1,0 +1,92 @@
+name: dependencies
+description: Require live Foundation matches the selected source and contract
+inputs:
+  initial:
+    description: initial
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Read Foundation contract
+      shell: bash
+      run: aws ssm get-parameter --name /acq-sim/test/foundation/v1 --output json > "$RUNNER_TEMP/direct-bundle/contract.json" 2>/dev/null
+    - name: Read origin privately
+      shell: bash
+      run: aws ssm get-parameter --name /acq-sim/test/foundation/origin --with-decryption --output json > "$RUNNER_TEMP/direct-bundle/origin.json" 2>/dev/null
+    - name: List running tasks
+      shell: bash
+      run: aws ecs list-tasks --cluster acq-sim-test-keycloak --service-name acq-sim-test-keycloak --desired-status RUNNING --output json > "$RUNNER_TEMP/direct-bundle/tasks.json" 2>/dev/null
+    - name: Verify foundation-check read
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: read
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/foundation-check apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/foundation-check-ids.local" > "$RUNNER_TEMP/direct-bundle/foundation-check.log" 2>&1
+    - name: Expose validated foundation-check fields
+      id: ids
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/foundation-check output -state="$RUNNER_TEMP/direct-bundle/foundation-check-ids.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Pin contract
+      if: inputs.initial == 'yes'
+      shell: bash
+      run: cp "$RUNNER_TEMP/direct-bundle/contract.json" "$RUNNER_TEMP/direct-bundle/contract.baseline"
+    - name: Pin origin
+      if: inputs.initial == 'yes'
+      shell: bash
+      run: cp "$RUNNER_TEMP/direct-bundle/origin.json" "$RUNNER_TEMP/direct-bundle/origin.baseline"
+    - name: Check task digest and init exit code
+      env:
+        TASK: ${{ steps.ids.outputs.task }}
+      shell: bash
+      run: aws ecs describe-tasks --cluster acq-sim-test-keycloak --tasks "$TASK" --output json > "$RUNNER_TEMP/direct-bundle/task.json" 2>/dev/null
+    - name: Check service stability
+      shell: bash
+      run: aws ecs describe-services --cluster acq-sim-test-keycloak --services acq-sim-test-keycloak --output json > "$RUNNER_TEMP/direct-bundle/service.json" 2>/dev/null
+    - name: Read distribution
+      env:
+        CF: ${{ steps.ids.outputs.distribution }}
+      shell: bash
+      run: aws cloudfront get-distribution --id "$CF" --output json > "$RUNNER_TEMP/direct-bundle/cf.json" 2>/dev/null
+    - name: Verify viewer
+      env:
+        CERT: ${{ steps.ids.outputs.viewer }}
+      shell: bash
+      run: aws acm describe-certificate --region us-east-1 --certificate-arn "$CERT" --output json > "$RUNNER_TEMP/direct-bundle/viewer.json" 2>/dev/null
+    - name: Verify certificate
+      env:
+        CERT: ${{ steps.ids.outputs.certificate }}
+      shell: bash
+      run: aws acm describe-certificate --region us-east-2 --certificate-arn "$CERT" --output json > "$RUNNER_TEMP/direct-bundle/regional.json" 2>/dev/null
+    - name: Verify journal
+      shell: bash
+      run: aws dynamodb describe-table --table-name acq-sim-test-journal --output json > "$RUNNER_TEMP/direct-bundle/table-journal" 2>/dev/null
+    - name: Verify events
+      shell: bash
+      run: aws dynamodb describe-table --table-name acq-sim-test-events --output json > "$RUNNER_TEMP/direct-bundle/table-events" 2>/dev/null
+    - name: Verify issuer_truth
+      shell: bash
+      run: aws dynamodb describe-table --table-name acq-sim-test-issuer-truth --output json > "$RUNNER_TEMP/direct-bundle/table-issuer_truth" 2>/dev/null
+    - name: Verify registry
+      shell: bash
+      run: aws dynamodb describe-table --table-name acq-sim-test-registry --output json > "$RUNNER_TEMP/direct-bundle/table-registry" 2>/dev/null
+    - name: Verify connections
+      shell: bash
+      run: aws dynamodb describe-table --table-name acq-sim-test-connections --output json > "$RUNNER_TEMP/direct-bundle/table-connections" 2>/dev/null
+    - name: Verify assertion_replay
+      shell: bash
+      run: aws dynamodb describe-table --table-name acq-sim-test-assertion-replay --output json > "$RUNNER_TEMP/direct-bundle/table-assertion_replay" 2>/dev/null
+    - name: Verify console version
+      shell: bash
+      run: aws s3api get-bucket-versioning --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/version.json" 2>/dev/null
+    - name: Verify console encryption
+      shell: bash
+      run: aws s3api get-bucket-encryption --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/encryption.json" 2>/dev/null
+    - name: Verify console blocks
+      shell: bash
+      run: aws s3api get-public-access-block --bucket "acq-sim-test-console-$AWS_ACCOUNT_ID-$AWS_REGION" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/blocks.json" 2>/dev/null
+    - name: Verify foundation-check verify
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: verify
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/foundation-check plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/foundation-check.log" 2>&1

@@ -6,7 +6,7 @@ kind() {
   case "$1" in
     scripts/test-delivery-groups.sh|scripts/test-foundation-readiness.sh|scripts/test-delivery-authority.sh|scripts/test-release-admission.sh|scripts/test-state-partition.sh|scripts/verify-split-state.jq|docs/*|*.md|*.mmd|LICENSE|LICENSE.*) echo none ;;
     infra/terraform-stack/envs/foundation/*|infra/terraform*/modules/console/*|infra/terraform*/modules/network/*|infra/terraform*/modules/data/*|infra/terraform*/modules/identity/*|infra/terraform*/modules/keycloak/*|infra/terraform*/modules/shared-alarms/*|.github/workflows/deploy-foundation.yml|scripts/foundation.sh) echo foundation ;;
-    infra/terraform/envs/stack/versions.tf|infra/terraform/envs/stack/backend.tf|infra/terraform/test-diagnostic/supply.json|infra/terraform*/modules/target/*|scripts/delivery-scope.sh|scripts/stack-authority.sh|scripts/stack-checks.sh|.github/workflows/ci.yml|.github/workflows/terraform-checks.yml|.github/workflows/teardown.yml|.github/workflows/test-admission.yml) echo both ;;
+    .github/actions/*|infra/terraform/envs/stack/versions.tf|infra/terraform/envs/stack/backend.tf|infra/terraform/test-diagnostic/supply.json|infra/terraform*/modules/target/*|scripts/delivery-scope.sh|scripts/stack-authority.sh|scripts/stack-checks.sh|.github/workflows/ci.yml|.github/workflows/terraform-checks.yml|.github/workflows/teardown.yml|.github/workflows/test-admission.yml) echo both ;;
     infra/terraform*/modules/api/*|infra/terraform*/modules/ws/*|infra/terraform*/modules/mtls/*|infra/terraform*/modules/lambda-package/*|infra/terraform*/modules/config/*|infra/terraform*/modules/observability/*) echo application ;;
     infra/terraform*/modules/*) echo both ;;
     *) echo application ;;

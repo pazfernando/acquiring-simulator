@@ -20,37 +20,45 @@ READS = ["run", "workflow", "environment", "collaborators", "policies", "rules",
 
 class AdmissionPolicy(unittest.TestCase):
     def test_direct_reads_and_order(self):
-        for job, count in (("admission", 1), ("plan", 2)):
+        for job in ("admission","plan"):
             steps = JOBS[job]["steps"]
-            names = [s.get("name") for s in steps]
-            gates = [i for i, name in enumerate(names) if name == GATE]
-            self.assertEqual(len(gates), count)
-            checkout = next(s for s in steps if s.get("id") == "policy_source")
+            checkout, = [s for s in steps if s.get("id")=="policy_source"]
             self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
-            self.assertNotIn("sparse-checkout", checkout["with"])
-            self.assertEqual(sum(s.get("uses", "").startswith("actions/checkout@") for s in steps), 1)
-            self.assertIn("github.sha", checkout["with"]["ref"])
+            self.assertNotIn("sparse-checkout",checkout["with"])
             self.assertFalse(checkout["with"]["persist-credentials"])
-            self.assertLess(steps.index(checkout), gates[0])
-            for i in gates:
-                checks = steps[i-len(READS):i]
-                self.assertEqual([s["name"] for s in checks], ["Read admission " + k for k in READS])
-                for key, step in zip(READS, checks):
-                    command = step["run"]
-                    self.assertTrue(command.startswith('gh api --method GET "repos/$GITHUB_REPOSITORY/'))
-                    self.assertTrue(command.endswith(f'> "$RUNNER_TEMP/admission-{key}.json" 2>/dev/null'))
-                    self.assertNotIn("\n", command)
-                    self.assertNotIn("if", step)
-                    self.assertNotIn("continue-on-error", step)
-                self.assertIn("--paginate --slurp", checks[3]["run"])
-                self.assertEqual(steps[i]["working-directory"], MODULE)
-                self.assertNotIn("GH_TOKEN", steps[i]["env"])
-                self.assertNotIn("if", steps[i])
-                self.assertTrue(steps[i]["run"].startswith("terraform plan -input=false "))
-            if job == "plan":
-                self.assertLess(gates[0], names.index("Assume the Application role for TEST"))
-                self.assertLess(names.index("Inspect existing TEST stack and seal one locked plan"), gates[1])
-                self.assertLess(gates[1], names.index("Apply exact saved bytes once and verify TEST"))
+            self.assertEqual(sum(s.get("uses","").startswith("actions/checkout@") for s in steps),1)
+            if job=="plan":
+                gates = [i for i,s in enumerate(steps) if s.get("uses")=="./.github/actions/authority"]
+                first,last=gates
+                self.assertEqual([steps[i]["with"]["initial"] for i in gates],["yes","no"])
+                for i in gates:
+                    self.assertNotIn("if",steps[i])
+                    self.assertNotIn("continue-on-error",steps[i])
+                names=[s.get("name") for s in steps]
+                self.assertLess(first,names.index("Assume only the approved TEST role"))
+                self.assertLess(names.index("Seal approved plan"),last)
+                self.assertLess(last,names.index("Apply exact saved bytes once and verify TEST"))
+                sequence=yaml.safe_load((ROOT/".github/actions/authority/action.yml").read_text())["runs"]["steps"]
+                gate=next(s for s in sequence if s["name"]=="Verify admission")
+                self.assertTrue(gate["run"].startswith("terraform -chdir="+MODULE+" plan -input=false "))
+            else:
+                sequence=steps
+                gate=next(s for s in steps if s.get("name")==GATE)
+                first=steps.index(gate)
+                self.assertEqual(gate["working-directory"],MODULE)
+                self.assertTrue(gate["run"].startswith("terraform plan -input=false "))
+            self.assertLess(steps.index(checkout),first)
+            self.assertNotIn("GH_TOKEN",gate["env"])
+            for k in ("if","continue-on-error"):
+                self.assertNotIn(k,gate)
+            for key in READS:
+                step, = [s for s in sequence[:sequence.index(gate)] if
+                         s.get("run","").endswith(f'> "$RUNNER_TEMP/admission-{key}.json" 2>/dev/null')]
+                self.assertTrue(step["run"].startswith('gh api --method GET "repos/$GITHUB_REPOSITORY/'))
+                self.assertNotIn("if",step)
+                self.assertNotIn("continue-on-error",step)
+                if key=="collaborators":
+                    self.assertIn("--paginate --slurp",step["run"])
 
     @unittest.skipUnless(shutil.which("terraform"), "Terraform CLI required")
     def test_real_policy(self):
@@ -127,17 +135,20 @@ class AdmissionPolicy(unittest.TestCase):
         from hashlib import sha256
         from zipfile import ZipFile
 
-        steps = JOBS["plan"]["steps"]
-        gate = next(i for i, s in enumerate(steps) if s.get("name", "").startswith("Verify protected checkout"))
-        self.assertEqual([s["name"] for s in steps[gate-5:gate]], [
-            "Read producer ci-workflow", "Read producer ci-run", "Read producer artifacts",
-            "Read producer ci-jobs", "Read admission main"])
-        for step in steps[gate-5:gate]:
+        release, = [s for s in JOBS["plan"]["steps"] if s.get("uses")=="./.github/actions/release"]
+        self.assertNotIn("if",release)
+        steps = yaml.safe_load((ROOT/".github/actions/release/action.yml").read_text())["runs"]["steps"]
+        gate = next(i for i,s in enumerate(steps) if s["name"]=="Verify producer")
+        self.assertIn("-chdir=infra/terraform-stack/modules/producer apply",steps[gate]["run"])
+        for filename in ("ci-workflow","ci-run","artifacts","ci-jobs","../admission-main"):
+            step, = [s for s in steps[:gate] if "/"+filename.split("/")[-1]+".json" in s["run"]]
             self.assertTrue(step["run"].startswith("gh api --method GET "))
-            self.assertNotIn("if", step)
-            self.assertNotIn("continue-on-error", step)
-        download = steps[gate+1]
-        self.assertIn("Download the selected archive", download["name"])
+            self.assertNotIn("continue-on-error",step)
+            self.assertIn(step.get("if"),(None, "steps.scope.outputs.selected == 'true'"))
+        download=next(i for i,s in enumerate(steps) if "/zip" in s["run"])
+        self.assertLess(gate,download)
+        self.assertIn("prlimit --fsize=536870912",steps[download]["run"])
+        self.assertIn("gh api --method GET",steps[download]["run"])
         sha = "a"*40
         repo = "pazfernando/acquiring-simulator"
         workflow = dict(id=18, path=".github/workflows/ci.yml", state="active")
@@ -158,7 +169,6 @@ class AdmissionPolicy(unittest.TestCase):
             root = Path(tmp)
             bundle = root / "direct-bundle"
             bundle.mkdir()
-            shutil.copy(ROOT / steps[gate]["working-directory"] / "main.tf", root)
             (root / "admission-main.json").write_text(json.dumps(dict(protected=True, commit=dict(sha=sha))))
             archive = root / "fixture.zip"
             body = json.dumps(manifest).encode()
@@ -181,7 +191,7 @@ class AdmissionPolicy(unittest.TestCase):
                 for name, data in {"ci-run": source, "ci-workflow": workflow, "ci-jobs": history,
                                    "artifacts": dict(total_count=1, artifacts=[record])}.items():
                     (bundle / (name+".json")).write_text(json.dumps(data))
-                r = subprocess.run(["bash", "-euc", steps[gate]["run"]], cwd=tmp, capture_output=True,
+                r = subprocess.run(["bash", "-euc", steps[gate]["run"]], cwd=ROOT, capture_output=True,
                                    env=env | overrides)
                 log = (bundle / "producer.log").read_text()
                 self.assertEqual(r.returncode, 0 if ok else 1, log)
@@ -203,34 +213,11 @@ class AdmissionPolicy(unittest.TestCase):
             check(False, TF_VAR_candidate="41:74:"+"a"*64)
             check(True)
 
-            # No network: even unexpected GitHub paths must fail.
-            (root / "metadata").write_text(json.dumps(item))
-            fake = r"""
-gh() {
-  [[ $1 == api && $2 == --method && $3 == GET ]] || return 91
-  case "$4" in
-    repos/pazfernando/acquiring-simulator/actions/artifacts/73) cat "$RUNNER_TEMP/metadata" ;;
-    repos/pazfernando/acquiring-simulator/actions/artifacts/73/zip) cat "$RUNNER_TEMP/fixture.zip" ;;
-    *) return 92 ;;
-  esac
-}
-"""
-            def transfer(ok):
-                output = root / "out"
-                output.write_text("")
-                r = subprocess.run(["bash", "-eo", "pipefail", "-c", fake + download["run"]],
-                                   cwd=tmp, env=env, capture_output=True)
-                self.assertEqual(r.returncode == 0, ok, r.stderr)
-                if ok:
-                    self.assertIn("PRODUCER_ATTEMPT=2", output.read_text())
-                else:
-                    self.assertEqual(output.read_text(), "")
-            transfer(True)
-            (bundle / "ci-jobs.json").write_text(json.dumps([dict(total_count=1, jobs=[dict(job, run_attempt=1)])]))
-            transfer(False)
-            check(True)
-            archive.write_bytes(archive.read_bytes()+b"mutated")
-            transfer(False)
+            # Full download, ZIP tampering and producer/manifest mismatches
+            # run with real archive tools in test_native_delivery.NativeDelivery.
+            out = subprocess.run(["bash","-ec",steps[gate+1]["run"]],cwd=ROOT,
+                                 env=dict(env,GITHUB_OUTPUT=str(root/"fields")),check=True)
+            self.assertEqual((root/"fields").read_text().splitlines(),["artifact=73","producer=2"])
 
     def test_manual_workflow_boundaries(self):
         directory = ROOT / ".github/workflows"

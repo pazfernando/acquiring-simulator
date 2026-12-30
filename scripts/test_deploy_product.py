@@ -704,9 +704,16 @@ class ProductGate(unittest.TestCase):
         self.assertEqual(set(caller["jobs"]), {"candidate", "infrastructure"})
         candidate = caller["jobs"]["candidate"]
         self.assertNotIn("environment", candidate)
-        self.assertNotIn("if", candidate)
+        self.assertIn("github.event.workflow_run.conclusion == 'success'",candidate["if"])
+        self.assertIn("github.event.workflow_run.head_sha == github.sha",candidate["if"])
+        self.assertIn("github.ref_protected",candidate["if"])
         for step in candidate["steps"]:
-            self.assertNotIn("if", step)
+            if "if" in step:
+                self.assertTrue(step["if"].startswith("always()"))
+        release, = [s for s in candidate["steps"] if s.get("uses")=="./.github/actions/release"]
+        self.assertNotIn("if",release)
+        self.assertEqual(candidate["outputs"]["candidate"], "${{ steps."+release["id"]+".outputs.candidate }}")
+        for step in candidate["steps"]:
             self.assertNotIn("continue-on-error", step)
         delivery = caller["jobs"]["infrastructure"]
         self.assertEqual(delivery["needs"], "candidate")
@@ -758,31 +765,24 @@ class ProductGate(unittest.TestCase):
         names = [step.get("name") for step in steps]
         apply = names.index("Apply exact saved bytes once and verify TEST")
         self.assertNotIn("if", steps[apply])
-        self.assertLess(names.index("Inspect existing TEST stack and seal one locked plan"), apply)
-        self.assertEqual(names[apply+1:], [
-            "Read TEST discovery for oidc",
-            "Read TEST jwks for oidc",
-            "Require verified TEST oidc evidence",
-            "Clear session",
-            "Remove private bundle, backend metadata and logs",
-            "Report technical success after verified cleanup",
-        ])
-        # No links to detach: the exact saved plan and both ZIP checks
-        # consume the original private directory, never a workspace alias.
-        plan = names.index("Inspect existing TEST stack and seal one locked plan")
-        for index in (plan, apply):
+        plan = names.index("Create one locked plan")
+        self.assertLess(plan,apply)
+        for index in (plan,apply):
             self.assertEqual(steps[index]["env"]["TF_VAR_delivery_dir"], "${{ runner.temp }}/direct-bundle")
-        for step in steps:
-            self.assertNotIn("ln -s", step.get("run", ""))
-            self.assertNotIn("unlink ", step.get("run", ""))
-        self.assertIn('bundle=$RUNNER_TEMP/direct-bundle/bundle',
-                      steps[names.index("Verify the selected release, both manifests and both ZIPs in the private workspace")]["run"])
-        self.assertIn("WORKSPACE_ID", steps[-2]["env"])
-        for step in steps[apply+1:apply+4]:
-            self.assertNotIn("if", step)
-        for step in steps[apply+4:-1]:
+        self.assertFalse(any("ln -s" in s.get("run","") or "unlink " in s.get("run","") for s in steps))
+        release = yaml.safe_load((WORKFLOWS.parent/"actions/release/action.yml").read_text())
+        self.assertTrue(any('bundle=$RUNNER_TEMP/direct-bundle/bundle' in s["run"] for s in release["runs"]["steps"]))
+        clear = names.index("Clear session")
+        self.assertEqual([s["uses"].split("/")[-1] for s in steps[apply+1:clear] if "uses" in s],
+                         ["backend","snapshot","dependencies","serving","smoke","serving"])
+        for step in steps[apply+1:clear]:
+            self.assertNotIn("if",step)
+        for step in steps[clear:-1]:
             self.assertTrue(step["if"].startswith("always()"))
-        self.assertNotIn("if", steps[-1])  # Default success() gate, not always().
+        self.assertIn("steps.checkdir.outputs.identity == steps.directory.outputs.identity",
+                      steps[names.index("Remove private bundle, backend metadata and logs")]["if"])
+        self.assertEqual(names[-1],"Report verified result")
+        self.assertNotIn("if",steps[-1])
 
     def test_exit_requires_consistent_rendered_actions(self):
         for changed in (True, False):

@@ -21,7 +21,8 @@ scope "$both" infra/terraform-stack/modules/target/main.tf
 scope "$both" infra/terraform/test-diagnostic/supply.json
 scope "$both" infra/terraform-stack/modules/console/main.tf console-ui/index.html
 scope $'foundation=false\napplication=false' docs/aws-operation-a.md README.md
-echo '9 change ranges passed'
+scope "$both" .github/actions/authority/action.yml
+echo '10 change ranges passed'
 export TARGET=test OPERATION=INSTALL AWS_REGION=us-east-2 AWS_ACCOUNT_ID=650251690024
 export DNS_ZONE_ID=Z04859459S1V8RXNLR90 BASE_DOMAIN=test.acq-sim.cloudio.click
 export TF_VAR_foundation_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -280,102 +281,50 @@ workflows=Path('.github/workflows')
 foundation=(workflows/'deploy-foundation.yml').read_text()
 product=(workflows/'deploy-product.yml').read_text()
 writer=(workflows/'terraform.yml').read_text()
-for w in [foundation,writer]:
-    assert 'environment: test' in w and 'id-token: write' in w and 'stack-authority.sh' in w
-    assert ' -target' not in w
+import yaml
+teardown=(workflows/'teardown.yml').read_text()
+backend=Path('.github/actions/backend/action.yml').read_text()
+assert backend.index("aws route53 get-hosted-zone") < backend.index('backend_receipts=')
+for w,job,group in [(foundation,'foundation','foundation'),(writer,'plan','application'),(teardown,'remove','${{ inputs.group }}')]:
+    spec=yaml.safe_load(w)['jobs'][job]
+    assert spec['environment']=='test' and spec['permissions']['id-token']=='write'
+    assert spec['needs']=='admission'
+    e=spec['env']
+    assert e['TF_VAR_delivery_group']==e['DELIVERY_GROUP']==group
+    assert e['TF_VAR_environment']=='test'
+    for key in ("AWS_ACCOUNT_ID","AWS_ROLE_ARN","AWS_REGION","BASE_DOMAIN","DNS_ZONE_ID","TF_STATE_BUCKET","TF_STATE_REGION","TF_STATE_KEY"):
+        name={"TF_STATE_REGION":"state_region","TF_STATE_BUCKET":"state_bucket_arn","TF_STATE_KEY":"state_key"}.get(key,key.lower())
+        prefix="arn:aws:s3:::" if key=="TF_STATE_BUCKET" else ""
+        binding="${{ vars.TEST_"+key+" }}"
+        if key in ('AWS_ROLE_ARN','TF_STATE_KEY'):
+            if job=='foundation':
+                binding="${{ vars.TEST_FOUNDATION_"+key+" }}"
+            if job=='remove':
+                binding="${{ (inputs.group == 'foundation') && vars.TEST_FOUNDATION_"+key+" || vars.TEST_"+key+" }}"
+        assert e[key]==binding and e['TF_VAR_'+name]==prefix+binding,(job,key)
+    assert ' -target' not in w and 'continue-on-error:' not in w
+    assert w.index("Verify target")<w.index("aws-actions/configure-aws-credentials@")<w.index("./.github/actions/backend")<w.index("terraform init -input=false -lockfile=readonly")
+    assert w.count('./.github/actions/authority')==2 and w.count('./.github/actions/snapshot')==3
+    assert w.index("Create one locked plan")<w.index("Seal approved plan")<w.rindex("./.github/actions/authority")<w.index("Verify exact plan seal")<w.index("terraform apply -json")<w.index("Remove private bundle")<w.index("Report verified result")
+    assert spec['steps'][-1]['name']=='Report verified result' and 'if' not in spec['steps'][-1]
+    assert 'review-backend.tfbackend' not in w and 'TF_VAR_state_key=%s' not in w
+    assert ('TF_VAR_teardown_confirmation' in w)==(job=='remove')
+    assert ('sparse-checkout' in w)==(job=='remove')
+    assert ('./.github/actions/release' in w)==(job!='foundation')
+for w in [foundation,writer,product,teardown,*[p.read_text() for p in Path('.github/actions').glob('*/action.yml')]]:
+    assert 'scripts/' not in w and 'ln -s' not in w
+    assert not re.search(r'run: [|>]',w)
 assert 'workflow_dispatch:' in foundation and 'workflow_run:' not in foundation and 'ARTIFACT_ID' not in foundation
-assert 'deploy-foundation.yml' not in product+writer and 'envs/foundation' not in writer
-assert 'workflow_run:' in product and 'workflow_dispatch:' in product and 'Application changed' in product
-assert writer.index('foundation_ready')<writer.index('          capture')<writer.index('          apply_checked')<writer.index('          verify_install')
-assert 'MANIFEST_SHA256' in writer and 'ARCHIVE_SHA256' in writer
-assert (workflows/'teardown.yml').read_text().count('require_empty_application')==2
-print('Workflow and ownership invariants passed')
-# Run the current guard scripts, not the retired route/writer/result graph.
-import json, subprocess, tempfile, textwrap
-def shell(workflow, step):
-    block=workflow.split("name: "+step+"\n")
-    assert len(block)==2,step
-    body=block[1].split("        run: |\n",1)[1]
-    return textwrap.dedent(re.split(r"(?m)^(?= {0,9}\S)",body,1)[0])
-
-def guard(script, env, **invalid):
-    result=subprocess.run(["bash","-eo","pipefail","-c",script],env=env,capture_output=True)
-    assert result.returncode==0,result.stderr
-    for key,value in invalid.items():
-        result=subprocess.run(["bash","-eo","pipefail","-c",script],env={**env,key:value},capture_output=True)
-        assert result.returncode==1 and b"admission rejected:" in result.stderr,key
-    return 1+len(invalid)
-
-sha="1"*40
-repo="pazfernando/acquiring-simulator"
-ref=repo+"/.github/workflows/deploy-product.yml@refs/heads/main"
-candidate="2:3:"+"a"*64
-entry=shell(product,"Require successful protected main CI push completion")
-caller=shell(writer,"Require the validated delivery caller and target")
-n=guard(entry,dict(TRUSTED="true",WORKFLOW_REF=ref,EVENT_NAME="workflow_run",
-        SOURCE_EVENT="push",SOURCE_BRANCH="main",SOURCE_STATUS="completed",SOURCE_CONCLUSION="success",
-        SOURCE_PATH=".github/workflows/ci.yml",SOURCE_REPO="1464183820",SOURCE_HEAD_REPO="1464183820",
-        SOURCE_RUN="2",SOURCE_ATTEMPT="1",SOURCE_SHA=sha),
-        TRUSTED="false",SOURCE_CONCLUSION="failure",SOURCE_EVENT="pull_request",SOURCE_HEAD_REPO="1",
-        SOURCE_PATH=".github/workflows/deploy-foundation.yml",SOURCE_BRANCH="other",SOURCE_ATTEMPT="0")
-n+=guard(entry,dict(TRUSTED="true",WORKFLOW_REF=ref,EVENT_NAME="workflow_dispatch"),TRUSTED="false")
-with tempfile.TemporaryDirectory() as tmp:
-    event=Path(tmp)/"event"
-    for name,payload in [("workflow_run",{"workflow_run":{"head_sha":sha,"id":2,"run_attempt":1}}),
-                         ("workflow_dispatch",{"inputs":{"ci_run":"2","ci_attempt":"1"}})]:
-        event.write_text(json.dumps(payload))
-        n+=guard(caller,dict(GITHUB_REPOSITORY=repo,GITHUB_REPOSITORY_ID="1464183820",
-            GITHUB_REPOSITORY_OWNER_ID="819418",TARGET="test",CANDIDATE=candidate,CANDIDATE_SHA=sha,
-            GITHUB_EVENT_NAME=name,GITHUB_EVENT_PATH=str(event),GITHUB_RUN_ATTEMPT="1",GITHUB_SHA=sha,
-            GITHUB_REF="refs/heads/main",GITHUB_REF_PROTECTED="true",GITHUB_WORKFLOW_REF=ref,TAG="",TAG_OBJECT=""),
-            TARGET="prod",GITHUB_SHA="2"*40,GITHUB_RUN_ATTEMPT="2",GITHUB_REF_PROTECTED="false",
-            CANDIDATE="9:3:"+"a"*64,GITHUB_WORKFLOW_REF=ref.replace("deploy-product","deploy-foundation"))
-# Do not reimplement expression evaluation. Assert every binding and run
-# the provider-free module with wrong target values above.
-plan = writer.split("\n  plan:\n", 1)[1]
-teardown = (workflows / "teardown.yml").read_text()
-for key in ("AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "AWS_REGION", "BASE_DOMAIN",
-            "DNS_ZONE_ID", "TF_STATE_BUCKET", "TF_STATE_REGION", "TF_STATE_KEY"):
-    expression = "${{ vars.TEST_" + key + " }}"
-    assert plan.count("      " + key + ": " + expression + "\n") == 1, key
-    name = {"TF_STATE_REGION": "state_region", "TF_STATE_BUCKET": "state_bucket_arn", "TF_STATE_KEY": "state_key"}.get(key, key.lower())
-    prefix = "arn:aws:s3:::" if key == "TF_STATE_BUCKET" else ""
-    assert plan.count("      TF_VAR_" + name + ": " + prefix + expression + "\n") == 1, name
-    foundation_key = "FOUNDATION_" + key if key in {"AWS_ROLE_ARN", "TF_STATE_KEY"} else key
-    binding = "${{ vars.TEST_" + foundation_key + " }}"
-    assert foundation.count("      TF_VAR_" + name + ": " + prefix + binding + "\n") == 1, name
-    target = next(line.split(": ", 1)[1] for line in teardown.splitlines() if line.startswith("  " + key + ": "))
-    assert teardown.count("      TF_VAR_" + name + ": " + prefix + target + "\n") == 1, name
-assert "TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle" in teardown
-assert "TF_VAR_delivery_dir" not in foundation
-assert "ln -s" not in teardown+writer
+assert 'workflow_run:' in product and 'workflow_dispatch:' in product
+assert writer.index('    needs: static')<writer.index('    needs: admission')<writer.index('./.github/actions/dependencies')<writer.index('Create one locked plan')<writer.index('terraform apply -json')<writer.index('./.github/actions/smoke')
 assert 'bundle    = local.release_bundle' in source(base/"envs/stack")
 assert 'release_bundle = "${var.delivery_dir}/bundle"' in source(base/"envs/stack")
 assert "TF_VAR_teardown_confirmation: ${{ inputs.confirmation }}" in teardown
-assert "TF_VAR_teardown_confirmation" not in foundation+writer
-assert "sparse-checkout" not in foundation+writer
 assert "sed -" not in teardown and "prevent_destroy" not in teardown
-assert "TF_VAR_environment: ${{ inputs.target }}" in teardown
-assert "TF_VAR_delivery_group: ${{ inputs.group }}" in teardown
-assert teardown.index("Validate teardown group") < teardown.index("aws-actions/configure-aws-credentials@")
-assert "export TF_VAR_environment=" not in teardown
-assert plan.index("aws route53 get-hosted-zone") < plan.index("-var=\"backend_receipts=") < plan.index("terraform init -input=false -lockfile=readonly")
-assert "review-backend.tfbackend" not in plan
-assert "TF_VAR_environment: test" in foundation
-assert "TF_VAR_delivery_group: foundation" in foundation
-assert foundation.index("Validate Foundation settings") < foundation.index("aws-actions/configure-aws-credentials@")
-assert "TF_VAR_delivery_group: application" in plan
-assert "TF_VAR_candidate: ${{ inputs.candidate }}" in plan
-assert "TF_VAR_environment: ${{ inputs.target }}" in plan
-assert plan.index("Validate target settings") < plan.index("aws-actions/configure-aws-credentials@")
-assert "TF_VAR_state_key=%s" not in writer
-assert "continue-on-error:" not in product+writer
+assert "TF_VAR_candidate: ${{ inputs.candidate }}" in writer
 assert "needs: candidate\n    if: needs.candidate.outputs.candidate != ''" in product
 assert "uses: ./.github/workflows/terraform.yml\n    with:\n      target: test" in product
-assert writer.index("    needs: static")<writer.index("    needs: admission")<writer.index("          verify_install")
-assert writer.index("          verify_install")<writer.index("Remove private bundle")<writer.index("Report technical success")
-assert "if:" not in writer.split("Report technical success",1)[1]
-print(f"{n} protected caller cases and declarative metadata bindings passed")
+print("Protected jobs and declarative metadata bindings passed")
 PY
 export GITHUB_WORKSPACE=$PWD
 work=$tmp

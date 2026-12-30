@@ -40,7 +40,7 @@ checkout SHA and repeats the authority checks before writes; a successful
 preflight is never an approval. The reusable check cannot deploy on its own.
 
 Application checks the protected workflow SHA with a full checkout (lifecycle
-guards included). Before Environment approval, before release handling and
+guards included). Before Environment approval, before role assumption and
 again before apply, direct GitHub GETs refresh the run, workflow, TEST policy,
 paginated collaborator identities, deployment policy, main rules and tip.
 The provider-free `modules/admission` rejects every reviewer without a unique
@@ -51,36 +51,73 @@ Before downloading the ZIP, `modules/producer` verifies the checkout, successful
 main CI attempt, single unexpired artifact, size limit and complete job pages.
 The one original upload must bracket artifact creation and have successful
 store and verification steps. A later run attempt that skipped upload is not
-the producer. Both checks use local Terraform plans only: no backend, saved
-state, extra delivery group or AWS provider.
+the producer. The candidate job and approved writer independently resolve the
+same upload and compare the manifest and payloads. Download and extraction
+use bounded CLI calls (`prlimit`, `gh api`, `unzip -p`); the destination list is
+fixed. No path from an archive becomes a command or a destination.
 
-**Not native-only yet.** Keep activation blocked. Caller selection, archive
-handling, authority continuity, sealed execution, smoke, cleanup, teardown
-and staging the public Keycloak realm still have scripted portions.
+### Native TEST execution
 
-Keep the official digest-pinned Keycloak image on Fargate. No derived image
-or additional registry is authorized. [Keycloak import](https://www.keycloak.org/server/containers)
-expects a file under `/opt/keycloak/data/import`. ECS
-[environmentFiles](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/use-environment-file.html)
-sets environment variables, not arbitrary files at that path. Do not remove
-the current staging step until a replacement passes clean-start and OIDC checks.
+The three writers use the declarative composites in `.github/actions`.
+Each runner step invokes one CLI command. The runner uses Bash as the command
+launcher, not as a deployment program. There are no sourced deployment
+functions or Terraform provisioners. CI build, classification, offline QA
+and operator-only migration utilities are outside the deployment route.
+
+- The local policy roots under `infra/terraform-stack/modules` have no remote
+  backend or managed resources. Checks that need to return fields use the
+  local Terraform CLI with a private `-state` file followed by `output -raw`.
+  Those files contain only the declared output fields, are never uploaded
+  and are removed with the private workspace. They are not product states.
+- Only the selected product root creates a locked infrastructure plan. Its
+  private input fingerprint covers modules, root, providers and release files.
+  The workflow seals the saved bytes, checks the proposed managed addresses
+  and actions, refreshes authority and state, compares inputs and applies
+  the same file at most once. A no-change teardown does not call apply.
+- A failed or interrupted write may leave real effects. Never retry the
+  saved plan. Check state history, locks, installed version and service health
+  privately. An emergency `errored.tfstate` in the root fails cleanup and
+  is not copied to an artifact. Ephemeral runners are not recovery storage.
+- The direct GET sequence checks up to four previous writers on the same
+  revision and searches the five latest successful runs for an installation.
+  More writers or missing proof stop the operation; never assume an empty
+  deployment from missing history.
+
+### Public realm initialization
+
+The same digest-pinned official Keycloak image runs twice **in one Fargate
+task**. A nonessential init container mounts an empty task-local volume writable,
+drops all capabilities and receives no database secrets. GNU `env -i` replaces
+the environment with only `REALM=<public ASCII JSON>`. GNU `dd` reads that
+process's own environment, skipping the six-byte prefix and copying exactly
+the JSON length, without a trailing NUL. Exclusive creation prevents overwrite.
+This uses Linux procfs and the tools in the pinned image; repeat the byte and
+clean-start tests on any digest change. No ECR, second registry, derived image
+or persistent volume is involved.
+
+The server waits for ECS `SUCCESS`, mounts the volume read-only at
+`/opt/keycloak/data/import` and uses the official entry point with
+`start --import-realm`. Check both container digests, init exit 0, service
+stability and live discovery/JWKS. [Keycloak startup import](https://www.keycloak.org/server/importExport)
+does not update an existing realm. Reconcile existing installations separately.
+A local container test is not Fargate, PostgreSQL or hosted acceptance evidence.
 
 - All three approved jobs re-read the run reviews and TEST Environment with GitHub CLI GET before federation. Terraform requires a single eligible human approval for that Environment and equality with the private authority record. The existing authority check still verifies collaborator permissions and approval continuity. Do not substitute the triggering user for the reviewer.
 - Application rechecks the protected tip, unique successful main push CI run, event-bound attempt (automatic or manual), original artifact, expiry and archive digest before federation and again before applying. A failed GET, malformed response or failed check stops the job. Never paste these private files into an issue.
 - Foundation waits for ECS stability and the ALB discovery health check. After its apply the job fetches public discovery and JWKS separately, without following redirects. Transfer failures can retry for up to 260 seconds per URL plus the last transfer. Non-200 responses and invalid documents cannot pass Terraform verification. No Keycloak probe is required to tear down a broken installation.
-- The retained SSM ready value is an ordering identifier, not a health attestation. The contract may exist even if Foundation failed its final checks. Do not resume a mixed release on a failed Foundation run. Reconcile the partial installation and check public DNS, certificate, realm import and signing keys before a fresh approval. Application independently checks both endpoints before federation, binds the evidence to its installation plan, refreshes it before apply and checks again after smoke. A failed post-write check is not a rollback.
+- The retained SSM ready value is an ordering identifier, not a health attestation. The contract may exist even if Foundation failed its final checks. Do not resume a mixed release on a failed Foundation run. Reconcile the partial installation and check public DNS, certificate, realm import and signing keys before a fresh approval. Application independently checks both endpoints before federation, binds the evidence to its installation plan, refreshes it before apply and checks again before smoke. A failed post-write check is not a rollback.
 
 ## Release
 
 1. Require successful CI push on current protected main, including mandatory tests, scans and Terraform checks. Delivery scope uses the complete before-to-after diff, both sides of renames and linked module sources. Docs-only and Foundation-only pushes skip the Application writer. Skipped admissions are not successful installations.
 2. Initial install or infrastructure update: dispatch deploy-foundation.yml on that exact main. Review the TEST environment gate, source, expected effects and permissions. It checks the successful CI run, not an archive, and applies one private, sealed, locked plan without delete/replacement. It does not call Application. Check ECS task and image, discovery, JWKS, contract and certificate health. Do not equate a later HTTP 200 with proof that a prior authorizer succeeded.
 3. Application-only: successful CI automatically resolves the immutable candidate. Mixed: the automatic run records a hold before any approval; deploy Foundation first, then dispatch deploy-product.yml with the **same** ci_run and ci_attempt at the unchanged main tip. The workflow re-resolves the original producer, archive and manifest; no new commit, build or approval reuse. Do not resume if main advanced, the artifact expired, an approval was consumed or there were uncertain effects. Application rejects incompatible tree digest, absent SSM, incomplete dependencies and failed probes before a plan. A missing dependency on an app-only run is a hard stop, not authority to create infrastructure.
-4. Review each TEST gate separately. Approval precedes plan, not review of a rendered diff. Revalidate before applying exactly the sealed bytes; keep sensitive artifacts private. Verify smoke, assets, caller, routes, prior and current generation, and issuer permissions. Browser login, WebSocket trace and synthetic payment acceptance are separate authorized tests. Stop on any failure. The last successful installation must still be discoverable among the latest 100 successful runs and its original evidence available.
+4. Review each TEST gate separately. Approval precedes plan, not review of a rendered diff. Revalidate before applying exactly the sealed bytes; keep sensitive artifacts private. Verify smoke, assets, caller, routes, prior and current generation, and issuer permissions. Browser login, WebSocket trace and synthetic payment acceptance are separate authorized tests. Stop on any failure. The last successful installation must still be discoverable among the latest five successful runs and its original evidence available.
 5. Remove only by teardown.yml, TEST, explicit group, separate approvals and exact confirmation DELETE test application ALL DATA NO NEW BACKUPS followed by DELETE test foundation ALL DATA NO NEW BACKUPS. Inspect partial states, pending keys, DNS, retention and backups before either. Only the disposable teardown copy removes scoped prevent_destroy guards. Foundation refuses a populated or locked Application state. If the plan deletes the console bucket, the Foundation role also needs s3:ListBucketVersions on that exact bucket. Before apply, any remaining version, delete marker, incomplete response or denied read blocks the entire operation. Review retention with the owner; do not grant bulk delete or use force_destroy. Versioned bucket history or deletion protections may block removal; stop for owner reconciliation, never force empty or silently disable protections.
 
 ### TEST removal safeguards
 
-Each group needs its own manual dispatch and one TEST Environment approval. No protection-changing PRs are required. Keep both protection_override.tf and protection_override.tf.json in the normal checkout of each root. The HCL file lists the protected addresses. The JSON file adds only prevent_destroy to those resources. Only the approved teardown checkout omits its group's JSON file, and the private source copy must match that exact selection. The other group stays protected.
+Each group needs its own manual dispatch and one TEST Environment approval. No protection-changing PRs are required. Keep both protection_override.tf and protection_override.tf.json in the normal checkout of each root. The HCL file lists the protected addresses. The JSON file adds only prevent_destroy to those resources. Only the approved teardown checkout omits its group's JSON file, and the approved sparse checkout must match that exact selection. The other group stays protected.
 
 On a scope mismatch, incomplete checkout or altered policy, stop. Do not edit the HCL, remove the files manually or reuse the plan. Reconcile the protected revision, state, locks and any partial effects privately before a new approval. A fresh normal checkout restores the full policy automatically.
 

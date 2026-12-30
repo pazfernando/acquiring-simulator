@@ -3,7 +3,10 @@ terraform {
   required_version = "= 1.17.2"
 }
 
-variable "candidate" { type = string }
+variable "candidate" {
+  type    = string
+  default = ""
+}
 variable "revision" { type = string }
 variable "checkout" { type = string }
 variable "ci_run" { type = string }
@@ -34,8 +37,8 @@ output "verified_upload" {
     condition = try(
       can(regex("^[a-f0-9]{40}$", var.revision)) &&
       var.checkout == var.revision && local.main.protected == true && local.main.commit.sha == var.revision &&
-      can(regex("^[1-9][0-9]*:[1-9][0-9]*:[a-f0-9]{64}$", var.candidate)) &&
-      split(":", var.candidate)[0] == var.ci_run && can(regex("^[1-9][0-9]*$", var.ci_attempt)) &&
+      (var.candidate == "" || (can(regex("^[1-9][0-9]*:[1-9][0-9]*:[a-f0-9]{64}$", var.candidate)) && split(":", var.candidate)[0] == var.ci_run)) &&
+      can(regex("^[1-9][0-9]*$", var.ci_attempt)) &&
       local.workflow.path == ".github/workflows/ci.yml" && local.workflow.state == "active" &&
       local.workflow.id > 0 && local.workflow.id == floor(local.workflow.id) &&
       local.run.id == tonumber(var.ci_run) && local.run.run_attempt == tonumber(var.ci_attempt) &&
@@ -49,7 +52,7 @@ output "verified_upload" {
 
   precondition {
     condition = try(
-      local.listing.total_count == 1 && local.artifact.id == tonumber(split(":", var.candidate)[1]) &&
+      local.listing.total_count == 1 && local.artifact.id > 0 && local.artifact.id == floor(local.artifact.id) && (var.candidate == "" || try(local.artifact.id == tonumber(split(":", var.candidate)[1]), false)) &&
       local.artifact.name == "bundle-${var.revision}-${var.ci_run}" && local.artifact.expired == false &&
       timecmp(local.artifact.expires_at, plantimestamp()) > 0 &&
       local.artifact.size_in_bytes > 0 && local.artifact.size_in_bytes <= 536870912 &&

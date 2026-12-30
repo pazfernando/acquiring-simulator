@@ -1,0 +1,294 @@
+name: release
+description: Select the protected run and unpack only approved immutable release paths
+outputs:
+  candidate:
+    description: candidate
+    value: ${{ steps.release.outputs.candidate }}
+  artifact:
+    description: artifact
+    value: ${{ steps.upload.outputs.artifact }}
+  producer:
+    description: producer
+    value: ${{ steps.upload.outputs.producer }}
+  selected:
+    description: selected
+    value: ${{ steps.scope.outputs.selected }}
+runs:
+  using: composite
+  steps:
+    - name: Read protected tip
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/branches/main" > "$RUNNER_TEMP/admission-main.json" 2>/dev/null
+    - name: Read CI workflow
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" > "$RUNNER_TEMP/direct-bundle/ci-workflow.json" 2>/dev/null
+    - name: Read unique successful CI
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA" > "$RUNNER_TEMP/direct-bundle/live-ci.json" 2>/dev/null
+    - name: Verify dispatch
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/dispatch apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/dispatch-lookup.local" > "$RUNNER_TEMP/direct-bundle/dispatch.log" 2>&1
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+    - name: Expose validated dispatch fields
+      id: lookup
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/dispatch output -state="$RUNNER_TEMP/direct-bundle/dispatch-lookup.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Read Application changed and Foundation changed flags
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN: ${{ steps.lookup.outputs.run }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?filter=latest&per_page=100" > "$RUNNER_TEMP/direct-bundle/scope.json" 2>/dev/null
+    - name: Verify selection
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_trusted: ${{ github.repository == 'pazfernando/acquiring-simulator' && github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 }}
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/selection apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/selection-scope.local" > "$RUNNER_TEMP/direct-bundle/selection.log" 2>&1
+    - name: Expose validated selection fields
+      id: scope
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/selection output -state="$RUNNER_TEMP/direct-bundle/selection-scope.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Hold mixed or non-Application change
+      if: steps.scope.outputs.selected == 'false'
+      shell: bash
+      run: echo "No automatic Application install. For a mixed change deploy Foundation first, then resume the same CI manually." >> "$GITHUB_STEP_SUMMARY"
+    - name: Read CI attempt
+      if: steps.scope.outputs.selected == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN: ${{ steps.scope.outputs.run }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" > "$RUNNER_TEMP/direct-bundle/ci-run.json" 2>/dev/null
+    - name: Read immutable artifact
+      if: steps.scope.outputs.selected == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN: ${{ steps.scope.outputs.run }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts?name=bundle-$GITHUB_SHA-$RUN" > "$RUNNER_TEMP/direct-bundle/artifacts.json" 2>/dev/null
+    - name: Read all producer attempts
+      if: steps.scope.outputs.selected == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN: ${{ steps.scope.outputs.run }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?filter=all&per_page=100" --paginate --slurp > "$RUNNER_TEMP/direct-bundle/ci-jobs.json" 2>/dev/null
+    - name: Verify producer
+      if: steps.scope.outputs.selected == 'true'
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_ci_run: ${{ steps.scope.outputs.run }}
+        TF_VAR_ci_attempt: ${{ steps.scope.outputs.attempt }}
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/producer apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/producer-upload.local" > "$RUNNER_TEMP/direct-bundle/producer.log" 2>&1
+    - name: Expose validated producer fields
+      id: upload
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/producer output -state="$RUNNER_TEMP/direct-bundle/producer-upload.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Read original artifact by ID
+      if: steps.scope.outputs.selected == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ARTIFACT: ${{ steps.upload.outputs.artifact }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT" > "$RUNNER_TEMP/direct-bundle/item" 2>/dev/null
+    - name: Bound download before extraction
+      if: steps.scope.outputs.selected == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ARTIFACT: ${{ steps.upload.outputs.artifact }}
+      shell: bash
+      run: prlimit --fsize=536870912 -- gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT/zip" > "$RUNNER_TEMP/direct-bundle/release.zip" 2>/dev/null
+    - name: Measure archive
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: stat -c %s "$RUNNER_TEMP/direct-bundle/release.zip" > "$RUNNER_TEMP/direct-bundle/archive.size"
+    - name: Verify archive download
+      if: steps.scope.outputs.selected == 'true'
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: download
+        TF_VAR_producer: ${{ steps.upload.outputs.producer }}
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/archive plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/archive.log" 2>&1
+    - name: Inspect archive
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: unzip -Z -l "$RUNNER_TEMP/direct-bundle/release.zip" "*" > "$RUNNER_TEMP/direct-bundle/release.list" 2>/dev/null
+    - name: Verify archive inventory
+      if: steps.scope.outputs.selected == 'true'
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: inventory
+        TF_VAR_producer: ${{ steps.upload.outputs.producer }}
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/archive plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/archive.log" 2>&1
+    - name: Create fixed destinations
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: mkdir -p -m 700 "$RUNNER_TEMP/direct-bundle/bundle/lambda" "$RUNNER_TEMP/direct-bundle/bundle/console" "$RUNNER_TEMP/direct-bundle/assets/auth" "$RUNNER_TEMP/direct-bundle/assets/js/token"
+    - name: Read release-manifest.json
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=536870912 -- unzip -p "$RUNNER_TEMP/direct-bundle/release.zip" "release-manifest.json" > "$RUNNER_TEMP/direct-bundle/bundle/release-manifest.json" 2>/dev/null
+    - name: Read console/artifact-manifest.json
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=536870912 -- unzip -p "$RUNNER_TEMP/direct-bundle/release.zip" "console/artifact-manifest.json" > "$RUNNER_TEMP/direct-bundle/bundle/console/artifact-manifest.json" 2>/dev/null
+    - name: Read console/console.zip
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=536870912 -- unzip -p "$RUNNER_TEMP/direct-bundle/release.zip" "console/console.zip" > "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" 2>/dev/null
+    - name: Read lambda/artifact-manifest.json
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=536870912 -- unzip -p "$RUNNER_TEMP/direct-bundle/release.zip" "lambda/artifact-manifest.json" > "$RUNNER_TEMP/direct-bundle/bundle/lambda/artifact-manifest.json" 2>/dev/null
+    - name: Read lambda/lambda.zip
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=536870912 -- unzip -p "$RUNNER_TEMP/direct-bundle/release.zip" "lambda/lambda.zip" > "$RUNNER_TEMP/direct-bundle/bundle/lambda/lambda.zip" 2>/dev/null
+    - name: Inspect lambda entries
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=16777216 -- unzip -Z -l "$RUNNER_TEMP/direct-bundle/bundle/lambda/lambda.zip" "*" > "$RUNNER_TEMP/direct-bundle/lambda.list" 2>/dev/null
+    - name: Inspect console entries
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=16777216 -- unzip -Z -l "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "*" > "$RUNNER_TEMP/direct-bundle/console.list" 2>/dev/null
+    - name: Check Lambda size
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: stat -c %s "$RUNNER_TEMP/direct-bundle/bundle/lambda/lambda.zip" > "$RUNNER_TEMP/direct-bundle/lambda.size"
+    - name: Verify archive bundle
+      if: steps.scope.outputs.selected == 'true'
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: bundle
+        TF_VAR_producer: ${{ steps.upload.outputs.producer }}
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/archive apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/archive-release.local" > "$RUNNER_TEMP/direct-bundle/archive.log" 2>&1
+    - name: Expose validated archive fields
+      id: release
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/archive output -state="$RUNNER_TEMP/direct-bundle/archive-release.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Verify lambda-package
+      if: steps.scope.outputs.selected == 'true'
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_candidate: ${{ steps.release.outputs.candidate }}
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/lambda-package plan -input=false -no-color -var="bundle=$RUNNER_TEMP/direct-bundle/bundle" > "$RUNNER_TEMP/direct-bundle/lambda-package.log" 2>&1
+    - name: Verify Lambda CRC
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: unzip -tqq "$RUNNER_TEMP/direct-bundle/bundle/lambda/lambda.zip" >/dev/null 2>&1
+    - name: Read auth/callback.html
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "auth/callback.html" > "$RUNNER_TEMP/direct-bundle/assets/auth/callback.html" 2>/dev/null
+    - name: Read index.html
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "index.html" > "$RUNNER_TEMP/direct-bundle/assets/index.html" 2>/dev/null
+    - name: Read js/app.js
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "js/app.js" > "$RUNNER_TEMP/direct-bundle/assets/js/app.js" 2>/dev/null
+    - name: Read js/form.js
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "js/form.js" > "$RUNNER_TEMP/direct-bundle/assets/js/form.js" 2>/dev/null
+    - name: Read js/live-trace.js
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "js/live-trace.js" > "$RUNNER_TEMP/direct-bundle/assets/js/live-trace.js" 2>/dev/null
+    - name: Read js/render.js
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "js/render.js" > "$RUNNER_TEMP/direct-bundle/assets/js/render.js" 2>/dev/null
+    - name: Read js/server-history.js
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "js/server-history.js" > "$RUNNER_TEMP/direct-bundle/assets/js/server-history.js" 2>/dev/null
+    - name: Read js/session-history.js
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "js/session-history.js" > "$RUNNER_TEMP/direct-bundle/assets/js/session-history.js" 2>/dev/null
+    - name: Read js/token/callback-page.js
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "js/token/callback-page.js" > "$RUNNER_TEMP/direct-bundle/assets/js/token/callback-page.js" 2>/dev/null
+    - name: Read js/token/dev-stub-provider.js
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "js/token/dev-stub-provider.js" > "$RUNNER_TEMP/direct-bundle/assets/js/token/dev-stub-provider.js" 2>/dev/null
+    - name: Read js/token/oidc-browser-flow.js
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "js/token/oidc-browser-flow.js" > "$RUNNER_TEMP/direct-bundle/assets/js/token/oidc-browser-flow.js" 2>/dev/null
+    - name: Read js/token/oidc-callback.js
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "js/token/oidc-callback.js" > "$RUNNER_TEMP/direct-bundle/assets/js/token/oidc-callback.js" 2>/dev/null
+    - name: Read js/token/oidc-issuer.js
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "js/token/oidc-issuer.js" > "$RUNNER_TEMP/direct-bundle/assets/js/token/oidc-issuer.js" 2>/dev/null
+    - name: Read js/token/oidc-pkce-client.js
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "js/token/oidc-pkce-client.js" > "$RUNNER_TEMP/direct-bundle/assets/js/token/oidc-pkce-client.js" 2>/dev/null
+    - name: Read styles.css
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: prlimit --fsize=5242880 -- unzip -p "$RUNNER_TEMP/direct-bundle/bundle/console/console.zip" "styles.css" > "$RUNNER_TEMP/direct-bundle/assets/styles.css" 2>/dev/null
+    - name: Compare all console files
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: diff -qr --no-dereference console-ui "$RUNNER_TEMP/direct-bundle/assets" >/dev/null 2>&1
+    - name: Make inputs read only
+      if: steps.scope.outputs.selected == 'true'
+      shell: bash
+      run: chmod -R a-w "$RUNNER_TEMP/direct-bundle/assets" "$RUNNER_TEMP/direct-bundle/bundle" "$RUNNER_TEMP/direct-bundle/release.zip"
+    - name: Refresh CI attempt
+      if: steps.scope.outputs.selected == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA" > "$RUNNER_TEMP/direct-bundle/live-ci.json" 2>/dev/null
+    - name: Refresh original archive
+      if: steps.scope.outputs.selected == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ARTIFACT: ${{ steps.upload.outputs.artifact }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT" > "$RUNNER_TEMP/direct-bundle/live-artifact.json" 2>/dev/null
+    - name: Refresh protected tip
+      if: steps.scope.outputs.selected == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: gh api --method GET "repos/$GITHUB_REPOSITORY/branches/main" > "$RUNNER_TEMP/direct-bundle/live-main.json" 2>/dev/null
+    - name: Verify selection
+      if: steps.scope.outputs.selected == 'true'
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_trusted: ${{ github.repository == 'pazfernando/acquiring-simulator' && github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 }}
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/selection plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/selection.log" 2>&1
+    - name: Verify target
+      if: steps.scope.outputs.selected == 'true' && env.OPERATION == 'install'
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color -var="release_dir=$RUNNER_TEMP/direct-bundle" -var="reviewed_sha=$GITHUB_SHA" -var="reviewed_event=$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/direct-bundle/target.log" 2>&1
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle

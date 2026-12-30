@@ -1,6 +1,6 @@
 name: deploy-foundation
 on:
-  workflow_dispatch:
+  workflow_dispatch: null
 
 permissions:
   contents: read
@@ -9,23 +9,6 @@ permissions:
 concurrency:
   group: acquiring-simulator-test-delivery
   cancel-in-progress: false
-env:
-  TARGET: test
-  DELIVERY_GROUP: foundation
-  OPERATION: FOUNDATION
-  TF_WORKSPACE: default
-  TF_IN_AUTOMATION: "true"
-  AWS_MAX_ATTEMPTS: "1"
-  CHECKPOINT_DISABLE: "1"
-  AWS_ACCOUNT_ID: ${{ vars.TEST_AWS_ACCOUNT_ID }}
-  AWS_REGION: ${{ vars.TEST_AWS_REGION }}
-  AWS_ROLE_ARN: ${{ vars.TEST_FOUNDATION_AWS_ROLE_ARN }}
-  TF_STATE_BUCKET: ${{ vars.TEST_TF_STATE_BUCKET }}
-  TF_STATE_REGION: ${{ vars.TEST_TF_STATE_REGION }}
-  TF_STATE_KEY: ${{ vars.TEST_FOUNDATION_TF_STATE_KEY }}
-  BASE_DOMAIN: ${{ vars.TEST_BASE_DOMAIN }}
-  DNS_ZONE_ID: ${{ vars.TEST_DNS_ZONE_ID }}
-
 jobs:
   admission:
     if: github.ref == 'refs/heads/main' && github.ref_protected && github.repository_id == '1464183820' && github.run_attempt == 1
@@ -46,105 +29,127 @@ jobs:
       deployments: read
       id-token: write
     env:
-      TF_VAR_environment: test
-      TF_VAR_delivery_group: foundation
-      TF_VAR_state_region: ${{ vars.TEST_TF_STATE_REGION }}
-      TF_VAR_aws_region: ${{ vars.TEST_AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+      AWS_REGION: ${{ vars.TEST_AWS_REGION }}
+      TF_STATE_BUCKET: ${{ vars.TEST_TF_STATE_BUCKET }}
+      TF_STATE_REGION: ${{ vars.TEST_TF_STATE_REGION }}
+      BASE_DOMAIN: ${{ vars.TEST_BASE_DOMAIN }}
+      DNS_ZONE_ID: ${{ vars.TEST_DNS_ZONE_ID }}
+      AWS_ROLE_ARN: ${{ vars.TEST_FOUNDATION_AWS_ROLE_ARN }}
+      TF_STATE_KEY: ${{ vars.TEST_FOUNDATION_TF_STATE_KEY }}
+      DELIVERY_GROUP: foundation
+      OPERATION: foundation
+      TARGET: test
+      CALLER: deploy-foundation.yml
+      TF_WORKSPACE: default
+      TF_IN_AUTOMATION: 'true'
+      CHECKPOINT_DISABLE: '1'
+      AWS_MAX_ATTEMPTS: '1'
+      AWS_DEFAULT_OUTPUT: json
+      ROOT_NAME: foundation
       TF_VAR_aws_account_id: ${{ vars.TEST_AWS_ACCOUNT_ID }}
       TF_VAR_aws_role_arn: ${{ vars.TEST_FOUNDATION_AWS_ROLE_ARN }}
+      TF_VAR_aws_region: ${{ vars.TEST_AWS_REGION }}
       TF_VAR_base_domain: ${{ vars.TEST_BASE_DOMAIN }}
       TF_VAR_dns_zone_id: ${{ vars.TEST_DNS_ZONE_ID }}
+      TF_VAR_delivery_group: foundation
+      TF_VAR_operation: foundation
+      TF_VAR_target: test
+      TF_VAR_environment: test
       TF_VAR_state_bucket_arn: arn:aws:s3:::${{ vars.TEST_TF_STATE_BUCKET }}
       TF_VAR_state_key: ${{ vars.TEST_FOUNDATION_TF_STATE_KEY }}
+      TF_VAR_state_region: ${{ vars.TEST_TF_STATE_REGION }}
+      TF_VAR_run_id: ${{ github.run_id }}
+      TF_VAR_attempt: ${{ github.run_attempt }}
+      TF_VAR_revision: ${{ github.sha }}
+      TF_VAR_event: ${{ github.event_name }}
+      TF_VAR_workflow_ref: ${{ github.workflow_ref }}
+      TF_VAR_event_path: ${{ github.event_path }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check out the protected workflow revision with all lifecycle guards
+        id: policy_source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.admission.outputs.main }}
           persist-credentials: false
-      - name: Verify approval and protected revision
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          umask 077
-          mkdir "$RUNNER_TEMP/direct-bundle"
-          bash scripts/stack-authority.sh
-          test -n "$ACTIONS_ID_TOKEN_REQUEST_URL"
-          test -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
         with:
           terraform_version: 1.17.2
           terraform_wrapper: false
-      - name: Validate Foundation settings without providers or backend
-        working-directory: infra/terraform-stack/modules/target
+      - name: Record protected checkout
         env:
-          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
-        run: terraform plan -input=false -no-color > /dev/null 2>&1
-      - name: Read TEST reviews for review
+          CHECKOUT: ${{ steps.policy_source.outputs.commit }}
+        shell: bash
+        run: echo "TF_VAR_policy_commit=$CHECKOUT" >> "$GITHUB_ENV"
+      - name: Bind producer checkout
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" > "$RUNNER_TEMP/direct-bundle/live-reviews.json" 2>/dev/null
-      - name: Read TEST policy for review
+          CHECKOUT: ${{ steps.policy_source.outputs.commit }}
+        shell: bash
+        run: echo "TF_VAR_checkout=$CHECKOUT" >> "$GITHUB_ENV"
+      - name: Create private workspace
+        id: workspace
+        shell: bash
+        run: mkdir -m 700 "$RUNNER_TEMP/direct-bundle"
+      - name: Pin workspace identity
+        id: directory
+        shell: bash
+        run: stat -c "identity=%d:%i" "$RUNNER_TEMP/direct-bundle" >> "$GITHUB_OUTPUT"
+      - name: Verify target
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/target.log" 2>&1
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api --method GET "repos/$GITHUB_REPOSITORY/environments/test" > "$RUNNER_TEMP/direct-bundle/live-policy.json" 2>/dev/null
-      - name: Require verified TEST review evidence
-        working-directory: infra/terraform-stack/modules/target
+          TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+      - uses: ./.github/actions/authority
+        with:
+          initial: 'yes'
+      - name: Bind protected Foundation tree
+        shell: bash
+        run: git ls-tree -rz HEAD -- infra/terraform-stack/envs/foundation infra/terraform/modules/target infra/terraform/modules/console infra/terraform/modules/network infra/terraform/modules/data infra/terraform/modules/identity infra/terraform/modules/keycloak infra/terraform/modules/shared-alarms infra/terraform-stack/modules/target infra/terraform-stack/modules/console infra/terraform-stack/modules/network infra/terraform-stack/modules/data infra/terraform-stack/modules/identity infra/terraform-stack/modules/keycloak infra/terraform-stack/modules/shared-alarms infra/terraform/envs/stack/versions.tf infra/terraform/envs/stack/backend.tf infra/terraform/test-diagnostic/supply.json > "$RUNNER_TEMP/direct-bundle/foundation.tree"
+      - name: Verify seal source
         env:
-          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
-        run: terraform plan -input=false -no-color -var="review_dir=$RUNNER_TEMP/direct-bundle" > "$RUNNER_TEMP/direct-bundle/review.log" 2>&1
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+          TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+          TF_VAR_phase: source
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/seal-source.local" > "$RUNNER_TEMP/direct-bundle/seal.log" 2>&1
+      - name: Expose validated seal fields
+        id: source
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal output -state="$RUNNER_TEMP/direct-bundle/seal-source.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+      - name: Require OIDC URL
+        shell: bash
+        run: test -n "$ACTIONS_ID_TOKEN_REQUEST_URL"
+      - name: Require OIDC token
+        shell: bash
+        run: test -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+      - name: Assume only the approved TEST role
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
         with:
           aws-region: ${{ env.AWS_REGION }}
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
-          role-session-name: terraform-test-plan
+          role-session-name: terraform-${{ env.TARGET }}-plan
           allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
           disable-retry: true
           unset-current-credentials: true
           mask-aws-account-id: true
-      - name: Read Foundation caller
-        run: aws sts get-caller-identity --output json > "$RUNNER_TEMP/direct-bundle/caller.json" 2>/dev/null
-      - name: Read regional API Gateway logging settings
-        run: aws apigateway get-account --region "$AWS_REGION" --query '{cloudwatchRoleArn:cloudwatchRoleArn}' --output json > "$RUNNER_TEMP/direct-bundle/gateway.json" 2>/dev/null
-      - name: Require Foundation identity and regional CloudWatch Logs role before backend access
-        working-directory: infra/terraform-stack/modules/target
-        run: terraform plan -input=false -no-color -var="caller_file=$RUNNER_TEMP/direct-bundle/caller.json" -var="gateway_file=$RUNNER_TEMP/direct-bundle/gateway.json" > "$RUNNER_TEMP/direct-bundle/identity.log" 2>&1
-      - name: Recheck approval and protected revision before state reads
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/stack-authority.sh
-      - name: Read the public hosted zone before initializing the backend
-        run: aws route53 get-hosted-zone --id "$DNS_ZONE_ID" --query 'HostedZone.{id:Id,name:Name,private:Config.PrivateZone}' --output json > "$RUNNER_TEMP/direct-bundle/zone.json" 2>/dev/null
-      - name: Read state bucket region
-        run: aws s3api get-bucket-location --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/location.json" 2>/dev/null
-      - name: Read default state encryption
-        run: aws s3api get-bucket-encryption --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/enc.json" 2>/dev/null
-      - name: Read state public access blocks
-        run: aws s3api get-public-access-block --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/pab.json" 2>/dev/null
-      - name: Read state object ownership controls
-        run: aws s3api get-bucket-ownership-controls --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/own.json" 2>/dev/null
-      - name: Require existing TEST state metadata
-        run: aws s3api head-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key "$TF_STATE_KEY" --output json > "$RUNNER_TEMP/direct-bundle/head.json" 2>/dev/null
-      - name: Read Foundation state bucket versioning
-        run: aws s3api get-bucket-versioning --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/versioning.json" 2>/dev/null
-      - name: Require public zone and versioned private Foundation state
-        working-directory: infra/terraform-stack/modules/target
-        run: terraform plan -input=false -no-color -var="caller_file=$RUNNER_TEMP/direct-bundle/caller.json" -var="backend_receipts=$RUNNER_TEMP/direct-bundle" > "$RUNNER_TEMP/direct-bundle/receipts.log" 2>&1
-      - name: Initialize locked Foundation backend
+      - uses: ./.github/actions/backend
+      - name: Initialize locked TEST backend
         id: backend_init
-        working-directory: infra/terraform-stack/envs/foundation
-        env: &foundation_data
+        working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+        env:
           TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
-        run: >-
-          terraform init -input=false -lockfile=readonly -no-color
-          -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=$TF_STATE_KEY"
-          -backend-config="region=$TF_STATE_REGION" -backend-config=use_lockfile=true
-          -backend-config=encrypt=true -backend-config="allowed_account_ids=[\"$AWS_ACCOUNT_ID\"]"
-          > "$RUNNER_TEMP/direct-bundle/init.log" 2>&1
-      - name: Validate initialized Foundation configuration
+          TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
+          TF_VAR_foundation_sha256: ${{ steps.source.outputs.digest }}
+        run: terraform init -input=false -lockfile=readonly -no-color -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=$TF_STATE_KEY" -backend-config="region=$TF_STATE_REGION" -backend-config=use_lockfile=true -backend-config=encrypt=true -backend-config="allowed_account_ids=[\"$AWS_ACCOUNT_ID\"]" > "$RUNNER_TEMP/direct-bundle/init.log" 2>&1
+        shell: bash
+      - name: Validate initialized TEST configuration
         id: backend_validate
-        working-directory: infra/terraform-stack/envs/foundation
-        env: *foundation_data
+        working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
+          TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
+          TF_VAR_foundation_sha256: ${{ steps.source.outputs.digest }}
         run: terraform validate -no-color > "$RUNNER_TEMP/direct-bundle/validate.log" 2>&1
+        shell: bash
       - name: Classify initialization failure without displaying private logs
         if: failure() && (steps.backend_init.outcome == 'failure' || steps.backend_validate.outcome == 'failure')
         working-directory: infra/terraform-stack/modules/target
@@ -152,33 +157,174 @@ jobs:
           TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
           TF_VAR_initialization_log: ${{ runner.temp }}/direct-bundle/${{ steps.backend_init.outcome == 'failure' && 'init' || 'validate' }}.log
         run: terraform plan -input=false -no-color
-      - name: Locked Foundation plan and single reviewed apply
+        shell: bash
+      - uses: ./.github/actions/snapshot
+        with:
+          phase: before
+        id: before
+      - name: Reject checkout edits
+        shell: bash
+        run: git diff --exit-code --quiet HEAD -- infra console-ui .github
+      - name: List untracked input overrides
+        shell: bash
+        run: git ls-files --others -- infra console-ui .github > "$RUNNER_TEMP/direct-bundle/extras"
+      - name: Reject untracked overrides
+        shell: bash
+        run: test ! -s "$RUNNER_TEMP/direct-bundle/extras"
+      - name: Verify seal inputs
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/foundation.sh
+          TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+          TF_VAR_phase: inputs
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/seal-original.local" > "$RUNNER_TEMP/direct-bundle/seal.log" 2>&1
+      - name: Expose validated seal fields
+        id: original
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal output -state="$RUNNER_TEMP/direct-bundle/seal-original.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+      - name: Create one locked plan
+        working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
+          TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
+          TF_VAR_foundation_sha256: ${{ steps.source.outputs.digest }}
+        shell: bash
+        run: terraform plan -refresh=true -json -input=false -lock=true -lock-timeout=60s -out="$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/plan.ui" 2> "$RUNNER_TEMP/direct-bundle/plan.err"
+      - name: Make plan read only
+        shell: bash
+        run: chmod 400 "$RUNNER_TEMP/direct-bundle/review.tfplan"
+      - name: Seal approved plan
+        shell: bash
+        run: sha256sum "$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/seal"
+      - name: Measure plan
+        shell: bash
+        run: stat -c %s "$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/plan.size"
+      - name: Read exact plan
+        working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
+          TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
+          TF_VAR_foundation_sha256: ${{ steps.source.outputs.digest }}
+        shell: bash
+        run: terraform show -json "$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/plan.json" 2>/dev/null
+      - name: Verify transition plan
+        env:
+          TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+          TF_VAR_phase: plan
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/transition apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/transition-effects.local" > "$RUNNER_TEMP/direct-bundle/transition.log" 2>&1
+      - name: Expose validated transition fields
+        id: effects
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/transition output -state="$RUNNER_TEMP/direct-bundle/transition-effects.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+      - name: Verify seal summary
+        env:
+          TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+          TF_VAR_phase: summary
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/seal-summary.local" > "$RUNNER_TEMP/direct-bundle/seal.log" 2>&1
+      - name: Expose validated seal fields
+        id: summary
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal output -state="$RUNNER_TEMP/direct-bundle/seal-summary.local" -raw fields >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+      - uses: ./.github/actions/backend
+      - uses: ./.github/actions/snapshot
+        with:
+          phase: current
+        id: current
+      - uses: ./.github/actions/authority
+        with:
+          initial: 'no'
+      - name: Reject checkout edits
+        shell: bash
+        run: git diff --exit-code --quiet HEAD -- infra console-ui .github
+      - name: List untracked input overrides
+        shell: bash
+        run: git ls-files --others -- infra console-ui .github > "$RUNNER_TEMP/direct-bundle/extras"
+      - name: Reject untracked overrides
+        shell: bash
+        run: test ! -s "$RUNNER_TEMP/direct-bundle/extras"
+      - name: Verify seal inputs
+        env:
+          TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+          TF_VAR_phase: inputs
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/seal-final_inputs.local" > "$RUNNER_TEMP/direct-bundle/seal.log" 2>&1
+      - name: Expose validated seal fields
+        id: final_inputs
+        shell: bash
+        run: terraform -chdir=infra/terraform-stack/modules/seal output -state="$RUNNER_TEMP/direct-bundle/seal-final_inputs.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+      - name: Require identical source, backend, modules and release
+        env:
+          EXPECTED: ${{ steps.original.outputs.signature }}
+          ACTUAL: ${{ steps.final_inputs.outputs.signature }}
+        shell: bash
+        run: test "$EXPECTED" = "$ACTUAL"
+      - name: Verify exact plan seal
+        shell: bash
+        run: sha256sum --check --strict --status "$RUNNER_TEMP/direct-bundle/seal"
+      - name: Reserve single apply
+        shell: bash
+        run: mkdir "$RUNNER_TEMP/direct-bundle/apply-started"
+      - name: Apply exact saved bytes once and verify TEST
+        working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
+          TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
+          TF_VAR_foundation_sha256: ${{ steps.source.outputs.digest }}
+        shell: bash
+        run: terraform apply -json -input=false -lock=true -lock-timeout=60s "$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/apply.ui" 2> "$RUNNER_TEMP/direct-bundle/apply.err"
+      - uses: ./.github/actions/backend
+      - uses: ./.github/actions/snapshot
+        with:
+          phase: after
+        id: after
+      - uses: ./.github/actions/dependencies
+        with:
+          initial: 'yes'
+        env:
+          TF_VAR_foundation_sha256: ${{ steps.source.outputs.digest }}
       - name: Read TEST discovery for oidc
-        run: >-
-          curl -q --silent --fail --proto '=https' --max-redirs 0 --connect-timeout 5 --max-time 10 --max-filesize 1048576 --retry 52 --retry-delay 5 --retry-all-errors --retry-max-time 260
-          --output "$RUNNER_TEMP/direct-bundle/discovery.json" --write-out '%{response_code}'
-          'https://auth.test.acq-sim.cloudio.click/realms/acq-test/.well-known/openid-configuration'
-          > "$RUNNER_TEMP/direct-bundle/discovery.status" 2>/dev/null
+        run: curl -q --silent --fail --proto '=https' --max-redirs 0 --connect-timeout 5 --max-time 10 --max-filesize 1048576 --retry 52 --retry-delay 5 --retry-all-errors --retry-max-time 260 --output "$RUNNER_TEMP/direct-bundle/discovery.json" --write-out '%{response_code}' 'https://auth.test.acq-sim.cloudio.click/realms/acq-test/.well-known/openid-configuration' > "$RUNNER_TEMP/direct-bundle/discovery.status" 2>/dev/null
+        shell: bash
       - name: Read TEST jwks for oidc
-        run: >-
-          curl -q --silent --fail --proto '=https' --max-redirs 0 --connect-timeout 5 --max-time 10 --max-filesize 1048576 --retry 52 --retry-delay 5 --retry-all-errors --retry-max-time 260
-          --output "$RUNNER_TEMP/direct-bundle/jwks.json" --write-out '%{response_code}'
-          'https://auth.test.acq-sim.cloudio.click/realms/acq-test/protocol/openid-connect/certs'
-          > "$RUNNER_TEMP/direct-bundle/jwks.status" 2>/dev/null
+        run: curl -q --silent --fail --proto '=https' --max-redirs 0 --connect-timeout 5 --max-time 10 --max-filesize 1048576 --retry 52 --retry-delay 5 --retry-all-errors --retry-max-time 260 --output "$RUNNER_TEMP/direct-bundle/jwks.json" --write-out '%{response_code}' 'https://auth.test.acq-sim.cloudio.click/realms/acq-test/protocol/openid-connect/certs' > "$RUNNER_TEMP/direct-bundle/jwks.status" 2>/dev/null
+        shell: bash
       - name: Require verified TEST oidc evidence
         working-directory: infra/terraform-stack/modules/target
         env:
           TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
         run: terraform plan -input=false -no-color -var="oidc_dir=$RUNNER_TEMP/direct-bundle" > "$RUNNER_TEMP/direct-bundle/oidc.log" 2>&1
-      - name: Clear credentials and remove private files
+        shell: bash
+      - name: Clear session
         if: always()
-        run: |
-          printf 'AWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=\nAWS_SESSION_TOKEN=\n' >> "$GITHUB_ENV"
-          rm -rf -- "$RUNNER_TEMP/direct-bundle"
-          if test -f infra/terraform-stack/envs/foundation/errored.tfstate; then
-            echo "::error::Emergency state; reconcile privately before any retry."
-            exit 1
-          fi
+        shell: bash
+        run: printf 'AWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=\nAWS_SESSION_TOKEN=\n' >> "$GITHUB_ENV"
+      - name: Require reconciliation for emergency state
+        if: always()
+        shell: bash
+        run: test ! -e "infra/terraform-stack/envs/$ROOT_NAME/errored.tfstate"
+      - name: Recheck private directory identity
+        id: checkdir
+        if: always() && steps.directory.outcome == 'success'
+        shell: bash
+        run: stat -c "identity=%d:%i" "$RUNNER_TEMP/direct-bundle" >> "$GITHUB_OUTPUT"
+      - name: Unlock private files
+        if: always() && steps.directory.outcome == 'success' && steps.checkdir.outcome == 'success' && steps.checkdir.outputs.identity == steps.directory.outputs.identity && steps.directory.outputs.identity != ''
+        shell: bash
+        run: chmod -R u+w "$RUNNER_TEMP/direct-bundle"
+      - name: Remove private bundle, backend metadata and logs
+        if: always() && steps.directory.outcome == 'success' && steps.checkdir.outcome == 'success' && steps.checkdir.outputs.identity == steps.directory.outputs.identity && steps.directory.outputs.identity != ''
+        shell: bash
+        run: rm -r -- "$RUNNER_TEMP/direct-bundle"
+      - name: Verify cleanup
+        if: always() && steps.directory.outcome == 'success'
+        shell: bash
+        run: test ! -e "$RUNNER_TEMP/direct-bundle"
+      - name: Remove admission receipts
+        if: always()
+        shell: bash
+        run: rm -f -- "$RUNNER_TEMP"/admission-*.json "$RUNNER_TEMP"/admission*.log
+      - name: Report verified result
+        shell: bash
+        run: echo "Foundation ready. Application was not deployed." >> "$GITHUB_STEP_SUMMARY"
+    if: github.repository == 'pazfernando/acquiring-simulator' && github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1

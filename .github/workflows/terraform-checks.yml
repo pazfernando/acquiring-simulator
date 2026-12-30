@@ -45,6 +45,10 @@ jobs:
           test_provision_test.FoundationDispatch
           test_native_terraform.ApplicationJob
           test_native_terraform.DeliveryReceipts
+          test_native_receipts.Receipts
+          test_terraform_test_plan.WorkflowTests
+          test_deploy_product.ProductGate.test_real_graph_and_conditions
+          test_deploy_product.ProductGate.test_caller_requires_terminal_product_success
           test_admission_policy.AdmissionPolicy
           test_provision_test.ChallengePredicates
 
