@@ -40,6 +40,49 @@ class Receipts(unittest.TestCase):
         else:
             self.assertEqual(result.returncode,0,result.stderr)
 
+    def test_event_path_comes_from_runner_at_execution(self):
+        # Job-level github.event_path was empty on the hosted runner. Exercise
+        # the actual commands, not a successful TF_VAR_event_path fixture.
+        workflow = dict(id=6, path=".github/workflows/ci.yml", state="active")
+        repo = dict(id=1464183820)
+        ci = dict(id=23, run_attempt=2, workflow_id=6, path=workflow["path"],
+                  head_sha=SHA, head_branch="main", event="push", status="completed",
+                  conclusion="success", repository=repo, head_repository=repo)
+        self.write("../admission-main.json", dict(protected=True, commit=dict(sha=SHA)))
+        self.write("ci-workflow.json", workflow)
+        self.write("live-ci.json", dict(total_count=1, workflow_runs=[ci]))
+        flags = [dict(name=g+" changed", conclusion="success") for g in ("Foundation","Application")]
+        self.write("scope.json", dict(total_count=1, jobs=[dict(name="Delivery scope",
+                   run_id=23, head_sha=SHA, conclusion="success", steps=flags)]))
+        self.write("writers.json", dict(total_count=1, workflow_runs=[dict(id=77)]))
+        self.write("../admission-environment.json", dict(id=8))
+        self.write("environment", dict(id=8))
+        env = dict(self.env, RUNNER_TEMP=str(self.d.parent), TF_VAR_event_path="",
+                   GITHUB_EVENT_PATH=str(self.d/"runner event.json"), TF_VAR_trusted="true",
+                   TF_VAR_workflow_ref="pazfernando/acquiring-simulator/.github/workflows/deploy-product.yml@refs/heads/main")
+        for event, payload, selected in [
+            ("workflow_run", dict(workflow_run=ci), "false"),
+            ("workflow_dispatch", dict(inputs=dict(ci_run="23", ci_attempt="2")), "true"),
+        ]:
+            env["TF_VAR_event"] = event
+            self.write("runner event.json", payload)
+            self.write("../admission-run.json", dict(event=event, head_sha=SHA,
+                       created_at=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
+            for action, module in [("release","selection"), ("authority","continuity")]:
+                doc = yaml.safe_load((ROOT/".github/actions"/action/"action.yml").read_text())
+                steps = [s for s in doc["runs"]["steps"] if any(
+                    f"/modules/{module} {cmd} " in s.get("run","") for cmd in ("apply","plan"))]
+                self.assertEqual(len(steps), 2)
+                for step in steps:
+                    with self.subTest(event=event, step=step["name"]):
+                        cmd = ["bash","-euo","pipefail","-c",step["run"]]
+                        current = dict(env, TF_VAR_phase=step["env"].get("TF_VAR_phase",""))
+                        self.assertEqual(subprocess.run(cmd, cwd=ROOT, env=current).returncode, 0)
+                        missing = dict(current, GITHUB_EVENT_PATH=str(self.d/"missing"))
+                        self.assertNotEqual(subprocess.run(cmd, cwd=ROOT, env=missing).returncode, 0)
+            state = json.loads((self.d/"selection-scope.local").read_text())
+            self.assertIn("selected="+selected, state["outputs"]["fields"]["value"].splitlines())
+
     def test_writer_replay(self):
         now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.write("../admission-run.json", dict(created_at=now, head_sha=SHA, event="workflow_run"))

@@ -95,7 +95,7 @@ runs:
         TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
         TF_VAR_phase: list
       shell: bash
-      run: terraform -chdir=infra/terraform-stack/modules/continuity apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/continuity-history.local" > "$RUNNER_TEMP/direct-bundle/continuity.log" 2>&1
+      run: terraform -chdir=infra/terraform-stack/modules/continuity apply -refresh=false -var="event_path=$GITHUB_EVENT_PATH" -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/continuity-history.local" > "$RUNNER_TEMP/direct-bundle/continuity.log" 2>&1
     - name: Expose validated continuity fields
       id: history
       shell: bash
@@ -161,7 +161,7 @@ runs:
         TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
         TF_VAR_phase: check
       shell: bash
-      run: terraform -chdir=infra/terraform-stack/modules/continuity plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/continuity.log" 2>&1
+      run: terraform -chdir=infra/terraform-stack/modules/continuity plan -var="event_path=$GITHUB_EVENT_PATH" -input=false -no-color > "$RUNNER_TEMP/direct-bundle/continuity.log" 2>&1
     - name: Read human approval
       env:
         GH_TOKEN: ${{ github.token }}
