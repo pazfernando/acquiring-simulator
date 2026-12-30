@@ -68,39 +68,27 @@ resources. Never use the historical permission supplement as a bootstrap.
 
 ### One-time regional logging setup
 
-If backend preflight fails, inspect the fixed `initialization_cause` label.
-An STS rejection requires checking the approved session; an invalid role
-or malformed response requires private inspection, not replacement.
-For an unset role, verify the setting privately before requesting setup:
+The first **TEST Foundation** approval permits detecting the regional logging
+setting and deploying if it is already configured. No dispatch checkbox,
+repository hold variable or second CI run is needed. Detection reads STS and
+API Gateway after federation. No AWS data or plan crosses runners.
 
-```bash
-aws apigateway get-account --profile Demos2024 --region us-east-2 --output json |
-  jq '(.cloudwatchRoleArn // "") != ""'
-```
+- **Configured:** a valid role in the approved account is not changed.
+  Foundation continues in the same job without an extra approval.
+- **Missing:** only a valid GetAccount response can request setup. The first
+  job stops before backend access, cleans up and emits no ready SHA. The same
+  run requests a second TEST approval for **CREATE SHARED API GATEWAY LOG ROLE
+  IN us-east-2 + DEPLOY**. This authorizes a persistent change shared by all
+  regional APIs and the subsequent Foundation install. Approve only during
+  an exclusive change window authorized by the regional owner. Otherwise reject.
+- **Invalid, incomplete or denied:** stop. Inspect privately. Do not create or
+  replace a role based on a failed read.
 
-Only a successful read returning `false` warrants considering setup. Do not
-reuse a SHA with a previous writer approval. To reserve a **fresh** SHA:
-
-1. Before merging a change that selects Foundation, set the repository
-   Actions variable `TEST_HOLD_FOR_GATEWAY_SETUP=true`. This optional hold
-   only skips the automatic Foundation writer, before TEST approval. A mixed
-   run cannot advance to Product without Foundation's verified SHA. The hold
-   does not grant permission, change AWS or affect Application-only runs.
-2. Wait for the new main CI and the automatic deploy-test run to finish.
-   Confirm Foundation was held with no writer approval. Use the new main
-   CI run ID and attempt (not the deploy run ID) for the manual dispatch below.
-3. Remove the hold once the regional assignment is verified. An absent
-   variable preserves normal automatic delivery. Never repeat a partial setup.
-
-API Gateway logging is shared by **all APIs in this account in us-east-2**.
-Coordinate an exclusive change window with the regional owner. Only when
-the regional setting is unset and the account owner approves, select
-**setup_gateway_logs** in the manual **deploy-test** dispatch on
-protected main. The job title shows CREATE REGIONAL LOG ROLE + DEPLOY.
-This is not a dry run: after TEST approval, role assumption and identity
-checks it provisions logging **and continues with the Foundation deployment**.
-Leave the checkbox off on subsequent runs. No application or removal job
-can activate this setup.
+The setup runner revalidates the protected SHA, CI, TEST policy and both
+human reviews, assumes a fresh session and checks absence again. If another
+writer assigned a role during review it stops before creation. Both routes
+use the same installation action. Only successful verification and cleanup
+publish the ready SHA. A mixed delivery then needs its own Product approval.
 
 The one-time setup uses AWS CLI commands and local Terraform checks before
 the backend is initialized. It creates only acq-sim-test-apigateway-logs,
@@ -127,8 +115,8 @@ preflight. A broad managed policy is not proof of the IAM permissions.
 The regional role and setting persist outside both Terraform states even
 if deployment fails or TEST is removed. On partial failure, inspect IAM
 and the regional setting privately before doing anything else. Never
-delete or adopt a role on a retry. If the correct ARN is already set, leave
-setup off; otherwise reconcile the incomplete change with the regional
+delete or adopt a role on a retry. If the correct ARN is already set, the
+probe skips creation; otherwise reconcile the incomplete change with the regional
 owner first. A matching readback does not prove end-to-end log delivery.
 
 Before backend initialization, Foundation reads STS and API Gateway with AWS CLI and passes private JSON files to the provider-free target module. After the caller and regional role check, the job rechecks approval and reads the public DNS zone and its own backend metadata. Every Foundation S3 receipt uses the expected bucket owner. Require us-east-1, bucket-owner-enforced ownership, encryption, all four public access blocks, enabled versioning and a nonempty encrypted Foundation state. The initial Foundation entry inspects both prefixes as described above. It reads Application state contents only to verify its own new empty write. Later preflights require existing state. Native Terraform init and validate use the same private data directory as the locked plan, with the lockfile read-only. Snapshot checks still run before planning, before applying and after applying. Application checks the same logging rule alongside its storage receipts. A missing or wrong-account role ARN blocks installation. This does not prove that IAM trust and permissions work. An operator can inspect the regional setting with `aws apigateway get-account --profile Demos2024 --region us-east-2 --query cloudwatchRoleArn --output text`. Do not post credentials, logs or state.
@@ -209,7 +197,7 @@ stability and live discovery/JWKS. [Keycloak startup import](https://www.keycloa
 does not update an existing realm. Reconcile existing installations separately.
 A local container test is not Fargate, PostgreSQL or hosted acceptance evidence.
 
-- All three approved jobs re-read the run reviews and TEST Environment with GitHub CLI GET before federation. Terraform requires a single eligible human approval for that Environment and equality with the private authority record. The existing authority check still verifies collaborator permissions and approval continuity. Do not substitute the triggering user for the reviewer.
+- All protected jobs re-read the run reviews and TEST Environment with GitHub CLI GET before federation. Terraform requires one eligible approval per protected job in this run and equality with the private authority record. The existing authority check still verifies collaborator permissions and approval continuity. Do not substitute the triggering user for the reviewer.
 - Application rechecks the protected tip, unique successful main push CI run, event-bound attempt (automatic or manual), original artifact, expiry and archive digest before federation and again before applying. A failed GET, malformed response or failed check stops the job. Never paste these private files into an issue.
 - Foundation waits for ECS stability and the ALB discovery health check. After its apply the job fetches public discovery and JWKS separately, without following redirects. Transfer failures can retry for up to 260 seconds per URL plus the last transfer. Non-200 responses and invalid documents cannot pass Terraform verification. No Keycloak probe is required to tear down a broken installation.
 - The retained SSM ready value is an ordering identifier, not a health attestation. The contract may exist even if Foundation failed its final checks. A failed Foundation job blocks the rest of its release. Reconcile the partial installation and check public DNS, certificate, realm import and signing keys before a fresh approval. Application independently checks both endpoints before federation, binds the evidence to its installation plan, refreshes it before apply and checks again before smoke. A failed post-write check is not a rollback.
@@ -218,7 +206,7 @@ A local container test is not Fargate, PostgreSQL or hosted acceptance evidence.
 
 1. Require successful CI push on current protected main, including mandatory tests, scans and Terraform checks. Delivery scope uses the complete before-to-after diff, both sides of renames and linked module sources. Docs-only and Foundation-only pushes skip the Application writer. Skipped admissions are not successful installations.
 2. **deploy-test** (stable workflow ID/path: deploy-product.yml) is the sole TEST installation entry. Successful push CI for protected current main triggers it. CI classifies paths once, comparing the candidate to a recent successful installation with a terminal verified job, not simply the last commit. Documentation alone selects neither group. A later removal or no known installation selects both; an unreadable history fails CI. This is routing, not proof of live AWS state.
-3. **deploy-environment.yml** orders the selected reusable writers. For mixed changes approve Foundation, wait for its verified SHA and then approve Application in the same run. There is no second dispatch. Changes to the shared SSM contract and consumer contract checks select both groups. Foundation-only skips Application; Application-only still verifies the live contract, source digest and OIDC. Rejection, missing readiness, cancellation and failed dependencies never authorize a downstream write. A new main revision invalidates a pending attempt. For authorized manual entry supply the exact CI run and attempt at the current tip. Regional setup remains explicit, manual and off by default; do not approve an automatic run expecting it to create an unset regional logging role.
+3. **deploy-environment.yml** orders the selected reusable writers. For mixed changes approve Foundation, wait for its verified SHA and then approve Application in the same run. There is no second dispatch. Changes to the shared SSM contract and consumer contract checks select both groups. Foundation-only skips Application; Application-only still verifies the live contract, source digest and OIDC. Rejection, missing readiness, cancellation and failed dependencies never authorize a downstream write. A new main revision invalidates a pending attempt. For authorized manual entry supply the exact CI run and attempt at the current tip. If regional logging is unset, approve the separately named [one-time setup](#one-time-regional-logging-setup) in this same run.
 4. Review each TEST gate separately. Approval precedes plan, not review of a rendered diff. Revalidate before applying exactly the sealed bytes; keep sensitive artifacts private. Verify smoke, assets, caller, routes, prior and current generation, and issuer permissions. Browser login, WebSocket trace and synthetic payment acceptance are separate authorized tests. Stop on any failure. The last successful installation must still be discoverable among the latest five successful runs and its original evidence available.
 5. Remove only by teardown.yml, TEST, explicit group, separate approvals and exact confirmation DELETE test application ALL DATA NO NEW BACKUPS followed by DELETE test foundation ALL DATA NO NEW BACKUPS. Inspect partial states, pending keys, DNS, retention and backups before either. Only the disposable teardown copy removes scoped prevent_destroy guards. Foundation refuses a populated or locked Application state. If the plan deletes the console bucket, the Foundation role also needs s3:ListBucketVersions on that exact bucket. Before apply, any remaining version, delete marker, incomplete response or denied read blocks the entire operation. Review retention with the owner; do not grant bulk delete or use force_destroy. Versioned bucket history or deletion protections may block removal; stop for owner reconciliation, never force empty or silently disable protections.
 

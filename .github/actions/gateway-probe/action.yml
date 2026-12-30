@@ -1,0 +1,25 @@
+name: Inspect regional logging
+description: Read and classify the approved TEST account before backend access
+outputs:
+  status:
+    description: configured or missing
+    value: ${{ steps.decision.outputs.status }}
+runs:
+  using: composite
+  steps:
+    - name: Read the authenticated Foundation caller
+      shell: bash
+      run: aws sts get-caller-identity --output json > "$RUNNER_TEMP/direct-bundle/logging-caller.json" 2>/dev/null
+    - name: Inspect API Gateway in Ohio
+      shell: bash
+      run: aws apigateway get-account --region us-east-2 --output json > "$RUNNER_TEMP/direct-bundle/logging-gateway.json" 2>/dev/null
+    - name: Classify the regional assignment locally
+      shell: bash
+      env:
+        TF_VAR_phase: detect
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+      run: terraform -chdir=infra/terraform-stack/modules/gateway-logs apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/gateway-probe.local" > "$RUNNER_TEMP/direct-bundle/gateway-probe.log" 2>&1
+    - name: Expose only the validated decision
+      id: decision
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/gateway-logs output -state="$RUNNER_TEMP/direct-bundle/gateway-probe.local" -raw decision >> "$GITHUB_OUTPUT" 2>/dev/null

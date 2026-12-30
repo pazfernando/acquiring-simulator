@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 import yaml
+from native_workflow_fixture import steps_for
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,10 +34,10 @@ class AdmissionPolicy(unittest.TestCase):
         keys = ("AWS_ACCOUNT_ID", "AWS_REGION", "AWS_ROLE_ARN", "TF_STATE_BUCKET",
                 "TF_STATE_KEY", "TF_STATE_REGION", "BASE_DOMAIN", "DNS_ZONE_ID")
         expected = "${{ " + " || ".join(f"""contains(toJSON(vars), '"{key}":')""" for key in keys) + " }}"
-        for workflow, job in (("deploy-foundation", "foundation"), ("terraform", "plan"), ("teardown", "remove")):
+        for workflow, job in (("deploy-foundation", "foundation"), ("deploy-foundation", "setup"),
+                              ("terraform", "plan"), ("teardown", "remove")):
             with self.subTest(workflow=workflow):
-                source = yaml.safe_load((ROOT / f".github/workflows/{workflow}.yml").read_text())
-                calls = [s["with"] for s in source["jobs"][job]["steps"]
+                calls = [s["with"] for s in steps_for(workflow, job)
                          if s.get("uses") == "./.github/actions/authority"]
                 self.assertEqual([c["initial"] for c in calls], ["yes", "no"])
                 for call in calls:

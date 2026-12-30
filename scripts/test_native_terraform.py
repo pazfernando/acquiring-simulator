@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from native_workflow_fixture import WriterFixture, composite
+from native_workflow_fixture import WriterFixture, composite, steps_for
 
 import yaml
 
@@ -93,9 +93,8 @@ class DeliveryReceipts(unittest.TestCase):
         self.work.mkdir()
         self.jobs = {}
         for path, job in [("deploy-foundation", "foundation"), ("terraform", "plan"), ("teardown", "remove")]:
-            workflow = ROOT / ".github/workflows" / (path + ".yml")
             self.jobs[job] = []
-            for step in yaml.safe_load(workflow.read_text())["jobs"][job]["steps"]:
+            for step in steps_for(path, job):
                 action = step.get("uses","").split("/")[-1]
                 if action == "authority" or (job == "plan" and action == "release"):
                     self.assertNotIn("if",step)
@@ -273,6 +272,13 @@ terraform() { probe; }
         env["TF_VAR_foundation_first"] = "true"
         paired = [review | dict(comment="Foundation"), review | dict(comment="Application")]
         check("review", reviews=paired, **{"live-reviews.json": paired})
+        env["TF_VAR_gateway_setup"] = "true"
+        triple = paired + [review | dict(comment="Regional setup")]
+        check("review", reviews=triple, **{"live-reviews.json": triple})
+        for records in (paired, triple + [review], paired + [review | dict(state="rejected")],
+                        paired + [review | dict(environments=[dict(id=13, name="prod")])]):
+            check("review", "TEST approval", reviews=records, **{"live-reviews.json": records})
+        env.pop("TF_VAR_gateway_setup")
         for records in ([review], paired + [review], [review, review | dict(state="rejected")],
                         [review | dict(user=initiator), review],
                         [review, review | dict(environments=[dict(id=13, name="prod")])]):

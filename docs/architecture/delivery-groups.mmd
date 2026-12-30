@@ -4,8 +4,13 @@ flowchart TB
   P["Protected release tag · same artifact"] --> B["PROD blocked · no writer"]
   B -. "inactive route" .-> O
   O -->|Foundation selected| F["TEST approval · Foundation"]
-  F --> FS["Foundation state + lock"]
-  F --> V["Verify Foundation · SSM · DNS · OIDC"]
+  F --> G{"API Gateway logging<br/>in us-east-2?"}
+  G -->|Invalid or unknown| Stop["Stop before backend"]
+  G -->|Unset| S["Extra TEST approval · shared role<br/>Recheck + create + verify"]
+  G -->|Configured| Install["Install Foundation"]
+  S --> Install
+  Install --> FS["Foundation state + lock"]
+  Install --> V["Verify Foundation · SSM · DNS · OIDC"]
   V -->|Mixed · same SHA| A["TEST approval · Application"]
   V -->|Foundation only| End["Foundation ready"]
   O -->|Application only| A
@@ -15,6 +20,6 @@ flowchart TB
   classDef blocked fill:#fff2ee,stroke:#b13024,color:#791c13
   classDef entry fill:#e6f3ff,stroke:#2369aa,color:#123755
   classDef gate fill:#e3f9ef,stroke:#258567,color:#174634
-  class B blocked
+  class B,Stop blocked
   class O,T entry
-  class A,F gate
+  class A,F,S gate

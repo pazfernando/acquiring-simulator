@@ -72,8 +72,8 @@ This account setting is **shared by APIs in us-east-2**, beyond this stack. Coor
 check_operator && demo apigateway get-account | jq '{cloudwatchRoleArn}'
 ```
 
-If already set, have the regional owner verify the existing role and leave
-setup disabled. If unset, only the explicitly approved [Foundation setup](../delivery-groups.md#one-time-regional-logging-setup)
+If already set, have the regional owner verify the existing role. No new
+setup approval is needed. If unset, only the separately approved [Foundation setup](../delivery-groups.md#one-time-regional-logging-setup)
 creates acq-sim-test-apigateway-logs and assigns it before continuing to deploy.
 Do not create it manually or reuse a role left by a partial attempt.
 

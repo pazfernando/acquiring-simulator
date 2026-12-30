@@ -699,8 +699,7 @@ class ProductGate(unittest.TestCase):
         })
         # Neither target nor operation is caller-controlled in the split.
         manual = events["workflow_dispatch"]["inputs"]
-        self.assertEqual(set(manual), {"ci_run", "ci_attempt", "setup_gateway_logs"})
-        self.assertIs(manual["setup_gateway_logs"]["default"], False)
+        self.assertEqual(set(manual), {"ci_run", "ci_attempt"})
         self.assertTrue(all(manual[k]["required"] is True and manual[k]["type"] == "string" for k in ("ci_run","ci_attempt")))
         self.assertEqual(set(caller["jobs"]), {"candidate", "infrastructure"})
         candidate = caller["jobs"]["candidate"]
@@ -727,7 +726,6 @@ class ProductGate(unittest.TestCase):
             "candidate": "${{ needs.candidate.outputs.candidate }}",
             "foundation": "${{ needs.candidate.outputs.foundation == 'true' }}",
             "application": "${{ needs.candidate.outputs.application == 'true' }}",
-            "setup_gateway_logs": "${{ github.event_name == 'workflow_dispatch' && inputs.setup_gateway_logs }}",
         })
         for job in caller["jobs"].values():
             self.assertNotIn("continue-on-error", job)

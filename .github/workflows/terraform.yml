@@ -14,6 +14,9 @@ on:
       foundation_first:
         type: boolean
         default: false
+      gateway_setup:
+        type: boolean
+        default: false
       tag:
         type: string
         required: false
@@ -164,6 +167,7 @@ jobs:
       DELIVERY_GROUP: application
       OPERATION: install
       TF_VAR_foundation_first: ${{ inputs.foundation_first }}
+      TF_VAR_gateway_setup: ${{ inputs.gateway_setup }}
       TARGET: test
       CALLER: deploy-product.yml
       TF_WORKSPACE: default
