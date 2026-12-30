@@ -1,0 +1,102 @@
+name: Manual TEST admission
+
+# Read-only policy shared by manual Foundation and teardown dispatches.
+# No Environment, release, AWS credentials, remote state or id-token.
+on:
+  workflow_call:
+    inputs:
+      operation: {required: true, type: string}
+      group: {required: true, type: string}
+      target: {required: true, type: string}
+      confirmation: {required: false, type: string, default: ''}
+    outputs:
+      main:
+        description: Verified protected revision for the approved job
+        value: ${{ jobs.check.outputs.main }}
+
+permissions:
+  actions: read
+  contents: read
+  deployments: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      main: ${{ steps.source.outputs.commit }}
+    env:
+      CHECKPOINT_DISABLE: "1"
+      TF_IN_AUTOMATION: "true"
+      TF_WORKSPACE: default
+      TF_VAR_delivery_group: ${{ inputs.group }}
+      TF_VAR_environment: ${{ inputs.target }}
+      TF_VAR_aws_account_id: ${{ vars.TEST_AWS_ACCOUNT_ID }}
+      TF_VAR_aws_region: ${{ vars.TEST_AWS_REGION }}
+      TF_VAR_aws_role_arn: ${{ inputs.group == 'foundation' && vars.TEST_FOUNDATION_AWS_ROLE_ARN || vars.TEST_AWS_ROLE_ARN }}
+      TF_VAR_base_domain: ${{ vars.TEST_BASE_DOMAIN }}
+      TF_VAR_dns_zone_id: ${{ vars.TEST_DNS_ZONE_ID }}
+      TF_VAR_state_bucket_arn: arn:aws:s3:::${{ vars.TEST_TF_STATE_BUCKET }}
+      TF_VAR_state_region: ${{ vars.TEST_TF_STATE_REGION }}
+      TF_VAR_state_key: ${{ inputs.group == 'foundation' && vars.TEST_FOUNDATION_TF_STATE_KEY || vars.TEST_TF_STATE_KEY }}
+    steps:
+      - id: source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+      - name: Check exact TEST role, bucket, region and state key
+        working-directory: infra/terraform-stack/modules/target
+        run: terraform plan -input=false -no-color > "$RUNNER_TEMP/admission-target.log" 2>&1
+      - name: Read dispatch workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CALLER: ${{ inputs.operation == 'foundation' && 'deploy-foundation.yml' || 'teardown.yml' }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$CALLER" > "$RUNNER_TEMP/admission-workflow.json" 2>/dev/null
+      - name: Read dispatch run
+        env: &read
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > "$RUNNER_TEMP/admission-run.json" 2>/dev/null
+      - name: Read TEST environment policy
+        env: *read
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/environments/test" > "$RUNNER_TEMP/admission-environment.json" 2>/dev/null
+      - name: Read effective collaborator permissions
+        env: *read
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/collaborators?affiliation=all&per_page=100" --paginate --slurp > "$RUNNER_TEMP/admission-collaborators.json" 2>/dev/null
+      - name: Read protected branch rules
+        env: *read
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/rules/branches/main" > "$RUNNER_TEMP/admission-rules.json" 2>/dev/null
+      - name: Read allowed deployment branches
+        env: *read
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/environments/test/deployment-branch-policies?per_page=100" > "$RUNNER_TEMP/admission-policies.json" 2>/dev/null
+      - name: Read CI workflow for Foundation
+        if: inputs.group == 'foundation'
+        env: *read
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" > "$RUNNER_TEMP/admission-ci.json" 2>/dev/null
+      - name: Read CI run for Foundation
+        if: inputs.group == 'foundation'
+        env: *read
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA" > "$RUNNER_TEMP/admission-runs.json" 2>/dev/null
+      - name: Read current protected revision
+        env: *read
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/branches/main" > "$RUNNER_TEMP/admission-main.json" 2>/dev/null
+      - name: Require verified manual dispatch before requesting approval
+        working-directory: infra/terraform-stack/modules/admission
+        env:
+          TF_VAR_receipts: ${{ runner.temp }}
+          TF_VAR_revision: ${{ github.sha }}
+          TF_VAR_policy_commit: ${{ steps.source.outputs.commit }}
+          TF_VAR_run_id: ${{ github.run_id }}
+          TF_VAR_attempt: ${{ github.run_attempt }}
+          TF_VAR_event: ${{ github.event_name }}
+          TF_VAR_target: ${{ inputs.target }}
+          TF_VAR_operation: ${{ inputs.operation }}
+          TF_VAR_confirmation: ${{ inputs.confirmation }}
+          TF_VAR_workflow_ref: ${{ github.workflow_ref }}
+          TF_VAR_selected_keys: ${{ github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected }}
+          TF_VAR_flat_keys: ${{ contains(toJSON(vars), '"AWS_ROLE_ARN":') || contains(toJSON(vars), '"TF_STATE_KEY":') }}
+        run: terraform plan -input=false -no-color > "$RUNNER_TEMP/admission.log" 2>&1

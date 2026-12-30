@@ -16,7 +16,7 @@ jobs:
   static:
     uses: ./.github/workflows/terraform-checks.yml
 
-  # Read-only admission. No checkout of candidate or tagged code and no OIDC.
+  # Read-only: pinned workflow revision only, no candidate-selected ref or OIDC.
   admission:
     needs: static
     runs-on: ubuntu-latest
@@ -58,16 +58,69 @@ jobs:
               (.run_attempt | type == "number" and . > 0 and . == floor)) end)
           ' "$GITHUB_EVENT_PATH" >/dev/null 2>&1
 
-      - &live_controls
-        name: Verify live target controls and protected refs
+      - &policy_source
+        name: Check out the protected workflow revision with all lifecycle guards
+        id: policy_source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - &policy_cli
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+      - &read_run
+        name: Read admission run
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET: ${{ inputs.target }}
-          CANDIDATE_SHA: ${{ inputs.sha }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > "$RUNNER_TEMP/admission-run.json" 2>/dev/null
+      - &read_workflow
+        name: Read admission workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-product.yml" > "$RUNNER_TEMP/admission-workflow.json" 2>/dev/null
+      - &read_environment
+        name: Read admission environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/environments/test" > "$RUNNER_TEMP/admission-environment.json" 2>/dev/null
+      - &read_collaborators
+        name: Read admission collaborators
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/collaborators?affiliation=all&per_page=100" --paginate --slurp > "$RUNNER_TEMP/admission-collaborators.json" 2>/dev/null
+      - &read_policies
+        name: Read admission policies
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/environments/test/deployment-branch-policies?per_page=100" > "$RUNNER_TEMP/admission-policies.json" 2>/dev/null
+      - &read_rules
+        name: Read admission rules
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/rules/branches/main" > "$RUNNER_TEMP/admission-rules.json" 2>/dev/null
+      - &read_main
+        name: Read admission main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/branches/main" > "$RUNNER_TEMP/admission-main.json" 2>/dev/null
+      - &live_controls
+        name: Verify live target controls and protected refs
+        working-directory: infra/terraform-stack/modules/admission
+        env:
+          CHECKPOINT_DISABLE: "1"
+          TF_VAR_receipts: ${{ runner.temp }}
+          TF_VAR_target: ${{ inputs.target }}
+          TF_VAR_revision: ${{ inputs.sha }}
+          TF_VAR_run_id: ${{ github.run_id }}
+          TF_VAR_attempt: ${{ github.run_attempt }}
+          TF_VAR_event: ${{ github.event_name }}
+          TF_VAR_policy_commit: ${{ steps.policy_source.outputs.commit }}
           # Effective queue-time snapshot for this personal repository, not live inventory.
           # Match JSON keys (including empty values); require the same separator for
           # selected keys so an unexpected serialization fails closed. contains ignores case.
-          SELECTED_KEYS: >-
+          TF_VAR_selected_keys: >-
             ${{ contains(toJSON(vars), format('"{0}_AWS_ACCOUNT_ID":', inputs.target)) &&
                 contains(toJSON(vars), format('"{0}_AWS_REGION":', inputs.target)) &&
                 contains(toJSON(vars), format('"{0}_AWS_ROLE_ARN":', inputs.target)) &&
@@ -84,7 +137,7 @@ jobs:
                 vars.TEST_TF_STATE_KEY == 'env/test/application/terraform.tfstate' &&
                 vars.TEST_BASE_DOMAIN == 'test.acq-sim.cloudio.click' &&
                 vars.TEST_DNS_ZONE_ID == 'Z04859459S1V8RXNLR90' }}
-          FLAT_KEYS: >-
+          TF_VAR_flat_keys: >-
             ${{ contains(toJSON(vars), '"AWS_ACCOUNT_ID":') ||
                 contains(toJSON(vars), '"AWS_REGION":') ||
                 contains(toJSON(vars), '"AWS_ROLE_ARN":') ||
@@ -93,88 +146,7 @@ jobs:
                 contains(toJSON(vars), '"TF_STATE_REGION":') ||
                 contains(toJSON(vars), '"BASE_DOMAIN":') ||
                 contains(toJSON(vars), '"DNS_ZONE_ID":') }}
-        run: |
-          set -euo pipefail
-          if [[ $SELECTED_KEYS != true || $FLAT_KEYS != false ]]; then
-            echo "::error::Promotion admission rejected: missing target or conflicting flat variable names." >&2
-            exit 1
-          fi
-          # Only fixed operation labels reach the log, including on parser failures.
-          exec 3>&2 2>/dev/null
-          operation="control setup"
-          trap 'rc=$?; echo "::error::Promotion admission rejected: $operation invalid response." >&3; exit "$rc"' ERR
-          read_control() {
-            operation=$1
-            shift
-            if ! gh api "$@" | jq -ces 'select(length == 1) | .[0]'; then
-              echo "::error::Promotion admission rejected: $operation request denied or failed." >&3
-              exit 1
-            fi
-          }
-          repo="repos/$GITHUB_REPOSITORY"
-          [[ $TARGET == test ]]
-          caller=deploy-product.yml
-          work=$(mktemp -d "$RUNNER_TEMP/controls.XXXXXXXX")
-          trap 'rm -rf -- "$work"' EXIT
-
-          read_control "workflow run" "$repo/actions/runs/$GITHUB_RUN_ID" > "$work/run.json"
-          jq -e --argjson attempt "$GITHUB_RUN_ATTEMPT" --arg event "$GITHUB_EVENT_NAME" --arg path ".github/workflows/$caller" '
-            .repository.id == 1464183820 and .head_repository.id == 1464183820
-            and .path == $path and .event == $event and .run_attempt == $attempt
-            and (.workflow_id | numbers | . > 0)' "$work/run.json" > /dev/null
-          wid=$(jq -er '.workflow_id' "$work/run.json")
-          read_control "caller workflow" "$repo/actions/workflows/$caller" > "$work/workflow.json"
-          jq -e --argjson wid "$wid" --arg path ".github/workflows/$caller" '
-            .path == $path and .state == "active" and .id == $wid' "$work/workflow.json" > /dev/null
-
-          read_control "Environment" "$repo/environments/$TARGET" > "$work/environment.json"
-          jq -e --arg target "$TARGET" '
-            .name == $target and (.id | numbers | . > 0 and . == floor)
-            and (.can_admins_bypass == false)
-            and (.protection_rules | type == "array")
-            and ([.protection_rules[] | select(.type == "required_reviewers")] as $rr
-              | ($rr | length) == 1
-              and ($rr[0].prevent_self_review == false)
-              and ($rr[0].reviewers | type == "array" and length > 0)
-              and (($rr[0].reviewers | map(.reviewer.id)) | length == (unique | length))
-              and all($rr[0].reviewers[];
-                .type == "User"
-                and (.reviewer | type == "object")
-                and (.reviewer.login | type == "string")
-                and (.reviewer.login | test("^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"))
-                and (.reviewer.id | numbers | . > 0 and . == floor)))
-          ' "$work/environment.json" > /dev/null
-          jq -e '.updated_at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")' "$work/environment.json" >/dev/null
-          jq -r '.protection_rules[] | select(.type == "required_reviewers") | .reviewers[] | "\(.reviewer.id) \(.reviewer.login)"' "$work/environment.json" > "$work/reviewers"
-          test -s "$work/reviewers"
-          reviewer_count=$(wc -l < "$work/reviewers")
-          [[ $reviewer_count -ge 1 ]]
-          while IFS=' ' read -r reviewer_id reviewer_login; do
-            [[ $reviewer_id =~ ^[1-9][0-9]*$ ]]
-            [[ $reviewer_login =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ ]]
-            read_control "reviewer identity" "users/$reviewer_login" > "$work/user.json"
-            jq -e --arg login "$reviewer_login" --argjson id "$reviewer_id" '
-              .type == "User" and .login == $login and (.id | numbers | . == $id)' "$work/user.json" > /dev/null
-            read_control "reviewer permission" "$repo/collaborators/$reviewer_login/permission" > "$work/permission.json"
-            jq -e '
-              (.permission == "admin" or .permission == "maintain" or .permission == "write")
-              and (.role_name == "admin" or .role_name == "maintain" or .role_name == "write")' "$work/permission.json" > /dev/null
-          done < "$work/reviewers"
-
-          read_control "deployment policies" "$repo/environments/$TARGET/deployment-branch-policies?per_page=100" --paginate --slurp > "$work/policies.json"
-          jq -e '
-            (map(.branch_policies | type == "array") | all)
-            and ([.[] | .branch_policies[]] as $p |
-              ($p | length) > 0 and ($p | all(.type == "branch" and .name == "main")))
-          ' "$work/policies.json" > /dev/null
-
-          read_control "main rules" "$repo/rules/branches/main" > "$work/main-rules.json"
-          jq -e 'type == "array"
-            and any(.[]; .type == "deletion")
-            and any(.[]; .type == "non_fast_forward")
-            and any(.[]; .type == "pull_request")' "$work/main-rules.json" > /dev/null
-          read_control "main branch" "$repo/branches/main" > "$work/main.json"
-          jq -e '.protected == true and .commit.sha == env.CANDIDATE_SHA' "$work/main.json" > /dev/null
+        run: terraform plan -input=false -no-color > "$RUNNER_TEMP/admission.log" 2>&1
 
   plan:
     name: TEST INSTALL (PLAN + APPLY, temporary .tflock) / ${{ inputs.sha }} / CI attempt ${{ github.event.workflow_run.run_attempt || github.event.inputs.ci_attempt }} / ${{ inputs.candidate }}
@@ -194,6 +166,7 @@ jobs:
       AWS_MAX_ATTEMPTS: "1"
       CANDIDATE: ${{ inputs.candidate }}
       CANDIDATE_SHA: ${{ inputs.sha }}
+      CI_RUN_ID: ${{ github.event.workflow_run.id || github.event.inputs.ci_run }}
       # Repository variables only. The provider-free target checks case-sensitive
       # values before federation; do not interpolate settings into shell source.
       AWS_ACCOUNT_ID: ${{ vars.TEST_AWS_ACCOUNT_ID }}
@@ -221,31 +194,52 @@ jobs:
     defaults: *defaults
     steps:
       - *caller
+      - *policy_source
+      - *policy_cli
+      - *read_run
+      - *read_workflow
+      - *read_environment
+      - *read_collaborators
+      - *read_policies
+      - *read_rules
+      - *read_main
       - *live_controls
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.sha }}
-          persist-credentials: false
       - name: Bind the Foundation source contract
         run: |
           digest=$(bash scripts/delivery-scope.sh digest)
           echo "TF_VAR_foundation_sha256=$digest" >> "$GITHUB_ENV"
-      - name: Verify reviewed protected main revision
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          exec 3>&2 2>/dev/null
-          trap 'echo "::error::TEST checkout is not verified protected main." >&3' ERR
-          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" | jq -er 'select(.protected == true) | .commit.sha | select(test("^[a-f0-9]{40}$"))')
-          [[ $(git rev-parse HEAD) == "$main_sha" ]]
-          [[ $main_sha == "$CANDIDATE_SHA" ]]
       - name: Create private workspace
         id: workspace
         run: |
           set -euo pipefail
           mkdir -m 700 "$RUNNER_TEMP/direct-bundle"
           stat -c 'identity=%d:%i' "$RUNNER_TEMP/direct-bundle" >> "$GITHUB_OUTPUT"
+      - name: Read producer ci-workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" > "$RUNNER_TEMP/direct-bundle/ci-workflow.json" 2>/dev/null
+      - name: Read producer ci-run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID" > "$RUNNER_TEMP/direct-bundle/ci-run.json" 2>/dev/null
+      - name: Read producer artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID/artifacts?name=bundle-$CANDIDATE_SHA-$CI_RUN_ID" > "$RUNNER_TEMP/direct-bundle/artifacts.json" 2>/dev/null
+      - name: Read producer ci-jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID/jobs?filter=all&per_page=100" --paginate --slurp > "$RUNNER_TEMP/direct-bundle/ci-jobs.json" 2>/dev/null
+      - *read_main
+      - name: Verify protected checkout and original upload before download
+        working-directory: infra/terraform-stack/modules/producer
+        env:
+          TF_VAR_revision: ${{ inputs.sha }}
+          TF_VAR_checkout: ${{ steps.policy_source.outputs.commit }}
+          TF_VAR_ci_run: ${{ env.CI_RUN_ID }}
+          TF_VAR_ci_attempt: ${{ github.event.workflow_run.run_attempt || github.event.inputs.ci_attempt }}
+          TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        run: terraform plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/producer.log" 2>&1
       - name: Download the selected archive and verify its digest before extraction
         env:
           GH_TOKEN: ${{ github.token }}
@@ -257,27 +251,9 @@ jobs:
           IFS=: read -r run artifact manifest_sha <<< "$CANDIDATE"
           [[ $run =~ ^[1-9][0-9]*$ && $artifact =~ ^[1-9][0-9]*$ && $manifest_sha =~ ^[a-f0-9]{64}$ ]]
           repo="repos/$GITHUB_REPOSITORY"
-          gh api "$repo/actions/workflows/ci.yml" > ci-workflow.json
-          jq -es 'length == 1 and (.[0] | .path == ".github/workflows/ci.yml" and .state == "active" and (.id | type == "number" and . > 0 and . == floor))' ci-workflow.json > /dev/null
-          wid=$(jq -er '.id' ci-workflow.json)
-          gh api "$repo/actions/runs/$run" | jq -es --slurpfile event "$GITHUB_EVENT_PATH" --arg sha "$CANDIDATE_SHA" --argjson wid "$wid" '
-            select(length == 1) | .[0] |
-            .id == ($event[0].workflow_run.id // ($event[0].inputs.ci_run|tonumber)) and .run_attempt == ($event[0].workflow_run.run_attempt // ($event[0].inputs.ci_attempt|tonumber)) and
-            .path == ".github/workflows/ci.yml" and .event == "push" and .head_branch == "main"
-            and .head_sha == $sha and .status == "completed" and .conclusion == "success"
-            and .workflow_id == $wid and (.run_attempt | numbers | . > 0)
-            and .repository.id == 1464183820 and .head_repository.id == 1464183820' > /dev/null
           name="bundle-$CANDIDATE_SHA-$run"
-          gh api "$repo/actions/runs/$run/artifacts?name=$name" > artifacts.json
-          jq -es --arg name "$name" --argjson run "$run" --arg sha "$CANDIDATE_SHA" --argjson artifact "$artifact" '
-            select(length == 1) | .[0] |
-            select(.total_count == 1 and (.artifacts | length) == 1) | .artifacts[0]
-            | select(.id == $artifact and .name == $name and .expired == false and (.expires_at | fromdate) > now
-              and (.size_in_bytes | numbers | . > 0 and . <= 536870912)
-              and (.workflow_run | .id == $run and .head_sha == $sha and .head_branch == "main"
-                and .repository_id == 1464183820 and .head_repository_id == 1464183820))' artifacts.json > listed
           url="repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact"
-          gh api "$url" | jq -es --argjson artifact "$artifact" --arg name "$name" --argjson run "$run" --arg sha "$CANDIDATE_SHA" '
+          gh api --method GET "$url" | jq -es --argjson artifact "$artifact" --arg name "$name" --argjson run "$run" --arg sha "$CANDIDATE_SHA" '
             select(length == 1) | .[0] |
             select(.id == $artifact and .name == $name and .expired == false and (.expires_at | fromdate) > now
             and (.size_in_bytes | numbers | . > 0 and . <= 536870912)
@@ -286,24 +262,14 @@ jobs:
               and .workflow_run.head_branch == "main" and .workflow_run.repository_id == 1464183820
               and .workflow_run.head_repository_id == 1464183820))' > item
           ulimit -f 536871
-          gh api "$url/zip" > release.zip
+          gh api --method GET "$url/zip" > release.zip
           archive_sha=$(sha256sum release.zip | cut -d' ' -f1)
           jq -es --arg hash "sha256:$archive_sha" --argjson bytes "$(stat -c %s release.zip)" \
-            'length == 2 and all(.[]; .digest == $hash and .size_in_bytes == $bytes and $bytes <= 536870912)' listed item > /dev/null
-          producer=$(gh api --paginate --slurp "$repo/actions/runs/$run/jobs?filter=all&per_page=100" |
-            jq -er --slurpfile item item --arg run "$run" --arg sha "$CANDIDATE_SHA" '
-              def green: .status == "completed" and .conclusion == "success";
-              def store: .name == "Store complete release bundle";
-              def verify: .name == "Verify stored release bundle";
-              ($item[0].created_at | fromdate) as $created
-              | select((map(.total_count) | unique) == [[.[].jobs[].id] | unique | length])
-              | [.[].jobs[] | select(.name == "Build release artifact (main only)" and any(.steps[]?; store and .conclusion != "skipped"))]
-              | select(length == 1) | .[0] | select(green and (.run_id | tostring) == $run and .head_sha == $sha)
-              | select([.steps[] | select(store or verify)] | length == 2 and all(green) and (.[1] | verify)
-                  and (.[0] | store and (.started_at | fromdate) <= $created and $created <= (.completed_at | fromdate)))
-              | .run_attempt | numbers | select(. > 0 and . == floor)')
-          [[ $producer =~ ^[1-9][0-9]*$ ]]
-          jq -e --argjson producer "$producer" '(.workflow_run.run_attempt // (.inputs.ci_attempt|tonumber)) >= $producer' "$GITHUB_EVENT_PATH" >/dev/null
+            'length == 2 and .[0].artifacts[0].created_at == .[1].created_at and
+              all(.[0].artifacts[0], .[1]; .digest == $hash and .size_in_bytes == $bytes and $bytes <= 536870912)' artifacts.json item > /dev/null
+          producer=$(jq -er '[.[].jobs[] | select(.name == "Build release artifact (main only)" and
+            any(.steps[]?; .name == "Store complete release bundle" and .conclusion != "skipped"))]
+            | select(length == 1) | .[0].run_attempt | numbers | select(. > 0 and . == floor)' ci-jobs.json)
           unzip -p release.zip release-manifest.json > manifest 2> unzip.log
           jq -se --arg run "$run" --arg producer "$producer" --arg sha "$CANDIDATE_SHA" 'length == 1 and (.[0] |
             .workflow_run_attempt == $producer and .workflow_run_id == $run
@@ -313,7 +279,6 @@ jobs:
           {
             printf 'ARCHIVE_SHA256=%s\n' "$archive_sha"
             printf 'MANIFEST_SHA256=%s\n' "$manifest_sha"
-            printf 'CI_RUN_ID=%s\n' "$run"
             printf 'ARTIFACT_ID=%s\n' "$artifact"
             printf 'PRODUCER_ATTEMPT=%s\n' "$producer"
           } >> "$GITHUB_ENV"
@@ -346,10 +311,6 @@ jobs:
           expanded=$(unzip -p lambda.zip | wc -c)
           test "$expanded" -lt 262144000
           unzip -Z1 lambda.zip | sort -u | grep -Exc 'com/acquiring/simulator/adapter/aws/(Console|WsConnectAuthorizer|WsNotifier|TestAcl|TestProcessor|TestNetwork|TestIssuer)Handler\.class' | grep -qx 7
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
-        with:
-          terraform_version: 1.17.2
-          terraform_wrapper: false
       - name: Validate target settings available in this job without providers or backend
         working-directory: infra/terraform-stack/modules/target
         env:
@@ -659,6 +620,13 @@ jobs:
       - *oidc_discovery
       - *oidc_jwks
       - *oidc_gate
+      - *read_run
+      - *read_workflow
+      - *read_environment
+      - *read_collaborators
+      - *read_policies
+      - *read_rules
+      - *read_main
       - *live_controls
       - *release_artifact
       - *release_ci

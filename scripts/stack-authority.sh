@@ -131,7 +131,6 @@ if [[ $TARGET == prod ]]; then
   reason='PROD tag creator, accepted TEST digest and separate infrastructure apply authorization unverified (FER-3:117)'
   false
 fi
-if [[ $OPERATION != INSTALL && ${1:-} == preflight ]]; then exit 0; fi
 reason='missing, rejected or ineligible manual review'
 get "actions/runs/$GITHUB_RUN_ID/approvals" > "$tmp/reviews"
 reviewer=$(jq -er --slurpfile e "$tmp/env" '

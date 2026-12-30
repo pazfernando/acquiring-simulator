@@ -45,23 +45,12 @@ env:
   DNS_ZONE_ID: ${{ vars[format('{0}_DNS_ZONE_ID', inputs.target)] }}
 jobs:
   admission:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      main: ${{ steps.check.outputs.main }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: refs/heads/main
-          persist-credentials: false
-      - id: check
-        name: Check confirmation, protected ref, target and release evidence without credentials
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          bash scripts/stack-authority.sh preflight
-          echo "main=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+    uses: ./.github/workflows/test-admission.yml
+    with:
+      operation: teardown
+      group: ${{ inputs.group }}
+      target: ${{ inputs.target }}
+      confirmation: ${{ inputs.confirmation }}
   remove:
     needs: admission
     name: TEARDOWN ${{ inputs.target }} ${{ inputs.group }} / ${{ github.sha }} / attempt ${{ github.run_attempt }} / no new backups

@@ -29,18 +29,11 @@ env:
 jobs:
   admission:
     if: github.ref == 'refs/heads/main' && github.ref_protected && github.repository_id == '1464183820' && github.run_attempt == 1
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Validate main CI and reviewer controls without federation
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/stack-authority.sh preflight
+    uses: ./.github/workflows/test-admission.yml
+    with:
+      operation: foundation
+      group: foundation
+      target: test
   foundation:
     needs: admission
     name: TEST Foundation / ${{ github.sha }}
@@ -64,7 +57,10 @@ jobs:
       TF_VAR_state_bucket_arn: arn:aws:s3:::${{ vars.TEST_TF_STATE_BUCKET }}
       TF_VAR_state_key: ${{ vars.TEST_FOUNDATION_TF_STATE_KEY }}
     steps:
-      - *checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.admission.outputs.main }}
+          persist-credentials: false
       - name: Verify approval and protected revision
         env:
           GH_TOKEN: ${{ github.token }}

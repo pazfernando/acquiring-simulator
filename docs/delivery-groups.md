@@ -30,6 +30,41 @@ Application alone consumes the reviewed release from the runner's private direct
 
 ## Direct read-only evidence in TEST
 
+Foundation and teardown call `test-admission.yml` before requesting the TEST
+Environment. This read-only check has no ID token. It binds the dispatched
+workflow, group, exact role and state key, age (under two hours), attempt 1,
+protected main SHA and reviewer permissions. Foundation also requires one
+successful push CI run on that SHA, not an Application release. Teardown
+requires the exact group-specific phrase. The approved job uses the verified
+checkout SHA and repeats the authority checks before writes; a successful
+preflight is never an approval. The reusable check cannot deploy on its own.
+
+Application checks the protected workflow SHA with a full checkout (lifecycle
+guards included). Before Environment approval, before release handling and
+again before apply, direct GitHub GETs refresh the run, workflow, TEST policy,
+paginated collaborator identities, deployment policy, main rules and tip.
+The provider-free `modules/admission` rejects every reviewer without a unique
+matching user ID, login, push permission and write/maintain/admin role. The
+actual human approval remains a separate mandatory check.
+
+Before downloading the ZIP, `modules/producer` verifies the checkout, successful
+main CI attempt, single unexpired artifact, size limit and complete job pages.
+The one original upload must bracket artifact creation and have successful
+store and verification steps. A later run attempt that skipped upload is not
+the producer. Both checks use local Terraform plans only: no backend, saved
+state, extra delivery group or AWS provider.
+
+**Not native-only yet.** Keep activation blocked. Caller selection, archive
+handling, authority continuity, sealed execution, smoke, cleanup, teardown
+and staging the public Keycloak realm still have scripted portions.
+
+Keep the official digest-pinned Keycloak image on Fargate. No derived image
+or additional registry is authorized. [Keycloak import](https://www.keycloak.org/server/containers)
+expects a file under `/opt/keycloak/data/import`. ECS
+[environmentFiles](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/use-environment-file.html)
+sets environment variables, not arbitrary files at that path. Do not remove
+the current staging step until a replacement passes clean-start and OIDC checks.
+
 - All three approved jobs re-read the run reviews and TEST Environment with GitHub CLI GET before federation. Terraform requires a single eligible human approval for that Environment and equality with the private authority record. The existing authority check still verifies collaborator permissions and approval continuity. Do not substitute the triggering user for the reviewer.
 - Application rechecks the protected tip, unique successful main push CI run, event-bound attempt (automatic or manual), original artifact, expiry and archive digest before federation and again before applying. A failed GET, malformed response or failed check stops the job. Never paste these private files into an issue.
 - Foundation waits for ECS stability and the ALB discovery health check. After its apply the job fetches public discovery and JWKS separately, without following redirects. Transfer failures can retry for up to 260 seconds per URL plus the last transfer. Non-200 responses and invalid documents cannot pass Terraform verification. No Keycloak probe is required to tear down a broken installation.

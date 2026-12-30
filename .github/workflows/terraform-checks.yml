@@ -45,6 +45,7 @@ jobs:
           test_provision_test.FoundationDispatch
           test_native_terraform.ApplicationJob
           test_native_terraform.DeliveryReceipts
+          test_admission_policy.AdmissionPolicy
           test_provision_test.ChallengePredicates
 
       - name: Verify delivery boundaries offline
