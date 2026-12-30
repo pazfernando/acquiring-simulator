@@ -23,7 +23,7 @@ variable "issuer_url" {
 }
 
 variable "oidc_ready_id" {
-  description = "Identifier of the terraform_data resource that waits for OIDC discovery and JWKS verification before the JWT authorizer is created."
+  description = "Foundation ordering marker, passed on installation only after the Application target verifies the public discovery and JWKS receipts."
   type        = string
   nullable    = false
 }

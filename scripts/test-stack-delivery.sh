@@ -1202,11 +1202,13 @@ source original-services
       plan)
         [[ $* == "plan -destroy -refresh=true -input=false -json -lock=true -lock-timeout=60s -detailed-exitcode -out=$work/review.tfplan" ]] || exit 1
         [[ $TF_VAR_candidate == "1:2:$(sha256sum /tmp/release/release-manifest.json | cut -d' ' -f1)" ]] || exit 1
-        diff -r ../../console-assets /fixture/console-ui || exit 1
-        for file in console/console.zip lambda/lambda.zip; do cmp "../../bundle/$file" "/tmp/release/$file" || exit 1; done
+        [[ $TF_VAR_delivery_dir == "$work" ]] || exit 1
+        diff -r "$TF_VAR_delivery_dir/console-ui" /fixture/console-ui || exit 1
+        for file in console/console.zip lambda/lambda.zip; do cmp "$TF_VAR_delivery_dir/bundle/$file" "/tmp/release/$file" || exit 1; done
         for file in main.tf iam.tf certificate.tf; do
-          awk '/^ *prevent_destroy += true$/ {$0=""} 1' "/fixture/infra/terraform-stack/envs/stack/$file" | cmp - "$file" || exit 1
+          cmp "/fixture/infra/terraform-stack/envs/stack/$file" "$file" || exit 1
         done
+        [[ ! -e protection_override.tf.json && ! -L protection_override.tf.json ]] || exit 1
         case $trial in
           plan-error) line=$(grep -n '^resource "aws_route53_record" "validation"' certificate.tf | cut -d: -f1)
             jq -nc --argjson line "$line" '{type:"diagnostic",diagnostic:{severity:"error",summary:"Instance cannot be destroyed",

@@ -82,7 +82,7 @@ run "direct_bundle" {
   assert {
     condition = local.verified_zip && length(aws_lambda_function.backend) == 4 && alltrue([
       for fn in aws_lambda_function.backend :
-      fn.filename == "${path.root}/../../bundle/lambda/lambda.zip" &&
+      fn.filename == "${var.delivery_dir}/bundle/lambda/lambda.zip" &&
       fn.code_sha256 == local.manifest.sha256_b64
     ])
     error_message = "Terraform must consume the unchanged Lambda ZIP from the verified bundle."

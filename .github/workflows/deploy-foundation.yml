@@ -83,6 +83,19 @@ jobs:
         env:
           TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
         run: terraform plan -input=false -no-color > /dev/null 2>&1
+      - name: Read TEST reviews for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" > "$RUNNER_TEMP/direct-bundle/live-reviews.json" 2>/dev/null
+      - name: Read TEST policy for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/environments/test" > "$RUNNER_TEMP/direct-bundle/live-policy.json" 2>/dev/null
+      - name: Require verified TEST review evidence
+        working-directory: infra/terraform-stack/modules/target
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
+        run: terraform plan -input=false -no-color -var="review_dir=$RUNNER_TEMP/direct-bundle" > "$RUNNER_TEMP/direct-bundle/review.log" 2>&1
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
         with:
           aws-region: ${{ env.AWS_REGION }}
@@ -92,10 +105,78 @@ jobs:
           disable-retry: true
           unset-current-credentials: true
           mask-aws-account-id: true
+      - name: Read Foundation caller
+        run: aws sts get-caller-identity --output json > "$RUNNER_TEMP/direct-bundle/caller.json" 2>/dev/null
+      - name: Read regional API Gateway logging settings
+        run: aws apigateway get-account --region "$AWS_REGION" --query '{cloudwatchRoleArn:cloudwatchRoleArn}' --output json > "$RUNNER_TEMP/direct-bundle/gateway.json" 2>/dev/null
+      - name: Require Foundation identity and regional CloudWatch Logs role before backend access
+        working-directory: infra/terraform-stack/modules/target
+        run: terraform plan -input=false -no-color -var="caller_file=$RUNNER_TEMP/direct-bundle/caller.json" -var="gateway_file=$RUNNER_TEMP/direct-bundle/gateway.json" > "$RUNNER_TEMP/direct-bundle/identity.log" 2>&1
+      - name: Recheck approval and protected revision before state reads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/stack-authority.sh
+      - name: Read the public hosted zone before initializing the backend
+        run: aws route53 get-hosted-zone --id "$DNS_ZONE_ID" --query 'HostedZone.{id:Id,name:Name,private:Config.PrivateZone}' --output json > "$RUNNER_TEMP/direct-bundle/zone.json" 2>/dev/null
+      - name: Read state bucket region
+        run: aws s3api get-bucket-location --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/location.json" 2>/dev/null
+      - name: Read default state encryption
+        run: aws s3api get-bucket-encryption --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/enc.json" 2>/dev/null
+      - name: Read state public access blocks
+        run: aws s3api get-public-access-block --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/pab.json" 2>/dev/null
+      - name: Read state object ownership controls
+        run: aws s3api get-bucket-ownership-controls --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/own.json" 2>/dev/null
+      - name: Require existing TEST state metadata
+        run: aws s3api head-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key "$TF_STATE_KEY" --output json > "$RUNNER_TEMP/direct-bundle/head.json" 2>/dev/null
+      - name: Read Foundation state bucket versioning
+        run: aws s3api get-bucket-versioning --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/versioning.json" 2>/dev/null
+      - name: Require public zone and versioned private Foundation state
+        working-directory: infra/terraform-stack/modules/target
+        run: terraform plan -input=false -no-color -var="caller_file=$RUNNER_TEMP/direct-bundle/caller.json" -var="backend_receipts=$RUNNER_TEMP/direct-bundle" > "$RUNNER_TEMP/direct-bundle/receipts.log" 2>&1
+      - name: Initialize locked Foundation backend
+        id: backend_init
+        working-directory: infra/terraform-stack/envs/foundation
+        env: &foundation_data
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
+        run: >-
+          terraform init -input=false -lockfile=readonly -no-color
+          -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=$TF_STATE_KEY"
+          -backend-config="region=$TF_STATE_REGION" -backend-config=use_lockfile=true
+          -backend-config=encrypt=true -backend-config="allowed_account_ids=[\"$AWS_ACCOUNT_ID\"]"
+          > "$RUNNER_TEMP/direct-bundle/init.log" 2>&1
+      - name: Validate initialized Foundation configuration
+        id: backend_validate
+        working-directory: infra/terraform-stack/envs/foundation
+        env: *foundation_data
+        run: terraform validate -no-color > "$RUNNER_TEMP/direct-bundle/validate.log" 2>&1
+      - name: Classify initialization failure without displaying private logs
+        if: failure() && (steps.backend_init.outcome == 'failure' || steps.backend_validate.outcome == 'failure')
+        working-directory: infra/terraform-stack/modules/target
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
+          TF_VAR_initialization_log: ${{ runner.temp }}/direct-bundle/${{ steps.backend_init.outcome == 'failure' && 'init' || 'validate' }}.log
+        run: terraform plan -input=false -no-color
       - name: Locked Foundation plan and single reviewed apply
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/foundation.sh
+      - name: Read TEST discovery for oidc
+        run: >-
+          curl -q --silent --fail --proto '=https' --max-redirs 0 --connect-timeout 5 --max-time 10 --max-filesize 1048576 --retry 52 --retry-delay 5 --retry-all-errors --retry-max-time 260
+          --output "$RUNNER_TEMP/direct-bundle/discovery.json" --write-out '%{response_code}'
+          'https://auth.test.acq-sim.cloudio.click/realms/acq-test/.well-known/openid-configuration'
+          > "$RUNNER_TEMP/direct-bundle/discovery.status" 2>/dev/null
+      - name: Read TEST jwks for oidc
+        run: >-
+          curl -q --silent --fail --proto '=https' --max-redirs 0 --connect-timeout 5 --max-time 10 --max-filesize 1048576 --retry 52 --retry-delay 5 --retry-all-errors --retry-max-time 260
+          --output "$RUNNER_TEMP/direct-bundle/jwks.json" --write-out '%{response_code}'
+          'https://auth.test.acq-sim.cloudio.click/realms/acq-test/protocol/openid-connect/certs'
+          > "$RUNNER_TEMP/direct-bundle/jwks.status" 2>/dev/null
+      - name: Require verified TEST oidc evidence
+        working-directory: infra/terraform-stack/modules/target
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
+        run: terraform plan -input=false -no-color -var="oidc_dir=$RUNNER_TEMP/direct-bundle" > "$RUNNER_TEMP/direct-bundle/oidc.log" 2>&1
       - name: Clear credentials and remove private files
         if: always()
         run: |

@@ -141,6 +141,10 @@ terraform() {
     init)
       [[ $PWD == "$RUNNER_TEMP/direct-bundle/infra/terraform-stack/envs/$ROOT_NAME" ]] || return 1
       [[ $* == *"-backend-config=key=$TF_STATE_KEY "* && $* == *use_lockfile=true* && $* == *encrypt=true* ]] || return 1
+      [[ ! -e ../../bundle && ! -L ../../bundle && ! -e ../../console-assets && ! -L ../../console-assets ]] || return 1
+      if [[ $DELIVERY_GROUP == application ]]; then
+        [[ -d $TF_VAR_delivery_dir/bundle && -s $TF_VAR_delivery_dir/console-ui/index.html ]] || return 1
+      fi
       [[ $TF_VAR_teardown_confirmation == "DELETE test $DELIVERY_GROUP ALL DATA NO NEW BACKUPS" ]] || return 1
       [[ ! -e protection_override.tf.json && $(find .. -name protection_override.tf.json | wc -l) == 1 ]] || return 1
       [[ -s protection_override.tf && -s ../$([[ $ROOT_NAME == stack ]] && echo foundation || echo stack)/protection_override.tf.json ]] ;;
@@ -193,7 +197,7 @@ for DELIVERY_GROUP in application foundation; do
   else
     export ROOT_NAME=stack
   fi
-  export TF_VAR_teardown_confirmation="$CONFIRM"
+  export TF_VAR_teardown_confirmation="$CONFIRM" TF_VAR_delivery_dir="$work"
   command git sparse-checkout set --no-cone '/*' "!/infra/terraform-stack/envs/$ROOT_NAME/protection_override.tf.json"
   [[ ! -e infra/terraform-stack/envs/$ROOT_NAME/protection_override.tf.json ]]
   [[ $(find infra/terraform-stack/envs -name protection_override.tf.json | wc -l) == 1 ]]

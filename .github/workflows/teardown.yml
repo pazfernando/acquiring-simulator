@@ -152,6 +152,19 @@ jobs:
         env:
           TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
         run: terraform plan -input=false -no-color > /dev/null 2>&1
+      - name: Read TEST reviews for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" > "$RUNNER_TEMP/direct-bundle/live-reviews.json" 2>/dev/null
+      - name: Read TEST policy for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method GET "repos/$GITHUB_REPOSITORY/environments/test" > "$RUNNER_TEMP/direct-bundle/live-policy.json" 2>/dev/null
+      - name: Require verified TEST review evidence
+        working-directory: infra/terraform-stack/modules/target
+        env:
+          TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
+        run: terraform plan -input=false -no-color -var="review_dir=$RUNNER_TEMP/direct-bundle" > "$RUNNER_TEMP/direct-bundle/review.log" 2>&1
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
         with:
           aws-region: ${{ env.AWS_REGION }}
@@ -164,6 +177,7 @@ jobs:
       - name: Plan destroy and apply only the sealed plan
         shell: bash
         env:
+          TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eu
@@ -192,10 +206,6 @@ jobs:
             [[ -f $dest && ( $dest == "$work/infra/terraform/modules/"* || $dest == "$work/infra/terraform/envs/stack/"* ) ]]
           done
           cd "$work/infra/terraform-stack/envs/$ROOT_NAME"
-          if [[ $DELIVERY_GROUP == application ]]; then
-            ln -sT "$work/bundle" ../../bundle
-            ln -sT "$work/console-ui" ../../console-assets
-          fi
           verify_target
           terraform init -json -input=false -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET" \
             -backend-config="key=$TF_STATE_KEY" -backend-config="region=$TF_STATE_REGION" -backend-config=use_lockfile=true \

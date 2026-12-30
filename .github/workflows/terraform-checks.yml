@@ -31,6 +31,22 @@ jobs:
           terraform_version: 1.17.2
           terraform_wrapper: false
 
+      # Never silently skip the CLI-dependent tests on the hosted runner.
+      # The fixtures use private temporary directories, not the product backend.
+      - name: Require local Terraform for regression tests
+        run: terraform version
+      - name: Exercise TEST workflow and local Terraform regressions
+        env:
+          CHECKPOINT_DISABLE: "1"
+          PYTHONPATH: scripts
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: >-
+          /usr/bin/python3 -m unittest
+          test_provision_test.FoundationDispatch
+          test_native_terraform.ApplicationJob
+          test_native_terraform.DeliveryReceipts
+          test_provision_test.ChallengePredicates
+
       - name: Verify delivery boundaries offline
         shell: bash
         run: |

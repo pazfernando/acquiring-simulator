@@ -1,6 +1,7 @@
 module "target" {
   source           = "../../modules/target"
   delivery_group   = "application"
+  oidc_dir         = var.teardown_confirmation == "" ? var.delivery_dir : null
   state_region     = "us-east-1"
   environment      = var.environment
   aws_account_id   = var.aws_account_id
@@ -57,7 +58,7 @@ module "api" {
   registry_table_arn  = local.foundation.data.table_arns["registry"]
   test_ws_audience    = local.ws_audience
   test_acl_fqdn       = local.hosts.acl
-  oidc_ready_id       = local.foundation.ready
+  oidc_ready_id       = (var.teardown_confirmation != "" || module.target.verified_receipts == true) ? local.foundation.ready : ""
 
   guardrail_policy_arn = local.foundation.guardrail
   log_retention_days   = var.log_retention_days
@@ -178,7 +179,8 @@ module "observability" {
 # Only public bytes from the verified ZIP enter the private plan. The checkout
 # is an independent byte comparison, not a fallback for a missing release.
 locals {
-  console_assets = "${path.root}/../../console-assets"
+  release_bundle = "${var.delivery_dir}/bundle"
+  console_assets = var.teardown_confirmation == "" ? "${var.delivery_dir}/assets" : "${var.delivery_dir}/console-ui"
   console_types = {
     "auth/callback.html"            = "text/html; charset=utf-8"
     "js/app.js"                     = "text/javascript; charset=utf-8"
@@ -202,7 +204,7 @@ locals {
   console_matches = try(
     var.test_console_release_sha256 == null &&
     fileset(local.console_assets, "**") == local.console_keys &&
-    tolist(jsondecode(file("${path.root}/../../bundle/console/artifact-manifest.json")).static_files) == sort(tolist(local.console_keys)) &&
+    tolist(jsondecode(file("${local.release_bundle}/console/artifact-manifest.json")).static_files) == sort(tolist(local.console_keys)) &&
     alltrue([
       for key, bytes in local.console_bytes :
       bytes != "" && bytes == filebase64("${path.root}/../../../../console-ui/${key}")

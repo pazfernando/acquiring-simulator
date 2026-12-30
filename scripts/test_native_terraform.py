@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from zipfile import ZipFile, ZipInfo
 
 import yaml
 
@@ -18,7 +19,13 @@ ROOT = Path(__file__).resolve().parents[1]
 STACK = Path("infra/terraform-stack/envs/stack")
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/terraform.yml").read_text())
 STEPS = {s["name"]: s for s in WORKFLOW["jobs"]["plan"]["steps"] if "name" in s}
-PLAN = STEPS["Inspect existing TEST stack and seal one locked plan"]["run"]
+INIT = STEPS["Initialize locked Application backend"]
+VALIDATE = STEPS["Validate initialized Application configuration"]
+REPORT = STEPS["Classify initialization failure without displaying private logs"]
+WRITER = STEPS["Inspect existing TEST stack and seal one locked plan"]
+# The harness exercises the success path in order; the failure-only reporter
+# has its own workflow assertions and provider-free Terraform fixtures.
+PLAN = "\n".join(step["run"] for step in (INIT, VALIDATE, WRITER))
 APPLY = STEPS["Apply exact saved bytes once and verify TEST"]["run"]
 CLEAN = STEPS["Remove private bundle, backend metadata and logs"]
 
@@ -117,6 +124,49 @@ class ApplicationJob(unittest.TestCase):
         self.write("proposed", dict(resource_changes=[self.resource]))
         self.counts()
 
+    def test_private_console(self):
+        self.check_console()
+
+    def test_console_changes_rejected(self):
+        self.check_console("changed")
+
+    def test_extra_console_entry_rejected(self):
+        self.check_console("extra")
+
+    def test_missing_console_entry_rejected(self):
+        self.check_console("missing")
+
+    def check_console(self, fault=None):
+        source = self.base / "console-ui"
+        shutil.copytree(ROOT / "console-ui", source)
+        files = {str(p.relative_to(source)): p.read_bytes() for p in sorted(source.rglob("*")) if p.is_file()}
+        folder = self.work / "bundle/console"
+        folder.mkdir()
+        self.write("bundle/console/artifact-manifest.json", {"static_files": sorted(files)})
+        if fault == "changed":
+            files["index.html"] += b"PRIVATE"
+        elif fault == "extra":
+            files["extra"] = b"PRIVATE"
+        elif fault == "missing":
+            del files["index.html"]
+        with ZipFile(folder / "console.zip", "w") as archive:
+            for key in sorted(files):
+                entry = ZipInfo(key)
+                entry.external_attr = 0o100644 << 16
+                archive.writestr(entry, files[key])
+        self.step(STEPS["Materialize the verified console in the private workspace"]["run"], fault is None)
+        assets = self.work / "assets"
+        if assets.exists():
+            self.addCleanup(assets.chmod, 0o700)
+            for directory in (p for p in assets.rglob("*") if p.is_dir()):
+                self.addCleanup(directory.chmod, 0o700)
+        if fault is None:
+            for key, body in files.items():
+                path = assets / key
+                self.assertFalse(path.is_symlink())
+                self.assertEqual(path.read_bytes(), body)
+                self.assertEqual(path.stat().st_mode & 0o222, 0)
+
     def counts(self, **changes):
         data = dict(operation="plan", add=0, change=1, remove=0) | changes
         self.write("plan.fixture", dict(type="change_summary", changes=data))
@@ -157,13 +207,34 @@ class ApplicationJob(unittest.TestCase):
         self.step(APPLY)
         self.assertIn("verify", self.calls)
 
+    def test_backend_steps_require_success_and_private_diagnostics(self):
+        steps = WORKFLOW["jobs"]["plan"]["steps"]
+        index = steps.index(INIT)
+        self.assertEqual(steps[index:index+4], [INIT, VALIDATE, REPORT, WRITER])
+        self.assertEqual([INIT["id"], VALIDATE["id"]], ["backend_init", "backend_validate"])
+        for step in (INIT, VALIDATE, WRITER):
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+            self.assertEqual(step["working-directory"], str(STACK))
+            self.assertEqual(step["env"]["TF_DATA_DIR"], "${{ runner.temp }}/direct-bundle/stack-data")
+        for step in (INIT, VALIDATE, REPORT):
+            self.assertNotIn("GH_TOKEN", step["env"])
+        self.assertIn("-lockfile=readonly", INIT["run"])
+        self.assertEqual(REPORT["if"], "failure() && (steps.backend_init.outcome == 'failure' || steps.backend_validate.outcome == 'failure')")
+        self.assertEqual(REPORT["working-directory"], "infra/terraform-stack/modules/target")
+        self.assertEqual(REPORT["run"], "terraform plan -input=false -no-color")
+        self.assertEqual(REPORT["env"]["TF_VAR_initialization_log"],
+                         "${{ runner.temp }}/direct-bundle/${{ steps.backend_init.outcome == 'failure' && 'init' || 'validate' }}.log")
+
     def test_plan_phase_failures(self):
         for phase in ("init", "validate", "readiness", "capture"):
             with self.subTest(phase=phase):
                 self.step(PLAN, False, FAULT=phase)
                 self.assertNotIn("plan", self.calls)
                 if phase in ("init", "validate"):
-                    self.assertIn("access denied", self.logs)
+                    self.assertEqual(self.calls, ["init"] if phase == "init" else ["init", "validate"])
+                    self.assertEqual((self.work / f"{phase}.log").read_text().strip(), "PRIVATE AccessDenied")
+                    self.assertNotIn("AccessDenied", self.logs)
         for code in ("3", "124", "130", "137", "143"):
             self.assertEqual(self.step(PLAN, False, PLAN_RC=code), int(code))
             self.assertNotIn("show", self.calls)
@@ -408,3 +479,184 @@ class ApplicationJob(unittest.TestCase):
                 self.assertEqual(result.returncode, 0 if valid else 1, result.stderr)
                 if not valid:
                     self.assertIn("Invalid value for variable", result.stderr)
+
+
+class DeliveryReceipts(unittest.TestCase):
+    """Native TEST gates: step routing with doubles, HCL with offline Terraform."""
+    issuer = "https://auth.test.acq-sim.cloudio.click/realms/acq-test"
+    sha = "a" * 40
+
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.work = self.base / "direct-bundle"
+        self.work.mkdir()
+        self.jobs = {}
+        for path, job in [("deploy-foundation", "foundation"), ("terraform", "plan"), ("teardown", "remove")]:
+            workflow = ROOT / ".github/workflows" / (path + ".yml")
+            self.jobs[job] = yaml.safe_load(workflow.read_text())["jobs"][job]["steps"]
+
+    def test_mandatory_receipts_in_each_job(self):
+        for job, steps in self.jobs.items():
+            names = [s.get("name", "") for s in steps]
+            assume = next(i for i, s in enumerate(steps) if "aws-actions/configure-aws-credentials@" in s.get("uses", ""))
+            for kind, inputs in {"review": ["reviews", "policy"], "release": ["artifact", "ci", "main"],
+                                 "oidc": ["discovery", "jwks"]}.items():
+                gates = [i for i, name in enumerate(names) if name == f"Require verified TEST {kind} evidence"]
+                expected = {"review": 2, "release": 2, "oidc": 3} if job == "plan" else {
+                    "review": 1, "release": 0, "oidc": int(job == "foundation")}
+                self.assertEqual(len(gates), expected[kind])
+                for i in gates:
+                    self.assertEqual(names[i-len(inputs):i], [f"Read TEST {key} for {kind}" for key in inputs])
+                    self.assertEqual(steps[i]["working-directory"], "infra/terraform-stack/modules/target")
+                    self.assertIn(f'-var="{kind}_dir=$RUNNER_TEMP/direct-bundle"', steps[i]["run"])
+                    for step in steps[i-len(inputs):i+1]:
+                        self.assertNotIn("if", step)
+                        self.assertNotIn("continue-on-error", step)
+                        self.assertNotIn("\n", step["run"])
+                if not gates:
+                    continue
+                if job == "foundation" and kind == "oidc":
+                    self.assertLess(names.index("Locked Foundation plan and single reviewed apply"), gates[0])
+                    self.assertLess(gates[0], names.index("Clear credentials and remove private files"))
+                else:
+                    self.assertLess(gates[0], assume)
+                if job == "plan":
+                    apply = names.index("Apply exact saved bytes once and verify TEST")
+                    self.assertLess(names.index("Inspect existing TEST stack and seal one locked plan"), gates[1])
+                    self.assertLess(gates[1], apply)
+                    if kind == "oidc":
+                        self.assertLess(apply, gates[2])
+                        self.assertLess(gates[2], names.index("Clear session"))
+        foundation = (ROOT / "infra/terraform-stack/envs/foundation/main.tf").read_text()
+        self.assertNotIn('provisioner "local-exec"', foundation)
+        app = (ROOT / STACK / "main.tf").read_text()
+        self.assertIn('oidc_dir         = var.teardown_confirmation == "" ? var.delivery_dir : null', app)
+        self.assertIn("module.target.verified_receipts == true", app)
+
+    def test_only_get_and_pinned_https(self):
+        import shlex
+        for steps in self.jobs.values():
+            for step in steps:
+                cmd = step.get("run", "")
+                if not step.get("name", "").startswith("Read TEST "):
+                    continue
+                args = shlex.split(cmd)
+                key = step["name"].split()[2]
+                if key in ("discovery", "jwks"):
+                    self.assertEqual(args[:4], ["curl", "-q", "--silent", "--fail"])
+                    self.assertNotIn("GH_TOKEN", step.get("env", {}))
+                    self.assertNotIn("--location", args)
+                    self.assertNotIn("--insecure", args)
+                    self.assertEqual(args[args.index("--proto")+1], "=https")
+                    self.assertEqual(args[args.index("--max-redirs")+1], "0")
+                    suffix = "/.well-known/openid-configuration" if key == "discovery" else "/protocol/openid-connect/certs"
+                    self.assertEqual([a for a in args if "://" in a], [self.issuer + suffix])
+                    self.assertEqual(args[args.index("--output")+1], "$RUNNER_TEMP/direct-bundle/" + key + ".json")
+                    self.assertEqual(args[args.index("--write-out")+1], "%{response_code}")
+                    self.assertEqual(args[-2], "$RUNNER_TEMP/direct-bundle/" + key + ".status")
+                else:
+                    self.assertEqual(args[:4], ["gh", "api", "--method", "GET"])
+                    self.assertEqual(args[4], "repos/$GITHUB_REPOSITORY/" + {
+                        "reviews": "actions/runs/$GITHUB_RUN_ID/approvals", "policy": "environments/test",
+                        "artifact": "actions/artifacts/$ARTIFACT_ID", "main": "branches/main",
+                        "ci": "actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA"}[key])
+                    self.assertEqual(args[5:], [">", "$RUNNER_TEMP/direct-bundle/live-" + key + ".json", "2>/dev/null"])
+
+    def test_each_failed_read_or_gate_blocks_next_boundary(self):
+        # Execute the actual commands, not a reimplementation of HCL.
+        for job, steps in self.jobs.items():
+            for kind in ("release", "review", "oidc"):
+                selected = [s["run"] for s in steps if s.get("name", "").endswith(" for " + kind)
+                            or s.get("name") == f"Require verified TEST {kind} evidence"]
+                if not selected:
+                    continue
+                env = dict(PATH=os.defpath, RUNNER_TEMP=str(self.base), GITHUB_SHA=self.sha,
+                           ARTIFACT_ID="42", GITHUB_EVENT_PATH="fixture", GITHUB_RUN_ID="17",
+                           GITHUB_REPOSITORY="example/test", TRACE=str(self.base / "trace"))
+                script = r'''
+n=0
+probe() { n=$((n+1)); echo "$n" >> "$TRACE"; echo PRIVATE; [[ "$n" != "$FAIL" ]]; }
+gh() { probe; }
+curl() { probe; }
+terraform() { probe; }
+''' + "\n".join(selected) + '\necho next >> "$TRACE"'
+                for fault in range(len(selected)+1):
+                    with self.subTest(job=job, kind=kind, fault=fault):
+                        trace = self.base / "trace"
+                        trace.write_text("")
+                        r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=self.base,
+                                           env=env | dict(FAIL=str(fault)), text=True, capture_output=True)
+                        self.assertNotIn("PRIVATE", r.stdout + r.stderr)
+                        self.assertEqual(r.returncode, int(bool(fault)))
+                        self.assertEqual(trace.read_text().splitlines(),
+                                         [str(i+1) for i in range(fault or len(selected))] + ([] if fault else ["next"]))
+
+    @unittest.skipUnless(shutil.which("terraform"), "offline Terraform unavailable")
+    def test_real_provider_free_evidence(self):
+        # Standalone settings root only. No credentials, provider, backend or product plan.
+        root = self.base / "target"
+        root.mkdir()
+        shutil.copy(ROOT / "infra/terraform-stack/modules/target/main.tf", root)
+        env = dict(PATH=os.environ["PATH"], HOME=str(self.base), CHECKPOINT_DISABLE="1",
+                   TF_VAR_environment="test", TF_VAR_aws_account_id="650251690024",
+                   TF_VAR_aws_role_arn="arn:aws:iam::650251690024:role/github-oidc-application",
+                   TF_VAR_state_bucket_arn="arn:aws:s3:::acq-sim-tfstate-650251690024-us-east-1-an",
+                   TF_VAR_delivery_group="application", TF_VAR_state_region="us-east-1",
+                   TF_VAR_state_key="env/test/application/terraform.tfstate", TF_VAR_aws_region="us-east-2",
+                   TF_VAR_base_domain="test.acq-sim.cloudio.click", TF_VAR_dns_zone_id="Z04859459S1V8RXNLR90",
+                   TF_VAR_reviewed_event=str(self.work / "event"), TF_VAR_reviewed_sha=self.sha)
+        user = dict(type="User", id=7, login="reviewer")
+        initiator = dict(type="User", id=8, login="starter")
+        rules = dict(type="required_reviewers", prevent_self_review=False, reviewers=[dict(type="User", reviewer=user)])
+        policy = dict(id=12, name="test", can_admins_bypass=False, protection_rules=[rules],
+                      deployment_branch_policy=dict(custom_branch_policies=True))
+        review = dict(state="approved", user=user, environments=[dict(id=12, name="test")])
+        key = dict(kid="PRIVATE", use="sig", alg="RS256", kty="RSA", n="a"*342, e="AQAB")
+        discovery = dict(issuer=self.issuer, jwks_uri=self.issuer+"/protocol/openid-connect/certs")
+        repo = dict(id=1464183820)
+        run = dict(id=33, workflow_id=11, run_attempt=2, path=".github/workflows/ci.yml", event="push",
+                   repository=repo, head_repository=repo, head_branch="main", head_sha=self.sha,
+                   status="completed", conclusion="success")
+        artifact = dict(id=42, name=f"bundle-{self.sha}-33", expired=False, expires_at="2099-01-01T00:00:00Z",
+                        workflow_run=run, digest="sha256:"+sha256(b"original").hexdigest())
+        base = {"discovery.json": discovery, "jwks.json": dict(keys=[key | dict(use="enc"), key]),
+                "discovery.status": "200", "jwks.status": "200", "reviews": [review],
+                "live-reviews.json": [review], "environment": policy, "live-policy.json": policy,
+                "ci-workflow.json": {"id": 11}, "event": dict(sender=initiator, workflow_run=run),
+                "live-main.json": dict(protected=True, commit=dict(sha=self.sha)),
+                "live-artifact.json": artifact, "item": artifact, "release.zip": "original",
+                "live-ci.json": dict(total_count=1, workflow_runs=[run])}
+
+        def check(kind, reason=None, **changes):
+            for name, value in (base | changes).items():
+                (self.work / name).write_text(value if isinstance(value, str) else json.dumps(value))
+            result = subprocess.run(["terraform", "plan", "-input=false", "-no-color",
+                                     f"-var={kind}_dir={self.work}"], cwd=root, env=env,
+                                    text=True, capture_output=True, timeout=30)
+            self.assertNotIn("PRIVATE", result.stdout + result.stderr)
+            self.assertEqual(result.returncode, int(reason is not None), result.stderr)
+            self.assertIn(reason or "verified_receipts", result.stderr if reason else result.stdout)
+
+        for kind in ("review", "release", "oidc"):
+            check(kind)
+        check("release", event=dict(inputs=dict(ci_run="33", ci_attempt="2")))
+        for reviews in ([], [review, review], [review | dict(state="rejected")],
+                        [review | dict(user=initiator)], [review | dict(user=user | dict(id=8))],
+                        [review | dict(environments=[dict(id=12, name="prod")])]):
+            check("review", "TEST approval", reviews=reviews, **{"live-reviews.json": reviews})
+        check("review", "TEST approval", **{"live-policy.json": policy | dict(can_admins_bypass=True)})
+        check("review", "TEST approval", **{"live-reviews.json": [review | dict(comment="changed")]})
+        for changes in ({"release.zip": "other"}, {"live-main.json": dict(protected=False, commit=dict(sha=self.sha))},
+                        {"event": dict(inputs=dict(ci_run="33", ci_attempt="1"))},
+                        {"live-ci.json": dict(total_count=2, workflow_runs=[run, run])},
+                        {"live-artifact.json": artifact | dict(id=99)},
+                        {"item": artifact | dict(expires_at="2020-01-01T00:00:00Z"),
+                         "live-artifact.json": artifact | dict(expires_at="2020-01-01T00:00:00Z")}):
+            check("release", "TEST protected tip", **changes)
+        for bad in (dict(issuer="other"), dict(jwks_uri="https://other.invalid/keys")):
+            check("oidc", "TEST Keycloak discovery", **{"discovery.json": discovery | bad})
+        check("oidc", "TEST Keycloak discovery", **{"discovery.status": "302"})
+        check("oidc", "TEST Keycloak JWKS", **{"jwks.status": "302"})
+        for bad in (dict(kid=" "), dict(use="enc"), dict(alg="RS512"), dict(kty="EC"),
+                    dict(n="x"*341), dict(n="x"*345), dict(n="/"*342), dict(e="")):
+            check("oidc", "TEST Keycloak JWKS", **{"jwks.json": dict(keys=[key | bad])})

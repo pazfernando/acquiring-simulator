@@ -67,6 +67,33 @@ if TF_VAR_state_key=env/test/foundation/terraform.tfstate \
     terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color > "$tmp/out" 2>&1; then exit 1; fi
 grep -q 'Wrong TEST account' "$tmp/out"
 echo '7 wrong-target plans rejected'
+# Real provider-free diagnostic. No plans or logs from a deployed root.
+check_reason() {
+  local expected=$1
+  TF_VAR_initialization_log="$tmp/failure" terraform -chdir=infra/terraform-stack/modules/target plan \
+    -input=false -no-color > "$tmp/diagnostic" 2>&1
+  grep -Eq "initialization_cause += \"$expected\"" "$tmp/diagnostic"
+  if grep -q PRIVATE "$tmp/diagnostic"; then echo 'Unredacted diagnostic'; exit 1; fi
+}
+printf 'PRIVATE AccessDenied' > "$tmp/failure"
+check_reason 'access denied'
+printf 'PRIVATE Failed to install provider' > "$tmp/failure"
+check_reason 'provider installation failed'
+printf 'PRIVATE Error acquiring the state lock' > "$tmp/failure"
+check_reason 'state lock acquisition failed'
+printf 'no space left on device PRIVATE' > "$tmp/failure"
+check_reason 'storage exhausted'
+for reason in 'PRIVATE unknown' 'PRIVATE Access Denied: Failed to install provider' ''; do
+  printf '%s' "$reason" > "$tmp/failure"
+  check_reason 'cause undetermined'
+done
+printf '%65536s' 'PRIVATE AccessDenied' > "$tmp/failure"
+check_reason 'access denied'
+printf x >> "$tmp/failure"
+check_reason 'cause undetermined'
+rm "$tmp/failure"
+check_reason 'cause undetermined'
+echo '10 bounded initialization diagnostics passed'
 # Provider-free fixture: use the real scope and input validation. Only
 # relocate the JSON policy into a subdirectory so Terraform reads it as
 # data, not as overrides of cloud resources absent from this scratch root.
@@ -135,7 +162,43 @@ for change in 'zone:.private=true' 'zone:.name="other.example."' 'zone:.id="/hos
   grep -q 'Module output value precondition failed' "$tmp/proof.log"
   mv "$tmp/clean" "$file"
 done
-echo '15 isolated AWS receipt cases passed'
+# Foundation initially verifies the caller and regional prerequisite before storage reads.
+foundation_gate() {
+  TF_VAR_delivery_group=foundation TF_VAR_state_key=env/test/foundation/terraform.tfstate \
+    TF_VAR_aws_role_arn=arn:aws:iam::650251690024:role/github-oidc-foundation \
+    terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color \
+      -var="caller_file=$proof/caller.json" "$@" > "$tmp/proof.log" 2>&1
+}
+gate_arg="-var=gateway_file=$proof/gateway.json"
+if foundation_gate "$gate_arg"; then exit 1; fi
+grep -q 'Unexpected STS account' "$tmp/proof.log"
+sed -i 's/github-oidc-application/github-oidc-foundation/' "$proof/caller.json"
+foundation_gate "$gate_arg"
+if foundation_gate; then exit 1; fi
+grep -q 'Missing or invalid regional' "$tmp/proof.log"
+for bad in '{}' '{"cloudwatchRoleArn":null}' '{"cloudwatchRoleArn":"arn:aws:iam::000000000000:role/logs"}' 'invalid'; do
+  echo "$bad" > "$proof/gateway.json"
+  if foundation_gate "$gate_arg"; then exit 1; fi
+  grep -q 'Missing or invalid regional' "$tmp/proof.log"
+done
+echo '7 Foundation identity and logging plans passed'
+echo '22 isolated AWS receipt cases passed'
+# No canonical account listing or Application state reads for Foundation.
+rm "$proof/owner.json" "$proof/acl.json"
+echo '{"cloudwatchRoleArn":"arn:aws:iam::650251690024:role/demo-logs"}' > "$proof/gateway.json"
+echo '{"Status":"Enabled"}' > "$proof/versioning.json"
+foundation_gate "-var=backend_receipts=$proof"
+for change in 'versioning:{}' 'versioning:.Status="Suspended"' 'own:.OwnershipControls.Rules+=.OwnershipControls.Rules' \
+    'head:.DeleteMarker=null' 'head:.ServerSideEncryption="other"' 'zone:.private=true' 'head:.ContentLength=0' \
+    'pab:.PublicAccessBlockConfiguration.RestrictPublicBuckets=false' 'location:.LocationConstraint="us-east-2"'; do
+  file="$proof/${change%%:*}.json"
+  cp "$file" "$tmp/clean"
+  jq "${change#*:}" "$tmp/clean" > "$file"
+  if foundation_gate "-var=backend_receipts=$proof"; then echo "Accepted invalid Foundation receipt: $change"; exit 1; fi
+  grep -Eq 'Expected private, owner-enforced|Expected the public TEST hosted zone' "$tmp/proof.log"
+  mv "$tmp/clean" "$file"
+done
+echo '10 Foundation storage plans passed'
 python3 - <<'PY'
 from pathlib import Path
 import re
@@ -270,6 +333,11 @@ for key in ("AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "AWS_REGION", "BASE_DOMAIN",
     assert foundation.count("      TF_VAR_" + name + ": " + prefix + binding + "\n") == 1, name
     target = next(line.split(": ", 1)[1] for line in teardown.splitlines() if line.startswith("  " + key + ": "))
     assert teardown.count("      TF_VAR_" + name + ": " + prefix + target + "\n") == 1, name
+assert "TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle" in teardown
+assert "TF_VAR_delivery_dir" not in foundation
+assert "ln -s" not in teardown+writer
+assert 'bundle    = local.release_bundle' in source(base/"envs/stack")
+assert 'release_bundle = "${var.delivery_dir}/bundle"' in source(base/"envs/stack")
 assert "TF_VAR_teardown_confirmation: ${{ inputs.confirmation }}" in teardown
 assert "TF_VAR_teardown_confirmation" not in foundation+writer
 assert "sparse-checkout" not in foundation+writer
@@ -278,7 +346,7 @@ assert "TF_VAR_environment: ${{ inputs.target }}" in teardown
 assert "TF_VAR_delivery_group: ${{ inputs.group }}" in teardown
 assert teardown.index("Validate teardown group") < teardown.index("aws-actions/configure-aws-credentials@")
 assert "export TF_VAR_environment=" not in teardown
-assert plan.index("aws route53 get-hosted-zone") < plan.index("-var=\"backend_receipts=") < plan.index("terraform init -lockfile=readonly")
+assert plan.index("aws route53 get-hosted-zone") < plan.index("-var=\"backend_receipts=") < plan.index("terraform init -input=false -lockfile=readonly")
 assert "review-backend.tfbackend" not in plan
 assert "TF_VAR_environment: test" in foundation
 assert "TF_VAR_delivery_group: foundation" in foundation

@@ -902,10 +902,37 @@ class FoundationDispatch(unittest.TestCase):
         self.entry = next(s["run"] for s in self.workflow["jobs"]["foundation"]["steps"]
                           if s.get("name") == "Locked Foundation plan and single reviewed apply")
         self.assertEqual(self.entry, "bash scripts/foundation.sh")
+        steps = self.workflow["jobs"]["foundation"]["steps"]
+        index = next(i for i, step in enumerate(steps) if step.get("run") == self.entry)
+        auth = next(i for i, step in enumerate(steps) if "aws-actions/configure-aws-credentials@" in step.get("uses", ""))
+        report = steps[index-1]
+        self.assertEqual(report["if"], "failure() && (steps.backend_init.outcome == 'failure' || steps.backend_validate.outcome == 'failure')")
+        self.assertEqual(report["working-directory"], "infra/terraform-stack/modules/target")
+        self.assertEqual(report["run"], "terraform plan -input=false -no-color")
+        self.assertEqual([step["id"] for step in steps[index-3:index-1]], ["backend_init", "backend_validate"])
+        self.assertTrue(all("continue-on-error" not in step for step in steps[auth:index+1]))
+        checks = steps[auth+1:index-1]
+        self.assertTrue(all("if" not in step for step in [steps[auth], *checks, steps[index]]))
+        self.assertEqual(checks[-1]["run"].split()[:2], ["terraform", "validate"])
+        for step in checks:
+            cmd = step["run"]
+            if cmd.startswith("terraform plan"):
+                self.assertEqual(step["working-directory"], "infra/terraform-stack/modules/target")
+            elif cmd.startswith("terraform "):
+                self.assertEqual(step["working-directory"], str(self.stack))
+                self.assertEqual(step["env"], {"TF_DATA_DIR": "${{ runner.temp }}/direct-bundle/data"})
+            elif cmd.startswith("bash "):
+                self.assertEqual(step["env"], {"GH_TOKEN": "${{ github.token }}"})
+            else:
+                self.assertTrue(cmd.startswith("aws "))
+                self.assertNotIn("env", step)
+        self.gate = FOUNDATION_GATE + "\n".join(step["run"] for step in checks)
+        self.preflight = ["sts", "logging", "gateway", "authority", "zone", "location", "enc", "pab",
+                          "own", "head", "versioning", "storage", "init", "validate"]
         shutil.copy(root / "scripts/foundation.sh", scripts)
         (scripts / "delivery-scope.sh").write_text('[[ $1 == digest ]] || exit 1; echo "$DIGEST"\n')
         (scripts / "stack-authority.sh").write_text(
-            'echo authority >> "$TRACE"; [[ $FAULT != approval || ! -f "$RUNNER_TEMP/direct-bundle/seal" ]]\n')
+            'echo authority >> "$TRACE"; [[ $FAULT != revoked ]] && [[ $FAULT != approval || ! -f "$RUNNER_TEMP/direct-bundle/seal" ]]\n')
         checks = (root / "scripts/stack-checks.sh").read_text()
         (scripts / "stack-checks.sh").write_text(checks + "\n" + FOUNDATION_DOUBLES)
         self.trace = self.base / "trace"
@@ -914,7 +941,7 @@ class FoundationDispatch(unittest.TestCase):
                         GITHUB_STEP_SUMMARY=str(self.summary), RUNNER_TEMP=str(self.base), TRACE=str(self.trace),
                         GH_TOKEN="PRIVATE", TARGET="test", DELIVERY_GROUP="foundation", OPERATION="FOUNDATION",
                         AWS_ACCOUNT_ID="650251690024", AWS_REGION="us-east-2", DIGEST="a"*64,
-                        TF_STATE_REGION="us-east-1", TF_STATE_BUCKET="fixture",
+                        TF_STATE_REGION="us-east-1", TF_STATE_BUCKET="fixture", DNS_ZONE_ID="ZTEST",
                         TF_STATE_KEY="env/test/foundation/terraform.tfstate", PLAN_RC="2", FAULT="")
         self.address = "module.console.aws_s3_bucket.console"
         self.change = dict(mode="managed", address=self.address, change=dict(actions=["create"]))
@@ -932,13 +959,15 @@ class FoundationDispatch(unittest.TestCase):
                             "prior": self.prior, "result": self.objects,
                             "counts": dict(type="change_summary", changes=self.counts)}.items():
             (self.work / (name + ".fixture")).write_text(json.dumps(value))
-        result = subprocess.run(["bash", "-euo", "pipefail", "-c", self.entry], cwd=self.base,
+        # Invalid dispatch inputs must be refused even if the writer is invoked alone.
+        command = self.entry if {"TARGET", "DELIVERY_GROUP", "OPERATION"} & changes.keys() else self.gate + "\n" + self.entry
+        result = subprocess.run(["bash", "-euo", "pipefail", "-c", command], cwd=self.base,
                                 env=self.env | changes, text=True, capture_output=True, timeout=10)
         self.calls = self.trace.read_text().splitlines()
         self.log = result.stdout + result.stderr + self.summary.read_text()
         self.assertNotIn("PRIVATE", self.log)
         self.assertEqual(result.returncode == 0, expected, (self.calls, self.log))
-        self.assertEqual("TEST Foundation verified." in self.log, expected)
+        self.assertEqual("Foundation infrastructure checked. Public OIDC checks pending." in self.log, expected)
         self.assertFalse((self.work / "bundle").exists())
 
     def reject(self, **changes):
@@ -947,7 +976,7 @@ class FoundationDispatch(unittest.TestCase):
 
     def test_new_foundation_without_release(self):
         self.install(True)
-        self.assertEqual(self.calls, ["authority", "identity", "gateway", "init", "validate", "before",
+        self.assertEqual(self.calls, self.preflight + ["before",
                                       "absence", "plan", "show", "authority", "current", "absence",
                                       "apply", "after", "ready"])
         self.assertIn("Application was not deployed", self.log)
@@ -980,10 +1009,15 @@ class FoundationDispatch(unittest.TestCase):
         self.assertEqual(self.calls.count("authority"), 2)
         self.assertNotIn("current", self.calls)
 
-    def test_missing_gateway_or_identity_before_backend(self):
-        for fault in ("identity", "gateway"):
-            self.reject(FAULT=fault)
-            self.assertNotIn("init", self.calls)
+    def test_missing_identity_before_backend(self):
+        self.reject(FAULT="gateway")
+        self.assertNotIn("init", self.calls)
+
+    def test_preflight_failure_stops_at_each_boundary(self):
+        for index, call in enumerate(self.preflight):
+            with self.subTest(step=call):
+                self.reject(FAULT="revoked" if call == "authority" else call)
+                self.assertEqual(self.calls, self.preflight[:index+1])
 
     def test_partial_install_guard_and_failed_plan(self):
         for fault in ("init", "validate", "absence", "plan", "show"):
@@ -1045,13 +1079,59 @@ class FoundationDispatch(unittest.TestCase):
 
 # Stubs stop at external calls, input snapshots and separately tested readiness.
 # Keep the production lock flags, one-shot guard, seal and ownership checks.
+FOUNDATION_GATE = r'''
+aws() {
+  case "$*" in
+    "sts get-caller-identity --output json") call=sts ;;
+    "apigateway get-account --region us-east-2 --query {cloudwatchRoleArn:cloudwatchRoleArn} --output json") call=logging ;;
+    "route53 get-hosted-zone --id ZTEST --query HostedZone.{id:Id,name:Name,private:Config.PrivateZone} --output json") call=zone ;;
+    "s3api "*)
+      local args="--region us-east-1 --bucket fixture --expected-bucket-owner 650251690024"
+      case "$2" in
+        get-bucket-location) call=location ;;
+        get-bucket-encryption) call=enc ;;
+        get-public-access-block) call=pab ;;
+        get-bucket-ownership-controls) call=own ;;
+        get-bucket-versioning) call=versioning ;;
+        head-object) call=head; args+=" --key env/test/foundation/terraform.tfstate" ;;
+        *) return 92 ;;
+      esac
+      [[ "$*" == "s3api $2 $args --output json" ]] || return 93 ;;
+    *) return 92 ;;
+  esac
+  echo "$call" >> "$TRACE"
+  [[ $FAULT != "$call" ]] || return 1
+  echo "PRIVATE-$call"
+}
+terraform() {
+  local dir="$RUNNER_TEMP/direct-bundle" call receipt
+  case "$*" in
+    "plan -input=false -no-color -var=caller_file=$dir/caller.json -var=gateway_file=$dir/gateway.json")
+      call=gateway
+      [[ $(< "$dir/caller.json") == PRIVATE-sts && $(< "$dir/gateway.json") == PRIVATE-logging ]] || return 94 ;;
+    "plan -input=false -no-color -var=caller_file=$dir/caller.json -var=backend_receipts=$dir")
+      call=storage
+      for receipt in zone location enc pab own head versioning; do
+        [[ $(< "$dir/$receipt.json") == "PRIVATE-$receipt" ]] || return 95
+      done ;;
+    'init -input=false -lockfile=readonly -no-color -backend-config=bucket=fixture -backend-config=key=env/test/foundation/terraform.tfstate -backend-config=region=us-east-1 -backend-config=use_lockfile=true -backend-config=encrypt=true -backend-config=allowed_account_ids=["650251690024"]')
+      call=init
+      mkdir -p "$dir/data" ;;
+    "validate -no-color") call=validate ;;
+    *) return 96 ;;
+  esac
+  echo "$call" >> "$TRACE"
+  [[ $FAULT != "$call" ]]
+}
+'''
+
 FOUNDATION_DOUBLES = r'''
 aws() { exit 90; }
 gh() { exit 91; }
 git() { [[ $3 == diff && $4 == --exit-code ]]; }
 probe() { echo "$1" >> "$TRACE"; [[ $FAULT != "$1" ]]; }
-verify_target() { probe identity; }
-gateway_logging() { probe gateway; }
+verify_target() { exit 93; }
+gateway_logging() { exit 92; }
 console_absent() { probe absence; }
 foundation_ready() { probe ready; }
 snapshot() {
@@ -1073,11 +1153,6 @@ snapshot() {
 terraform() {
   probe "$1" || return 1
   case "$1" in
-    init)
-      [[ "$*" == *"-backend-config=key=env/test/foundation/terraform.tfstate"* &&
-         "$*" == *"-backend-config=use_lockfile=true"* && "$*" == *"-backend-config=encrypt=true"* ]]
-      mkdir -p "$TF_DATA_DIR" ;;
-    validate) : ;;
     plan)
       [[ "$*" == *"-lock=true -lock-timeout=60s -detailed-exitcode"* ]] || return 89
       cp "$work/plan.fixture" "$work/review.tfplan"

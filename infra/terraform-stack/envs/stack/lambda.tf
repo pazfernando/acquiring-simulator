@@ -1,6 +1,6 @@
 module "lambda_package" {
   source    = "../../modules/lambda-package"
-  bundle    = "${path.root}/../../bundle"
+  bundle    = local.release_bundle
   candidate = var.candidate
 }
 

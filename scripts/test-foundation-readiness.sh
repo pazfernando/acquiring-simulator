@@ -69,23 +69,12 @@ aws() {
     *) return 91 ;;
   esac
 }
-curl() {
-  case "${!#}" in
-    "$oidc/.well-known/openid-configuration")
-      jq -nc '{issuer:(if env.bad=="issuer" then "other" else env.oidc end),jwks_uri:(env.oidc+"/protocol/openid-connect/certs")}' ;;
-    "$oidc/protocol/openid-connect/certs")
-      jq -nc '{keys:[{kid:"k1",kty:"RSA",use:(if env.bad=="sign" then "enc" else "sig" end),
-         alg:"RS256",n:("a"*342),e:(if env.bad=="exponent" then "" else "AQAB" end)}]}' ;;
-    *) return 92 ;;
-  esac
-  if [[ $bad == redirect ]]; then printf 302; else printf 200; fi
-}
-export -f aws curl
+export -f aws
 check='source scripts/stack-checks.sh; foundation_ready; touch "$work/reached"'
 bad=ok bash -euo pipefail -c "$check" >/dev/null
 test -f "$work/reached"
 rm "$work/reached"
-for failure in logging missing policy digest rotation cert stream public ecs image issuer sign exponent redirect; do
+for failure in logging missing policy digest rotation cert stream public ecs image; do
   if bad=$failure bash -euo pipefail -c "$check" >"$work/out" 2>"$work/err"; then
     echo "Unexpectedly accepted $failure" >&2
     exit 1
@@ -93,4 +82,4 @@ for failure in logging missing policy digest rotation cert stream public ecs ima
   [[ ! -e $work/reached ]]
   if grep -Eq 'compile error|command not found|unbound variable|syntax error' "$work/err"; then exit 1; fi
 done
-echo '15 readiness cases passed (including both API Gateway and Keycloak failures)'
+echo '11 infrastructure readiness cases passed (public OIDC cases in test_native_terraform)'

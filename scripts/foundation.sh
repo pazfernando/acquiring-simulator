@@ -7,19 +7,11 @@ trap 'echo "::error::TEST Foundation: $failure Reconcile privately before retryi
 [[ $OPERATION == FOUNDATION && $DELIVERY_GROUP == foundation && $TARGET == test ]]
 work="$RUNNER_TEMP/direct-bundle"
 source scripts/stack-checks.sh
-bash scripts/stack-authority.sh
 export TF_DATA_DIR="$work/data"
 TF_VAR_foundation_sha256=$(bash scripts/delivery-scope.sh digest)
 export TF_VAR_foundation_sha256
-verify_target
-failure='Regional API Gateway CloudWatch role missing or invalid.'
-gateway_logging
 cd infra/terraform-stack/envs/foundation
-failure='Foundation init, validation or snapshot refused.'
-terraform init -input=false -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET" \
-  -backend-config="key=$TF_STATE_KEY" -backend-config="region=$TF_STATE_REGION" -backend-config=use_lockfile=true \
-  -backend-config=encrypt=true -backend-config="allowed_account_ids=[\"$AWS_ACCOUNT_ID\"]"
-terraform validate
+failure='Foundation snapshot refused.'
 snapshot before
 if jq -e "length==0" "$work/before.objects"; then console_absent; fi
 foundation_inputs() {
@@ -55,4 +47,4 @@ jq -e --slurpfile prior "$work/before.raw" '.lineage==$prior[0].lineage and .ser
 jq -e --slurpfile plan "$work/plan.json" '
   (map(.address)|sort)==([$plan[0].resource_changes[]?|select(.mode=="managed")|.address]|sort)' "$work/after.objects"
 foundation_ready
-echo 'TEST Foundation verified. Application was not deployed.' >> "$GITHUB_STEP_SUMMARY"
+echo 'Foundation infrastructure checked. Public OIDC checks pending. Application was not deployed.' >> "$GITHUB_STEP_SUMMARY"

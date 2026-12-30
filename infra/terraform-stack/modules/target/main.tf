@@ -54,16 +54,25 @@ variable "caller_file" {
   default = null
 }
 
+# Foundation checks the regional prerequisite without reading Application
+# storage. Application checks the same field in its full receipt set.
+variable "gateway_file" {
+  type    = string
+  default = null
+}
+
 variable "backend_receipts" {
   type    = string
   default = null
 }
 
 locals {
-  caller = try(jsondecode(file(var.caller_file)), null)
+  caller       = try(jsondecode(file(var.caller_file)), null)
+  gateway_path = var.backend_receipts == null ? var.gateway_file : "${var.backend_receipts}/gateway.json"
+  gateway      = try(jsondecode(file(local.gateway_path)), null)
 
   proof = {
-    for key in ["zone", "gateway", "location", "owner", "acl", "enc", "pab", "own", "head"] :
+    for key in ["zone", "location", "owner", "acl", "enc", "pab", "own", "head", "versioning"] :
     key => try(jsondecode(file("${var.backend_receipts}/${key}.json")), null)
   }
   encryption = try(local.proof.enc.ServerSideEncryptionConfiguration.Rules, [])
@@ -131,7 +140,7 @@ output "environment" {
   }
 
   precondition {
-    condition = var.caller_file == null ? var.backend_receipts == null : try(
+    condition = var.caller_file == null ? local.gateway_path == null : try(
       local.caller.Account == var.aws_account_id &&
       local.caller.Arn == "arn:aws:sts::${var.aws_account_id}:assumed-role/${basename(var.aws_role_arn)}/terraform-${var.environment}-plan",
       false
@@ -150,8 +159,8 @@ output "environment" {
   }
 
   precondition {
-    condition = var.backend_receipts == null || try(
-      can(regex("^arn:aws:iam::${var.aws_account_id}:role/[A-Za-z0-9+=,.@_/-]+$", local.proof.gateway.cloudwatchRoleArn)),
+    condition = local.gateway_path == null ? (var.delivery_group != "foundation" || var.caller_file == null) : try(
+      can(regex("^arn:aws:iam::${var.aws_account_id}:role/[A-Za-z0-9+=,.@_/-]+$", local.gateway.cloudwatchRoleArn)),
       false
     )
     error_message = "Missing or invalid regional API Gateway CloudWatch Logs role."
@@ -160,21 +169,172 @@ output "environment" {
   precondition {
     condition = var.backend_receipts == null || try(
       local.proof.location.LocationConstraint == null &&
-      can(regex("^[a-f0-9]{64}$", local.proof.owner.id)) &&
-      local.proof.owner.id == local.proof.acl.id &&
+      # Every S3 call is bound to the expected account. Foundation needs
+      # version history, not account-wide ListBuckets or Application access.
+      (var.delivery_group == "foundation" ? local.proof.versioning.Status == "Enabled" : (
+        can(regex("^[a-f0-9]{64}$", local.proof.owner.id)) &&
+        local.proof.owner.id == local.proof.acl.id
+      )) &&
       can(local.encryption[0]) && alltrue([
         for rule in local.encryption : contains(["AES256", "aws:kms"], rule.ApplyServerSideEncryptionByDefault.SSEAlgorithm)
       ]) &&
-      can(local.ownership[0]) && alltrue([
-        for rule in local.ownership : rule.ObjectOwnership == "BucketOwnerEnforced"
-      ]) &&
+      local.ownership == [{ ObjectOwnership = "BucketOwnerEnforced" }] &&
       local.blocks.BlockPublicAcls == true && local.blocks.IgnorePublicAcls == true &&
       local.blocks.BlockPublicPolicy == true && local.blocks.RestrictPublicBuckets == true &&
       local.head.ContentLength > 0 && local.head.ContentLength == floor(local.head.ContentLength) &&
       contains(["AES256", "aws:kms"], local.head.ServerSideEncryption) &&
-      try(local.head.DeleteMarker == false, true) && !can(local.head.Error),
+      (!can(local.head.DeleteMarker) || try(local.head.DeleteMarker == false, false)) && !can(local.head.Error),
       false
     )
-    error_message = "Expected private, owner-enforced encrypted TEST storage in us-east-1 and a nonempty encrypted state."
+    error_message = "Expected private, owner-enforced encrypted TEST storage in us-east-1, a nonempty encrypted state and versioning for Foundation."
+  }
+}
+
+# Only used by the provider-free diagnostic step after a failed init/validate.
+# Do not output input substrings, paths, line numbers or provider text.
+variable "initialization_log" {
+  type    = string
+  default = null
+}
+
+locals {
+  init_encoded = try(filebase64(var.initialization_log), "")
+  init_bytes   = length(local.init_encoded) / 4 * 3 - length(regexall("=", local.init_encoded))
+  init_text    = local.init_bytes > 0 && local.init_bytes <= 65536 ? try(base64decode(local.init_encoded), "") : ""
+  init_labels = {
+    "state lock acquisition failed" = "Error acquiring the state lock"
+    "access denied"                 = "AccessDenied|Access Denied|access denied"
+    "provider installation failed"  = "Failed to install provider"
+    "storage exhausted"             = "no space left on device"
+  }
+  init_matches = [for label, pattern in local.init_labels : label if can(regex(pattern, local.init_text))]
+}
+
+output "initialization_cause" {
+  value = var.initialization_log == null ? null : (
+    length(local.init_matches) == 1 ? local.init_matches[0] : "cause undetermined"
+  )
+}
+
+# These inputs belong to the standalone provider-free checks only. Neither
+# product root supplies them. Never publish a review document or signing key.
+variable "review_dir" {
+  type    = string
+  default = null
+}
+
+variable "release_dir" {
+  type    = string
+  default = null
+}
+
+variable "oidc_dir" {
+  type    = string
+  default = null
+}
+
+variable "reviewed_sha" {
+  type    = string
+  default = null
+}
+
+variable "reviewed_event" {
+  type    = string
+  default = null
+}
+
+locals {
+  reviews = try(jsondecode(file("${var.review_dir}/live-reviews.json")), null)
+  policy  = try(jsondecode(file("${var.review_dir}/live-policy.json")), null)
+  review  = try(one(local.reviews), null)
+  rule    = try(one([for r in local.policy.protection_rules : r if r.type == "required_reviewers"]), null)
+
+  release = {
+    for name in ["item", "live-artifact.json", "live-ci.json", "ci-workflow.json", "live-main.json"] :
+    name => try(jsondecode(file("${var.release_dir}/${name}")), null)
+  }
+  artifact = local.release["live-artifact.json"]
+  branch   = local.release["live-main.json"]
+  ci       = try(one(local.release["live-ci.json"].workflow_runs), null)
+  event    = try(jsondecode(file(var.reviewed_event)), null)
+  run_id   = try(tostring(local.event.workflow_run.id), local.event.inputs.ci_run, null)
+  attempt  = try(tostring(local.event.workflow_run.run_attempt), local.event.inputs.ci_attempt, null)
+
+  issuer    = "https://auth.${var.base_domain}/realms/acq-test"
+  discovery = try(jsondecode(file("${var.oidc_dir}/discovery.json")), null)
+  jwks      = try(jsondecode(file("${var.oidc_dir}/jwks.json")), null)
+}
+
+output "verified_receipts" {
+  value = var.review_dir != null || var.release_dir != null || var.oidc_dir != null ? true : null
+
+  precondition {
+    condition = var.review_dir == null || try(
+      var.environment == "test" &&
+      local.reviews == jsondecode(file("${var.review_dir}/reviews")) &&
+      local.policy == jsondecode(file("${var.review_dir}/environment")) &&
+      local.policy.name == "test" && local.policy.can_admins_bypass == false &&
+      local.policy.deployment_branch_policy.custom_branch_policies == true &&
+      local.rule.prevent_self_review == false &&
+      local.review.state == "approved" &&
+      one(local.review.environments).id == local.policy.id &&
+      one(local.review.environments).name == "test" &&
+      local.policy.id > 0 && local.policy.id == floor(local.policy.id) &&
+      local.review.user.type == "User" &&
+      local.review.user.id > 0 && local.review.user.id == floor(local.review.user.id) &&
+      can(regex("^[A-Za-z0-9-]+$", local.review.user.login)) &&
+      length([for member in local.rule.reviewers : member if (
+        member.type == "User" && member.reviewer.type == "User" &&
+        member.reviewer.id == local.review.user.id && member.reviewer.login == local.review.user.login
+      )]) == 1, false
+    )
+    error_message = "TEST approval is missing, changed or not attributable to an eligible reviewer."
+  }
+
+  precondition {
+    condition = var.release_dir == null || try(
+      var.environment == "test" && var.delivery_group == "application" &&
+      can(regex("^[a-f0-9]{40}$", var.reviewed_sha)) &&
+      local.branch.protected == true && local.branch.commit.sha == var.reviewed_sha &&
+      local.release["live-ci.json"].total_count == 1 &&
+      can(regex("^[1-9][0-9]*$", local.run_id)) && can(regex("^[1-9][0-9]*$", local.attempt)) &&
+      local.ci.id == tonumber(local.run_id) && local.ci.run_attempt == tonumber(local.attempt) &&
+      local.ci.workflow_id == local.release["ci-workflow.json"].id &&
+      local.ci.path == ".github/workflows/ci.yml" && local.ci.event == "push" &&
+      local.ci.repository.id == 1464183820 && local.ci.head_repository.id == 1464183820 &&
+      local.ci.head_branch == "main" && local.ci.head_sha == var.reviewed_sha &&
+      local.ci.status == "completed" && local.ci.conclusion == "success" &&
+      local.artifact == local.release.item && local.artifact.expired == false &&
+      timecmp(local.artifact.expires_at, plantimestamp()) > 0 &&
+      local.artifact.workflow_run.id == local.ci.id &&
+      local.artifact.workflow_run.head_sha == var.reviewed_sha &&
+      local.artifact.name == "bundle-${var.reviewed_sha}-${local.run_id}" &&
+      local.artifact.digest == "sha256:${filesha256("${var.release_dir}/release.zip")}", false
+    )
+    error_message = "TEST protected tip, CI attempt or original release archive is no longer verified."
+  }
+
+  precondition {
+    condition = var.oidc_dir == null || try(
+      var.environment == "test" &&
+      file("${var.oidc_dir}/discovery.status") == "200" &&
+      local.discovery.issuer == local.issuer &&
+      local.discovery.jwks_uri == "${local.issuer}/protocol/openid-connect/certs", false
+    )
+    error_message = "TEST Keycloak discovery must respond directly with HTTP 200 and the pinned issuer and JWKS URI."
+  }
+
+  precondition {
+    condition = var.oidc_dir == null || try(
+      file("${var.oidc_dir}/jwks.status") == "200" &&
+      startswith(jsonencode(local.jwks.keys), "[") &&
+      anytrue([for key in local.jwks.keys : try(
+        key.kty == "RSA" && key.use == "sig" && key.alg == "RS256" &&
+        key.kid == tostring(key.kid) && length(trimspace(key.kid)) > 0 &&
+        key.n == tostring(key.n) && can(regex("^[A-Za-z0-9_-]{342,683}$", key.n)) &&
+        length(key.n) % 4 != 1 && key.e == "AQAB", false
+      )]), false
+    )
+    error_message = "TEST Keycloak JWKS must respond directly with HTTP 200 and a usable RSA signing key."
   }
 }

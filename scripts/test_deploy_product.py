@@ -760,11 +760,27 @@ class ProductGate(unittest.TestCase):
         self.assertNotIn("if", steps[apply])
         self.assertLess(names.index("Inspect existing TEST stack and seal one locked plan"), apply)
         self.assertEqual(names[apply+1:], [
-            "Clear session", "Detach the console assets", "Detach the stack bundle",
+            "Read TEST discovery for oidc",
+            "Read TEST jwks for oidc",
+            "Require verified TEST oidc evidence",
+            "Clear session",
             "Remove private bundle, backend metadata and logs",
             "Report technical success after verified cleanup",
         ])
-        for step in steps[apply+1:-1]:
+        # No links to detach: the exact saved plan and both ZIP checks
+        # consume the original private directory, never a workspace alias.
+        plan = names.index("Inspect existing TEST stack and seal one locked plan")
+        for index in (plan, apply):
+            self.assertEqual(steps[index]["env"]["TF_VAR_delivery_dir"], "${{ runner.temp }}/direct-bundle")
+        for step in steps:
+            self.assertNotIn("ln -s", step.get("run", ""))
+            self.assertNotIn("unlink ", step.get("run", ""))
+        self.assertIn('bundle=$RUNNER_TEMP/direct-bundle/bundle',
+                      steps[names.index("Verify the selected release, both manifests and both ZIPs in the private workspace")]["run"])
+        self.assertIn("WORKSPACE_ID", steps[-2]["env"])
+        for step in steps[apply+1:apply+4]:
+            self.assertNotIn("if", step)
+        for step in steps[apply+4:-1]:
             self.assertTrue(step["if"].startswith("always()"))
         self.assertNotIn("if", steps[-1])  # Default success() gate, not always().
 

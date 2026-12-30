@@ -801,24 +801,7 @@ foundation_ready() {
   aws cloudfront get-distribution --id "$(jq -er .distribution "$work/contract")" |
     jq -e '.Distribution|.Status=="Deployed" and .DistributionConfig.Enabled==true and .DistributionConfig.Aliases.Items==["console."+env.BASE_DOMAIN]'
   keycloak_ready
-  local issuer="https://auth.$BASE_DOMAIN/realms/acq-test"
-  oidc_document "$issuer/.well-known/openid-configuration" |
-    jq -es --arg i "$issuer" 'length==1 and (.[0]|.issuer==$i and .jwks_uri==($i+"/protocol/openid-connect/certs"))'
-  oidc_document "$issuer/protocol/openid-connect/certs" |
-    jq -es '
-      def b64url: type=="string" and test("^[A-Za-z0-9_-]+$") and (length%4!=1);
-      length==1 and (.[0].keys|type=="array" and any(.[];
-        .kty=="RSA" and .use=="sig" and .alg=="RS256" and
-        (.kid|type=="string" and test("\\S")) and
-        (.n|b64url and length>=342) and (.e|b64url and length>=2)))'
-}
-
-oidc_document() {
-  local response
-  response=$(curl -q --silent --proto '=https' --max-redirs 0 --connect-timeout 5 \
-    --max-time 15 --write-out $'\n%{http_code}' "$1") || return 1
-  [[ ${response##*$'\n'} == 200 ]] || return 1
-  printf '%s' "${response%$'\n'*}"
+  # Public OIDC/JWKS checks are separate mandatory workflow steps.
 }
 
 # Read-only exception for the Foundation teardown reviewer; never grant this

@@ -42,6 +42,21 @@ variable "foundation_sha256" {
   }
 }
 
+# Set by the approved job, never a dispatch input. Use the same directory
+# for the sealed plan, verified bundle and private console files.
+variable "delivery_dir" {
+  type     = string
+  nullable = false
+
+  validation {
+    condition = (
+      can(regex("^/([A-Za-z0-9_.-]+/)+direct-bundle$", var.delivery_dir)) &&
+      abspath(var.delivery_dir) == var.delivery_dir
+    )
+    error_message = "Expected the absolute private runner directory for the reviewed release."
+  }
+}
+
 # Default to an invalid policy if the reviewed scope is missing.
 locals {
   protected_instances = {}
