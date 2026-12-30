@@ -40,7 +40,44 @@ and service, the two state objects and histories, and only their own locks
 for deletion. Restrict access to the two Foundation parameters and reviewed
 resources. Never use the historical permission supplement as a bootstrap.
 
-Validate the account-wide API Gateway CloudWatch Logs role in Ohio separately. If unset, an account owner must first review/create a role trusted by apigateway.amazonaws.com with the AWS API Gateway push-to-CloudWatch logs policy and configure the regional account once. Never replace another product's setting. Both workflows stop on absent ARN; presence alone cannot prove effective delivery. No automatic account mutation.
+### One-time regional logging setup
+
+API Gateway logging is shared by **all APIs in this account in us-east-2**.
+Coordinate an exclusive change window with the regional owner. Only when
+the regional setting is unset and the account owner approves, select
+**setup_gateway_logs** in the manual **deploy-foundation** dispatch on
+protected main. The job title shows CREATE REGIONAL LOG ROLE + DEPLOY.
+This is not a dry run: after TEST approval, role assumption and identity
+checks it provisions logging **and continues with the Foundation deployment**.
+Leave the checkbox off on subsequent runs. No application or removal job
+can activate this setup.
+
+The one-time setup uses AWS CLI commands and local Terraform checks before
+the backend is initialized. It creates only AcqSimTestApiGatewayLogsOhio,
+trusted by apigateway.amazonaws.com, and attaches only the AWS-managed
+service-role/AmazonAPIGatewayPushToCloudWatchLogs policy. It rejects a
+taken role name, unexpected caller or existing regional assignment. It
+rechecks the role ID, trust, policy and empty regional setting before
+updating the account, then verifies the assigned ARN. The last read and
+PATCH are not atomic; GitHub concurrency cannot exclude external writers.
+
+The operator must verify effective permissions separately. The pipeline
+never grants privileges to its own deployment role. For the setup window
+only, scope iam:CreateRole, iam:GetRole, iam:ListAttachedRolePolicies and
+iam:PassRole to the single role ARN; restrict the PassRole statement with
+iam:PassedToService = apigateway.amazonaws.com. Restrict iam:AttachRolePolicy
+on that role with iam:PolicyARN equal to
+arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs.
+API Gateway needs apigateway:GET and apigateway:PATCH on
+arn:aws:apigateway:us-east-2::/account. Retain the regional GET for normal
+preflight. A broad managed policy is not proof of the IAM permissions.
+
+The regional role and setting persist outside both Terraform states even
+if deployment fails or TEST is removed. On partial failure, inspect IAM
+and the regional setting privately before doing anything else. Never
+delete or adopt a role on a retry. If the correct ARN is already set, leave
+setup off; otherwise reconcile the incomplete change with the regional
+owner first. A matching readback does not prove end-to-end log delivery.
 
 Before backend initialization, Foundation reads STS and API Gateway with AWS CLI and passes private JSON files to the provider-free target module. After the caller and regional role check, the job rechecks approval and reads the public DNS zone and its own backend metadata. Every Foundation S3 receipt uses the expected bucket owner. Require us-east-1, bucket-owner-enforced ownership, encryption, all four public access blocks, enabled versioning and a nonempty encrypted Foundation state. No account-wide ListBuckets or Application state read is needed for this Foundation preflight. Never bootstrap absent state from this job. Native Terraform init and validate use the same private data directory as the locked plan, with the lockfile read-only. Snapshot checks still run before planning, before applying and after applying. Application checks the same logging rule alongside its storage receipts. A missing or wrong-account role ARN blocks installation. This does not prove that IAM trust and permissions work. An operator can inspect the regional setting with `aws apigateway get-account --profile Demos2024 --region us-east-2 --query cloudwatchRoleArn --output text`. Do not post credentials, logs or state.
 

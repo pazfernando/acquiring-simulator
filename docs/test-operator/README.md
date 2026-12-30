@@ -66,6 +66,9 @@ Review the template and existing permissions. The block substitutes `ACCOUNT_ID`
 
 ## 2. Regional API Gateway logging
 
+> For the split deployment use [one-time Foundation setup](../delivery-groups.md#one-time-regional-logging-setup).
+> The manual procedure below is historical. Do not run it alongside the workflow.
+
 This account setting is **shared by APIs in us-east-2**, beyond this stack. Coordinate with the regional owner first. An existing service-linked role is not this logging role. Before deployment, verify the regional role is set and readable afterwards; never replace an existing shared role. Inspect privately and re-read the setting after any authorized change:
 
 ```bash

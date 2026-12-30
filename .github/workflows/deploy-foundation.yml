@@ -1,6 +1,11 @@
 name: deploy-foundation
 on:
-  workflow_dispatch: null
+  workflow_dispatch:
+    inputs:
+      setup_gateway_logs:
+        description: Create and assign the shared Ohio API Gateway logging role before deploying Foundation (one time, only if unset)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,7 +24,7 @@ jobs:
       target: test
   foundation:
     needs: admission
-    name: TEST Foundation / ${{ github.sha }}
+    name: TEST Foundation / ${{ inputs.setup_gateway_logs && 'CREATE REGIONAL LOG ROLE + DEPLOY' || 'DEPLOY' }} / ${{ github.sha }}
     environment: test
     runs-on: ubuntu-latest
     timeout-minutes: 55
@@ -131,6 +136,9 @@ jobs:
           disable-retry: true
           unset-current-credentials: true
           mask-aws-account-id: true
+      - name: Set up shared Ohio API Gateway logging once
+        if: inputs.setup_gateway_logs == true
+        uses: ./.github/actions/gateway-logs
       - uses: ./.github/actions/backend
       - name: Initialize locked TEST backend
         id: backend_init
