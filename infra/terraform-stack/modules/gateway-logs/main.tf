@@ -17,7 +17,7 @@ locals {
   created = try(jsondecode(file("${local.d}/logging-created.json")).Role, null)
   current = try(jsondecode(file("${local.d}/logging-current.json")).Role, null)
   grants  = try(jsondecode(file("${local.d}/logging-attached.json")), null)
-  name    = "AcqSimTestApiGatewayLogsOhio"
+  name    = "acq-sim-test-apigateway-logs"
   arn     = "arn:aws:iam::650251690024:role/${local.name}"
   policy  = "arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs"
   trust   = jsondecode(file("${path.module}/trust.json"))

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "infra/terraform-stack/modules/gateway-logs"
 ACTION = ROOT / ".github/actions/gateway-logs/action.yml"
 ACCOUNT = "650251690024"
-ROLE = "AcqSimTestApiGatewayLogsOhio"
+ROLE = "acq-sim-test-apigateway-logs"
 ARN = f"arn:aws:iam::{ACCOUNT}:role/{ROLE}"
 POLICY = "arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs"
 

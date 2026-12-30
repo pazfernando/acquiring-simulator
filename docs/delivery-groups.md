@@ -9,7 +9,33 @@
 Every demo bucket must use [SSE-S3 (AES256), ADR 003](ai-sdlc/work-items/WI-ACQ-PROMOTION-001/ADR-003.md).
 Verify both the external backend default and the state objects. If either uses KMS, stop for separate recovery review; do not change existing keys or state.
 
-Keep the existing account, public zone and environment pins (TEST_AWS_ACCOUNT_ID, TEST_AWS_REGION us-east-2, TEST_BASE_DOMAIN, TEST_DNS_ZONE_ID, TEST_TF_STATE_BUCKET and TEST_TF_STATE_REGION us-east-1). Preserve default workspace, owner-enforced private S3, encryption, version history, native .tflock, no lifecycle expiry of state or locks. Require versioning for Foundation and teardown. Both encrypted state objects must exist, including separately initialized empty states with distinct UUID lineages for a clean environment. Do not assume a reported teardown proves either AWS or state is empty.
+Keep the existing account, public zone and environment pins (TEST_AWS_ACCOUNT_ID, TEST_AWS_REGION us-east-2, TEST_BASE_DOMAIN, TEST_DNS_ZONE_ID, TEST_TF_STATE_BUCKET and TEST_TF_STATE_REGION us-east-1). Preserve default workspace, owner-enforced private S3, encryption, version history, native .tflock, no lifecycle expiry of state or locks. Require versioning for Foundation and teardown. Do not assume a reported teardown proves either AWS or state is empty.
+
+### First use of the TEST backend
+
+Do **not** create state files manually. The first approved Foundation job
+checks both state prefixes after identity, logging, DNS and storage checks.
+If both exist, no bootstrap write occurs. Only two unused prefixes and a
+complete clean history allow initialization. The unsuffixed legacy object,
+if present, must be the only version, encrypted with AES256 and have no
+managed instances. It is read privately, never modified or copied. A
+partial pair, conflicting history, lock or inconclusive result cannot
+authorize initialization. A live legacy deployment needs migration below.
+
+Before product init, provider-free Terraform generates two empty local
+states with distinct lineages. S3 PutObject uses If-None-Match: * and
+AES256 on each fixed destination. The action verifies version IDs, ETags,
+encryption and exact contents. This initial pair is the only cross-group
+creation: Application, rechecks, retries during apply and teardown never
+initialize state. The normal encrypted-object and continuity gates still
+run. No extra dispatch, permission grant or operator-side script is needed.
+
+S3 cannot commit both keys atomically. Keep external writers and lifecycle
+deletion disabled. If interrupted, a state may remain: inspect versions
+privately, do not delete, force or auto-repair a partial pair. Complete
+purge of all versions cannot be distinguished from a new namespace using
+S3 history alone. Preserve versions and reconcile physical resources before
+approving first use.
 
 ### Shared TEST role and suffixed state keys — owner decision, 2026-12-30
 
@@ -53,7 +79,7 @@ Leave the checkbox off on subsequent runs. No application or removal job
 can activate this setup.
 
 The one-time setup uses AWS CLI commands and local Terraform checks before
-the backend is initialized. It creates only AcqSimTestApiGatewayLogsOhio,
+the backend is initialized. It creates only acq-sim-test-apigateway-logs,
 trusted by apigateway.amazonaws.com, and attaches only the AWS-managed
 service-role/AmazonAPIGatewayPushToCloudWatchLogs policy. It rejects a
 taken role name, unexpected caller or existing regional assignment. It
@@ -62,12 +88,14 @@ updating the account, then verifies the assigned ARN. The last read and
 PATCH are not atomic; GitHub concurrency cannot exclude external writers.
 
 The operator must verify effective permissions separately. The pipeline
-never grants privileges to its own deployment role. For the setup window
-only, scope iam:CreateRole, iam:GetRole, iam:ListAttachedRolePolicies and
-iam:PassRole to the single role ARN; restrict the PassRole statement with
-iam:PassedToService = apigateway.amazonaws.com. Restrict iam:AttachRolePolicy
-on that role with iam:PolicyARN equal to
-arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs.
+never grants privileges to its own deployment role. The TEST owner keeps
+the existing acq-sim-* IAM role scope. The writer needs iam:CreateRole,
+iam:GetRole and iam:ListAttachedRolePolicies. Include apigateway.amazonaws.com
+in iam:PassedToService for iam:PassRole, and the exact AWS policy ARN
+arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs
+in iam:PolicyARN for the existing attachment statement. The shared wildcard
+permits attachment and detachment across matching roles; the pipeline only
+attaches the logging policy to the exact role above and never detaches it.
 API Gateway needs apigateway:GET and apigateway:PATCH on
 arn:aws:apigateway:us-east-2::/account. Retain the regional GET for normal
 preflight. A broad managed policy is not proof of the IAM permissions.
@@ -79,7 +107,7 @@ delete or adopt a role on a retry. If the correct ARN is already set, leave
 setup off; otherwise reconcile the incomplete change with the regional
 owner first. A matching readback does not prove end-to-end log delivery.
 
-Before backend initialization, Foundation reads STS and API Gateway with AWS CLI and passes private JSON files to the provider-free target module. After the caller and regional role check, the job rechecks approval and reads the public DNS zone and its own backend metadata. Every Foundation S3 receipt uses the expected bucket owner. Require us-east-1, bucket-owner-enforced ownership, encryption, all four public access blocks, enabled versioning and a nonempty encrypted Foundation state. No account-wide ListBuckets or Application state read is needed for this Foundation preflight. Never bootstrap absent state from this job. Native Terraform init and validate use the same private data directory as the locked plan, with the lockfile read-only. Snapshot checks still run before planning, before applying and after applying. Application checks the same logging rule alongside its storage receipts. A missing or wrong-account role ARN blocks installation. This does not prove that IAM trust and permissions work. An operator can inspect the regional setting with `aws apigateway get-account --profile Demos2024 --region us-east-2 --query cloudwatchRoleArn --output text`. Do not post credentials, logs or state.
+Before backend initialization, Foundation reads STS and API Gateway with AWS CLI and passes private JSON files to the provider-free target module. After the caller and regional role check, the job rechecks approval and reads the public DNS zone and its own backend metadata. Every Foundation S3 receipt uses the expected bucket owner. Require us-east-1, bucket-owner-enforced ownership, encryption, all four public access blocks, enabled versioning and a nonempty encrypted Foundation state. The initial Foundation entry inspects both prefixes as described above. It reads Application state contents only to verify its own new empty write. Later preflights require existing state. Native Terraform init and validate use the same private data directory as the locked plan, with the lockfile read-only. Snapshot checks still run before planning, before applying and after applying. Application checks the same logging rule alongside its storage receipts. A missing or wrong-account role ARN blocks installation. This does not prove that IAM trust and permissions work. An operator can inspect the regional setting with `aws apigateway get-account --profile Demos2024 --region us-east-2 --query cloudwatchRoleArn --output text`. Do not post credentials, logs or state.
 
 Application alone consumes the reviewed release from the runner's private direct-bundle directory. No artifact symlinks in the checkout. For the offline direct_bundle fixture, set TF_VAR_delivery_dir to the absolute directory ending in /direct-bundle that contains bundle/ and assets/ from the same synthetic build as TF_VAR_candidate. For the offline Application root test also stage synthetic discovery.json and jwks.json with the pinned TEST issuer, JWKS URI and a synthetic RSA signing key, plus discovery.status and jwks.status containing exactly the three ASCII bytes 200. Never use runner paths as dispatch inputs. Installation compares extracted assets to source; destroy reads console-ui/ from the verified private archive and must not publish assets.
 

@@ -17,13 +17,13 @@ runs:
       run: terraform -chdir=infra/terraform-stack/modules/gateway-logs plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/logging-create.log" 2>&1
     - name: Create a dedicated service role without adopting existing roles
       shell: bash
-      run: aws iam create-role --role-name AcqSimTestApiGatewayLogsOhio --assume-role-policy-document file://infra/terraform-stack/modules/gateway-logs/trust.json --output json > "$RUNNER_TEMP/direct-bundle/logging-created.json" 2> "$RUNNER_TEMP/direct-bundle/logging-created.err"
+      run: aws iam create-role --role-name acq-sim-test-apigateway-logs --assume-role-policy-document file://infra/terraform-stack/modules/gateway-logs/trust.json --output json > "$RUNNER_TEMP/direct-bundle/logging-created.json" 2> "$RUNNER_TEMP/direct-bundle/logging-created.err"
     - name: Wait for IAM visibility
       shell: bash
-      run: aws iam wait role-exists --role-name AcqSimTestApiGatewayLogsOhio > "$RUNNER_TEMP/direct-bundle/logging-wait.log" 2>&1
+      run: aws iam wait role-exists --role-name acq-sim-test-apigateway-logs > "$RUNNER_TEMP/direct-bundle/logging-wait.log" 2>&1
     - name: Read the new role and trust
       shell: bash
-      run: aws iam get-role --role-name AcqSimTestApiGatewayLogsOhio --output json > "$RUNNER_TEMP/direct-bundle/logging-current.json" 2> "$RUNNER_TEMP/direct-bundle/logging-current.err"
+      run: aws iam get-role --role-name acq-sim-test-apigateway-logs --output json > "$RUNNER_TEMP/direct-bundle/logging-current.json" 2> "$RUNNER_TEMP/direct-bundle/logging-current.err"
     - name: Verify regional logging before policy attachment
       env:
         TF_VAR_phase: attach
@@ -32,16 +32,16 @@ runs:
       run: terraform -chdir=infra/terraform-stack/modules/gateway-logs plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/logging-attach.log" 2>&1
     - name: Attach only the AWS logging policy
       shell: bash
-      run: aws iam attach-role-policy --role-name AcqSimTestApiGatewayLogsOhio --policy-arn arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs > "$RUNNER_TEMP/direct-bundle/logging-attachment.log" 2>&1
+      run: aws iam attach-role-policy --role-name acq-sim-test-apigateway-logs --policy-arn arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs > "$RUNNER_TEMP/direct-bundle/logging-attachment.log" 2>&1
     - name: Allow IAM propagation
       shell: bash
       run: sleep 15
     - name: Read attached policies
       shell: bash
-      run: aws iam list-attached-role-policies --role-name AcqSimTestApiGatewayLogsOhio --output json > "$RUNNER_TEMP/direct-bundle/logging-attached.json" 2> "$RUNNER_TEMP/direct-bundle/logging-attached.err"
+      run: aws iam list-attached-role-policies --role-name acq-sim-test-apigateway-logs --output json > "$RUNNER_TEMP/direct-bundle/logging-attached.json" 2> "$RUNNER_TEMP/direct-bundle/logging-attached.err"
     - name: Recheck the same IAM role
       shell: bash
-      run: aws iam get-role --role-name AcqSimTestApiGatewayLogsOhio --output json > "$RUNNER_TEMP/direct-bundle/logging-current.json" 2> "$RUNNER_TEMP/direct-bundle/logging-current.err"
+      run: aws iam get-role --role-name acq-sim-test-apigateway-logs --output json > "$RUNNER_TEMP/direct-bundle/logging-current.json" 2> "$RUNNER_TEMP/direct-bundle/logging-current.err"
     - name: Refuse a concurrent regional assignment
       shell: bash
       run: aws apigateway get-account --region us-east-2 --output json > "$RUNNER_TEMP/direct-bundle/logging-gateway.json" 2> "$RUNNER_TEMP/direct-bundle/logging-gateway.err"
@@ -53,7 +53,7 @@ runs:
       run: terraform -chdir=infra/terraform-stack/modules/gateway-logs plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/logging-bind.log" 2>&1
     - name: Assign API Gateway logging in Ohio
       shell: bash
-      run: aws apigateway update-account --region us-east-2 --patch-operations "op=replace,path=/cloudwatchRoleArn,value=arn:aws:iam::650251690024:role/AcqSimTestApiGatewayLogsOhio" > "$RUNNER_TEMP/direct-bundle/logging-update.log" 2>&1
+      run: aws apigateway update-account --region us-east-2 --patch-operations "op=replace,path=/cloudwatchRoleArn,value=arn:aws:iam::650251690024:role/acq-sim-test-apigateway-logs" > "$RUNNER_TEMP/direct-bundle/logging-update.log" 2>&1
     - name: Read back regional logging
       shell: bash
       run: aws apigateway get-account --region us-east-2 --output json > "$RUNNER_TEMP/direct-bundle/logging-gateway.json" 2> "$RUNNER_TEMP/direct-bundle/logging-gateway.err"

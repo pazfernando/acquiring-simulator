@@ -140,6 +140,8 @@ jobs:
         if: inputs.setup_gateway_logs == true
         uses: ./.github/actions/gateway-logs
       - uses: ./.github/actions/backend
+        with:
+          initial_foundation: 'yes'
       - name: Initialize locked TEST backend
         id: backend_init
         working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}

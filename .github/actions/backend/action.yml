@@ -1,5 +1,9 @@
 name: backend
-description: Read and validate identity, logging, zone and storage before any backend access
+description: Validate identity, logging, zone and storage before Terraform backend access
+inputs:
+  initial_foundation:
+    description: Check for a first installation before the first Foundation init only
+    default: 'no'
 runs:
   using: composite
   steps:
@@ -40,6 +44,9 @@ runs:
     - name: Read state object ownership controls
       run: aws s3api get-bucket-ownership-controls --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json > "$RUNNER_TEMP/direct-bundle/own.json" 2>/dev/null
       shell: bash
+    - name: Initialize a pristine TEST state pair only on approved Foundation entry
+      if: inputs.initial_foundation == 'yes' && env.OPERATION == 'foundation' && env.DELIVERY_GROUP == 'foundation'
+      uses: ./.github/actions/initial-states
     - name: Require existing TEST state metadata
       run: aws s3api head-object --region "$TF_STATE_REGION" --bucket "$TF_STATE_BUCKET" --expected-bucket-owner "$AWS_ACCOUNT_ID" --key "$TF_STATE_KEY" --output json > "$RUNNER_TEMP/direct-bundle/head.json" 2>/dev/null
       shell: bash

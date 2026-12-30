@@ -66,6 +66,13 @@ variable "backend_receipts" {
   default = null
 }
 
+# Additional bucket-only preflight. The normal backend gate still requires
+# the actual encrypted object after bootstrap, before every init and apply.
+variable "initial_storage_check" {
+  type    = bool
+  default = false
+}
+
 locals {
   caller       = try(jsondecode(file(var.caller_file)), null)
   gateway_path = var.backend_receipts == null ? var.gateway_file : "${var.backend_receipts}/gateway.json"
@@ -180,9 +187,13 @@ output "environment" {
       local.ownership == [{ ObjectOwnership = "BucketOwnerEnforced" }] &&
       local.blocks.BlockPublicAcls == true && local.blocks.IgnorePublicAcls == true &&
       local.blocks.BlockPublicPolicy == true && local.blocks.RestrictPublicBuckets == true &&
-      local.head.ContentLength > 0 && local.head.ContentLength == floor(local.head.ContentLength) &&
-      local.head.ServerSideEncryption == "AES256" &&
-      (!can(local.head.DeleteMarker) || try(local.head.DeleteMarker == false, false)) && !can(local.head.Error),
+      (var.initial_storage_check ? (
+        var.environment == "test" && var.delivery_group == "foundation" && var.caller_file != null
+        ) : (
+        local.head.ContentLength > 0 && local.head.ContentLength == floor(local.head.ContentLength) &&
+        local.head.ServerSideEncryption == "AES256" &&
+        (!can(local.head.DeleteMarker) || try(local.head.DeleteMarker == false, false)) && !can(local.head.Error)
+      )),
       false
     )
     error_message = "Expected private, owner-enforced SSE-S3 (AES256) TEST storage in us-east-1, a nonempty SSE-S3 state and versioning for Foundation."
