@@ -1,10 +1,12 @@
 """Offline delivery-routing tests; no actual GitHub, AWS or provider calls."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from zipfile import ZipFile
 
 import yaml
 
@@ -17,6 +19,60 @@ def workflow(name):
 
 
 class EnvironmentDelivery(unittest.TestCase):
+    def test_release_archive_readback(self):
+        steps = workflow("ci")["jobs"]["release-artifact"]["steps"]
+        archive = next(s["run"] for s in steps if s.get("id") == "archive")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        bundle = root / "candidate-output"
+        manifest = "release-manifest.json"
+        with ZipFile(root / "bundle.zip", "w") as z:
+            for name in [manifest, "console/console.zip", "console/artifact-manifest.json",
+                         "lambda/lambda.zip", "lambda/artifact-manifest.json"]:
+                path = bundle / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name)
+                z.write(path, name)
+        digest = hashlib.sha256((root / "bundle.zip").read_bytes()).hexdigest()
+        mock = r"""
+sleep() { echo "$1" >> delays; }
+gh() {
+  echo "$*" >> requests
+  if (( failures > 0 )); then
+    failures=$((failures - 1))
+    echo 'partial response'
+    echo "gh: Request failed (HTTP $status)" >&2
+    return 1
+  fi
+  cat "$GITHUB_WORKSPACE/bundle.zip"
+}
+"""
+        def check(failures, delays, success, status=404, reuse=False, corrupt=False):
+            tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            output = tmp / "output"
+            (tmp / "delays").touch()
+            env = dict(PATH=os.environ["PATH"], RUNNER_TEMP=str(tmp), GITHUB_WORKSPACE=str(root),
+                       GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY="fixture/repo",
+                       failures=str(failures), status=str(status), EXISTING="105" if reuse else "absent",
+                       DIGEST="sha256:" + digest if reuse else "", UPLOADED_ID="" if reuse else "105",
+                       UPLOADED_DIGEST="" if reuse else ("0"*64 if corrupt else digest),
+                       MANIFEST="" if reuse else hashlib.sha256((bundle / manifest).read_bytes()).hexdigest())
+            result = subprocess.run(["bash", "-c", mock + archive], env=env, cwd=tmp,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+            self.assertEqual((tmp / "delays").read_text().split(), delays.split())
+            self.assertEqual((tmp / "requests").read_text().splitlines(),
+                             ["api repos/fixture/repo/actions/artifacts/105/zip"] * (1 + len(delays.split())))
+            if success:
+                self.assertIn("digest=sha256:" + digest, output.read_text())
+            else:
+                self.assertFalse(output.exists())
+        check(0, "", True)
+        check(3, "5 10 15", True)
+        check(4, "5 10 15", False)
+        check(1, "", False, status=403)
+        check(1, "", False, reuse=True)
+        check(1, "5", False, corrupt=True)
+
     def test_shared_graph_and_disabled_prod(self):
         graph = workflow("deploy-environment")
         self.assertEqual(set(graph[True]), {"workflow_call"})
