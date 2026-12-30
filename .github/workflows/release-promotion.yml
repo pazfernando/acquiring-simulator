@@ -113,7 +113,7 @@ jobs:
           jq -e --arg sha "$commit" '
             (.status == "ahead" or .status == "identical")
             and .merge_base_commit.sha == $sha' compare.json > /dev/null
-          for control in release-promotion.yml terraform.yml terraform-checks.yml; do
+          for control in release-promotion.yml deploy-environment.yml deploy-foundation.yml terraform.yml terraform-checks.yml; do
             main_blob=$(gh api "$repo/contents/.github/workflows/$control?ref=main" | jq -er 'select(.type == "file") | .sha | select(type == "string")')
             tag_blob=$(gh api "$repo/contents/.github/workflows/$control?ref=$commit" | jq -er 'select(.type == "file") | .sha | select(type == "string")')
             [[ $main_blob =~ ^[a-f0-9]{40}$ && $main_blob == "$tag_blob" ]]
@@ -329,7 +329,7 @@ jobs:
       actions: read
       deployments: read
       id-token: write
-    uses: ./.github/workflows/terraform.yml
+    uses: ./.github/workflows/deploy-environment.yml
     with:
       target: prod
       sha: ${{ needs.candidate.outputs.sha }}

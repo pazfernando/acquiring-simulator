@@ -46,7 +46,8 @@ output "fields" {
       anytrue([for j in h.jobs : j.name == "candidate" && contains(["success", "failure"], j.conclusion)])) &&
       alltrue([for j in h.jobs : strcontains(j.name, "TEST INSTALL (PLAN + APPLY") ?
         j.conclusion == "skipped" && length(try(j.steps, [])) == 0 :
-      (j.name == "candidate" || j.conclusion == "skipped" || startswith(j.name, "infrastructure / admission") || startswith(j.name, "infrastructure / static"))])
+        (j.name == "candidate" || j.conclusion == "skipped" || startswith(j.name, "infrastructure / application / admission") ||
+      startswith(j.name, "infrastructure / foundation / admission") || startswith(j.name, "infrastructure / admission") || startswith(j.name, "infrastructure / static"))])
     ]), false)
     error_message = "Earlier writer approval or possible effects require reconciliation."
   }

@@ -12,7 +12,7 @@ name: ci
 # A newer PR revision cancels older checks. Main writers finish or leave a
 # reconciliation marker; queued jobs recheck the protected main revision.
 #
-# CI publishes candidates only. Deploy TEST through deploy-product.
+# CI publishes candidates only. deploy-test (deploy-product.yml) owns TEST delivery.
 
 on:
   pull_request:
@@ -30,6 +30,9 @@ concurrency:
 jobs:
   delivery-scope:
     name: Delivery scope
+    permissions:
+      contents: read
+      actions: read
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -41,7 +44,8 @@ jobs:
       - id: scope
         env:
           BEFORE: ${{ github.event.before }}
-        run: bash scripts/delivery-scope.sh push "$BEFORE" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/delivery-scope.sh delivery "$BEFORE" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
       - name: Application changed
         if: steps.scope.outputs.application == 'true'
         run: echo application

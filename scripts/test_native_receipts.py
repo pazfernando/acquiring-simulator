@@ -61,7 +61,7 @@ class Receipts(unittest.TestCase):
                    GITHUB_EVENT_PATH=str(self.d/"runner event.json"), TF_VAR_trusted="true",
                    TF_VAR_workflow_ref="pazfernando/acquiring-simulator/.github/workflows/deploy-product.yml@refs/heads/main")
         for event, payload, selected in [
-            ("workflow_run", dict(workflow_run=ci), "false"),
+            ("workflow_run", dict(workflow_run=ci), "true"),
             ("workflow_dispatch", dict(inputs=dict(ci_run="23", ci_attempt="2")), "true"),
         ]:
             env["TF_VAR_event"] = event

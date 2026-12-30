@@ -27,7 +27,7 @@ export JAVA_HOME="$HOME/.local/opt/jdk-25"
 
 [Editable TEST diagram](architecture/operation-a-test.mmd) · intended topology, not deployment evidence. All TEST AWS access is through protected GitHub Actions with the existing OIDC role. The direct SAM example below is a separate harness, never a TEST setup path.
 
-**Hosted execution requires separate authorization.** Successful protected `main` push CI starts serialized `deploy-product.yml` automatically. One eligible human reviewer, possibly the initiator, must explicitly approve **INSTALL** in `test` before OIDC or planning. This permits real changes; never reuse preview consent.
+**Hosted execution requires separate authorization.** Successful protected `main` push CI starts **deploy-test** (`deploy-product.yml`) automatically. [The shared orchestrator](delivery-groups.md#release) serializes the selected groups, Foundation before Application. An eligible reviewer, possibly the initiator, must explicitly approve **each selected group** in `test` before its OIDC or planning. This permits real changes; never reuse preview consent.
 
 TEST INSTALL uses the shared `github-oidc` role without an IAM isolation audit. Native concurrency covers cooperating jobs only. Cross-target denial and exclusive writes are unverified. PROD and teardown readiness are independent of INSTALL.
 

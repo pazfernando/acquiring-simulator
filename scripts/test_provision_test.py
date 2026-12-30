@@ -886,10 +886,10 @@ class CandidateFixture:
 class FoundationDispatch(WriterFixture, unittest.TestCase):
     group = "foundation"
 
-    def test_manual_only_and_distinct_writer(self):
+    def test_callable_only_and_distinct_writer(self):
         import yaml
         doc = yaml.safe_load((Path(__file__).resolve().parents[1]/".github/workflows/deploy-foundation.yml").read_text())
-        self.assertEqual(set(doc[True]), {"workflow_dispatch"})
+        self.assertEqual(set(doc[True]), {"workflow_call"})
         job = doc["jobs"]["foundation"]
         self.assertEqual(job["needs"], "admission")
         self.assertEqual(job["env"]["TF_VAR_delivery_group"], self.group)

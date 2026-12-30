@@ -21,7 +21,13 @@ class GatewayLogs(unittest.TestCase):
     def test_only_approved_foundation_can_request_setup(self):
         path = ROOT / ".github/workflows/deploy-foundation.yml"
         workflow = yaml.safe_load(path.read_text())
-        option = workflow[True]["workflow_dispatch"]["inputs"]["setup_gateway_logs"]
+        option = workflow[True]["workflow_call"]["inputs"]["setup_gateway_logs"]
+        entry = yaml.safe_load((path.parent/"deploy-product.yml").read_text())
+        manual = entry[True]["workflow_dispatch"]["inputs"]["setup_gateway_logs"]
+        self.assertEqual(manual["type"], "boolean")
+        self.assertIs(manual["default"], False)
+        self.assertEqual(entry["jobs"]["infrastructure"]["with"]["setup_gateway_logs"],
+                         "${{ github.event_name == 'workflow_dispatch' && inputs.setup_gateway_logs }}")
         self.assertEqual(option["type"], "boolean")
         self.assertIs(option["default"], False)
         job = workflow["jobs"]["foundation"]

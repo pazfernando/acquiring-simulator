@@ -270,6 +270,14 @@ terraform() { probe; }
                         [review | dict(user=initiator)], [review | dict(user=user | dict(id=8))],
                         [review | dict(environments=[dict(id=12, name="prod")])]):
             check("review", "TEST approval", reviews=reviews, **{"live-reviews.json": reviews})
+        env["TF_VAR_foundation_first"] = "true"
+        paired = [review | dict(comment="Foundation"), review | dict(comment="Application")]
+        check("review", reviews=paired, **{"live-reviews.json": paired})
+        for records in ([review], paired + [review], [review, review | dict(state="rejected")],
+                        [review | dict(user=initiator), review],
+                        [review, review | dict(environments=[dict(id=13, name="prod")])]):
+            check("review", "TEST approval", reviews=records, **{"live-reviews.json": records})
+        env.pop("TF_VAR_foundation_first")
         check("review", "TEST approval", **{"live-policy.json": policy | dict(can_admins_bypass=True)})
         check("review", "TEST approval", **{"live-reviews.json": [review | dict(comment="changed")]})
         for changes in ({"release.zip": "other"}, {"live-main.json": dict(protected=False, commit=dict(sha=self.sha))},

@@ -287,7 +287,7 @@ class AdmissionPolicy(unittest.TestCase):
             shutil.copy(ROOT / MODULE / "main.tf", root)
 
             def check(allowed, op="foundation", group="foundation", *, change=None, **params):
-                path = ".github/workflows/" + ("deploy-foundation.yml" if op == "foundation" else "teardown.yml")
+                path = ".github/workflows/" + ("deploy-product.yml" if op == "foundation" else "teardown.yml")
                 proof = dict(base,
                              run=dict(id=123, run_attempt=1, head_sha=sha, status="in_progress", workflow_id=34,
                                       created_at=at(-20), path=path, repository=repo,
@@ -304,7 +304,7 @@ class AdmissionPolicy(unittest.TestCase):
                     (root / f"admission-{name}.json").write_text(json.dumps(obj))
                 inputs = dict(receipts=tmp, revision=sha, policy_commit=sha, run_id="123", attempt="1",
                               event="workflow_dispatch", target="test", selected_keys="true", flat_keys="false",
-                              delivery_group=group, operation=op,
+                              delivery_group=group, operation=op, trigger_run="42", trigger_attempt="2",
                               workflow_ref="pazfernando/acquiring-simulator/"+path+"@refs/heads/main",
                               confirmation="" if op == "foundation" else f"DELETE test {group} ALL DATA NO NEW BACKUPS")
                 env = dict(PATH=os.environ["PATH"], RUNNER_TEMP=tmp, CHECKPOINT_DISABLE="1")
@@ -318,6 +318,11 @@ class AdmissionPolicy(unittest.TestCase):
                     self.assertIn("Module output value precondition failed", log)
 
             check(True)
+            check(True, event="workflow_run", change=lambda d: d["run"].update(event="workflow_run"))
+            check(False, trigger_run="43")
+            check(False, trigger_attempt="1")
+            check(False, "teardown", event="workflow_run", change=lambda d: d["run"].update(event="workflow_run"))
+            check(False, workflow_ref="pazfernando/acquiring-simulator/.github/workflows/deploy-foundation.yml@refs/heads/main")
             check(True, "teardown", "foundation")
             check(True, "teardown", "application")
             for group in ("foundation", "application"):
