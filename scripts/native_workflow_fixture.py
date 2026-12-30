@@ -13,11 +13,29 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def steps_for(file, job):
-    return yaml.safe_load((ROOT / f".github/workflows/{file}.yml").read_text())["jobs"][job]["steps"]
+    steps = yaml.safe_load((ROOT / f".github/workflows/{file}.yml").read_text())["jobs"][job]["steps"]
+    return writer_steps(steps)
 
 
 def composite(name):
     return yaml.safe_load((ROOT / f".github/actions/{name}/action.yml").read_text())["runs"]["steps"]
+
+
+def writer_steps(steps):
+    """Expand the shared install on its selected path, preserving the actual bindings."""
+    result = []
+    for step in steps:
+        if step.get("uses") != "./.github/actions/foundation-install":
+            result.append(step)
+            continue
+        for part in composite("foundation-install"):
+            for section in ("env", "with"):
+                for key, value in part.get(section, {}).items():
+                    for name, binding in step["with"].items():
+                        if value == "${{ inputs." + name + " }}":
+                            part[section][key] = binding
+            result.append(part)
+    return result
 
 
 class WriterFixture:

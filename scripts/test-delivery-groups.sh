@@ -286,10 +286,17 @@ import yaml
 teardown=(workflows/'teardown.yml').read_text()
 backend=Path('.github/actions/backend/action.yml').read_text()
 assert backend.index("aws route53 get-hosted-zone") < backend.index('backend_receipts=')
-for w,job,group in [(foundation,'foundation','foundation'),(writer,'plan','application'),(teardown,'remove','${{ inputs.group }}')]:
+import sys
+sys.path.insert(0, 'scripts')
+from native_workflow_fixture import writer_steps
+for w,job,group in [(foundation,'foundation','foundation'),(foundation,'setup','foundation'),(writer,'plan','application'),(teardown,'remove','${{ inputs.group }}')]:
     spec=yaml.safe_load(w)['jobs'][job]
     assert spec['environment']=='test' and spec['permissions']['id-token']=='write'
-    assert spec['needs']=='admission'
+    assert spec['needs']==(['admission','foundation'] if job=='setup' else 'admission')
+    if group=='foundation':
+        steps=writer_steps(spec['steps'])
+        w='\n'.join(' '.join(s.get(k,'') for k in ('name','uses','run')) for s in steps)
+        assert all('continue-on-error' not in s for s in steps)
     e=spec['env']
     assert e['TF_VAR_delivery_group']==e['DELIVERY_GROUP']==group
     assert e['TF_VAR_environment']=='test'
@@ -304,11 +311,16 @@ for w,job,group in [(foundation,'foundation','foundation'),(writer,'plan','appli
     assert w.index("Verify target")<w.index("aws-actions/configure-aws-credentials@")<w.index("./.github/actions/backend")<w.index("terraform init -input=false -lockfile=readonly")
     assert w.count('./.github/actions/authority')==2 and w.count('./.github/actions/snapshot')==3
     assert w.index("Create one locked plan")<w.index("Seal approved plan")<w.rindex("./.github/actions/authority")<w.index("Verify exact plan seal")<w.index("terraform apply -json")<w.index("Remove private bundle")<w.index("Report verified result")
-    assert spec['steps'][-1]['name']=='Report verified result' and 'if' not in spec['steps'][-1]
+    report=spec['steps'][-1]
+    assert report['name']=='Report verified result'
+    if group=='foundation':
+        assert report['if']=="success() && steps.ready.outputs.sha == github.sha"
+    else:
+        assert 'if' not in report
     assert 'review-backend.tfbackend' not in w and 'TF_VAR_state_key=%s' not in w
     assert ('TF_VAR_teardown_confirmation' in w)==(job=='remove')
     assert ('sparse-checkout' in w)==(job=='remove')
-    assert ('./.github/actions/release' in w)==(job!='foundation')
+    assert ('./.github/actions/release' in w)==(group!='foundation')
 for w in [foundation,writer,product,teardown,*[p.read_text() for p in Path('.github/actions').glob('*/action.yml')]]:
     assert 'scripts/' not in w and 'ln -s' not in w
     assert not re.search(r'run: [|>]',w)
@@ -323,7 +335,7 @@ assert "sed -" not in teardown and "prevent_destroy" not in teardown
 assert "TF_VAR_candidate: ${{ inputs.candidate }}" in writer
 entry=yaml.safe_load(product)['jobs']['infrastructure']
 assert entry['needs']=='candidate' and entry['uses']=='./.github/workflows/deploy-environment.yml'
-assert entry['with']['target']=='test' and set(entry['with'])=={'target','sha','candidate','foundation','application','setup_gateway_logs'}
+assert entry['with']['target']=='test' and set(entry['with'])=={'target','sha','candidate','foundation','application'}
 graph=yaml.safe_load((workflows/'deploy-environment.yml').read_text())['jobs']
 assert graph['foundation']['uses']=='./.github/workflows/deploy-foundation.yml'
 assert graph['application']['uses']=='./.github/workflows/terraform.yml'

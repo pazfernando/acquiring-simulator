@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 import yaml
+from native_workflow_fixture import writer_steps
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = ROOT / "infra/terraform-stack/modules"
@@ -155,11 +156,12 @@ class Receipts(unittest.TestCase):
             self.verify("foundation-check","verify",reason)
 
     def test_writer_order(self):
-        for filename,job in [("deploy-foundation","foundation"),("terraform","plan"),("teardown","remove")]:
+        for filename,job in [("deploy-foundation","foundation"),("deploy-foundation","setup"),
+                             ("terraform","plan"),("teardown","remove")]:
             workflow=yaml.safe_load((ROOT/".github/workflows"/(filename+".yml")).read_text())
             writer=workflow["jobs"][job]
             self.assertEqual(writer["environment"],"test")
-            steps=writer["steps"]
+            steps=writer_steps(writer["steps"])
             def indices(pattern):
                 return [i for i,s in enumerate(steps) if pattern in s.get("run",s.get("uses",""))]
             plan,=indices("terraform plan -refresh") or indices("terraform plan -destroy")

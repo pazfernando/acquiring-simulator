@@ -3,10 +3,6 @@ name: deploy-test
 on:
   workflow_dispatch:
     inputs:
-      setup_gateway_logs:
-        description: One-time regional setup during the approved Foundation job (only if unset)
-        type: boolean
-        default: false
       ci_run:
         description: Successful main push CI run to resume at the current protected tip
         required: true
@@ -142,4 +138,3 @@ jobs:
       candidate: ${{ needs.candidate.outputs.candidate }}
       foundation: ${{ needs.candidate.outputs.foundation == 'true' }}
       application: ${{ needs.candidate.outputs.application == 'true' }}
-      setup_gateway_logs: ${{ github.event_name == 'workflow_dispatch' && inputs.setup_gateway_logs }}

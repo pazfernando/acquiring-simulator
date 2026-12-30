@@ -18,16 +18,60 @@ POLICY = "arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchL
 
 
 class GatewayLogs(unittest.TestCase):
-    def test_optional_hold_is_before_approval_and_never_enables_setup(self):
-        jobs = yaml.safe_load((ROOT / ".github/workflows/deploy-foundation.yml").read_text())["jobs"]
-        writer = jobs["foundation"]
-        self.assertEqual(writer["if"], (
+    def test_automatic_probe_and_separate_approval(self):
+        workflows = ROOT / ".github/workflows"
+        flow = yaml.safe_load((workflows / "deploy-foundation.yml").read_text())
+        self.assertNotIn("inputs", flow[True]["workflow_call"])
+        for name in ("deploy-product", "deploy-environment", "deploy-foundation"):
+            source = (workflows / (name + ".yml")).read_text()
+            self.assertNotIn("TEST_HOLD_FOR_GATEWAY_SETUP", source)
+            self.assertNotIn("setup_gateway_logs", source)
+        first = flow["jobs"]["foundation"]
+        self.assertEqual(first["needs"], "admission")
+        self.assertEqual(first["if"], (
             "github.repository == 'pazfernando/acquiring-simulator' && github.repository_id == '1464183820' && "
             "github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected && "
-            "github.run_attempt == 1 && (github.event_name != 'workflow_run' || vars.TEST_HOLD_FOR_GATEWAY_SETUP != 'true')"))
-        self.assertIn("HELD FOR MANUAL GATEWAY SETUP", writer["name"])
-        self.assertEqual(writer["outputs"]["ready"], "${{ steps.ready.outputs.sha }}")
-        self.assertNotIn("TEST_HOLD_FOR_GATEWAY_SETUP", str(writer["steps"]))
+            "github.run_attempt == 1 && needs.admission.outputs.main == github.sha"))
+        self.assertEqual(first["outputs"]["logging"], "${{ steps.probe.outputs.status }}")
+        calls = [s.get("uses", "") for s in first["steps"]]
+        self.assertNotIn("./.github/actions/gateway-logs", calls)
+        probe = calls.index("./.github/actions/gateway-probe")
+        self.assertIn("aws-actions/configure-aws-credentials@", calls[probe-1])
+        self.assertEqual(first["steps"][probe]["id"], "probe")
+        self.assertNotIn("if", first["steps"][probe])
+        install = calls.index("./.github/actions/foundation-install")
+        self.assertLess(probe, install)
+        self.assertEqual(first["steps"][install]["if"], "steps.probe.outputs.status == 'configured'")
+        self.assertNotIn("./.github/actions/backend", calls)
+        setup = flow["jobs"]["setup"]
+        self.assertEqual(setup["needs"], ["admission", "foundation"])
+        self.assertEqual(setup["if"], (
+            "needs.foundation.result == 'success' && needs.foundation.outputs.logging == 'missing' && "
+            "needs.foundation.outputs.ready == '' && needs.admission.outputs.main == github.sha && github.run_attempt == 1"))
+        self.assertIn("CREATE SHARED API GATEWAY LOG ROLE IN us-east-2", setup["name"])
+        self.assertEqual(setup["env"], first["env"])
+        self.assertEqual(setup["permissions"], first["permissions"])
+        self.assertEqual(setup["steps"][0]["run"], 'echo "TF_VAR_gateway_setup=true" >> "$GITHUB_ENV"')
+        for job in (first, setup):
+            self.assertEqual(job["environment"], "test")
+            self.assertEqual(job["outputs"]["ready"], "${{ steps.ready.outputs.sha }}")
+            steps = job["steps"]
+            ready, = [s for s in steps if s.get("id") == "ready"]
+            self.assertEqual(ready["if"], "success() && steps.install.outcome == 'success'")
+            self.assertLess(next(i for i,s in enumerate(steps) if s.get("name") == "Verify cleanup"),
+                            steps.index(ready))
+            install, = [s for s in steps if s.get("uses") == "./.github/actions/foundation-install"]
+            self.assertEqual(install["id"], "install")
+            self.assertEqual(install["with"]["digest"], "${{ steps.source.outputs.digest }}")
+            self.assertNotIn("continue-on-error", install)
+        outputs = flow[True]["workflow_call"]["outputs"]
+        self.assertEqual(outputs["ready"]["value"], "${{ jobs.foundation.outputs.ready || jobs.setup.outputs.ready }}")
+        self.assertEqual(outputs["gateway_setup"]["value"], "${{ jobs.setup.outputs.ready != '' }}")
+        app = yaml.safe_load((workflows / "deploy-environment.yml").read_text())["jobs"]["application"]
+        self.assertEqual(app["with"]["gateway_setup"],
+                         "${{ inputs.foundation && needs.foundation.outputs.gateway_setup == 'true' }}")
+        product = yaml.safe_load((workflows / "terraform.yml").read_text())["jobs"]["plan"]
+        self.assertEqual(product["env"]["TF_VAR_gateway_setup"], "${{ inputs.gateway_setup }}")
 
     def test_private_backend_preflight(self):
         steps = yaml.safe_load((ROOT / ".github/actions/backend/action.yml").read_text())["runs"]["steps"]
@@ -76,27 +120,19 @@ class GatewayLogs(unittest.TestCase):
     def test_only_approved_foundation_can_request_setup(self):
         path = ROOT / ".github/workflows/deploy-foundation.yml"
         workflow = yaml.safe_load(path.read_text())
-        option = workflow[True]["workflow_call"]["inputs"]["setup_gateway_logs"]
-        entry = yaml.safe_load((path.parent/"deploy-product.yml").read_text())
-        manual = entry[True]["workflow_dispatch"]["inputs"]["setup_gateway_logs"]
-        self.assertEqual(manual["type"], "boolean")
-        self.assertIs(manual["default"], False)
-        self.assertEqual(entry["jobs"]["infrastructure"]["with"]["setup_gateway_logs"],
-                         "${{ github.event_name == 'workflow_dispatch' && inputs.setup_gateway_logs }}")
-        self.assertEqual(option["type"], "boolean")
-        self.assertIs(option["default"], False)
-        job = workflow["jobs"]["foundation"]
+        job = workflow["jobs"]["setup"]
         self.assertEqual(job["environment"], "test")
-        self.assertEqual(job["needs"], "admission")
+        self.assertEqual(job["needs"], ["admission", "foundation"])
         steps = job["steps"]
         actions = [s.get("uses", "") for s in steps]
         action = "./.github/actions/gateway-logs"
         self.assertEqual(actions.count(action), 1)
         i = actions.index(action)
-        self.assertEqual(steps[i]["if"], "inputs.setup_gateway_logs == true")
+        self.assertNotIn("if", steps[i])
         self.assertNotIn("continue-on-error", steps[i])
         self.assertIn("aws-actions/configure-aws-credentials@", actions[i-1])
-        self.assertEqual(actions[i+1], "./.github/actions/backend")
+        self.assertEqual(actions[i+1], "./.github/actions/foundation-install")
+        self.assertNotIn("if", steps[i+1])
         self.assertLess(actions.index("./.github/actions/authority"), i)
         for name in ("teardown", "terraform", "deploy-product", "test-admission"):
             self.assertNotIn(action, (path.parent / (name+".yml")).read_text())

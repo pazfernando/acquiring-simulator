@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 import yaml
+from native_workflow_fixture import writer_steps
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTIONS = ROOT / ".github/actions"
@@ -31,18 +32,21 @@ class InitialStates(unittest.TestCase):
         self.assertIn("head-object", steps[steps.index(init)+1]["run"])
         self.assertIn("backend_receipts=", steps[-1]["run"])
         self.assertNotIn("initial_storage_check", steps[-1]["run"])
+        writers = []
         for file in (ROOT/".github/workflows").glob("*.yml"):
-            for job in yaml.safe_load(file.read_text())["jobs"].values():
-                entries = [s for s in job.get("steps", []) if s.get("uses") == "./.github/actions/backend"]
+            for name, job in yaml.safe_load(file.read_text())["jobs"].items():
+                entries = [s for s in writer_steps(job.get("steps", [])) if s.get("uses") == "./.github/actions/backend"]
                 if not entries:
                     continue
                 flags = [s.get("with", {}).get("initial_foundation", "no") for s in entries]
                 if file.stem == "deploy-foundation":
                     self.assertEqual(flags, ["yes","no","no"])
                     self.assertEqual(job["environment"], "test")
-                    self.assertEqual(job["needs"], "admission")
+                    writers.append(name)
+                    self.assertEqual(job["needs"], "admission" if name == "foundation" else ["admission", "foundation"])
                 else:
                     self.assertEqual(flags, ["no"]*len(entries))
+        self.assertCountEqual(writers, ["foundation", "setup"])
 
     def fixture(self, fault):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))

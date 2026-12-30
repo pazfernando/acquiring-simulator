@@ -47,6 +47,7 @@ jobs:
           test_native_terraform.DeliveryReceipts
           test_native_receipts.Receipts
           test_gateway_logs.GatewayLogs
+          test_gateway_approval.GatewayApproval
           test_initial_states.InitialStates
           test_environment_delivery.EnvironmentDelivery
           test_terraform_test_plan.WorkflowTests

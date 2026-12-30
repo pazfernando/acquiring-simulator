@@ -221,7 +221,7 @@ locals {
   init_text    = local.init_bytes > 0 && local.init_bytes <= 65536 ? try(base64decode(local.init_encoded), "") : ""
   init_labels = {
     "STS identity rejected; verify the account, role and session"                          = "(?m)^TARGET_STS_REJECTED:"
-    "API Gateway logging role unset; review manual Foundation setup_gateway_logs"          = "(?m)^TARGET_LOGS_UNSET:"
+    "API Gateway logging role unset; review the Foundation detection and approval"         = "(?m)^TARGET_LOGS_UNSET:"
     "API Gateway logging role or receipt invalid; inspect privately and do not replace it" = "(?m)^TARGET_LOGS_INVALID:"
     "state lock acquisition failed"                                                        = "Error acquiring the state lock"
     "access denied"                                                                        = "AccessDenied|Access Denied|access denied"
@@ -239,7 +239,12 @@ output "initialization_cause" {
 
 # These inputs belong to the standalone provider-free checks only. Neither
 # product root supplies them. Never publish a review document or signing key.
-# A mixed delivery has one approved Environment job per group in the same run.
+# A missing regional role requires one extra protected Foundation job.
+variable "gateway_setup" {
+  type    = bool
+  default = false
+}
+
 variable "foundation_first" {
   type    = bool
   default = false
@@ -303,7 +308,8 @@ output "verified_receipts" {
       local.policy.deployment_branch_policy.custom_branch_policies == true &&
       local.rule.prevent_self_review == false &&
       (!var.foundation_first || var.delivery_group == "application") &&
-      length(local.reviews) == (var.foundation_first ? 2 : 1) &&
+      (!var.gateway_setup || var.delivery_group == "foundation" || var.foundation_first) &&
+      length(local.reviews) == 1 + (var.foundation_first ? 1 : 0) + (var.gateway_setup ? 1 : 0) &&
       alltrue([for review in local.reviews :
         review.state == "approved" &&
         one(review.environments).id == local.policy.id &&

@@ -1,0 +1,179 @@
+name: Install verified Foundation
+description: Run one protected Foundation plan, exact apply and readiness checks
+inputs:
+  digest:
+    description: Verified Foundation tree digest
+    required: true
+  flat_keys:
+    description: Whether any unprefixed delivery variable exists
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/backend
+      with:
+        initial_foundation: 'yes'
+    - name: Initialize locked TEST backend
+      id: backend_init
+      working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+      env:
+        TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
+        TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
+        TF_VAR_foundation_sha256: ${{ inputs.digest }}
+      run: terraform init -input=false -lockfile=readonly -no-color -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=$TF_STATE_KEY" -backend-config="region=$TF_STATE_REGION" -backend-config=use_lockfile=true -backend-config=encrypt=true -backend-config="allowed_account_ids=[\"$AWS_ACCOUNT_ID\"]" > "$RUNNER_TEMP/direct-bundle/init.log" 2>&1
+      shell: bash
+    - name: Validate initialized TEST configuration
+      id: backend_validate
+      working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+      env:
+        TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
+        TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
+        TF_VAR_foundation_sha256: ${{ inputs.digest }}
+      run: terraform validate -no-color > "$RUNNER_TEMP/direct-bundle/validate.log" 2>&1
+      shell: bash
+    - name: Classify initialization failure without displaying private logs
+      if: failure() && (steps.backend_init.outcome == 'failure' || steps.backend_validate.outcome == 'failure')
+      working-directory: infra/terraform-stack/modules/target
+      env:
+        TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
+        TF_VAR_initialization_log: ${{ runner.temp }}/direct-bundle/${{ steps.backend_init.outcome == 'failure' && 'init' || 'validate' }}.log
+      run: terraform plan -input=false -no-color
+      shell: bash
+    - uses: ./.github/actions/snapshot
+      with:
+        phase: before
+      id: before
+    - name: Reject checkout edits
+      shell: bash
+      run: git diff --exit-code --quiet HEAD -- infra console-ui .github
+    - name: List untracked input overrides
+      shell: bash
+      run: git ls-files --others -- infra console-ui .github > "$RUNNER_TEMP/direct-bundle/extras"
+    - name: Reject untracked overrides
+      shell: bash
+      run: test ! -s "$RUNNER_TEMP/direct-bundle/extras"
+    - name: Verify seal inputs
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: inputs
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/seal apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/seal-original.local" > "$RUNNER_TEMP/direct-bundle/seal.log" 2>&1
+    - name: Expose validated seal fields
+      id: original
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/seal output -state="$RUNNER_TEMP/direct-bundle/seal-original.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Create one locked plan
+      working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+      env:
+        TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
+        TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
+        TF_VAR_foundation_sha256: ${{ inputs.digest }}
+      shell: bash
+      run: terraform plan -refresh=true -json -input=false -lock=true -lock-timeout=60s -out="$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/plan.ui" 2> "$RUNNER_TEMP/direct-bundle/plan.err"
+    - name: Make plan read only
+      shell: bash
+      run: chmod 400 "$RUNNER_TEMP/direct-bundle/review.tfplan"
+    - name: Seal approved plan
+      shell: bash
+      run: sha256sum "$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/seal"
+    - name: Measure plan
+      shell: bash
+      run: stat -c %s "$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/plan.size"
+    - name: Read exact plan
+      working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+      env:
+        TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
+        TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
+        TF_VAR_foundation_sha256: ${{ inputs.digest }}
+      shell: bash
+      run: terraform show -json "$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/plan.json" 2>/dev/null
+    - name: Verify transition plan
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: plan
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/transition apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/transition-effects.local" > "$RUNNER_TEMP/direct-bundle/transition.log" 2>&1
+    - name: Expose validated transition fields
+      id: effects
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/transition output -state="$RUNNER_TEMP/direct-bundle/transition-effects.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Verify seal summary
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: summary
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/seal apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/seal-summary.local" > "$RUNNER_TEMP/direct-bundle/seal.log" 2>&1
+    - name: Expose validated seal fields
+      id: summary
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/seal output -state="$RUNNER_TEMP/direct-bundle/seal-summary.local" -raw fields >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+    - uses: ./.github/actions/backend
+    - uses: ./.github/actions/snapshot
+      with:
+        phase: current
+      id: current
+    - uses: ./.github/actions/authority
+      with:
+        initial: 'no'
+        flat_keys: ${{ inputs.flat_keys }}
+    - name: Reject checkout edits
+      shell: bash
+      run: git diff --exit-code --quiet HEAD -- infra console-ui .github
+    - name: List untracked input overrides
+      shell: bash
+      run: git ls-files --others -- infra console-ui .github > "$RUNNER_TEMP/direct-bundle/extras"
+    - name: Reject untracked overrides
+      shell: bash
+      run: test ! -s "$RUNNER_TEMP/direct-bundle/extras"
+    - name: Verify seal inputs
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: inputs
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/seal apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/seal-final_inputs.local" > "$RUNNER_TEMP/direct-bundle/seal.log" 2>&1
+    - name: Expose validated seal fields
+      id: final_inputs
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/seal output -state="$RUNNER_TEMP/direct-bundle/seal-final_inputs.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Require identical source, backend, modules and release
+      env:
+        EXPECTED: ${{ steps.original.outputs.signature }}
+        ACTUAL: ${{ steps.final_inputs.outputs.signature }}
+      shell: bash
+      run: test "$EXPECTED" = "$ACTUAL"
+    - name: Verify exact plan seal
+      shell: bash
+      run: sha256sum --check --strict --status "$RUNNER_TEMP/direct-bundle/seal"
+    - name: Reserve single apply
+      shell: bash
+      run: mkdir "$RUNNER_TEMP/direct-bundle/apply-started"
+    - name: Apply exact saved bytes once and verify TEST
+      working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
+      env:
+        TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
+        TF_VAR_delivery_dir: ${{ runner.temp }}/direct-bundle
+        TF_VAR_foundation_sha256: ${{ inputs.digest }}
+      shell: bash
+      run: terraform apply -json -input=false -lock=true -lock-timeout=60s "$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/apply.ui" 2> "$RUNNER_TEMP/direct-bundle/apply.err"
+    - uses: ./.github/actions/backend
+    - uses: ./.github/actions/snapshot
+      with:
+        phase: after
+      id: after
+    - uses: ./.github/actions/dependencies
+      with:
+        initial: 'yes'
+      env:
+        TF_VAR_foundation_sha256: ${{ inputs.digest }}
+    - name: Read TEST discovery for oidc
+      run: curl -q --silent --fail --proto '=https' --max-redirs 0 --connect-timeout 5 --max-time 10 --max-filesize 1048576 --retry 52 --retry-delay 5 --retry-all-errors --retry-max-time 260 --output "$RUNNER_TEMP/direct-bundle/discovery.json" --write-out '%{response_code}' 'https://auth.test.acq-sim.cloudio.click/realms/acq-test/.well-known/openid-configuration' > "$RUNNER_TEMP/direct-bundle/discovery.status" 2>/dev/null
+      shell: bash
+    - name: Read TEST jwks for oidc
+      run: curl -q --silent --fail --proto '=https' --max-redirs 0 --connect-timeout 5 --max-time 10 --max-filesize 1048576 --retry 52 --retry-delay 5 --retry-all-errors --retry-max-time 260 --output "$RUNNER_TEMP/direct-bundle/jwks.json" --write-out '%{response_code}' 'https://auth.test.acq-sim.cloudio.click/realms/acq-test/protocol/openid-connect/certs' > "$RUNNER_TEMP/direct-bundle/jwks.status" 2>/dev/null
+      shell: bash
+    - name: Require verified TEST oidc evidence
+      working-directory: infra/terraform-stack/modules/target
+      env:
+        TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/target-data
+      run: terraform plan -input=false -no-color -var="oidc_dir=$RUNNER_TEMP/direct-bundle" > "$RUNNER_TEMP/direct-bundle/oidc.log" 2>&1
+      shell: bash
