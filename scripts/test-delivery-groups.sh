@@ -67,6 +67,43 @@ if TF_VAR_state_key=env/test/foundation/terraform.tfstate \
     terraform -chdir=infra/terraform-stack/modules/target plan -input=false -no-color > "$tmp/out" 2>&1; then exit 1; fi
 grep -q 'Wrong TEST account' "$tmp/out"
 echo '7 wrong-target plans rejected'
+# Provider-free fixture: use the real scope and input validation. Only
+# relocate the JSON policy into a subdirectory so Terraform reads it as
+# data, not as overrides of cloud resources absent from this scratch root.
+check_guard() {
+  local expected=$1 confirmation=$2
+  if terraform -chdir="$gate" plan -input=false -no-color \
+      -var="teardown_confirmation=$confirmation" > "$gate/result" 2>&1; then
+    [[ $expected == allow ]]
+  else
+    [[ $expected == deny ]]
+    grep -Fq "Expected the reviewed $group lifecycle protections" "$gate/result"
+  fi
+}
+for group in foundation application; do
+  if [[ $group == foundation ]]; then root=foundation; other=application; else root=stack; other=foundation; fi
+  source_root=infra/terraform-stack/envs/$root
+  gate="$tmp/gate-$group"
+  mkdir -p "$gate/guards"
+  cp "$source_root/protection_override.tf" "$gate/"
+  awk '/^# Default to an invalid policy/{active=1} active' "$source_root/variables.tf" |
+    sed 's|/protection_override.tf.json|/guards/protection_override.tf.json|' > "$gate/main.tf"
+  policy="$gate/guards/protection_override.tf.json"
+  consent="DELETE test $group ALL DATA NO NEW BACKUPS"
+  cp "$source_root/protection_override.tf.json" "$policy"
+  check_guard allow ""
+  check_guard deny "$consent"
+  sed 's/"prevent_destroy": true/"prevent_destroy": false/g' "$source_root/protection_override.tf.json" > "$policy"
+  check_guard deny ""
+  check_guard deny "$consent"
+  rm "$policy"
+  check_guard deny ""
+  check_guard deny "DELETE test $other ALL DATA NO NEW BACKUPS"
+  check_guard allow "$consent"
+  rm "$gate/protection_override.tf"
+  check_guard deny "$consent"
+done
+echo '16 lifecycle selection plans passed'
 # Synthetic AWS CLI receipts only; no AWS calls, backend or providers.
 mkdir "$tmp/proof"
 proof=$tmp/proof
@@ -128,6 +165,29 @@ def inventory(root):
         assert set(re.findall(r'module\.'+name+r'\.(\w+)',text))<=set(re.findall(r'output "(\w+)"',module)),name
         result |= managed(module,"module."+name+".")
     return result
+# Normal checkout must independently pin exactly the original eight guards.
+import json
+for root,group,expected in [
+    ("foundation","foundation",{"aws_acm_certificate.test","aws_acm_certificate.viewer",
+      "aws_route53_record.validation","aws_ssm_parameter.origin","aws_ssm_parameter.contract"}),
+    ("stack","application",{"aws_s3_object.console_asset","aws_s3_object.console_index","aws_kms_key.issuer"}),
+]:
+    folder=base/"envs"/root
+    policy=folder/"protection_override.tf.json"
+    wanted={}
+    for address in expected:
+        kind,name=address.split(".")
+        wanted.setdefault(kind,{})[name]={"lifecycle":{"prevent_destroy":True}}
+    assert json.loads(policy.read_text())=={"resource":wanted}
+    scope=(folder/"protection_override.tf").read_text()
+    labels=re.findall(r'(?m)^    (aws_\w+) += (\[.+\])$',scope)
+    assert {t+"."+name for t,names in labels for name in json.loads(names)}==expected
+    definitions="\n".join(p.read_text() for p in folder.glob("*.tf") if not p.name.endswith("_override.tf"))
+    assert all(definitions.count(f'resource "{t}" "{name}"')==1 for t,names in wanted.items() for name in names)
+    assert "jsondecode(file(local.protection_file)) == local.protection_policy" in definitions
+    assert "!fileexists(local.protection_file)" in definitions
+    assert f"DELETE test {group} ALL DATA NO NEW BACKUPS" in definitions
+print("8 pinned lifecycle guards passed")
 f=inventory('foundation')
 a=inventory('stack')
 assert not a&f
@@ -210,6 +270,10 @@ for key in ("AWS_ACCOUNT_ID", "AWS_ROLE_ARN", "AWS_REGION", "BASE_DOMAIN",
     assert foundation.count("      TF_VAR_" + name + ": " + prefix + binding + "\n") == 1, name
     target = next(line.split(": ", 1)[1] for line in teardown.splitlines() if line.startswith("  " + key + ": "))
     assert teardown.count("      TF_VAR_" + name + ": " + prefix + target + "\n") == 1, name
+assert "TF_VAR_teardown_confirmation: ${{ inputs.confirmation }}" in teardown
+assert "TF_VAR_teardown_confirmation" not in foundation+writer
+assert "sparse-checkout" not in foundation+writer
+assert "sed -" not in teardown and "prevent_destroy" not in teardown
 assert "TF_VAR_environment: ${{ inputs.target }}" in teardown
 assert "TF_VAR_delivery_group: ${{ inputs.group }}" in teardown
 assert teardown.index("Validate teardown group") < teardown.index("aws-actions/configure-aws-credentials@")

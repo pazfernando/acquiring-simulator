@@ -74,6 +74,7 @@ jobs:
       actions: read
       id-token: write
     env:
+      TF_VAR_teardown_confirmation: ${{ inputs.confirmation }}
       TF_VAR_environment: ${{ inputs.target }}
       TF_VAR_delivery_group: ${{ inputs.group }}
       TF_VAR_aws_account_id: ${{ vars[format('{0}_AWS_ACCOUNT_ID', inputs.target)] }}
@@ -88,6 +89,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.admission.outputs.main }}
+          # Only this Environment-approved job omits a lifecycle override.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/infra/terraform-stack/envs/${{ env.ROOT_NAME }}/protection_override.tf.json
           persist-credentials: false
       - name: Check human TEARDOWN approval and matching CI bundle before federation
         shell: bash
@@ -176,8 +182,9 @@ jobs:
           fi
           TF_VAR_foundation_sha256=$(bash scripts/delivery-scope.sh digest)
           export TF_VAR_foundation_sha256 TF_DATA_DIR="$work/data"
-          git archive HEAD infra/terraform-stack infra/terraform/{modules,envs/stack,test-diagnostic/supply.json} console-ui | tar -x -C "$work"
-          for path in infra/terraform-stack infra/terraform/{modules,envs/stack}; do
+          git archive HEAD infra/terraform-stack infra/terraform/{modules,envs/stack,test-diagnostic/supply.json} console-ui \
+            ":(exclude)infra/terraform-stack/envs/$ROOT_NAME/protection_override.tf.json" | tar -x -C "$work"
+          for path in infra/terraform-stack infra/terraform/{modules,envs/stack,test-diagnostic/supply.json} console-ui; do
             diff -r --no-dereference "$path" "$work/$path"
           done
           find "$work/infra/terraform-stack" -type l -print0 | while IFS= read -r -d '' link; do
@@ -186,15 +193,8 @@ jobs:
           done
           cd "$work/infra/terraform-stack/envs/$ROOT_NAME"
           if [[ $DELIVERY_GROUP == application ]]; then
-            [[ $(grep -hEc '^[ ]*prevent_destroy += true$' main.tf iam.tf | paste -sd,) == 2,1 ]]
-            sed -Ei 's/^ *prevent_destroy += true$//' main.tf iam.tf
             ln -sT "$work/bundle" ../../bundle
             ln -sT "$work/console-ui" ../../console-assets
-          else
-            [[ $(grep -c 'prevent_destroy *= true' certificate.tf) == 3 ]]
-            [[ $(grep -c 'lifecycle { prevent_destroy = true }' contract.tf) == 2 ]]
-            sed -Ei 's/^ *prevent_destroy += true$//' certificate.tf
-            sed -i '/lifecycle { prevent_destroy = true }/d' contract.tf
           fi
           verify_target
           terraform init -json -input=false -lockfile=readonly -backend-config="bucket=$TF_STATE_BUCKET" \

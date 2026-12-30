@@ -98,7 +98,7 @@ git() {
   case "$1" in
     rev-parse) [[ $2 == HEAD ]] && echo "$GITHUB_SHA" ;;
     ls-tree) printf 'mock source\0' ;;
-    archive) [[ $2 == HEAD ]] && tar -cf - -- "${@:3}" ;;
+    archive) [[ $2 == HEAD ]] && command git "$@" ;;
     *) return 1 ;;
   esac
 }
@@ -141,7 +141,9 @@ terraform() {
     init)
       [[ $PWD == "$RUNNER_TEMP/direct-bundle/infra/terraform-stack/envs/$ROOT_NAME" ]] || return 1
       [[ $* == *"-backend-config=key=$TF_STATE_KEY "* && $* == *use_lockfile=true* && $* == *encrypt=true* ]] || return 1
-      if grep -q 'prevent_destroy *= *true' ./*.tf; then return 1; fi ;;
+      [[ $TF_VAR_teardown_confirmation == "DELETE test $DELIVERY_GROUP ALL DATA NO NEW BACKUPS" ]] || return 1
+      [[ ! -e protection_override.tf.json && $(find .. -name protection_override.tf.json | wc -l) == 1 ]] || return 1
+      [[ -s protection_override.tf && -s ../$([[ $ROOT_NAME == stack ]] && echo foundation || echo stack)/protection_override.tf.json ]] ;;
     plan)
       [[ $2 == -destroy && $* == *-lock=true* && ${!#} == "-out=$plan" ]] || return 1
       touch "$RUNNER_TEMP/planned"
@@ -166,17 +168,35 @@ export -f git aws terraform
 export OPERATION=TEARDOWN GITHUB_EVENT_NAME=workflow_dispatch caller=teardown.yml
 export GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/$caller@$GITHUB_REF"
 rm -r "$work"
+# Real Git archive and sparse patterns, synthetic repository only. Never use
+# the runner's actual index, configuration, credentials or deployment state.
+checkout="$RUNNER_TEMP/checkout"
+mkdir "$checkout"
+cp -a infra console-ui scripts "$checkout/"
+export GIT_CONFIG_NOSYSTEM=1 HOME="$RUNNER_TEMP" GITHUB_WORKSPACE="$checkout"
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_OBJECT_DIRECTORY
+patterns=$(awk '/^          sparse-checkout: [|]$/{active=1;next}
+  active && !/^            /{exit} active{print substr($0,13)}' .github/workflows/teardown.yml)
+[[ $patterns == $'/*\n!/infra/terraform-stack/envs/${{ env.ROOT_NAME }}/protection_override.tf.json' ]]
+cd "$checkout"
+command git init -q
+command git add -f infra console-ui scripts
+command git -c user.name=Fixture -c user.email=qa@example.invalid commit -qm 'Synthetic split checkout'
 for DELIVERY_GROUP in application foundation; do
   export DELIVERY_GROUP CONFIRM="DELETE test $DELIVERY_GROUP ALL DATA NO NEW BACKUPS"
   export AWS_ROLE_ARN="arn:aws:iam::$AWS_ACCOUNT_ID:role/github-oidc-$DELIVERY_GROUP"
   export TF_STATE_KEY="env/test/$DELIVERY_GROUP/terraform.tfstate"
-  faults=(none cross replace tamper noop)
+  faults=(none cross replace tamper noop restored modified)
   if [[ $DELIVERY_GROUP == foundation ]]; then
     export ROOT_NAME=foundation
     faults+=(partial lock populated late denied page version marker)
   else
     export ROOT_NAME=stack
   fi
+  export TF_VAR_teardown_confirmation="$CONFIRM"
+  command git sparse-checkout set --no-cone '/*' "!/infra/terraform-stack/envs/$ROOT_NAME/protection_override.tf.json"
+  [[ ! -e infra/terraform-stack/envs/$ROOT_NAME/protection_override.tf.json ]]
+  [[ $(find infra/terraform-stack/envs -name protection_override.tf.json | wc -l) == 1 ]]
   for fault in "${faults[@]}"; do
     rm -f "$RUNNER_TEMP/"{planned,writes}
     if [[ $DELIVERY_GROUP == foundation ]]; then
@@ -187,8 +207,17 @@ for DELIVERY_GROUP in application foundation; do
       mkdir -p "$work/bundle"
       printf '2:3:%064d\n' 1 > "$work/candidate"
     fi
+    selected=infra/terraform-stack/envs/$ROOT_NAME
+    case $fault in
+      restored) command git show "HEAD:$selected/protection_override.tf.json" > "$selected/protection_override.tf.json" ;;
+      modified) echo '# changed' >> "$selected/main.tf" ;;
+    esac
     rc=0
     bash -eo pipefail "$RUNNER_TEMP/destroy" 2>"$RUNNER_TEMP/err" || rc=$?
+    case $fault in
+      restored) rm "$selected/protection_override.tf.json" ;;
+      modified) command git restore -- "$selected/main.tf" ;;
+    esac
     case $fault in
       none|partial) [[ $rc == 0 && $(cat "$RUNNER_TEMP/writes") == apply ]] ;;
       noop) [[ $rc == 0 && -f $RUNNER_TEMP/planned && ! -e $RUNNER_TEMP/writes ]] ;;
@@ -197,7 +226,7 @@ for DELIVERY_GROUP in application foundation; do
          case $fault in
            denied|page|version|marker) grep -q 'cannot prove the console bucket' "$RUNNER_TEMP/err" ;;
          esac
-         if [[ $fault == lock || $fault == populated ]]; then
+         if [[ $fault == lock || $fault == populated || $fault == restored || $fault == modified ]]; then
            [[ ! -e $RUNNER_TEMP/planned ]]
          else
            [[ -f $RUNNER_TEMP/planned ]]
@@ -207,4 +236,4 @@ for DELIVERY_GROUP in application foundation; do
     [[ ! -e $work ]]
   done
 done
-echo '18 teardown shell scenarios passed'
+echo '22 teardown scenarios passed'

@@ -1,0 +1,35 @@
+{
+  "resource": {
+    "aws_acm_certificate": {
+      "test": {
+        "lifecycle": {
+          "prevent_destroy": true
+        }
+      },
+      "viewer": {
+        "lifecycle": {
+          "prevent_destroy": true
+        }
+      }
+    },
+    "aws_route53_record": {
+      "validation": {
+        "lifecycle": {
+          "prevent_destroy": true
+        }
+      }
+    },
+    "aws_ssm_parameter": {
+      "origin": {
+        "lifecycle": {
+          "prevent_destroy": true
+        }
+      },
+      "contract": {
+        "lifecycle": {
+          "prevent_destroy": true
+        }
+      }
+    }
+  }
+}

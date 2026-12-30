@@ -2,7 +2,6 @@ resource "aws_ssm_parameter" "origin" {
   name  = "/acq-sim/test/foundation/origin"
   type  = "SecureString"
   value = random_password.origin_verify.result
-  lifecycle { prevent_destroy = true }
 }
 
 resource "aws_ssm_parameter" "contract" {
@@ -32,5 +31,4 @@ resource "aws_ssm_parameter" "contract" {
       event_stream_arn = module.data.event_stream_arn
     }
   })
-  lifecycle { prevent_destroy = true }
 }

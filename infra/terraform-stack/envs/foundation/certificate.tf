@@ -7,7 +7,6 @@ resource "aws_acm_certificate" "test" {
   validation_method = "DNS"
   lifecycle {
     create_before_destroy = true
-    prevent_destroy       = true
   }
 }
 
@@ -18,7 +17,6 @@ resource "aws_acm_certificate" "viewer" {
   validation_method = "DNS"
   lifecycle {
     create_before_destroy = true
-    prevent_destroy       = true
   }
 }
 
@@ -47,7 +45,6 @@ resource "aws_route53_record" "validation" {
   allow_overwrite = false
 
   lifecycle {
-    prevent_destroy = true
     precondition {
       condition = (
         local.challenge == local.challenges[1] &&

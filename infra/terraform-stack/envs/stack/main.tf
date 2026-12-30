@@ -223,8 +223,6 @@ resource "aws_s3_object" "console_asset" {
   checksum_algorithm     = "SHA256"
 
   lifecycle {
-    prevent_destroy = true
-
     precondition {
       condition     = local.console_matches
       error_message = "Expected the complete verified console at stable root keys, matching the candidate checkout."
@@ -253,10 +251,6 @@ resource "aws_s3_object" "console_index" {
   cache_control          = "no-store"
   server_side_encryption = "AES256"
   checksum_algorithm     = "SHA256"
-
-  lifecycle {
-    prevent_destroy = true
-  }
 
   depends_on = [aws_s3_object.console_asset]
 }

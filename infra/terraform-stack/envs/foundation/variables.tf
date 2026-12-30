@@ -63,3 +63,34 @@ variable "foundation_sha256" {
     error_message = "Expected the reviewed Foundation tree fingerprint."
   }
 }
+
+# Default to an invalid policy if the reviewed scope is missing.
+locals {
+  protected_instances = {}
+  protection_file     = "${path.root}/protection_override.tf.json"
+  protection_policy = {
+    resource = {
+      for kind, names in local.protected_instances : kind => {
+        for name in names : name => { lifecycle = { prevent_destroy = true } }
+      }
+    }
+  }
+}
+
+# An incomplete checkout is not a teardown authorization. The selected group
+# must match both the literal confirmation and the absence of its override.
+variable "teardown_confirmation" {
+  type     = string
+  default  = ""
+  nullable = false
+
+  validation {
+    condition = length(local.protected_instances) > 0 && (
+      var.teardown_confirmation == "" ?
+      try(jsondecode(file(local.protection_file)) == local.protection_policy, false) :
+      var.teardown_confirmation == "DELETE test foundation ALL DATA NO NEW BACKUPS" &&
+      !fileexists(local.protection_file)
+    )
+    error_message = "Expected the reviewed foundation lifecycle protections or the exact TEST teardown selection."
+  }
+}

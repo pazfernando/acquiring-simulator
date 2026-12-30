@@ -1,0 +1,23 @@
+{
+  "resource": {
+    "aws_s3_object": {
+      "console_asset": {
+        "lifecycle": {
+          "prevent_destroy": true
+        }
+      },
+      "console_index": {
+        "lifecycle": {
+          "prevent_destroy": true
+        }
+      }
+    },
+    "aws_kms_key": {
+      "issuer": {
+        "lifecycle": {
+          "prevent_destroy": true
+        }
+      }
+    }
+  }
+}
