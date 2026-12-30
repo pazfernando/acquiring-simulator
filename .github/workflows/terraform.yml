@@ -11,6 +11,9 @@ on:
       sha:
         type: string
         required: true
+      foundation_first:
+        type: boolean
+        default: false
       tag:
         type: string
         required: false
@@ -23,10 +26,8 @@ on:
 permissions:
   contents: read
 jobs:
-  static:
-    uses: ./.github/workflows/terraform-checks.yml
+  # CI already ran terraform-checks at the protected SHA.
   admission:
-    needs: static
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -162,6 +163,7 @@ jobs:
       TF_STATE_KEY: ${{ vars.TEST_TF_STATE_KEY }}-application
       DELIVERY_GROUP: application
       OPERATION: install
+      TF_VAR_foundation_first: ${{ inputs.foundation_first }}
       TARGET: test
       CALLER: deploy-product.yml
       TF_WORKSPACE: default
@@ -253,8 +255,10 @@ jobs:
       - name: Bind Application release
         env:
           BOUND: ${{ steps.bundle.outputs.candidate }}
+          EXPECTED: ${{ inputs.candidate }}
+          GROUP_MATCH: ${{ steps.bundle.outputs.foundation == format('{0}', inputs.foundation_first) }}
         shell: bash
-        run: test -n "$BOUND"
+        run: test -n "$BOUND" -a "$BOUND" = "$EXPECTED" -a "$GROUP_MATCH" = true
       - uses: ./.github/actions/authority
         with:
           initial: 'yes'

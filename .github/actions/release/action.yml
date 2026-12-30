@@ -10,6 +10,12 @@ outputs:
   producer:
     description: producer
     value: ${{ steps.upload.outputs.producer }}
+  foundation:
+    description: Foundation is required at this revision
+    value: ${{ steps.scope.outputs.foundation }}
+  application:
+    description: Application is required at this revision
+    value: ${{ steps.scope.outputs.application }}
   selected:
     description: selected
     value: ${{ steps.scope.outputs.selected }}
@@ -56,10 +62,10 @@ runs:
       id: scope
       shell: bash
       run: terraform -chdir=infra/terraform-stack/modules/selection output -state="$RUNNER_TEMP/direct-bundle/selection-scope.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
-    - name: Hold mixed or non-Application change
+    - name: Record scope without an Application bundle
       if: steps.scope.outputs.selected == 'false'
       shell: bash
-      run: echo "No automatic Application install. For a mixed change deploy Foundation first, then resume the same CI manually." >> "$GITHUB_STEP_SUMMARY"
+      run: echo "No Application bundle required for this delivery scope." >> "$GITHUB_STEP_SUMMARY"
     - name: Read CI attempt
       if: steps.scope.outputs.selected == 'true'
       env:

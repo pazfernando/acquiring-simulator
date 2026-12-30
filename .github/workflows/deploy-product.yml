@@ -1,7 +1,12 @@
-name: deploy-product
+name: deploy-test
+# Keep the historical workflow path: prior deployment evidence is bound to it.
 on:
   workflow_dispatch:
     inputs:
+      setup_gateway_logs:
+        description: One-time regional setup during the approved Foundation job (only if unset)
+        type: boolean
+        default: false
       ci_run:
         description: Successful main push CI run to resume at the current protected tip
         required: true
@@ -30,6 +35,8 @@ jobs:
     timeout-minutes: 15
     outputs:
       candidate: ${{ steps.ci.outputs.candidate }}
+      foundation: ${{ steps.ci.outputs.foundation }}
+      application: ${{ steps.ci.outputs.application }}
       sha: ${{ steps.policy_source.outputs.commit }}
     steps:
       - name: Check out the protected workflow revision with all lifecycle guards
@@ -122,14 +129,17 @@ jobs:
       TF_VAR_workflow_ref: ${{ github.workflow_ref }}
   infrastructure:
     needs: candidate
-    if: needs.candidate.outputs.candidate != ''
+    if: needs.candidate.outputs.foundation == 'true' || needs.candidate.outputs.application == 'true'
     permissions:
       contents: read
       actions: read
       deployments: read
       id-token: write
-    uses: ./.github/workflows/terraform.yml
+    uses: ./.github/workflows/deploy-environment.yml
     with:
       target: test
       sha: ${{ needs.candidate.outputs.sha }}
       candidate: ${{ needs.candidate.outputs.candidate }}
+      foundation: ${{ needs.candidate.outputs.foundation == 'true' }}
+      application: ${{ needs.candidate.outputs.application == 'true' }}
+      setup_gateway_logs: ${{ github.event_name == 'workflow_dispatch' && inputs.setup_gateway_logs }}

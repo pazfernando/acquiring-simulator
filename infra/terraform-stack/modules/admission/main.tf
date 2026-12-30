@@ -25,6 +25,15 @@ variable "delivery_group" {
   default = "application"
 }
 
+variable "trigger_run" {
+  type    = string
+  default = ""
+}
+variable "trigger_attempt" {
+  type    = string
+  default = ""
+}
+
 variable "workflow_ref" {
   type    = string
   default = ""
@@ -47,7 +56,7 @@ locals {
   branch   = local.evidence.main
   path = lookup({
     install    = ".github/workflows/deploy-product.yml"
-    foundation = ".github/workflows/deploy-foundation.yml"
+    foundation = ".github/workflows/deploy-product.yml"
     teardown   = ".github/workflows/teardown.yml"
   }, var.operation, "")
   ci_run = try(one(local.evidence.runs.workflow_runs), null)
@@ -72,13 +81,14 @@ output "admitted" {
       ) : try(
       contains(["foundation", "teardown"], var.operation) &&
       contains(["foundation", "application"], var.delivery_group) &&
-      var.event == "workflow_dispatch" && terraform.workspace == "default" &&
+      (var.operation == "foundation" || var.event == "workflow_dispatch") && terraform.workspace == "default" &&
       var.workflow_ref == "pazfernando/acquiring-simulator/${local.path}@refs/heads/main" &&
       timecmp(local.run.created_at, plantimestamp()) <= 0 &&
       timecmp(local.run.created_at, timeadd(plantimestamp(), "-2h")) > 0 &&
       (var.operation == "teardown" ?
         var.confirmation == "DELETE test ${var.delivery_group} ALL DATA NO NEW BACKUPS" :
-        var.delivery_group == "foundation" && var.confirmation == ""
+        var.delivery_group == "foundation" && var.confirmation == "" &&
+        var.trigger_run == tostring(local.ci_run.id) && var.trigger_attempt == tostring(local.ci_run.run_attempt)
       ), false
     )
     error_message = "Invalid TEST operation, workflow, dispatch age, group or teardown confirmation."

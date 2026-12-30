@@ -48,6 +48,7 @@ jobs:
           test_native_receipts.Receipts
           test_gateway_logs.GatewayLogs
           test_initial_states.InitialStates
+          test_environment_delivery.EnvironmentDelivery
           test_terraform_test_plan.WorkflowTests
           test_deploy_product.ProductGate.test_real_graph_and_conditions
           test_deploy_product.ProductGate.test_caller_requires_terminal_product_success

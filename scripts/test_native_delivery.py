@@ -174,7 +174,9 @@ sys.stdout.buffer.write((pathlib.Path(os.environ['RUNNER_TEMP'])/name).read_byte
             for line in output.read_text().splitlines():
                 key,val=line.split("=",1)
                 outputs[s["id"]+"."+key]=val
-        self.assertEqual(outputs.get("release.candidate"), None if not app or (mixed and not manual) else "23:90:"+digest(manifest))
+        self.assertEqual(outputs["scope.foundation"], str(mixed).lower())
+        self.assertEqual(outputs["scope.application"], str(app).lower())
+        self.assertEqual(outputs.get("release.candidate"), None if not app else "23:90:"+digest(manifest))
         return None
 
     def test_original_producer(self):
@@ -183,7 +185,7 @@ sys.stdout.buffer.write((pathlib.Path(os.environ['RUNNER_TEMP'])/name).read_byte
     def test_resume_mixed(self):
         self.assertIsNone(self.release(mixed=True,manual=True))
 
-    def test_mixed_hold(self):
+    def test_mixed_verifies_same_bundle_before_foundation(self):
         self.env["GITHUB_STEP_SUMMARY"]=str(self.tmp/"summary")
         self.assertIsNone(self.release(mixed=True))
 

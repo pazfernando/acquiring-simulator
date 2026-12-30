@@ -228,6 +228,12 @@ output "initialization_cause" {
 
 # These inputs belong to the standalone provider-free checks only. Neither
 # product root supplies them. Never publish a review document or signing key.
+# A mixed delivery has one approved Environment job per group in the same run.
+variable "foundation_first" {
+  type    = bool
+  default = false
+}
+
 variable "review_dir" {
   type    = string
   default = null
@@ -256,7 +262,6 @@ variable "reviewed_event" {
 locals {
   reviews = try(jsondecode(file("${var.review_dir}/live-reviews.json")), null)
   policy  = try(jsondecode(file("${var.review_dir}/live-policy.json")), null)
-  review  = try(one(local.reviews), null)
   rule    = try(one([for r in local.policy.protection_rules : r if r.type == "required_reviewers"]), null)
 
   release = {
@@ -286,17 +291,20 @@ output "verified_receipts" {
       local.policy.name == "test" && local.policy.can_admins_bypass == false &&
       local.policy.deployment_branch_policy.custom_branch_policies == true &&
       local.rule.prevent_self_review == false &&
-      local.review.state == "approved" &&
-      one(local.review.environments).id == local.policy.id &&
-      one(local.review.environments).name == "test" &&
-      local.policy.id > 0 && local.policy.id == floor(local.policy.id) &&
-      local.review.user.type == "User" &&
-      local.review.user.id > 0 && local.review.user.id == floor(local.review.user.id) &&
-      can(regex("^[A-Za-z0-9-]+$", local.review.user.login)) &&
-      length([for member in local.rule.reviewers : member if(
-        member.type == "User" && member.reviewer.type == "User" &&
-        member.reviewer.id == local.review.user.id && member.reviewer.login == local.review.user.login
-      )]) == 1, false
+      (!var.foundation_first || var.delivery_group == "application") &&
+      length(local.reviews) == (var.foundation_first ? 2 : 1) &&
+      alltrue([for review in local.reviews :
+        review.state == "approved" &&
+        one(review.environments).id == local.policy.id &&
+        one(review.environments).name == "test" &&
+        local.policy.id > 0 && local.policy.id == floor(local.policy.id) &&
+        review.user.type == "User" &&
+        review.user.id > 0 && review.user.id == floor(review.user.id) &&
+        can(regex("^[A-Za-z0-9-]+$", review.user.login)) &&
+        length([for member in local.rule.reviewers : member if(
+          member.type == "User" && member.reviewer.type == "User" &&
+          member.reviewer.id == review.user.id && member.reviewer.login == review.user.login
+      )]) == 1]), false
     )
     error_message = "TEST approval is missing, changed or not attributable to an eligible reviewer."
   }

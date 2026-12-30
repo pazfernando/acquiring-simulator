@@ -312,16 +312,22 @@ for w,job,group in [(foundation,'foundation','foundation'),(writer,'plan','appli
 for w in [foundation,writer,product,teardown,*[p.read_text() for p in Path('.github/actions').glob('*/action.yml')]]:
     assert 'scripts/' not in w and 'ln -s' not in w
     assert not re.search(r'run: [|>]',w)
-assert 'workflow_dispatch:' in foundation and 'workflow_run:' not in foundation and 'ARTIFACT_ID' not in foundation
+assert set(yaml.safe_load(foundation)[True]) == {'workflow_call'} and 'ARTIFACT_ID' not in foundation
 assert 'workflow_run:' in product and 'workflow_dispatch:' in product
-assert writer.index('    needs: static')<writer.index('    needs: admission')<writer.index('./.github/actions/dependencies')<writer.index('Create one locked plan')<writer.index('terraform apply -json')<writer.index('./.github/actions/smoke')
+assert 'terraform-static' in yaml.safe_load((workflows/'ci.yml').read_text())['jobs']['release-artifact']['needs']
+assert writer.index('  admission:')<writer.index('    needs: admission')<writer.index('./.github/actions/dependencies')<writer.index('Create one locked plan')<writer.index('terraform apply -json')<writer.index('./.github/actions/smoke')
 assert 'bundle    = local.release_bundle' in source(base/"envs/stack")
 assert 'release_bundle = "${var.delivery_dir}/bundle"' in source(base/"envs/stack")
 assert "TF_VAR_teardown_confirmation: ${{ inputs.confirmation }}" in teardown
 assert "sed -" not in teardown and "prevent_destroy" not in teardown
 assert "TF_VAR_candidate: ${{ inputs.candidate }}" in writer
-assert "needs: candidate\n    if: needs.candidate.outputs.candidate != ''" in product
-assert "uses: ./.github/workflows/terraform.yml\n    with:\n      target: test" in product
+entry=yaml.safe_load(product)['jobs']['infrastructure']
+assert entry['needs']=='candidate' and entry['uses']=='./.github/workflows/deploy-environment.yml'
+assert entry['with']['target']=='test' and set(entry['with'])=={'target','sha','candidate','foundation','application','setup_gateway_logs'}
+graph=yaml.safe_load((workflows/'deploy-environment.yml').read_text())['jobs']
+assert graph['foundation']['uses']=='./.github/workflows/deploy-foundation.yml'
+assert graph['application']['uses']=='./.github/workflows/terraform.yml'
+assert 'foundation' in graph['application']['needs'] and "needs.foundation.result == 'success'" in graph['application']['if']
 print("Protected jobs and declarative metadata bindings passed")
 PY
 export GITHUB_WORKSPACE=$PWD

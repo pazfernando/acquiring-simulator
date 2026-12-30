@@ -699,8 +699,9 @@ class ProductGate(unittest.TestCase):
         })
         # Neither target nor operation is caller-controlled in the split.
         manual = events["workflow_dispatch"]["inputs"]
-        self.assertEqual(set(manual), {"ci_run", "ci_attempt"})
-        self.assertTrue(all(v["required"] is True and v["type"] == "string" for v in manual.values()))
+        self.assertEqual(set(manual), {"ci_run", "ci_attempt", "setup_gateway_logs"})
+        self.assertIs(manual["setup_gateway_logs"]["default"], False)
+        self.assertTrue(all(manual[k]["required"] is True and manual[k]["type"] == "string" for k in ("ci_run","ci_attempt")))
         self.assertEqual(set(caller["jobs"]), {"candidate", "infrastructure"})
         candidate = caller["jobs"]["candidate"]
         self.assertNotIn("environment", candidate)
@@ -717,11 +718,16 @@ class ProductGate(unittest.TestCase):
             self.assertNotIn("continue-on-error", step)
         delivery = caller["jobs"]["infrastructure"]
         self.assertEqual(delivery["needs"], "candidate")
-        self.assertEqual(delivery["if"], "needs.candidate.outputs.candidate != ''")
-        self.assertEqual(delivery["uses"], "./.github/workflows/terraform.yml")
+        self.assertEqual(delivery["if"], "needs.candidate.outputs.foundation == 'true' || needs.candidate.outputs.application == 'true'")
+        self.assertEqual(delivery["uses"], "./.github/workflows/deploy-environment.yml")
+        for group in ("foundation","application"):
+            self.assertEqual(candidate["outputs"][group], "${{ steps.ci.outputs."+group+" }}")
         self.assertEqual(delivery["with"], {
             "target": "test", "sha": "${{ needs.candidate.outputs.sha }}",
             "candidate": "${{ needs.candidate.outputs.candidate }}",
+            "foundation": "${{ needs.candidate.outputs.foundation == 'true' }}",
+            "application": "${{ needs.candidate.outputs.application == 'true' }}",
+            "setup_gateway_logs": "${{ github.event_name == 'workflow_dispatch' && inputs.setup_gateway_logs }}",
         })
         for job in caller["jobs"].values():
             self.assertNotIn("continue-on-error", job)
@@ -749,8 +755,10 @@ class ProductGate(unittest.TestCase):
         # PLAN and APPLY are one protected job. No independent result job may
         # turn a failed or skipped writer into an apparent product success.
         jobs = infra["jobs"]
-        self.assertEqual(set(jobs), {"static", "admission", "plan"})
-        self.assertEqual(jobs["admission"]["needs"], "static")
+        self.assertEqual(set(jobs), {"admission", "plan"})
+        ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]
+        self.assertEqual(ci["terraform-static"]["uses"], "./.github/workflows/terraform-checks.yml")
+        self.assertIn("terraform-static", ci["release-artifact"]["needs"])
         self.assertEqual(jobs["plan"]["needs"], "admission")
         self.assertEqual(jobs["plan"]["environment"], "test")
         self.assertEqual(jobs["plan"]["env"]["DELIVERY_GROUP"], "application")

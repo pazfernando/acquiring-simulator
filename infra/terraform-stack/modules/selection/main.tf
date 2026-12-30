@@ -11,23 +11,25 @@ variable "trusted" { type = bool }
 variable "workflow_ref" { type = string }
 
 locals {
-  teardown = var.operation == "teardown"
-  caller   = local.teardown ? "teardown" : "deploy-product"
-  repo     = "pazfernando/acquiring-simulator"
-  request  = jsondecode(file(var.event_path))
-  branch   = jsondecode(file("${var.receipts}/../admission-main.json"))
-  workflow = jsondecode(file("${var.receipts}/ci-workflow.json"))
-  runs     = jsondecode(file("${var.receipts}/live-ci.json"))
-  ci       = one(local.runs.workflow_runs)
-  source   = try(local.request.workflow_run, null)
-  jobs     = jsondecode(file("${var.receipts}/scope.json"))
-  scope    = try(one([for job in local.jobs.jobs : job if job.name == "Delivery scope" && job.head_sha == var.revision && job.conclusion == "success"]), null)
-  flags    = { for group in ["Application", "Foundation"] : group => try(one([for step in local.scope.steps : step.conclusion if step.name == "${group} changed"]), null) }
-  selected = local.teardown || (local.flags.Application == "success" && (local.flags.Foundation == "skipped" || var.event == "workflow_dispatch"))
+  teardown    = var.operation == "teardown"
+  caller      = local.teardown ? "teardown" : "deploy-product"
+  repo        = "pazfernando/acquiring-simulator"
+  request     = jsondecode(file(var.event_path))
+  branch      = jsondecode(file("${var.receipts}/../admission-main.json"))
+  workflow    = jsondecode(file("${var.receipts}/ci-workflow.json"))
+  runs        = jsondecode(file("${var.receipts}/live-ci.json"))
+  ci          = one(local.runs.workflow_runs)
+  source      = try(local.request.workflow_run, null)
+  jobs        = jsondecode(file("${var.receipts}/scope.json"))
+  scope       = try(one([for job in local.jobs.jobs : job if job.name == "Delivery scope" && job.head_sha == var.revision && job.conclusion == "success"]), null)
+  flags       = { for group in ["Application", "Foundation"] : group => try(one([for step in local.scope.steps : step.conclusion if step.name == "${group} changed"]), null) }
+  foundation  = local.flags.Foundation == "success"
+  application = local.flags.Application == "success"
+  selected    = local.teardown || local.application
 }
 
 output "fields" {
-  value = "run=${local.ci.id}\nattempt=${local.ci.run_attempt}\nselected=${local.selected}\n"
+  value = "run=${local.ci.id}\nattempt=${local.ci.run_attempt}\nselected=${local.selected}\nfoundation=${local.foundation}\napplication=${local.application}\n"
   precondition {
     condition = try(var.trusted && contains(["install", "teardown"], var.operation) &&
       var.workflow_ref == "${local.repo}/.github/workflows/${local.caller}.yml@refs/heads/main" &&

@@ -1,6 +1,6 @@
-name: Manual TEST admission
+name: TEST infrastructure admission
 
-# Read-only policy shared by manual Foundation and teardown dispatches.
+# Read-only policy shared by Foundation and manual teardown.
 # No Environment, release, AWS credentials, remote state or id-token.
 on:
   workflow_call:
@@ -55,7 +55,7 @@ jobs:
       - name: Read dispatch workflow
         env:
           GH_TOKEN: ${{ github.token }}
-          CALLER: ${{ inputs.operation == 'foundation' && 'deploy-foundation.yml' || 'teardown.yml' }}
+          CALLER: ${{ inputs.operation == 'foundation' && 'deploy-product.yml' || 'teardown.yml' }}
         run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$CALLER" > "$RUNNER_TEMP/admission-workflow.json" 2>/dev/null
       - name: Read dispatch run
         env: &read
@@ -84,7 +84,7 @@ jobs:
       - name: Read current protected revision
         env: *read
         run: gh api --method GET "repos/$GITHUB_REPOSITORY/branches/main" > "$RUNNER_TEMP/admission-main.json" 2>/dev/null
-      - name: Require verified manual dispatch before requesting approval
+      - name: Require verified delivery entry before requesting approval
         working-directory: infra/terraform-stack/modules/admission
         env:
           TF_VAR_receipts: ${{ runner.temp }}
@@ -95,6 +95,8 @@ jobs:
           TF_VAR_event: ${{ github.event_name }}
           TF_VAR_target: ${{ inputs.target }}
           TF_VAR_operation: ${{ inputs.operation }}
+          TF_VAR_trigger_run: ${{ github.event.workflow_run.id || github.event.inputs.ci_run }}
+          TF_VAR_trigger_attempt: ${{ github.event.workflow_run.run_attempt || github.event.inputs.ci_attempt }}
           TF_VAR_confirmation: ${{ inputs.confirmation }}
           TF_VAR_workflow_ref: ${{ github.workflow_ref }}
           TF_VAR_selected_keys: ${{ github.repository_id == '1464183820' && github.repository_owner_id == '819418' && github.ref == 'refs/heads/main' && github.ref_protected }}

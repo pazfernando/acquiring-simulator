@@ -1,9 +1,20 @@
 flowchart TB
-  CI["Protected main · CI push"] --> F["Manual Foundation · TEST approval"]
-  CI --> A["Application changes · verified CI artifact · TEST approval"]
-  F --> I["Network · Keycloak Fargate · RDS · tables · edge · S3"]
-  F --> FS["S3 / foundation state + lock"]
-  I --> C["SSM v1 · SecureString · DNS"]
-  C --> A
-  A --> R["Console objects · Lambdas · REST / HTTP · WebSocket · smoke"]
-  A --> AS["S3 / application state + lock"]
+  CI["Protected main · CI push<br/>One build + verified delivery scope"] --> T["deploy-test · immutable candidate"]
+  T --> O["deploy-environment<br/>Single concurrency lock at entry"]
+  P["Protected release tag · same artifact"] --> B["PROD blocked · no writer"]
+  B -. "inactive route" .-> O
+  O -->|Foundation selected| F["TEST approval · Foundation"]
+  F --> FS["Foundation state + lock"]
+  F --> V["Verify Foundation · SSM · DNS · OIDC"]
+  V -->|Mixed · same SHA| A["TEST approval · Application"]
+  V -->|Foundation only| End["Foundation ready"]
+  O -->|Application only| A
+  A --> D["Check live contract + dependencies"]
+  D --> R["Deploy exact product · smoke tests"]
+  R --> AS["Application state + lock"]
+  classDef blocked fill:#fff2ee,stroke:#b13024,color:#791c13
+  classDef entry fill:#e6f3ff,stroke:#2369aa,color:#123755
+  classDef gate fill:#e3f9ef,stroke:#258567,color:#174634
+  class B blocked
+  class O,T entry
+  class A,F gate
