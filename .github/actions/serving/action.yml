@@ -20,22 +20,22 @@ runs:
       run: terraform -chdir=infra/terraform-stack/modules/serving output -state="$RUNNER_TEMP/direct-bundle/serving-ids.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
     - name: Read issuer key
       env:
-        ISSUER: ${{ steps.ids.outputs.issuer }}
+        ISSUER: ${{ steps.ids.outputs.issuer_key_arn }}
       shell: bash
       run: aws kms describe-key --key-id "$ISSUER" --output json > "$RUNNER_TEMP/direct-bundle/key" 2>/dev/null
     - name: Read issuer public
       env:
-        ISSUER: ${{ steps.ids.outputs.issuer }}
+        ISSUER: ${{ steps.ids.outputs.issuer_key_arn }}
       shell: bash
       run: aws kms get-public-key --key-id "$ISSUER" --output json > "$RUNNER_TEMP/direct-bundle/public" 2>/dev/null
     - name: Read issuer grants
       env:
-        ISSUER: ${{ steps.ids.outputs.issuer }}
+        ISSUER: ${{ steps.ids.outputs.issuer_key_arn }}
       shell: bash
       run: aws kms list-grants --key-id "$ISSUER" --output json > "$RUNNER_TEMP/direct-bundle/grants" 2>/dev/null
     - name: Read issuer keypolicy
       env:
-        ISSUER: ${{ steps.ids.outputs.issuer }}
+        ISSUER: ${{ steps.ids.outputs.issuer_key_arn }}
       shell: bash
       run: aws kms get-key-policy --policy-name default --key-id "$ISSUER" --output json > "$RUNNER_TEMP/direct-bundle/keypolicy" 2>/dev/null
     - name: Read aliases acl

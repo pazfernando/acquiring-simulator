@@ -64,7 +64,7 @@ locals {
   pub          = try(jsondecode(file("${local.d}/public")), null)
 }
 output "fields" {
-  value = join("", concat(["issuer=${local.issuer.arn}\n"], [for n in local.backends : "${n}=${local.funcs[n].version}\n"], [for n, id in local.methods : "${n}_id=${id}\n"]))
+  value = join("", concat(["issuer_key_arn=${local.issuer.arn}\n"], [for n in local.backends : "${n}=${local.funcs[n].version}\n"], [for n, id in local.methods : "${n}_id=${id}\n"]))
   precondition {
     condition = try(can(regex("^arn:aws:kms:${local.region}:${local.account}:key/[a-f0-9-]+$", local.issuer.arn)) &&
       alltrue([for id in values(local.methods) : can(regex("^[a-z0-9]+$", id))]) &&

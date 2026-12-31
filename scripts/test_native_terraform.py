@@ -23,6 +23,34 @@ ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
 class ApplicationJob(WriterFixture, unittest.TestCase):
     group = "application"
 
+    def test_serving_issuer_key_and_lambda_version_are_distinct(self):
+        # Evaluate the real output expression with synthetic, provider-free inputs.
+        source = (ROOT/"infra/terraform-stack/modules/serving/main.tf").read_text()
+        backends = re.search(r"(?m)^  backends\s*= (.+)$", source)[1]
+        fields = re.search(r'output "fields" \{\s+value\s*= (.+)', source)[1]
+        arn = "arn:aws:kms:us-east-2:650251690024:key/11111111-2222-4333-8444-555555555555"
+        (self.base/"lookup.tf").write_text(f"""
+locals {{
+  backends = {backends}
+  issuer = {{ arn = "{arn}" }}
+  funcs = {{ for n in local.backends : n => {{ version = n == "issuer" ? "17" : "2" }} }}
+  methods = {{ acl = "abc", processor = "xyz" }}
+}}
+""")
+        result = subprocess.run(["terraform", "console"], input=f"jsonencode({fields})\n",
+                                cwd=self.base, env=self.env, capture_output=True, text=True, check=True)
+        lines = json.loads(json.loads(result.stdout)).splitlines()
+        outputs = dict(line.split("=", 1) for line in lines)
+        self.assertEqual(len(outputs), len(lines), "duplicate GitHub output")
+        steps = composite("serving")
+        kms = [s for s in steps if s.get("run", "").startswith("aws kms ")]
+        versions = [s for s in steps if "issuer-version" in s.get("run", "") and "VERSION" in s.get("env", {})]
+        self.assertEqual((len(kms), len(versions)), (4, 2))
+        for step, name, expected in [(s, "ISSUER", arn) for s in kms] + [(s, "VERSION", "17") for s in versions]:
+            key = re.fullmatch(r"\$\{\{ steps\.ids\.outputs\.(\w+) \}\}", step["env"][name])[1]
+            self.assertEqual(outputs[key], expected)
+            self.assertIn(f'"${name}"', step["run"])
+
     def test_partial_issuer_teardown(self):
         # Only an Application destroy may consume this partial first-create state.
         key_id = "11111111-2222-4333-8444-555555555555"
