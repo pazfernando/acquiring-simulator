@@ -1,3 +1,6 @@
+variable "version_reader" { type = string }
+variable "version_api_id" { type = string }
+
 variable "lambda_zip" {
   type = object({ filename = string, code_sha256 = string })
 }

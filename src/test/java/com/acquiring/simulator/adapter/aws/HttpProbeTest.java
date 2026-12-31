@@ -110,9 +110,9 @@ class HttpProbeTest {
     when(grants.current(eq(b.mandateRef()),any())).thenReturn(b);
     when(grants.console()).thenReturn(role);
     var path=ConsoleAuthorizationRoute.PATH;
-    var rc=Map.of("apiId","abcdefghij","httpMethod","POST","resourcePath","/{proxy+}","accountId","123456789012","domainName","acl.test.invalid","stage","v1","identity",Map.of("accountId","123456789012","userArn","arn:aws:sts::123456789012:assumed-role/acq-sim-test-console-api/synthetic"));
-    var event=Map.of("requestContext",rc,"path",path,"resource","/{proxy+}","pathParameters",Map.of("proxy",path.substring(1)),"httpMethod","POST","body",text,"isBase64Encoded",false,"headers",Map.of("Content-Type","application/json",TestMandates.HEADER,b.mandateRef()));
-    var rest=new TestRest(false,grants,"abcdefghij",TestPurchase::authorize,Clock.systemUTC(),"acl.test.invalid","");
+    var rc=Map.of("apiId","abcdefghij","httpMethod","POST","resourcePath",path,"accountId","123456789012","domainName","acl.test.invalid","stage","v1","identity",Map.of("accountId","123456789012","userArn","arn:aws:sts::123456789012:assumed-role/acq-sim-test-console-api/synthetic"));
+    var event=Map.of("requestContext",rc,"path",path,"resource",path,"httpMethod","POST","body",text,"isBase64Encoded",false,"headers",Map.of("Content-Type","application/json",TestMandates.HEADER,b.mandateRef()));
+    var rest=new TestRest(false,grants,"abcdefghij",TestPurchase::authorize,Clock.systemUTC(),"acl.test.invalid",() -> { throw new AssertionError(); });
     var out=new ByteArrayOutputStream();
     try(var client=mockStatic(TestAclTransport.class)) {
       client.when(()->TestAclTransport.response(any(),anyInt(),any())).thenCallRealMethod();

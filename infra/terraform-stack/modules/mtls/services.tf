@@ -118,7 +118,7 @@ output "backend_name" { value = aws_iam_role.backend.name }
 output "producer_name" { value = aws_iam_role.producer.name }
 output "producer_role" { value = aws_iam_role.producer.arn }
 
-# Only the ACL exposes an application version.
+# The ACL domain's signed version read starts at Console to exercise both POSTs.
 resource "aws_api_gateway_resource" "version" {
   count       = local.test_processor ? 0 : 1
   rest_api_id = aws_api_gateway_rest_api.this.id
@@ -141,5 +141,5 @@ resource "aws_api_gateway_integration" "version" {
   http_method             = aws_api_gateway_method.version[0].http_method
   integration_http_method = "POST"
   type                    = "AWS_PROXY"
-  uri                     = var.backend_lambda_invoke_arn
+  uri                     = "arn:aws:apigateway:${var.aws_region}:lambda:path/2015-03-31/functions/${local.functions}console-api/invocations"
 }

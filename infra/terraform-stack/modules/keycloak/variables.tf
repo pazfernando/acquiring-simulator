@@ -98,12 +98,6 @@ variable "db_backup_retention_days" {
   default     = 1
 }
 
-variable "bootstrap_admin_secret_arn" {
-  description = "Optional Secrets Manager ARN holding bootstrap admin credentials as JSON keys username/password. Used once and discarded with the task generation (K-2)."
-  type        = string
-  default     = null
-}
-
 variable "enable_container_insights" {
   description = "Enable ECS Container Insights (additional cost)."
   type        = bool

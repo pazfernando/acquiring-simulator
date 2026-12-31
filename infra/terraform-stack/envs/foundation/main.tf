@@ -168,29 +168,28 @@ module "console" {
 module "keycloak" {
   source = "../../modules/keycloak"
 
-  name_prefix                = local.name_prefix
-  aws_account_id             = var.aws_account_id
-  aws_region                 = var.aws_region
-  vpc_id                     = module.network.vpc_id
-  public_subnet_ids          = module.network.public_subnet_ids
-  private_subnet_ids         = module.network.private_subnet_ids
-  alb_security_group_id      = module.network.alb_security_group_id
-  app_security_group_id      = module.network.app_security_group_id
-  db_security_group_id       = module.network.db_security_group_id
-  auth_fqdn                  = local.hosts.auth
-  certificate_arn            = local.test_certificate_arn
-  realm_name                 = local.realm_name
-  realm_json                 = local.realm_json
-  keycloak_image_digest      = "quay.io/keycloak/keycloak@${local.supply.keycloak.linux_amd64}"
-  keycloak_cpu               = var.keycloak_cpu
-  keycloak_memory            = var.keycloak_memory
-  task_cpu_architecture      = var.keycloak_task_cpu_architecture
-  bootstrap_admin_secret_arn = var.bootstrap_admin_secret_arn
-  enable_container_insights  = var.enable_container_insights
-  waf_rate_limit             = var.waf_login_rate_limit
-  create_waf                 = true
-  log_retention_days         = var.log_retention_days
-  tags                       = local.common_tags
+  name_prefix               = local.name_prefix
+  aws_account_id            = var.aws_account_id
+  aws_region                = var.aws_region
+  vpc_id                    = module.network.vpc_id
+  public_subnet_ids         = module.network.public_subnet_ids
+  private_subnet_ids        = module.network.private_subnet_ids
+  alb_security_group_id     = module.network.alb_security_group_id
+  app_security_group_id     = module.network.app_security_group_id
+  db_security_group_id      = module.network.db_security_group_id
+  auth_fqdn                 = local.hosts.auth
+  certificate_arn           = local.test_certificate_arn
+  realm_name                = local.realm_name
+  realm_json                = local.realm_json
+  keycloak_image_digest     = "quay.io/keycloak/keycloak@${local.supply.keycloak.linux_amd64}"
+  keycloak_cpu              = var.keycloak_cpu
+  keycloak_memory           = var.keycloak_memory
+  task_cpu_architecture     = var.keycloak_task_cpu_architecture
+  enable_container_insights = var.enable_container_insights
+  waf_rate_limit            = var.waf_login_rate_limit
+  create_waf                = true
+  log_retention_days        = var.log_retention_days
+  tags                      = local.common_tags
 }
 
 # Keep the original state address and SSM identifier. This is an ordering

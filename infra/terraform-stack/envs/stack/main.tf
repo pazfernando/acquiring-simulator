@@ -39,7 +39,9 @@ locals {
 }
 
 module "api" {
-  source = "../../modules/api"
+  version_reader = local.plan_caller_arn
+  version_api_id = module.mtls_acl.api_id
+  source         = "../../modules/api"
 
   name_prefix         = local.name_prefix
   environment         = var.environment
@@ -237,7 +239,7 @@ resource "aws_s3_object" "console_asset" {
     module.lambda_package,
     module.api, module.console, module.ws,
     module.mtls_acl, module.mtls_processor, module.observability,
-    aws_lambda_alias.backend, aws_lambda_permission.backend,
+    aws_lambda_alias.backend, aws_lambda_permission.backend, aws_lambda_permission.version,
     aws_iam_role_policy.console_dispatch,
 
     aws_route53_record.ws_a, aws_route53_record.api_a,

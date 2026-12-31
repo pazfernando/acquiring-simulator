@@ -23,6 +23,24 @@ ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
 class ApplicationJob(WriterFixture, unittest.TestCase):
     group = "application"
 
+    def test_probe_summary_never_prints_response_data(self):
+        source = (ROOT/"infra/terraform-stack/modules/serving/verification.tf").read_text()
+        summary = source.split("# Separate from the pass/fail gate.", 1)[1].split('output "verified_serving"', 1)[0]
+        (self.base/"summary.tf").write_text('variable "phase" { default = "after" }\n'
+            'locals { d = path.root }\n' + summary[summary.index("locals {"):])
+        for status, error, expected in [
+                ("503","ACL_HTTP_500","503 ACL_HTTP_500"),
+                ("503","PROCESSOR_TRANSPORT","503 PROCESSOR_TRANSPORT"),
+                ("503","ACL_HTTP_500\\nPRIVATE","503"),
+                ("PRIVATE","untrusted","UNKNOWN")]:
+            (self.base/"version.status").write_text(status)
+            (self.base/"version").write_text(json.dumps(dict(error=error, secret="PRIVATE")))
+            result = subprocess.run(["terraform","apply","-auto-approve","-no-color"], cwd=self.base,
+                                    env=self.env, capture_output=True, text=True, check=True)
+            self.assertNotIn("PRIVATE", result.stdout + result.stderr)
+            value = json.loads((self.base/"terraform.tfstate").read_text())["outputs"]["probe_summary"]["value"]
+            self.assertEqual("TEST integration: GET /version HTTP " + expected, value.strip())
+
     def test_serving_issuer_key_and_lambda_version_are_distinct(self):
         # Evaluate the real output expression with synthetic, provider-free inputs.
         source = (ROOT/"infra/terraform-stack/modules/serving/main.tf").read_text()

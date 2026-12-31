@@ -14,6 +14,10 @@ runs:
         TF_VAR_lookup: 'true'
       shell: bash
       run: terraform -chdir=infra/terraform-stack/modules/serving apply -refresh=false -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/serving-ids.local" > "$RUNNER_TEMP/direct-bundle/serving.log" 2>&1
+    - name: Report bounded TEST integration status
+      if: inputs.phase == 'after'
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/serving output -state="$RUNNER_TEMP/direct-bundle/serving-ids.local" -raw probe_summary
     - name: Expose validated serving fields
       id: ids
       shell: bash

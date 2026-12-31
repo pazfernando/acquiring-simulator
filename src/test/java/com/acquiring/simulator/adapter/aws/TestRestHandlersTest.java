@@ -232,7 +232,7 @@ class TestRestHandlersTest {
             rt.when(() -> AwsRuntime.env("JOURNAL_TABLE")).thenReturn("journal");
             rt.when(() -> AwsRuntime.env("REGISTRY_TABLE")).thenReturn("registry");
             var rest = new TestRest(true,access,"abcdefghij",r -> new TestPurchase(r,clock).receive(),
-                    clock,"processor.test.invalid","");
+                    clock,"processor.test.invalid",() -> fail());
             var out = new ByteArrayOutputStream();
             new TestProcessorHandler(rest).handleRequest(new ByteArrayInputStream(event.getBytes(StandardCharsets.UTF_8)),out,null);
             var reply = WireJson.tree(out.toString(StandardCharsets.UTF_8));
@@ -334,7 +334,7 @@ class TestRestHandlersTest {
             client.when(() -> TestAclTransport.from(any(),any(),any(),eq(true))).thenReturn(transport);
             var rest = new TestRest(false,access,"abcdefghij",
                     r -> new TestPurchase(r,clock).submit(ChannelRequestValidator.validate(r.body())),
-                    clock,"acl.test.invalid","");
+                    clock,"acl.test.invalid",() -> { throw new AssertionError(); });
             var out = new ByteArrayOutputStream();
             rest.handle(new ByteArrayInputStream(hop(false,body,CONSOLE,assertion.mandateRef())
                     .getBytes(StandardCharsets.UTF_8)),out,null);
@@ -707,7 +707,7 @@ class TestRestHandlersTest {
                     sends.incrementAndGet();
                     if (revoke) invalidated = true;
                     return TestRest.Reply.json(200,"{}");
-                },CLOCK,domain,"");
+                },CLOCK,domain,() -> fail());
         RequestStreamHandler handler = processor ? new TestProcessorHandler(rest) : new TestAclHandler(rest);
         var out = new ByteArrayOutputStream();
         handler.handleRequest(new ByteArrayInputStream(alter.apply(event).getBytes(StandardCharsets.UTF_8)),out,null);
@@ -720,9 +720,9 @@ class TestRestHandlersTest {
                 TestMandates.HEADER,ref));
         if (processor) headers.put("X-Simulator-Profile",HttpApiV2RequestDecoder.PROFILE);
         String path = processor ? HttpApiV2RequestDecoder.INTERNAL_PATH : ConsoleAuthorizationRoute.PATH;
-        var event = Map.of("path",path,"resource","/{proxy+}","pathParameters",Map.of("proxy",path.substring(1)),
+        var event = Map.of("path",path,"resource",path,
                 "requestContext",Map.of("domainName",domain,"stage","v1","apiId","abcdefghij","accountId",ACCOUNT,
-                        "resourcePath","/{proxy+}","httpMethod","POST","identity",Map.of("userArn",token,"accountId",ACCOUNT)),
+                        "resourcePath",path,"httpMethod","POST","identity",Map.of("userArn",token,"accountId",ACCOUNT)),
                 "httpMethod","POST","body",body,"isBase64Encoded",processor,"headers",headers);
         return WireJson.write(event);
     }
@@ -817,7 +817,7 @@ class TestRestHandlersTest {
 
     @Test void invalidGatewayContextAndForwardedIdentityCannotSend() throws IOException {
         for (var change : Map.of("abcdefghij","otherapi99", "acl.test.invalid","processor.test.invalid",
-                "\"v1\"","\"wrong\"", "\"POST\"","\"GET\"", "/{proxy+}","/foreign",
+                "\"v1\"","\"wrong\"", "\"POST\"","\"GET\"", ConsoleAuthorizationRoute.PATH,"/foreign",
                 "\"headers\":{","\"headers\":{\"Authorization\":\"Bearer legacy\",",
                 "\"identity\":{","\"authorizer\":{\"principalId\":\"svc-console\"},\"identity\":{").entrySet()) {
             assertEquals(403,invoke(false,C1,CONSOLE,binding.mandateRef(),false,
@@ -841,25 +841,71 @@ class TestRestHandlersTest {
         assertEquals(1,sends.get());
     }
 
+    private TestReadiness.Versions probe(boolean processor, String version, boolean withMandate, int expected) {
+        String body = processor ? Base64.getEncoder().encodeToString(TestReadiness.BODY.getBytes(StandardCharsets.US_ASCII))
+                : TestReadiness.BODY;
+        var event = WireJson.tree(hop(processor,body,processor ? ACL : CONSOLE,binding.mandateRef()));
+        var headers = (com.fasterxml.jackson.databind.node.ObjectNode) event.get("headers");
+        if (!withMandate) headers.remove(TestMandates.HEADER);
+        if (!processor) headers.put("Content-Type","text/plain");
+        headers.put(TestReadiness.HEADER,"v1");
+        var rest = new TestRest(processor, grants, "abcdefghij", r -> fail("no purchase"),
+                CLOCK, processor ? "processor.test.invalid" : "acl.test.invalid",
+                () -> probe(true,"9",false,200).processor());
+        var context = mock(com.amazonaws.services.lambda.runtime.Context.class);
+        when(context.getFunctionVersion()).thenReturn(version);
+        var out = new ByteArrayOutputStream();
+        try {
+            rest.handle(new ByteArrayInputStream(WireJson.write(event).getBytes(StandardCharsets.UTF_8)),out,context);
+        } catch (IOException e) { return fail(e); }
+        var response = WireJson.tree(out.toString(StandardCharsets.UTF_8));
+        assertEquals(expected, response.path("statusCode").asInt());
+        return expected == 200 ? TestReadiness.parse(processor,expected,
+                response.path("body").asText().getBytes(StandardCharsets.UTF_8)) : null;
+    }
+
     @Test void onlyReleaseSessionCanReadPublishedVersion() throws Exception {
         String reader = "arn:aws:sts::123456789012:assumed-role/Synthetic/test-release";
-        var rest = new TestRest(false, grants, "abcdefghij", r -> fail(), CLOCK, "acl.test.invalid", reader);
-        var context = (com.amazonaws.services.lambda.runtime.Context) java.lang.reflect.Proxy.newProxyInstance(
-                getClass().getClassLoader(), new Class<?>[]{com.amazonaws.services.lambda.runtime.Context.class},
-                (proxy, method, args) -> method.getName().equals("getFunctionVersion") ? "7" : fail());
         for (String identity : List.of(reader, "", reader+"-other")) {
             var event = Map.of("path","/version","resource","/version","httpMethod","GET",
                     "requestContext",Map.of("domainName","acl.test.invalid","stage","v1","apiId","abcdefghij","resourcePath","/version","httpMethod","GET",
                             "accountId",ACCOUNT,"identity",Map.of("userArn",identity,"accountId",ACCOUNT)));
-            var out = new ByteArrayOutputStream();
-            new TestAclHandler(rest).handleRequest(new ByteArrayInputStream(
-                    WireJson.write(event).getBytes(StandardCharsets.UTF_8)),out,context);
-            var result = WireJson.tree(out.toString(StandardCharsets.UTF_8));
-            assertEquals(identity.equals(reader) ? 200 : 403, result.get("statusCode").asInt());
-            assertEquals(identity.equals(reader) ? "{\"version\":\"7\"}" : "{}",result.get("body").asText());
+            var request = WireJson.tree(WireJson.write(event));
+            var result = TestReadiness.version(request,"abcdefghij","acl.test.invalid",reader,
+                    () -> { assertEquals(reader,identity); return probe(false,"7",false,200); });
+            assertEquals(identity.equals(reader) ? 200 : 403, result.statusCode());
+            assertEquals(identity.equals(reader) ? "{\"version\":\"7\",\"processor\":\"9\"}" : "{}",result.body());
+            if (identity.equals(reader)) {
+                var failure = TestReadiness.version(request,"abcdefghij","acl.test.invalid",reader,
+                        () -> TestReadiness.parse(false,500,"{\"message\": \"Internal server error\"}".getBytes(StandardCharsets.UTF_8)));
+                assertEquals(503,failure.statusCode());
+                assertEquals("{\"error\":\"ACL_HTTP_500\"}",failure.body());
+            }
         }
         assertThrows(IllegalArgumentException.class, () -> TestRest.strict(
                 "{\"path\":\"/version\",\"path\":\"/version\"}".getBytes(StandardCharsets.UTF_8),Map.class));
+    }
+
+    @Test void probeCannotAuthorizeOrAcceptAnUnpublishedBackend() {
+        for (boolean processor : List.of(true,false)) {
+            probe(processor,"7",true,403);
+            probe(processor,"$LATEST",false,403);
+        }
+        for (String invalid : List.of("{}", "{\"version\":\"7\"}", "{\"version\":\"7\",\"processor\":\"$LATEST\"}")) {
+            assertThrows(IllegalStateException.class, () ->
+                    TestReadiness.parse(false,200,invalid.getBytes(StandardCharsets.UTF_8)));
+        }
+        assertTrue(transactions.isEmpty());
+        assertTrue(rows.isEmpty());
+    }
+
+    @Test void readinessForwardsOnlyClosedFailureCodes() {
+        for (String reason : List.of("PROCESSOR_HTTP_500", "PROCESSOR_TRANSPORT", "PROCESSOR_HTTP_500 private")) {
+            byte[] body = WireJson.write(Map.of("error", reason)).getBytes(StandardCharsets.UTF_8);
+            var failure = assertThrows(TestReadiness.Unavailable.class, () -> TestReadiness.parse(false,503,body));
+            assertEquals(reason.contains("private") ? "ACL_HTTP_503" : reason,
+                    WireJson.tree(failure.reply().body()).path("error").asText());
+        }
     }
 
     @Test void privateSignedFixturesRoundTripThroughBothTrustBoundaries() throws Exception {

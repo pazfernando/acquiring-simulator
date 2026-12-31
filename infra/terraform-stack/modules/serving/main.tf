@@ -44,7 +44,7 @@ locals {
   grants = merge({
     AllowBackendInvoke_acl                = ["acl", "test", "${local.methods.acl}/v1/POST/console/v1/authorizations"]
     AllowBackendInvoke_processor          = ["processor", "test", "${local.methods.processor}/v1/POST/internal/sim-iso87a/v1/authorizations"]
-    AllowVersionRead_acl                  = ["acl", "test", "${local.methods.acl}/v1/GET/version"]
+    AllowVersionRead_console-api          = ["console-api", "", "${local.methods.acl}/v1/GET/version"]
     AllowConsoleApiInvoke_console-api     = ["console-api", "", "${local.console}/*/*"]
     AllowWsAuthorizerInvoke_ws-authorizer = ["ws-authorizer", "", "${local.ws}/authorizers/${local.authorizer}"]
     }, { for r in ["$connect", "$disconnect", "ready", "subscribe", "unsubscribe"] :

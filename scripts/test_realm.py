@@ -24,10 +24,13 @@ def realm_document(domain):
                   implicitFlowEnabled=False, directAccessGrantsEnabled=False, defaultClientScopes=[])
     clients = [dict(**common, clientId=browser["client"], publicClient=True, standardFlowEnabled=True,
                     serviceAccountsEnabled=False, redirectUris=[browser["redirect"]], webOrigins=[browser["origin"]],
-                    attributes={"pkce.code.challenge.method": "S256", "use.refresh.tokens": "false"},
+                    attributes={"pkce.code.challenge.method": "S256", "use.refresh.tokens": "false",
+                                "exclude.session.state.from.auth.response": "true"},
                     optionalClientScopes=list(grants))]
     presenter = IDENTITY["demo_subject"]
-    users = [dict(id=presenter, username=presenter, enabled=True)]
+    users = [dict(id=presenter, username=presenter, enabled=True, firstName="Demo",
+                  lastName="Console", email="console-demo@example.invalid",
+                  credentials=[dict(type="password", temporary=False, value="${ACQ_DEMO_PASSWORD}")])]
     scopes = [dict(name=name, protocol="openid-connect", attributes={"include.in.token.scope": "true"},
                    protocolMappers=[dict(name="sub", protocol="openid-connect", protocolMapper="oidc-sub-mapper",
                                          config={"access.token.claim": "true"}),

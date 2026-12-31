@@ -96,13 +96,13 @@ data "aws_iam_policy_document" "execution_secrets" {
   }
 
   dynamic "statement" {
-    for_each = var.bootstrap_admin_secret_arn == null ? [] : [var.bootstrap_admin_secret_arn]
+    for_each = local.test_login ? [true] : []
 
     content {
-      sid       = "ReadBootstrapAdminSecret"
+      sid       = "InjectTestLoginPasswords"
       effect    = "Allow"
-      actions   = ["secretsmanager:GetSecretValue"]
-      resources = [statement.value]
+      actions   = ["ssm:GetParameters"]
+      resources = [for p in aws_ssm_parameter.login : p.arn]
     }
   }
 
@@ -229,7 +229,7 @@ resource "aws_ecs_task_definition" "keycloak" {
         { containerPort = 9000, protocol = "tcp" },
       ]
 
-      environment = [
+      environment = concat([
         { name = "KC_DB", value = "postgres" },
         { name = "KC_DB_URL", value = "jdbc:postgresql://${local.db_host}:5432/${var.db_name}" },
         { name = "KC_HOSTNAME", value = "https://${var.auth_fqdn}" },
@@ -239,17 +239,14 @@ resource "aws_ecs_task_definition" "keycloak" {
         { name = "KC_HEALTH_ENABLED", value = "true" },
         { name = "KC_METRICS_ENABLED", value = "false" },
         { name = "KC_LOG_LEVEL", value = "info" },
-      ]
+      ], local.test_login ? [{ name = "KC_BOOTSTRAP_ADMIN_USERNAME", value = "acq-test-admin" }] : [])
 
       secrets = concat(
         [
           { name = "KC_DB_USERNAME", valueFrom = "${aws_db_instance.keycloak.master_user_secret[0].secret_arn}:username::" },
           { name = "KC_DB_PASSWORD", valueFrom = "${aws_db_instance.keycloak.master_user_secret[0].secret_arn}:password::" },
         ],
-        var.bootstrap_admin_secret_arn == null ? [] : [
-          { name = "KC_BOOTSTRAP_ADMIN_USERNAME", valueFrom = "${var.bootstrap_admin_secret_arn}:username::" },
-          { name = "KC_BOOTSTRAP_ADMIN_PASSWORD", valueFrom = "${var.bootstrap_admin_secret_arn}:password::" },
-        ]
+        [for user, name in local.passwords : { name = name, valueFrom = aws_ssm_parameter.login[user].arn }]
       )
 
       logConfiguration = {

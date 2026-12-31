@@ -91,6 +91,8 @@ resource "aws_lambda_function" "console" {
     variables = merge(var.environment == "test" ? {
       DEMO_SUBJECT     = var.demo_subject
       TEST_ACL_ENABLED = "true"
+      VERSION_READER   = var.version_reader
+      VERSION_API_ID   = var.version_api_id
       } : {}, {
       TEST_ACL_FQDN              = var.test_acl_fqdn
       WS_API_AUDIENCE            = var.test_ws_audience
