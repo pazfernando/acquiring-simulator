@@ -322,6 +322,8 @@ pre:focus-visible {
 
 .button:disabled { opacity: 0.55; cursor: not-allowed; }
 
+#observation-button[hidden] { display: none; }
+
 .button-primary {
   background: var(--accent);
   color: #fff;
