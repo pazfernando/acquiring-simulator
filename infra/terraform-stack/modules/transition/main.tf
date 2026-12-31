@@ -54,7 +54,7 @@ locals {
 output "fields" {
   value = join("\n", [
     "empty=${local.empty}", "previous=${try(local.versions[1].VersionId, "")}",
-    "delete_bucket=${local.deleting_bucket}", "writes=${local.writes}", ""
+    "delete_bucket=${local.deleting_bucket}", "writes=${local.writes}", "check_issuer=${local.check_issuer}", ""
   ])
   precondition {
     condition = try(contains(["before", "previous", "collision", "plan", "current", "after"], var.phase) &&
@@ -83,7 +83,12 @@ output "fields" {
     condition = try(local.s.version == 4 && can(regex("^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$", local.s.lineage)) &&
       local.s.serial >= 0 && local.s.serial == floor(local.s.serial) && can(concat([], local.s.resources)) &&
       alltrue([for r in local.s.resources : contains(["managed", "data"], r.mode) && can(concat([], r.instances)) &&
-      alltrue([for i in r.instances : try(i.status, null) == null && try(i.deposed, null) == null && can(keys(i.attributes))])]) &&
+        alltrue([for i in r.instances : try(i.deposed, null) == null && can(keys(i.attributes)) &&
+          (try(i.status, null) == null || (
+            try(i.status, null) == "tainted" && local.check_issuer && r.mode == "managed" &&
+            r.type == "aws_kms_key" && r.name == "issuer" && !can(r.module) &&
+            length(r.instances) == 1 && !can(i.index_key)
+      ))])]) &&
     alltrue([for a in keys(local.objects) : contains(local.registry, split("[", a)[0])]), false)
     error_message = "Invalid or foreign managed inventory."
   }

@@ -148,6 +148,7 @@ runs:
       shell: bash
       run: mkdir "$RUNNER_TEMP/direct-bundle/apply-started"
     - name: Apply exact saved bytes once and verify TEST
+      id: apply_saved
       working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
       env:
         TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
@@ -155,6 +156,14 @@ runs:
         TF_VAR_foundation_sha256: ${{ inputs.digest }}
       shell: bash
       run: terraform apply -json -input=false -lock=true -lock-timeout=60s "$RUNNER_TEMP/direct-bundle/review.tfplan" > "$RUNNER_TEMP/direct-bundle/apply.ui" 2> "$RUNNER_TEMP/direct-bundle/apply.err"
+    - name: Report safe Terraform APPLY diagnostics
+      if: failure() && steps.apply_saved.outcome == 'failure'
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ''
+        AWS_SECRET_ACCESS_KEY: ''
+        AWS_SESSION_TOKEN: ''
+      run: terraform -chdir=infra/terraform-stack/modules/apply-report plan -refresh=false -input=false -no-color -var="receipts=$RUNNER_TEMP/direct-bundle" 2> "$RUNNER_TEMP/direct-bundle/report.err"
     - uses: ./.github/actions/backend
     - uses: ./.github/actions/snapshot
       with:

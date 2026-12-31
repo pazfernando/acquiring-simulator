@@ -216,6 +216,70 @@ Each group needs its own manual dispatch and one TEST Environment approval. No p
 
 On a scope mismatch, incomplete checkout or altered policy, stop. Do not edit the HCL, remove the files manually or reuse the plan. Reconcile the protected revision, state, locks and any partial effects privately before a new approval. A fresh normal checkout restores the full policy automatically.
 
+## Partial TEST Application: issuer key teardown
+
+Use this only after the owner chooses **destruction of Application**, not
+recovery in place. Do not approve an automatic TEST installation over a
+partial state. Wait for other writers to finish; cancel only an unapproved,
+not-yet-writing run. Confirm the protected main CI and its artifact are
+available. A cancelled or previously approved attempt may require a fresh
+reviewed main revision for the next install.
+
+1. Freeze writes. Privately record the current Application state version,
+   lineage, serial, inventory and lock status. Match the **single** root
+   `aws_kms_key.issuer` UUID to the key in the TEST account in Ohio. Check
+   tags, description `TEST Operation A issuer decisions`, customer ownership,
+   enabled single-region AWS_KMS Ed25519 signing key, no grants and no other
+   consumers. Stop on uncertainty. Never untaint, force-unlock, edit state,
+   schedule deletion manually or select a key by its description alone.
+2. New keys have the two statements below in the Application root. **A destroy
+   plan cannot install the fix on an existing key.** For an older key only,
+   the authorized key administrator must save its original policy privately,
+   then use KMS → Customer managed keys → verified UUID → Key policy → Edit.
+   Append only missing statements to the existing `Statement` array after
+   checking for duplicate Sids, conflicting permissions and concurrent edits.
+   Keep every existing statement, including administration and signing
+   restrictions. Review the diff, save and read back. Never attach this JSON
+   as an identity policy: `Resource: "*"` means only this key **in its own
+   key policy**. The schedule permission applies to the shared TEST role,
+   not exclusively to a particular workflow. If abandoning recovery before
+   destruction, have the administrator review and remove only the added
+   access. The teardown job never calls PutKeyPolicy.
+
+```json
+[
+  {
+    "Sid": "DeliveryReadRotationStatus",
+    "Effect": "Allow",
+    "Principal": {"AWS": "arn:aws:iam::650251690024:role/github-oidc"},
+    "Action": "kms:GetKeyRotationStatus",
+    "Resource": "*"
+  },
+  {
+    "Sid": "DeliveryScheduleIssuerDeletion",
+    "Effect": "Allow",
+    "Principal": {"AWS": "arn:aws:iam::650251690024:role/github-oidc"},
+    "Action": "kms:ScheduleKeyDeletion",
+    "Resource": "*"
+  }
+]
+```
+
+3. Dispatch `teardown.yml` on protected main, target `test`, group
+   `application`, confirmation `DELETE test application ALL DATA NO NEW BACKUPS`.
+   Review and approve only that operation. The state gate accepts a tainted
+   instance only at that exact issuer address for this teardown. The job
+   checks live key metadata, grants and the two explicit policy statements
+   before planning and again before applying. This is not proof of effective
+   access under SCPs, permission boundaries or session restrictions.
+   The sealed destroy plan must delete that same key, not replace it.
+4. Confirm empty Application inventory, no active lock, no orphaned resources,
+   and the key's pending deletion date. Scheduling is not immediate erasure.
+   Leave Foundation, both backend objects and their histories intact. On
+   failure, stop and reconcile partial effects; do not re-run the saved plan.
+   The APPLY failure report shows counts and up to eight classified examples
+   from the private JSON stream, never instance keys or raw provider text.
+
 ## Existing or partial environments: non-destructive migration
 
 This is an operator procedure, not a workflow step. No remote writes are authorized by this document.

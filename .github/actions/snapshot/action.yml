@@ -47,6 +47,36 @@ runs:
       id: snapshot
       shell: bash
       run: terraform -chdir=infra/terraform-stack/modules/transition output -state="$RUNNER_TEMP/direct-bundle/transition-snapshot.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
+    - name: Bind the issuer request to the verified Application state
+      if: steps.snapshot.outputs.check_issuer == 'true'
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/transition output -state="$RUNNER_TEMP/direct-bundle/transition-snapshot.local" -raw issuer_request > "$RUNNER_TEMP/direct-bundle/issuer-request.json" 2>/dev/null
+    - name: Read issuer identity before teardown
+      if: steps.snapshot.outputs.check_issuer == 'true'
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: aws kms describe-key --cli-input-json "file://$RUNNER_TEMP/direct-bundle/issuer-request.json" --output json > "$RUNNER_TEMP/direct-bundle/issuer-$PHASE.json" 2>/dev/null
+    - name: Read issuer grants before teardown
+      if: steps.snapshot.outputs.check_issuer == 'true'
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: aws kms list-grants --cli-input-json "file://$RUNNER_TEMP/direct-bundle/issuer-request.json" --output json > "$RUNNER_TEMP/direct-bundle/grants-$PHASE.json" 2>/dev/null
+    - name: Read issuer policy before teardown
+      if: steps.snapshot.outputs.check_issuer == 'true'
+      env:
+        PHASE: ${{ inputs.phase }}
+      shell: bash
+      run: aws kms get-key-policy --policy-name default --cli-input-json "file://$RUNNER_TEMP/direct-bundle/issuer-request.json" --output json > "$RUNNER_TEMP/direct-bundle/policy-$PHASE.json" 2>/dev/null
+    - name: Require the TEST issuer and operator-authorized rotation read and deletion scheduling
+      if: steps.snapshot.outputs.check_issuer == 'true'
+      env:
+        TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
+        TF_VAR_phase: ${{ inputs.phase }}
+        TF_VAR_verify_issuer: 'true'
+      shell: bash
+      run: terraform -chdir=infra/terraform-stack/modules/transition plan -input=false -no-color > "$RUNNER_TEMP/direct-bundle/issuer-check.log" 2>&1
     - name: Read immutable prior version
       if: inputs.phase == 'before' && steps.snapshot.outputs.previous != ''
       env:

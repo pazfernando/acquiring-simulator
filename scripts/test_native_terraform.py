@@ -17,10 +17,91 @@ from terraform_test_plan import valid_state_key
 
 ROOT = Path(__file__).resolve().parents[1]
 STACK = Path("infra/terraform-stack/envs/stack")
+ISSUER_CURVE = "ECC_NIST_EDWARDS25519"
 
 
 class ApplicationJob(WriterFixture, unittest.TestCase):
     group = "application"
+
+    def test_partial_issuer_teardown(self):
+        # Only an Application destroy may consume this partial first-create state.
+        key_id = "11111111-2222-4333-8444-555555555555"
+        arn = f"arn:aws:kms:us-east-2:650251690024:key/{key_id}"
+        instance = dict(attributes=dict(id=key_id), status="tainted")
+        key = dict(self.resource, instances=[instance])
+        self.snapshot("before", resources=[key])
+        invalid = "Invalid or foreign managed inventory"
+        self.gate("before", invalid)
+        self.env["TF_VAR_operation"] = "teardown"
+        self.gate("before", "confirmed TEST Application")
+        self.env["TF_VAR_teardown_confirmation"] = "DELETE test application ALL DATA NO NEW BACKUPS"
+        self.gate("before")
+        for bad in [dict(deposed="old"), dict(status="unknown"), dict(index_key=0)]:
+            self.snapshot("before", resources=[dict(key, instances=[instance | bad])])
+            self.gate("before", invalid)
+        self.snapshot("before", resources=[key, dict(key, type="aws_lambda_function", name="backend")])
+        self.gate("before", invalid)
+        self.snapshot("before", resources=[key])
+        self.snapshot("current", resources=[key])
+        self.gate("current")
+        self.gate("plan", "Issuer identity")
+
+        metadata = dict(KeyId=key_id, Arn=arn, KeyManager="CUSTOMER", KeyState="Enabled", MultiRegion=False,
+                        Description="TEST Operation A issuer decisions", Origin="AWS_KMS", KeyUsage="SIGN_VERIFY",
+                        KeySpec=ISSUER_CURVE)
+        permissions = [dict(Effect="Allow", Resource="*", Principal=dict(AWS="arn:aws:iam::650251690024:role/github-oidc"),
+                            Action="kms:"+action) for action in ["GetKeyRotationStatus", "ScheduleKeyDeletion"]]
+        def receipts(phase, meta=metadata, grants=None, policy=permissions):
+            self.write(f"issuer-{phase}.json", dict(KeyMetadata=meta))
+            self.write(f"grants-{phase}.json", dict(Grants=[] if grants is None else grants))
+            self.write(f"policy-{phase}.json", dict(Policy=json.dumps(dict(Statement=policy))))
+
+        # Exercise the registered shell commands, not a mock of the HCL policy.
+        steps = composite("snapshot")
+        start = next(i for i,s in enumerate(steps) if s.get("id") == "snapshot")
+        checks = steps[start+1:start+6]
+        self.assertEqual([s["run"].split()[2] for s in checks[1:4]],
+                         ["describe-key", "list-grants", "get-key-policy"])
+        for step in checks:
+            self.assertEqual(step["if"], "steps.snapshot.outputs.check_issuer == 'true'")
+            self.assertNotIn("continue-on-error", step)
+        for phase in ("before", "current"):
+            receipts(phase)
+            for suffix in ("issuer", "grants", "policy"):
+                (self.work/f"{suffix}-{phase}.json").rename(self.work/suffix)
+            for step in steps[start-1:start+6]:
+                mock = """aws() {
+                    test "$1" = kms && [[ "$*" == *"--cli-input-json file://$RUNNER_TEMP/direct-bundle/issuer-request.json"* ]] || return 9
+                    case "$2" in
+                        describe-key) cat "$RUNNER_TEMP/direct-bundle/issuer";;
+                        list-grants) cat "$RUNNER_TEMP/direct-bundle/grants";;
+                        get-key-policy) cat "$RUNNER_TEMP/direct-bundle/policy";;
+                        *) return 9;;
+                    esac
+                }
+                """
+                env = self.env | dict(PHASE=phase, TF_VAR_phase=phase,
+                                      TF_VAR_verify_issuer=step.get("env", {}).get("TF_VAR_verify_issuer", "false"))
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c", mock + step["run"]],
+                                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, step["name"])
+                self.assertNotIn(key_id, result.stdout + result.stderr)
+            self.assertEqual(json.loads((self.work/"issuer-request.json").read_text()), dict(KeyId=arn))
+            self.assertIn("check_issuer=true", (self.base/"outputs").read_text())
+
+        change = dict(self.change, change=dict(actions=["delete"], before=dict(id=key_id, arn=arn)))
+        self.write("plan.json", dict(self.plan, resource_changes=[change]))
+        self.gate("plan")
+        for patch in [dict(actions=["no-op"]), dict(actions=["delete","create"]),
+                      dict(before=dict(id=key_id, arn="different"))]:
+            self.write("plan.json", dict(self.plan, resource_changes=[dict(change, change=change["change"] | patch)]))
+            self.gate("plan", "exact refreshed TEST issuer")
+        self.env["TF_VAR_verify_issuer"] = "true"
+        for bad in [dict(meta=metadata | dict(KeyId="different")), dict(meta=metadata | dict(KeyState="PendingDeletion")),
+                    dict(grants=[{}]), dict(grants={}), dict(policy=permissions[:1]), dict(policy=permissions[1:]),
+                    dict(policy=[permissions[0], permissions[1] | dict(Principal=dict(AWS="*"))])]:
+            receipts("current", **bad)
+            self.gate("current", "Issuer identity")
 
     @unittest.skipUnless(shutil.which("terraform"), "offline Terraform unavailable")
     def test_real_missing_module_and_required_input(self):
@@ -113,6 +194,43 @@ class DeliveryReceipts(unittest.TestCase):
             return match[1]
         match = re.search(r'-var="(review|release|oidc)_dir=', cmd)
         return match[1] if match else ""
+
+    def test_private_apply_diagnostics(self):
+        # Execute the actual workflow command. No provider, credentials or backend.
+        for job, steps in self.jobs.items():
+            report, = [s for s in steps if s.get("name") == "Report safe Terraform APPLY diagnostics"]
+            apply, = [s for s in steps if s.get("id") == "apply_saved"]
+            self.assertTrue(apply["run"].startswith("terraform apply -json "))
+            self.assertNotIn("continue-on-error", apply)
+            self.assertIn("steps.apply_saved.outcome == 'failure'", report["if"])
+            self.assertLess(steps.index(apply), steps.index(report))
+            self.assertLess(steps.index(report), next(i for i,s in enumerate(steps) if s.get("name") == "Remove private bundle, backend metadata and logs"))
+            self.assertEqual(report["env"], dict(AWS_ACCESS_KEY_ID="", AWS_SECRET_ACCESS_KEY="", AWS_SESSION_TOKEN=""))
+            group = "foundation" if job == "foundation" else "application"
+            address = "random_password.origin_verify" if group == "foundation" else "aws_lambda_function.backend"
+            def event(resource, text, severity="error"):
+                return json.dumps(dict(type="diagnostic", diagnostic=dict(
+                    severity=severity, address=resource, summary=text, detail="PRIVATE\n::error::PRIVATE"))) + "\n"
+            denied = event(address+'["PRIVATE"]', "AccessDenied: PRIVATE")
+            (self.work / "apply.err").write_text("PRIVATE")
+            for body, required in [
+                (event("PRIVATE","ConflictException","warning")+denied, [address,"access denied","= false"]),
+                (denied+'{"PRIVATE":', [address,"access denied","= true"]),
+                (event("PRIVATE","arbitrary PRIVATE"), ["undetermined","withheld"]),
+                (event("PRIVATE","AccessDenied and ConflictException"), ["undetermined","withheld"]),
+                ("", ["= true", "Possible partial writes"]),
+                (denied*10, ["= 10", address]),
+            ]:
+                with self.subTest(job=job, expected=required):
+                    (self.work / "apply.ui").write_text(body)
+                    result = subprocess.run(["bash","-euo","pipefail","-c",report["run"]], cwd=ROOT, text=True,
+                        capture_output=True, timeout=20, env=dict(PATH=os.environ["PATH"],HOME=str(self.base),
+                        RUNNER_TEMP=str(self.base), CHECKPOINT_DISABLE="1",TF_VAR_delivery_group=group))
+                    self.assertEqual(result.returncode, 0)
+                    self.assertNotIn("PRIVATE", result.stdout + result.stderr)
+                    for item in required:
+                        self.assertIn(item, result.stdout)
+                    self.assertLessEqual(result.stdout.count(address), 8)
 
     def test_mandatory_receipts_in_each_job(self):
         for job, steps in self.jobs.items():

@@ -503,6 +503,7 @@ jobs:
         shell: bash
         run: mkdir "$RUNNER_TEMP/direct-bundle/apply-started"
       - name: Apply exact saved bytes once and verify TEST
+        id: apply_saved
         working-directory: infra/terraform-stack/envs/${{ env.ROOT_NAME }}
         env:
           TF_DATA_DIR: ${{ runner.temp }}/direct-bundle/data
@@ -552,6 +553,14 @@ jobs:
         if: always() && steps.directory.outcome == 'success'
         shell: bash
         run: stat -c "identity=%d:%i" "$RUNNER_TEMP/direct-bundle" >> "$GITHUB_OUTPUT"
+      - name: Report safe Terraform APPLY diagnostics
+        if: always() && steps.apply_saved.outcome == 'failure' && steps.checkdir.outcome == 'success' && steps.checkdir.outputs.identity == steps.directory.outputs.identity && steps.directory.outputs.identity != ''
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ''
+          AWS_SECRET_ACCESS_KEY: ''
+          AWS_SESSION_TOKEN: ''
+        run: terraform -chdir=infra/terraform-stack/modules/apply-report plan -refresh=false -input=false -no-color -var="receipts=$RUNNER_TEMP/direct-bundle" 2> "$RUNNER_TEMP/direct-bundle/report.err"
       - name: Unlock private files
         if: always() && steps.directory.outcome == 'success' && steps.checkdir.outcome == 'success' && steps.checkdir.outputs.identity == steps.directory.outputs.identity && steps.directory.outputs.identity != ''
         shell: bash

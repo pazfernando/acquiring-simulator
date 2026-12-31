@@ -80,6 +80,30 @@ run "direct_bundle" {
   command = plan
 
   assert {
+    condition = !aws_kms_key.issuer.enable_key_rotation && [
+      for s in jsondecode(aws_kms_key.issuer.policy).Statement : s.Principal.AWS
+      if s.Effect == "Allow" && s.Action == "kms:GetKeyRotationStatus" && s.Resource == "*"
+      ] == [var.aws_role_arn] && [
+      for s in jsondecode(aws_kms_key.issuer.policy).Statement : s.Principal.AWS
+      if s.Effect == "Allow" && contains(flatten([s.Action]), "kms:Sign")
+    ] == ["arn:aws:iam::${var.aws_account_id}:role/acq-sim-test-issuer"]
+    error_message = "Only the delivery role should read rotation status; signing remains issuer-only."
+  }
+
+  assert {
+    condition = [for s in jsondecode(aws_kms_key.issuer.policy).Statement : s
+      if contains(flatten([s.Action]), "kms:ScheduleKeyDeletion")
+      ] == [{
+        Sid       = "DeliveryScheduleIssuerDeletion"
+        Effect    = "Allow"
+        Principal = { AWS = var.aws_role_arn }
+        Action    = "kms:ScheduleKeyDeletion"
+        Resource  = "*"
+    }]
+    error_message = "Scheduling deletion must be delegated only to the pinned TEST writer on this key."
+  }
+
+  assert {
     condition = local.verified_zip && length(aws_lambda_function.backend) == 4 && alltrue([
       for fn in aws_lambda_function.backend :
       fn.filename == "${var.delivery_dir}/bundle/lambda/lambda.zip" &&
