@@ -105,6 +105,117 @@ class Receipts(unittest.TestCase):
         self.env["TF_VAR_run_id"]="88"
         self.verify("continuity","list","Concurrent")
 
+    def test_manual_history_before_approval_and_in_writer(self):
+        def load(path):
+            return yaml.safe_load((ROOT/".github"/path).read_text())
+
+        action = "./.github/actions/prior-writers"
+        steps = load("workflows/deploy-product.yml")["jobs"]["candidate"]["steps"]
+        call, = [s for s in steps if s.get("uses") == action]
+        self.assertNotIn("continue-on-error", call)
+        self.assertNotIn("if", call)
+        self.assertEqual(call["with"]["candidate"], "${{ steps.ci.outputs.candidate }}")
+        self.assertEqual(call["with"]["phase"], "${{ github.event_name == 'workflow_dispatch' && "
+                         "steps.ci.outputs.application == 'true' && 'preflight' || 'skip' }}")
+        self.assertLess(next(i for i,s in enumerate(steps) if s.get("id") == "ci"), steps.index(call))
+        authority = load("actions/authority/action.yml")["runs"]["steps"]
+        writer, = [s for s in authority if s.get("uses") == action]
+        self.assertEqual(writer["with"]["phase"], "writer")
+        self.assertEqual(writer["if"], "env.OPERATION == 'install'")
+        self.assertEqual(authority[authority.index(writer)-1]["env"]["TF_VAR_phase"], "list")
+        self.assertEqual(authority[authority.index(writer)+1]["env"]["TF_VAR_phase"], "check")
+        shared = load("actions/prior-writers/action.yml")["runs"]["steps"]
+        self.assertEqual(shared[-1]["env"]["TF_VAR_phase"], "preflight")
+        for i in range(4):
+            pair = [s for s in shared if s.get("env",{}).get("PREVIOUS") ==
+                    "${{ steps.history.outputs.other"+str(i)+" }}"]
+            self.assertEqual(len(pair), 2)
+            for step, endpoint in zip(pair, ["approvals", "jobs?filter=all&per_page=100"]):
+                self.assertIn("/$PREVIOUS/"+endpoint+'"', step["run"])
+                self.assertEqual(step["if"], f"env.OPERATION == 'install' && steps.history.outputs.other{i} != ''")
+                self.assertNotIn("continue-on-error", step)
+
+    def test_unstarted_manual_resume(self):
+        now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        run = dict(created_at=now, head_sha=SHA, event="workflow_dispatch", workflow_id=6)
+        self.write("../admission-run.json", run)
+        self.write("event", dict(inputs=dict(ci_run="23", ci_attempt="1")))
+        repo = dict(id=1464183820)
+        prior = dict(id=22, run_attempt=1, status="completed", conclusion="cancelled",
+                     head_sha=SHA, head_branch="main", path=".github/workflows/deploy-product.yml",
+                     workflow_id=6, event="workflow_run", repository=repo, head_repository=repo)
+        writers = dict(total_count=2, workflow_runs=[dict(id=77), prior])
+        self.write("writers.json", writers)
+        self.write("approvals-0", [])
+        def job(i, name, result, runner=None):
+            return dict(id=i, run_id=22, run_attempt=1, status="completed", head_sha=SHA,
+                        name=name, conclusion=result, runner_id=runner,
+                        runner_name=None if runner is None else ("host" if runner else ""),
+                        steps=[dict(name="Read")] if runner else [])
+
+        # Github may return an unexpanded name for a downstream job.
+        foundation = "infrastructure / foundation / TEST Foundation / "
+        jobs = [
+            job(1, "candidate", "success", 7),
+            job(2, "infrastructure / foundation / admission / check", "success", 8),
+            job(3, "infrastructure / reject", "skipped"),
+            job(4, foundation+"CHECK LOGGING + DEPLOY IF CONFIGURED / "+SHA, "cancelled", 0),
+            job(5, foundation+"CREATE SHARED API GATEWAY LOG ROLE IN us-east-2 + DEPLOY / ${{ github.sha }}", "cancelled"),
+            job(6, "infrastructure / application", "skipped"),
+        ]
+        def history(rows, count=None):
+            self.write("jobs-0", dict(total_count=len(rows) if count is None else count, jobs=rows))
+
+        history(jobs)
+        self.verify("continuity", "list")
+        self.verify("continuity", "preflight")
+        self.verify("continuity", "check", "approved Environment")
+        self.write("environment", dict(id=8))
+        self.write("../admission-environment.json", dict(id=8))
+        self.verify("continuity", "check")
+        deny = "Earlier writer"
+        for reviews in ([dict(state="approved")], [dict(state="rejected")], {}, None):
+            self.write("approvals-0", reviews)
+            self.verify("continuity", "preflight", deny)
+            self.verify("continuity", "check", deny)
+        (self.d/"approvals-0").unlink()
+        self.verify("continuity", "check", deny)
+        self.write("approvals-0", [])
+        history(jobs, 7)
+        self.verify("continuity", "check", deny)
+        for change in [dict(runner_id=17), dict(runner_name="host"), dict(steps=[dict(name="Apply")]),
+                       dict(steps=None), dict(steps={}), dict(run_id=88), dict(run_attempt=2),
+                       dict(status="queued"), dict(head_sha="f"*40), dict(id=1), dict(name="unknown"),
+                       dict(conclusion="failure"), dict(conclusion="success")]:
+            with self.subTest(change=change):
+                history(jobs[:3]+[dict(jobs[3], **change)]+jobs[4:])
+                self.verify("continuity", "check", deny)
+        for missing in ("runner_name", "runner_id", "steps"):
+            history(jobs[:3]+[{k:v for k,v in jobs[3].items() if k != missing}]+jobs[4:])
+            self.verify("continuity", "check", deny)
+
+        # Application-only cancellation: bind the writer to the exact candidate.
+        name = ("infrastructure / application / TEST INSTALL (PLAN + APPLY, temporary .tflock) / "
+                + SHA + " / CI attempt 1 / " + self.env["TF_VAR_candidate"])
+        app = job(9, name, "cancelled", 0)
+        before = [jobs[0], jobs[2], job(7, "infrastructure / foundation", "skipped"),
+                  job(8, "infrastructure / application / admission", "success", 9)]
+        history(before+[app])
+        self.verify("continuity", "preflight")
+        history(before+[dict(app, name=name+"0")])
+        self.verify("continuity", "check", deny)
+        history(before+[dict(app, runner_id=2, runner_name="host")])
+        self.verify("continuity", "check", deny)
+        history(jobs)
+        for change in [dict(run_attempt=2), dict(head_sha="f"*40), dict(head_branch="other"),
+                       dict(workflow_id=7), dict(head_repository=dict(id=1)), dict(status="in_progress")]:
+            self.write("writers.json", dict(total_count=2, workflow_runs=[dict(id=77),dict(prior, **change)]))
+            self.verify("continuity", "list", "Concurrent")
+        self.write("writers.json", writers)
+        self.write("../admission-run.json", dict(run, event="workflow_run"))
+        self.write("event", dict(workflow_run=dict(head_sha=SHA, id=23, run_attempt=1)))
+        self.verify("continuity", "list", "Concurrent")
+
     def test_realm_task(self):
         kc="acq-sim-test-keycloak"
         ecs=f"arn:aws:ecs:{REGION}:{ACCOUNT}"

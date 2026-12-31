@@ -65,6 +65,11 @@ jobs:
         run: echo "TF_VAR_checkout=$CHECKOUT" >> "$GITHUB_ENV"
       - uses: ./.github/actions/release
         id: ci
+      - name: Check manual Application history before any TEST approval
+        uses: ./.github/actions/prior-writers
+        with:
+          phase: ${{ github.event_name == 'workflow_dispatch' && steps.ci.outputs.application == 'true' && 'preflight' || 'skip' }}
+          candidate: ${{ steps.ci.outputs.candidate }}
       - name: Recheck private directory identity
         id: checkdir
         if: always() && steps.directory.outcome == 'success'

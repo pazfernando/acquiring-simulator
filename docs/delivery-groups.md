@@ -210,6 +210,26 @@ A local container test is not Fargate, PostgreSQL or hosted acceptance evidence.
 4. Review each TEST gate separately. Approval precedes plan, not review of a rendered diff. Revalidate before applying exactly the sealed bytes; keep sensitive artifacts private. Verify smoke, assets, caller, routes, prior and current generation, and issuer permissions. Browser login, WebSocket trace and synthetic payment acceptance are separate authorized tests. Stop on any failure. The last successful installation must still be discoverable among the latest five successful runs and its original evidence available.
 5. Remove only by teardown.yml, TEST, explicit group, separate approvals and exact confirmation DELETE test application ALL DATA NO NEW BACKUPS followed by DELETE test foundation ALL DATA NO NEW BACKUPS. Inspect partial states, pending keys, DNS, retention and backups before either. Only the disposable teardown copy removes scoped prevent_destroy guards. Foundation refuses a populated or locked Application state. If the plan deletes the console bucket, the Foundation role also needs s3:ListBucketVersions on that exact bucket. Before apply, any remaining version, delete marker, incomplete response or denied read blocks the entire operation. Review retention with the owner; do not grant bulk delete or use force_destroy. Versioned bucket history or deletion protections may block removal; stop for owner reconciliation, never force empty or silently disable protections.
 
+### Manual TEST resume after cancellation
+
+Use a **new** deploy-test dispatch on protected main with the exact successful
+`ci_run` and `ci_attempt` at that tip, not **Re-run jobs**. The CI-selected
+groups and immutable artifact do not change. Never resume over a partial
+installation. A merged workflow fix cannot retroactively change an older SHA.
+
+For a manual dispatch including Application, the candidate job now checks
+prior attempts before requesting any review. Application repeats the live
+checks before assuming the role and before apply. An earlier cancelled run
+is eligible only on its first attempt, for this same repository, workflow
+and revision, with a successful candidate, complete jobs and empty review
+history. Only read-only candidate and admission jobs may have executed.
+Cancelled or skipped writers must have no steps and no assigned runner.
+No approval is inherited: approve each required TEST gate again.
+
+Stop on an approval, rejection, assigned writer, ambiguous or incomplete
+history, or a changed tip. Reconcile any possible effects privately before
+considering a fresh reviewed revision. Do not delete history to retry.
+
 ### TEST removal safeguards
 
 Each group needs its own manual dispatch and one TEST Environment approval. No protection-changing PRs are required. Keep both protection_override.tf and protection_override.tf.json in the normal checkout of each root. The HCL file lists the protected addresses. The JSON file adds only prevent_destroy to those resources. Only the approved teardown checkout omits its group's JSON file, and the approved sparse checkout must match that exact selection. The other group stays protected.
