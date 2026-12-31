@@ -91,66 +91,10 @@ runs:
         TF_VAR_phase: list
       shell: bash
       run: terraform -chdir=infra/terraform-stack/modules/continuity apply -refresh=false -var="event_path=$GITHUB_EVENT_PATH" -input=false -no-color -auto-approve -state="$RUNNER_TEMP/direct-bundle/continuity-history.local" > "$RUNNER_TEMP/direct-bundle/continuity.log" 2>&1
-    - name: Expose validated continuity fields
-      id: history
-      shell: bash
-      run: terraform -chdir=infra/terraform-stack/modules/continuity output -state="$RUNNER_TEMP/direct-bundle/continuity-history.local" -raw fields >> "$GITHUB_OUTPUT" 2>/dev/null
-    - name: Verify no previous approval
-      if: env.OPERATION == 'install' && steps.history.outputs.other0 != ''
-      env:
-        GH_TOKEN: ${{ github.token }}
-        PREVIOUS: ${{ steps.history.outputs.other0 }}
-      shell: bash
-      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/approvals" > "$RUNNER_TEMP/direct-bundle/approvals-0" 2>/dev/null
-    - name: Verify no previous effects
-      if: env.OPERATION == 'install' && steps.history.outputs.other0 != ''
-      env:
-        GH_TOKEN: ${{ github.token }}
-        PREVIOUS: ${{ steps.history.outputs.other0 }}
-      shell: bash
-      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/jobs?filter=all&per_page=100" > "$RUNNER_TEMP/direct-bundle/jobs-0" 2>/dev/null
-    - name: Verify no previous approval
-      if: env.OPERATION == 'install' && steps.history.outputs.other1 != ''
-      env:
-        GH_TOKEN: ${{ github.token }}
-        PREVIOUS: ${{ steps.history.outputs.other1 }}
-      shell: bash
-      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/approvals" > "$RUNNER_TEMP/direct-bundle/approvals-1" 2>/dev/null
-    - name: Verify no previous effects
-      if: env.OPERATION == 'install' && steps.history.outputs.other1 != ''
-      env:
-        GH_TOKEN: ${{ github.token }}
-        PREVIOUS: ${{ steps.history.outputs.other1 }}
-      shell: bash
-      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/jobs?filter=all&per_page=100" > "$RUNNER_TEMP/direct-bundle/jobs-1" 2>/dev/null
-    - name: Verify no previous approval
-      if: env.OPERATION == 'install' && steps.history.outputs.other2 != ''
-      env:
-        GH_TOKEN: ${{ github.token }}
-        PREVIOUS: ${{ steps.history.outputs.other2 }}
-      shell: bash
-      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/approvals" > "$RUNNER_TEMP/direct-bundle/approvals-2" 2>/dev/null
-    - name: Verify no previous effects
-      if: env.OPERATION == 'install' && steps.history.outputs.other2 != ''
-      env:
-        GH_TOKEN: ${{ github.token }}
-        PREVIOUS: ${{ steps.history.outputs.other2 }}
-      shell: bash
-      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/jobs?filter=all&per_page=100" > "$RUNNER_TEMP/direct-bundle/jobs-2" 2>/dev/null
-    - name: Verify no previous approval
-      if: env.OPERATION == 'install' && steps.history.outputs.other3 != ''
-      env:
-        GH_TOKEN: ${{ github.token }}
-        PREVIOUS: ${{ steps.history.outputs.other3 }}
-      shell: bash
-      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/approvals" > "$RUNNER_TEMP/direct-bundle/approvals-3" 2>/dev/null
-    - name: Verify no previous effects
-      if: env.OPERATION == 'install' && steps.history.outputs.other3 != ''
-      env:
-        GH_TOKEN: ${{ github.token }}
-        PREVIOUS: ${{ steps.history.outputs.other3 }}
-      shell: bash
-      run: gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS/jobs?filter=all&per_page=100" > "$RUNNER_TEMP/direct-bundle/jobs-3" 2>/dev/null
+    - uses: ./.github/actions/prior-writers
+      with:
+        phase: writer
+      if: env.OPERATION == 'install'
     - name: Verify continuity check
       env:
         TF_VAR_receipts: ${{ runner.temp }}/direct-bundle
