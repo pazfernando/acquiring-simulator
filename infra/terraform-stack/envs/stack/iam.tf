@@ -51,6 +51,24 @@ resource "aws_kms_key" "issuer" {
         Resource  = "*"
       },
       {
+        # The AWS provider reads rotation status on create and refresh, even
+        # for asymmetric keys. This grants no rotation or signing capability.
+        Sid       = "DeliveryReadRotationStatus"
+        Effect    = "Allow"
+        Principal = { AWS = var.aws_role_arn }
+        Action    = "kms:GetKeyRotationStatus"
+        Resource  = "*"
+      },
+      {
+        # In a KMS key policy "*" means this key only. Keep the default
+        # KMS waiting period; do not delegate deletion through account root.
+        Sid       = "DeliveryScheduleIssuerDeletion"
+        Effect    = "Allow"
+        Principal = { AWS = var.aws_role_arn }
+        Action    = "kms:ScheduleKeyDeletion"
+        Resource  = "*"
+      },
+      {
         Sid       = "IssuerOnly"
         Effect    = "Allow"
         Principal = { AWS = "arn:aws:iam::${var.aws_account_id}:role/${local.name_prefix}-issuer" }
