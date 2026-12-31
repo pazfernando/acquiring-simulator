@@ -26,13 +26,32 @@ resource "aws_api_gateway_rest_api" "this" {
   tags = var.tags
 }
 
-resource "aws_api_gateway_resource" "proxy" {
+# Literal resources: the deployed method, IAM grant, Lambda source ARN and
+# REST event must agree on the entire path. Never widen to POST/*.
+resource "aws_api_gateway_resource" "channel" {
   rest_api_id = aws_api_gateway_rest_api.this.id
   parent_id   = aws_api_gateway_rest_api.this.root_resource_id
-  path_part   = "{proxy+}"
+  path_part   = local.test_processor ? "internal" : "console"
 }
 
+resource "aws_api_gateway_resource" "profile" {
+  count       = local.test_processor ? 1 : 0
+  rest_api_id = aws_api_gateway_rest_api.this.id
+  parent_id   = aws_api_gateway_resource.channel.id
+  path_part   = "sim-iso87a"
+}
 
+resource "aws_api_gateway_resource" "revision" {
+  rest_api_id = aws_api_gateway_rest_api.this.id
+  parent_id   = local.test_processor ? aws_api_gateway_resource.profile[0].id : aws_api_gateway_resource.channel.id
+  path_part   = "v1"
+}
+
+resource "aws_api_gateway_resource" "proxy" {
+  rest_api_id = aws_api_gateway_rest_api.this.id
+  parent_id   = aws_api_gateway_resource.revision.id
+  path_part   = "authorizations"
+}
 
 resource "aws_api_gateway_method" "proxy_any" {
   rest_api_id   = aws_api_gateway_rest_api.this.id
@@ -67,6 +86,7 @@ resource "aws_api_gateway_deployment" "this" {
       aws_api_gateway_method.proxy_any.id,
       aws_api_gateway_integration.proxy.id,
       aws_api_gateway_integration.version[*].id,
+      aws_api_gateway_integration.version[*].uri,
       aws_api_gateway_rest_api.this.binary_media_types,
       aws_api_gateway_method.proxy_any.authorization,
       aws_api_gateway_integration.proxy.uri,
@@ -96,6 +116,9 @@ resource "aws_api_gateway_stage" "this" {
       status         = "$context.status"
       responseLength = "$context.responseLength"
       errorMessage   = "$context.error.message"
+      responseType   = "$context.error.responseType"
+      invokeStatus   = "$context.integration.integrationStatus"
+      functionStatus = "$context.integration.status"
     })
   }
 

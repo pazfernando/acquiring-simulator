@@ -54,7 +54,6 @@ locals {
         BOOT_INSTANCE_ID  = "${local.name_prefix}-acl"
         SERVICE_DOMAIN    = local.hosts.acl
         SERVICE_API_ID    = module.mtls_acl.api_id
-        VERSION_READER    = local.plan_caller_arn
         TEST_ACL_FQDN     = local.hosts.processor
         ENABLE_LIVE_TRACE = tostring(local.live_trace)
       })
@@ -131,11 +130,6 @@ resource "aws_lambda_permission" "backend" {
       sid     = "AllowBackendInvoke"
       source  = "${module.mtls_acl.execution_arn}/v1/POST/console/v1/authorizations"
     }
-    version = {
-      backend = "acl"
-      sid     = "AllowVersionRead"
-      source  = "${module.mtls_acl.execution_arn}/v1/GET/version"
-    }
     processor = {
       backend = "processor"
       sid     = "AllowBackendInvoke"
@@ -148,4 +142,12 @@ resource "aws_lambda_permission" "backend" {
   qualifier     = aws_lambda_alias.backend[each.value.backend].name
   principal     = "apigateway.amazonaws.com"
   source_arn    = each.value.source
+}
+
+resource "aws_lambda_permission" "version" {
+  statement_id  = "AllowVersionRead"
+  action        = "lambda:InvokeFunction"
+  function_name = module.api.lambda_function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${module.mtls_acl.execution_arn}/v1/GET/version"
 }

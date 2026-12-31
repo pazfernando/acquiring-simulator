@@ -10,8 +10,7 @@ locals {
   }) }
   environment = {
     acl = merge(local.rest.acl, {
-      VERSION_READER = "arn:aws:sts::${local.account}:assumed-role/${basename(var.aws_role_arn)}/terraform-test-plan"
-      TEST_ACL_FQDN  = "processor.${local.domain}", ENABLE_LIVE_TRACE = "true"
+      TEST_ACL_FQDN = "processor.${local.domain}", ENABLE_LIVE_TRACE = "true"
     })
     processor = merge(local.rest.processor, { MASTERCARD_FUNCTION = "${local.lambda}network:test", ISSUER_KEY_ARN = local.issuer.arn })
     issuer    = merge(local.backend, { ISSUER_TRUTH_TABLE = "acq-sim-test-issuer-truth", ISSUER_KEY_ARN = local.issuer.arn })
@@ -23,6 +22,8 @@ locals {
     })
     ws-authorizer = merge(local.web, { ALLOWED_ORIGIN = "https://console.${local.domain}", SUBPROTOCOL_NAME = "bearer" })
     console-api = merge(local.web, local.tables, {
+      VERSION_READER     = "arn:aws:sts::${local.account}:assumed-role/${basename(var.aws_role_arn)}/terraform-test-plan"
+      VERSION_API_ID     = local.methods.acl
       TEST_ACL_FQDN      = "acl.${local.domain}", REGISTRY_CACHE_TTL_SECONDS = "30", HISTORY_TTL_DAYS = "7", TEST_ACL_ENABLED = "true"
       EDGE_ORIGIN_VERIFY = jsondecode(file("${local.d}/origin.json")).Parameter.Value
     })

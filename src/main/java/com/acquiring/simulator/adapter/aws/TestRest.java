@@ -43,30 +43,33 @@ final class TestRest {
     private final Function<Request,Reply> application;
     private final Clock clock;
     private final String domain;
-    private final String reader;
+    private final java.util.function.Supplier<String> processorVersion;
 
     static TestRest hosted(boolean processor, Function<Request,Reply> application) {
         check("test".equals(AwsRuntime.env("ENVIRONMENT")));
         return new TestRest(processor, TestMandates.hosted(), AwsRuntime.env("SERVICE_API_ID"),
                 application, Clock.systemUTC(), AwsRuntime.env("SERVICE_DOMAIN"),
-                processor ? "" : AwsRuntime.env("VERSION_READER"));
+                () -> TestReadiness.read(true).processor());
     }
 
     TestRest(boolean processor, TestMandates mandates, String apiId,
-            Function<Request,Reply> application, Clock clock, String domain, String reader) {
+            Function<Request,Reply> application, Clock clock, String domain,
+            java.util.function.Supplier<String> processorVersion) {
         this.processor = processor;
         this.mandates = mandates;
         this.apiId = apiId;
         this.application = application;
         this.clock = clock;
         this.domain = domain;
-        this.reader = reader;
+        this.processorVersion = processorVersion;
     }
 
     void handle(InputStream in, OutputStream out, Context context) throws IOException {
         Reply response;
         try {
             response = route(strict(in.readNBytes(128 * 1024 + 1), JsonNode.class), context);
+        } catch (TestReadiness.Unavailable failure) {
+            response = failure.reply();
         } catch (SecurityException | com.acquiring.simulator.console.ConsoleAuthenticationException denied) {
             response = Reply.json(403, "{}");
         } catch (IllegalArgumentException | ChannelRequestValidationException malformed) {
@@ -77,7 +80,7 @@ final class TestRest {
         out.write(WireJson.write(response).getBytes(StandardCharsets.UTF_8));
     }
 
-    private Reply route(JsonNode event, Context context) {
+    static String gateway(JsonNode event, String apiId, String domain) {
         var rc = event.path("requestContext");
         String path = event.path("path").asText();
         check(apiId.matches("[a-z0-9]{10}") && apiId.equals(rc.path("apiId").asText())
@@ -85,16 +88,17 @@ final class TestRest {
                 && event.path("resource").asText().equals(rc.path("resourcePath").asText())
                 && !rc.hasNonNull("authorizer") && !event.has("version") && domain.equals(rc.path("domainName").asText())
                 && "v1".equals(rc.path("stage").asText()) && !event.hasNonNull("queryStringParameters")
-                && !event.hasNonNull("multiValueQueryStringParameters"));
+                && !event.hasNonNull("multiValueQueryStringParameters")
+                && path.equals(event.path("resource").asText()) && !event.hasNonNull("pathParameters"));
         String account = rc.path("accountId").asText();
         check(account.matches("[0-9]{12}") && account.equals(rc.at("/identity/accountId").asText()));
-        if (!processor && "/version".equals(path)) {
-            check("GET".equals(event.path("httpMethod").asText()) && "/version".equals(event.path("resource").asText())
-                    && reader.startsWith("arn:aws:sts::" + account + ":assumed-role/")
-                    && reader.equals(rc.at("/identity/userArn").asText())
-                    && context.getFunctionVersion().matches("[1-9][0-9]*"));
-            return Reply.json(200, WireJson.write(Map.of("version", context.getFunctionVersion())));
-        }
+        return account;
+    }
+
+    private Reply route(JsonNode event, Context context) {
+        String account = gateway(event, apiId, domain);
+        var rc = event.path("requestContext");
+        String path = event.path("path").asText();
         String role = processor ? mandates.acl() : mandates.console();
         String expected = "acq-sim-test-" + (processor ? "acl" : "console-api");
         check(role.equals("arn:aws:iam::" + account + ":role/" + expected)
@@ -102,8 +106,6 @@ final class TestRest {
                         + ":assumed-role/" + expected + "/[A-Za-z0-9_+=,.@-]{2,64}"));
         check("POST".equals(event.path("httpMethod").asText())
                 && path.equals(processor ? HttpApiV2RequestDecoder.INTERNAL_PATH : ConsoleAuthorizationRoute.PATH)
-                && "/{proxy+}".equals(event.path("resource").asText())
-                && path.equals("/" + event.at("/pathParameters/proxy").asText())
                 && !event.has("type") && event.path("body").isTextual()
                 && event.path("isBase64Encoded").isBoolean() && event.path("isBase64Encoded").asBoolean() == processor);
         String reference = GatewayRequestAuthorizer.header(event, TestMandates.HEADER);
@@ -119,6 +121,13 @@ final class TestRest {
         check(GatewayRequestAuthorizer.header(event, "Content-Encoding") == null);
         String authorization = GatewayRequestAuthorizer.header(event, "Authorization");
         check(authorization == null || authorization.startsWith("AWS4-HMAC-SHA256 "));
+        if (GatewayRequestAuthorizer.header(event, TestReadiness.HEADER) != null) {
+            check(reference == null && TestReadiness.matches(event, processor, type));
+            String version = context.getFunctionVersion();
+            check(version.matches("[1-9][0-9]*"));
+            return Reply.json(200, WireJson.write(processor ? Map.of("processor", version)
+                    : new TestReadiness.Versions(version, processorVersion.get())));
+        }
         var binding = mandates.current(reference, clock.instant());
         byte[] body;
         if (processor) {

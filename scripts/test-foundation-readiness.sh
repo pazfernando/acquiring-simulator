@@ -83,3 +83,32 @@ for failure in logging missing policy digest rotation cert stream public ecs ima
   if grep -Eq 'compile error|command not found|unbound variable|syntax error' "$work/err"; then exit 1; fi
 done
 echo '11 infrastructure readiness cases passed (public OIDC cases in test_native_terraform)'
+
+# Render only the public import, without a backend or cloud providers.
+# The browser accepts exactly code, iss and state on successful sign-in.
+mkdir "$work/realm"
+cp infra/terraform-stack/envs/foundation/realm.tf "$work/realm/"
+cat > "$work/realm/inputs.tf" <<'HCL'
+variable "environment" { type = string }
+locals {
+  hosts            = { console = "console.test.invalid" }
+  realm_name       = "acq-test"
+  demo_subject     = "acq-test-console-demo"
+  console_audience = "acq-test-console"
+  ws_audience      = "acq-test-observation"
+}
+HCL
+CHECKPOINT_DISABLE=1 terraform -chdir="$work/realm" console -var=environment=test <<< 'local.realm_json' |
+  jq -e 'fromjson | [.clients[] | select(.clientId == "console-demo")] |
+    length == 1 and (.[0].attributes |
+      .["exclude.session.state.from.auth.response"] == "true" and
+      (.["exclude.issuer.from.auth.response"] // "false") == "false" and
+      .["pkce.code.challenge.method"] == "S256" and .["use.refresh.tokens"] == "false")' >/dev/null ||
+  { echo 'TEST console-demo OIDC callback contract mismatch' >&2; exit 1; }
+echo 'TEST OIDC callback contract passed'
+
+CHECKPOINT_DISABLE=1 terraform -chdir="$work/realm" console -var=environment=test <<< 'base64encode(local.realm_json)' |
+  jq -er . | base64 -d > "$work/acq-test-realm.json"
+jq -e '.users[0].credentials == [{type:"password",temporary:false,value:"${ACQ_DEMO_PASSWORD}"}]' \
+  "$work/acq-test-realm.json" >/dev/null
+bash scripts/test-keycloak-login.sh "$work/acq-test-realm.json"

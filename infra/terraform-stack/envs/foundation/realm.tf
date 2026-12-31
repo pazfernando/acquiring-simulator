@@ -1,4 +1,4 @@
-# Public bootstrap projection only. No admin, credentials or service clients.
+# Keycloak resolves the placeholder at import, not Terraform or the init container.
 locals {
   console_origin = "https://${local.hosts.console}"
   demo_grants = {
@@ -15,9 +15,17 @@ locals {
     accessTokenLifespan       = 300
     defaultSignatureAlgorithm = "RS256"
     users = [{
-      id       = local.demo_subject
-      username = local.demo_subject
-      enabled  = true
+      id        = local.demo_subject
+      username  = local.demo_subject
+      enabled   = true
+      firstName = "Demo"
+      lastName  = "Console"
+      email     = "console-demo@example.invalid"
+      credentials = [{
+        type      = "password"
+        temporary = false
+        value     = "$${ACQ_DEMO_PASSWORD}"
+      }]
     }]
     clients = [{
       clientId                  = "console-demo"
@@ -36,6 +44,8 @@ locals {
       attributes = {
         "pkce.code.challenge.method" = "S256"
         "use.refresh.tokens"         = "false"
+        # Keep iss and state; the browser rejects extra callback parameters.
+        "exclude.session.state.from.auth.response" = "true"
       }
     }]
     clientScopes = [for scope, audience in local.demo_grants : {

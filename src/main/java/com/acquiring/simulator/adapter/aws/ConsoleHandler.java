@@ -21,7 +21,8 @@ import java.util.function.Function;
 
 /**
  * The deployed console Lambda: API Gateway HTTP API payload v2 in, the N-02 origin-verification
- * gate first, an HTTP payload v2 response out.
+ * gate first, an HTTP payload v2 response out. The separate IAM REST v1 GET
+ * accepts only the pinned release reader and cannot enter the console router.
  *
  * <p>The handler class path is the one the authored Terraform already pins
  * ({@code com.acquiring.simulator.adapter.aws.ConsoleHandler::handleRequest}). Construction resolves
@@ -68,6 +69,10 @@ public final class ConsoleHandler implements RequestStreamHandler {
         ConsoleHttpRequest request;
         try {
             event = WireJson.tree(new String(input.readAllBytes(), StandardCharsets.UTF_8));
+            if ("/version".equals(event.path("resource").asText()) && !event.has("version")) {
+                output.write(WireJson.write(TestReadiness.hosted(event)).getBytes(StandardCharsets.UTF_8));
+                return;
+            }
             request = requestOf(event);
         } catch (IllegalArgumentException malformed) {
             // Transport-level refusal before a request can be formed. No detail is echoed.

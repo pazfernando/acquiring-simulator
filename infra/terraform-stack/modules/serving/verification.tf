@@ -1,12 +1,25 @@
 locals {
-  outputs    = { for k, v in local.state.outputs : k => v.value }
-  exports    = { for n in keys(local.methods) : n => try(jsondecode(file("${local.d}/routes-${n}")), null) }
-  routes     = { for n in keys(local.methods) : n => merge({ "/{proxy+}" = "post" }, n == "acl" ? { "/version" = "get" } : {}) }
+  outputs = { for k, v in local.state.outputs : k => v.value }
+  exports = { for n in keys(local.methods) : n => try(jsondecode(file("${local.d}/routes-${n}")), null) }
+  routes = {
+    acl       = { "/console/v1/authorizations" = "post", "/version" = "get" }
+    processor = { "/internal/sim-iso87a/v1/authorizations" = "post" }
+  }
   mapping    = { for n in keys(local.methods) : n => try(jsondecode(file("${local.d}/mapping-${n}")), null) }
   stage_info = { for n in keys(local.methods) : n => try(jsondecode(file("${local.d}/stage-${n}")), null) }
   config     = try(jsondecode(file("${local.d}/config")), null)
   discovery  = try(jsondecode(file("${local.d}/discovery.json")), null)
 }
+# Separate from the pass/fail gate. Never print an upstream body or raw status.
+locals {
+  probe_status = try(regex("^[1-5][0-9]{2}$", file("${local.d}/version.status")), "UNKNOWN")
+  probe_reason = try(regex("^(ACL|PROCESSOR)_(TRANSPORT|HTTP_[1-5][0-9]{2})$", jsondecode(file("${local.d}/version")).error), [])
+}
+
+output "probe_summary" {
+  value = var.phase == "after" ? "TEST integration: GET /version HTTP ${local.probe_status} ${join("_", local.probe_reason)}\n" : "Not probed"
+}
+
 output "verified_serving" {
   value = true
   precondition {
@@ -41,7 +54,7 @@ output "verified_serving" {
           local.exports[n].paths[path][method].security == [{ sigv4 = [] }] &&
           alltrue([for i in [local.exports[n].paths[path][method]["x-amazon-apigateway-integration"]] :
             i.type == "aws_proxy" && i.httpMethod == "POST" && !can(i.credentials) &&
-          i.uri == "arn:aws:apigateway:${local.region}:lambda:path/2015-03-31/functions/${local.lambda}${n}:test/invocations"])
+          i.uri == "arn:aws:apigateway:${local.region}:lambda:path/2015-03-31/functions/${local.lambda}${path == "/version" ? "console-api" : "${n}:test"}/invocations"])
         ])
     ]), false)
     error_message = "Unexpected outputs, live routing or API authorization."
@@ -59,7 +72,7 @@ output "verified_serving" {
       local.discovery.token_endpoint == "${local.contract.issuer}/protocol/openid-connect/token" &&
       length(distinct(jsondecode(file("${local.d}/jwks.json")).keys[*].kid)) == length(jsondecode(file("${local.d}/jwks.json")).keys) &&
       contains(["401", "403"], file("${local.d}/anonymous.status")) && file("${local.d}/version.status") == "200" &&
-    jsondecode(file("${local.d}/version")) == { version = local.funcs.acl.version }, false)
+    jsondecode(file("${local.d}/version")) == { version = local.funcs.acl.version, processor = local.funcs.processor.version }, false)
     error_message = "Console, OIDC, anonymous denial or signed version smoke failed."
   }
 }

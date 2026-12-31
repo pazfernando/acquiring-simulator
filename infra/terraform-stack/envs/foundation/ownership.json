@@ -46,6 +46,7 @@
     "module.keycloak.aws_lb_listener.https",
     "module.keycloak.aws_lb_listener_rule.allowlisted_paths",
     "module.keycloak.aws_lb_target_group.keycloak",
+    "module.keycloak.aws_ssm_parameter.login",
     "module.keycloak.aws_wafv2_web_acl.keycloak",
     "module.keycloak.aws_wafv2_web_acl_association.keycloak",
     "module.keycloak.aws_wafv2_web_acl_logging_configuration.keycloak",

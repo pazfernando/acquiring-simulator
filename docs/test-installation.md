@@ -52,7 +52,7 @@ Only the TEST Keycloak task receives a public IPv4, after public routes are asso
 
 **Fresh installation requires a running Keycloak task before release.** Terraform orders service creation after the HTTPS forwarding rules, Aurora writer and execution role policies. That order does not establish task health or realm readiness. Release compares the actual running task and pinned digest again before writes. Stop on replacement or ambiguous readiness.
 
-The isolated root reconstructs `acq-test` from the fixed template and derived hosts. The task writes the public realm to its import directory and starts with `--import-realm`. No login credential is present. Existing realm drift must not be repaired by import. Keep administration private and `bootstrap_admin_secret_arn` null. Presenter credential setup can follow technical deployment.
+The isolated root reconstructs `acq-test` from the fixed template and derived hosts. The task writes the public realm to its import directory and starts with `--import-realm`. The server resolves the presenter placeholder and bootstraps a private administrator on a fresh database. See [TEST login and integration](delivery-groups.md#fresh-test-login-and-purchase-free-integration). Existing realm drift must not be repaired by import.
 
 The [26.8.3 template](../scripts/test_realm.py) enables only the presenter public client, authorization code with S256 PKCE and separate HTTP and WSS grants. It configures 300 seconds at issuance. The 900-second validation ceiling is measured from issuance and never extends a shorter deadline. No service accounts, client assertions or administrative comparison. Confirm presenter readiness separately.
 

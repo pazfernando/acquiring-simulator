@@ -44,7 +44,7 @@ locals {
   grants = merge({
     AllowBackendInvoke_acl                = ["acl", "test", "${local.methods.acl}/v1/POST/console/v1/authorizations"]
     AllowBackendInvoke_processor          = ["processor", "test", "${local.methods.processor}/v1/POST/internal/sim-iso87a/v1/authorizations"]
-    AllowVersionRead_acl                  = ["acl", "test", "${local.methods.acl}/v1/GET/version"]
+    AllowVersionRead_console-api          = ["console-api", "", "${local.methods.acl}/v1/GET/version"]
     AllowConsoleApiInvoke_console-api     = ["console-api", "", "${local.console}/*/*"]
     AllowWsAuthorizerInvoke_ws-authorizer = ["ws-authorizer", "", "${local.ws}/authorizers/${local.authorizer}"]
     }, { for r in ["$connect", "$disconnect", "ready", "subscribe", "unsubscribe"] :
@@ -64,7 +64,7 @@ locals {
   pub          = try(jsondecode(file("${local.d}/public")), null)
 }
 output "fields" {
-  value = join("", concat(["issuer=${local.issuer.arn}\n"], [for n in local.backends : "${n}=${local.funcs[n].version}\n"], [for n, id in local.methods : "${n}_id=${id}\n"]))
+  value = join("", concat(["issuer_key_arn=${local.issuer.arn}\n"], [for n in local.backends : "${n}=${local.funcs[n].version}\n"], [for n, id in local.methods : "${n}_id=${id}\n"]))
   precondition {
     condition = try(can(regex("^arn:aws:kms:${local.region}:${local.account}:key/[a-f0-9-]+$", local.issuer.arn)) &&
       alltrue([for id in values(local.methods) : can(regex("^[a-z0-9]+$", id))]) &&

@@ -63,7 +63,8 @@ trust statements privately, including legacy or wildcard grants. Do not
 change the repository-wide subject template or grant additional PowerUser
 access. Check effective permissions, including role passing by exact role
 and service, the two state objects and histories, and only their own locks
-for deletion. Restrict access to the two Foundation parameters and reviewed
+for deletion. Restrict access to the two Foundation contract parameters, the
+two TEST login parameters described below and reviewed
 resources. Never use the historical permission supplement as a bootstrap.
 
 ### One-time regional logging setup
@@ -195,7 +196,39 @@ The server waits for ECS `SUCCESS`, mounts the volume read-only at
 `start --import-realm`. Check both container digests, init exit 0, service
 stability and live discovery/JWKS. [Keycloak startup import](https://www.keycloak.org/server/importExport)
 does not update an existing realm. Reconcile existing installations separately.
+For TEST, `console-demo` excludes Keycloak's extra `session_state` parameter
+(`exclude.session.state.from.auth.response=true`). The browser requires
+exactly `code`, `iss` and `state` on success. Keep issuer, state and S256
+checks enabled. Recheck this compatibility setting on Keycloak upgrades:
+26.8.3 marks it deprecated. Discovery and JWKS alone do not test the callback.
 A local container test is not Fargate, PostgreSQL or hosted acceptance evidence.
+
+### Fresh TEST login and purchase-free integration
+
+On a new TEST database, Foundation generates independent 40-character ephemeral
+passwords. Parameter Store SecureStrings `/acq-sim/test/keycloak/admin` and
+`/acq-sim/test/keycloak/console` hold the credentials for `acq-test-admin`
+(Keycloak bootstrap administrator in master) and `acq-test-console-demo`
+(presenter in acq-test). Terraform uses write-only values; never print them
+or put them in the release contract. Grant presenter access only to the
+console parameter, never the parent path. The ECS execution role can fetch
+only these two login parameters. Only the server container receives them;
+the public import references a placeholder. The admin endpoint stays private.
+Keycloak's bootstrap account is temporary in purpose, not self-expiring.
+The two credentials are for disposable TEST only. Ordinary task restarts
+do not rotate passwords or overwrite existing users. Do not change SSM to
+reset Keycloak. Full teardown removes both parameters; a new installation
+generates new values. CI runs the pinned image on loopback with throwaway
+credentials and checks admin login, both presenter grants, PKCE and the real callback.
+
+The release role still calls only the signed GET on the ACL domain's
+`/version`. Its exact method permission targets Console, which checks the
+REST API, domain, stage and release session before sending a fixed non-payment
+probe through the normal signed POST paths to ACL and Processor. No JWT route,
+mandate, journal write or payment handler participates. Both published versions
+must match. The access log separates integration and function status; only
+bounded diagnostic codes reach CI. The POST resources are literal, not greedy.
+This is a clean-install change; do not replace an active deployment in place.
 
 - All protected jobs re-read the run reviews and TEST Environment with GitHub CLI GET before federation. Terraform requires one eligible approval per protected job in this run and equality with the private authority record. The existing authority check still verifies collaborator permissions and approval continuity. Do not substitute the triggering user for the reviewer.
 - Application rechecks the protected tip, unique successful main push CI run, event-bound attempt (automatic or manual), original artifact, expiry and archive digest before federation and again before applying. A failed GET, malformed response or failed check stops the job. Never paste these private files into an issue.

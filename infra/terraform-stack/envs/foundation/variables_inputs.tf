@@ -1,13 +1,3 @@
-variable "bootstrap_admin_secret_arn" {
-  validation {
-    condition     = var.bootstrap_admin_secret_arn == null
-    error_message = "Do not grant bootstrap administrator access."
-  }
-  description = "Optional Secrets Manager ARN with one-time bootstrap admin credentials (JSON username/password)."
-  type        = string
-  default     = null
-}
-
 variable "keycloak_cpu" {
   description = "Keycloak Fargate CPU units (technical proposal)."
   type        = number
