@@ -314,7 +314,7 @@ resource "aws_cloudfront_response_headers_policy" "test_callback" {
     }
     items {
       header   = "Cross-Origin-Opener-Policy"
-      value    = "same-origin-allow-popups"
+      value    = "unsafe-none"
       override = true
     }
   }

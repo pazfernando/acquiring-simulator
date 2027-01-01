@@ -7,7 +7,7 @@
 
 import { loadRuntimeConfig, createTokenClient, OIDC_MODE } from "./token/oidc-pkce-client.js";
 import { applyDemoContext, fillDefaultReferences, readSubmission } from "./form.js";
-import { classifyResponse, prettyJson, shortOutcome } from "./render.js";
+import { classifyResponse, isProvisionalAcknowledgement, prettyJson, shortOutcome } from "./render.js";
 import { createSessionHistory, localTime } from "./session-history.js";
 import { mountServerHistory } from "./server-history.js";
 import { mountLiveTrace } from "./live-trace.js";
@@ -208,12 +208,13 @@ async function submitAuthorization(submissionPath) {
   if (transportError !== null) {
     showGlobal("error", "Network failure: " + transportError + ". Nothing can be concluded.");
   } else {
-    renderResult(status, body);
+    const authorization = authorizationDisplay(body);
+    renderResult(status, body, authorization);
     history.add({
       paymentRef: submission.paymentRef,
       status,
       outcome: shortOutcome(status, body),
-      reference: body && typeof body === "object" ? body.authorizationReference || "" : ""
+      reference: authorization.value
     });
     renderHistory();
   }
@@ -229,7 +230,22 @@ async function submitAuthorization(submissionPath) {
   }
 }
 
-function renderResult(status, body) {
+function authorizationDisplay(body) {
+  if (isProvisionalAcknowledgement(body)) {
+    const reference = body.authorizationReference;
+    return {
+      label: "Provisional authorization reference",
+      value: typeof reference === "string" && reference.trim() ? reference : "—"
+    };
+  }
+  const id = body?.contractVersion === "1" ? body.authorizationId : null;
+  return {
+    label: "Authorization ID",
+    value: typeof id === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(id) ? id : "—"
+  };
+}
+
+function renderResult(status, body, authorization) {
   const view = classifyResponse(status, body, null);
 
   ui.resultEmpty.hidden = true;
@@ -256,10 +272,7 @@ function renderResult(status, body) {
   const fields = [
     ["HTTP status", String(status)],
     ["Outcome", body && typeof body === "object" && body.outcome ? body.outcome : "—"],
-    ["Authorization reference",
-      body && typeof body === "object" && body.authorizationReference
-        ? body.authorizationReference
-        : "—"],
+    [authorization.label, authorization.value],
     ["Correlation ID",
       body && typeof body === "object" && body.correlationId ? body.correlationId : "—"]
   ];
