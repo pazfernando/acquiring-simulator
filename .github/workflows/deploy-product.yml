@@ -1,6 +1,8 @@
 name: deploy-test
 # Keep the historical workflow path: prior deployment evidence is bound to it.
 on:
+  # Do not use Re-run jobs: a deployment run_attempt > 1 blocks continuity for that SHA.
+  # If eligible, start a new dispatch with ci_run and ci_attempt from the current successful main push CI run.
   workflow_dispatch:
     inputs:
       ci_run:
